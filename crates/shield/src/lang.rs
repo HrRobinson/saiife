@@ -1787,9 +1787,10 @@ fn fraction_ok(text: &str, s: usize, e: usize) -> bool {
 
 // ---------------------------------------------- plan 49 R49-3: ordinals ----
 
-/// Ordinal words, English and Danish, that stay text when alone.
+/// Ordinal number words, English and Danish (first..twelfth,
+/// første..tolvte): plain text only where [`lone_ordinal`] says so.
 #[rustfmt::skip]
-const ORDINAL_WORDS: &[&str] = &[
+pub const ORDINAL_WORDS: &[&str] = &[
     "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
     "tenth", "eleventh", "twelfth", "første", "anden", "andet", "tredje", "fjerde", "femte",
     "sjette", "syvende", "ottende", "niende", "tiende", "ellevte", "tolvte",
@@ -1810,9 +1811,35 @@ const ORDINAL_FOLLOW: &[&str] = &[
     "nov", "dec",
 ];
 
-/// R49-3: `text[start..end]` is one ordinal word (`anden`, `second`) that no
-/// ordinal unit, period word, month or period code follows (past spaces,
-/// `-` and `of`/`af`/`the`). Such a word is plain text, not a number.
+/// Scale and count words that make a number of the word before them.
+#[rustfmt::skip]
+const SCALE_FOLLOW: &[&str] = &[
+    "hundred", "hundreds", "thousand", "thousands", "million", "millions", "billion",
+    "billions", "trillion", "trillions", "hundrede", "tusind", "tusinde", "tusinder",
+    "millioner", "milliard", "milliarder", "billioner", "mio", "mia", "mn", "bn", "mill", "mln",
+    "bln", "k", "tkr", "mkr", "dozen", "dozens", "dusin", "snes",
+];
+
+/// A number word or ordinal word of either language (Danish `to` too: fail
+/// closed).
+fn numberish(w: &str) -> bool {
+    ORDINAL_WORDS.contains(&w)
+        || number_words(Lang::En).is_number_word(w)
+        || number_words(Lang::Da).is_number_word(w)
+}
+
+/// R49-3, fail closed (review F1): `text[start..end]` is one ordinal word
+/// (`anden`, `second`) that is plain text, not a number. Only when:
+/// - the next token is a word of letters only, after whitespace only (no
+///   end of text, punctuation, hyphen or digit), and that word is not an
+///   ordinal unit, period word, month (`may` too), scale, number or ordinal
+///   word of either language; `of`/`af`/`the` are passed over to the word
+///   after them under the same rules;
+/// - the token before it (past whitespace) is not a digit, hyphen, number
+///   or ordinal word.
+///
+/// Anything else is a number for the parameterizer, the checker and the
+/// firewall's number scan.
 pub fn lone_ordinal(text: &str, start: usize, end: usize) -> bool {
     let Some(w) = text.get(start..end) else {
         return false;
@@ -1820,25 +1847,55 @@ pub fn lone_ordinal(text: &str, start: usize, end: usize) -> bool {
     if !ORDINAL_WORDS.contains(&w.to_lowercase().as_str()) {
         return false;
     }
+    // The token before.
+    let before = text.get(..start).unwrap_or("").trim_end();
+    if let Some(c) = before.chars().next_back() {
+        if c.is_numeric() || c == '-' || c == '\u{2013}' || c == '\u{2014}' {
+            return false;
+        }
+        if c.is_alphabetic() {
+            let pw: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if numberish(&pw.to_lowercase()) {
+                return false;
+            }
+        }
+    }
+    // The token after.
     let mut p = end;
     loop {
-        let q = p + text
+        let ws: usize = text
             .get(p..)
             .unwrap_or("")
             .chars()
-            .take_while(|c| c.is_whitespace() || *c == '-')
+            .take_while(|c| c.is_whitespace())
             .map(char::len_utf8)
-            .sum::<usize>();
-        let e = alnum_end(text, q);
-        if e == q {
-            return true;
+            .sum();
+        if ws == 0 {
+            return false;
         }
-        let next = text[q..e].to_lowercase();
-        if q > p && matches!(next.as_str(), "of" | "af" | "the") {
+        let q = p + ws;
+        let e = alnum_end(text, q);
+        let Some(next) = text.get(q..e) else {
+            return false;
+        };
+        if next.is_empty() || !next.chars().all(char::is_alphabetic) {
+            return false;
+        }
+        let next = next.to_lowercase();
+        if matches!(next.as_str(), "of" | "af" | "the") {
             p = e;
             continue;
         }
-        return !ORDINAL_FOLLOW.contains(&next.as_str());
+        return !(ORDINAL_FOLLOW.contains(&next.as_str())
+            || SCALE_FOLLOW.contains(&next.as_str())
+            || numberish(&next));
     }
 }
 
@@ -2075,24 +2132,13 @@ pub fn default_year(kind: PeriodKind, today: &str) -> u32 {
     }
 }
 
-/// R49-3: a relative period at `at`, resolved on `today` (ISO):
-/// `this quarter`/`dette kvartal`/`indeværende kvartal` (the quarter that
-/// holds today), `last quarter`/`sidste kvartal`/`forrige kvartal` (the last
-/// full one), and the same with `half-year`/`half year`/`halvår`. Both
-/// languages' words are read. It binds only when no year, `of`/`af` or
-/// number follows; `last quarter of 2025`, `sidste kvartal 2025` and
-/// `sidste halvår 2025` are the last quarter or half of that year. Any
-/// other year form (`this quarter of 2025`) is `None`.
-pub fn relative_period(
-    text: &str,
-    at: usize,
-    _lang: Lang,
-    today: &str,
-) -> Option<(usize, Literal)> {
+/// The words of a relative period at `at` (`last quarter`, `dette
+/// halvår`, `this half-year`): their end, whether it is `last`, and the
+/// unit. What follows is not looked at.
+fn relative_head(text: &str, at: usize) -> Option<(usize, bool, Period)> {
     if !text.is_char_boundary(at) || !word_start(text, at) {
         return None;
     }
-    let (ty, mo, _) = parse_iso_date(today)?;
     let (ws, we) = word_at(text, at)?;
     if ws != at {
         return None;
@@ -2122,6 +2168,33 @@ pub fn relative_period(
         }
         _ => return None,
     };
+    Some((end, last, unit))
+}
+
+/// The end of a relative-period phrase at `at` (`last quarter`, `dette
+/// kvartal`) whatever follows it. A caller refuses one that
+/// [`relative_period`] does not bind (review F3: the cloud never resolves
+/// a relative period with its own clock).
+pub fn relative_phrase_end(text: &str, at: usize) -> Option<usize> {
+    relative_head(text, at).map(|h| h.0)
+}
+
+/// R49-3: a relative period at `at`, resolved on `today` (ISO):
+/// `this quarter`/`dette kvartal`/`indeværende kvartal` (the quarter that
+/// holds today), `last quarter`/`sidste kvartal`/`forrige kvartal` (the last
+/// full one), and the same with `half-year`/`half year`/`halvår`. Both
+/// languages' words are read. It binds only when no year, `of`/`af` or
+/// number follows; `last quarter of 2025`, `sidste kvartal 2025` and
+/// `sidste halvår 2025` are the last quarter or half of that year. Any
+/// other year form (`this quarter of 2025`) is `None`.
+pub fn relative_period(
+    text: &str,
+    at: usize,
+    _lang: Lang,
+    today: &str,
+) -> Option<(usize, Literal)> {
+    let (ty, mo, _) = parse_iso_date(today)?;
+    let (end, last, unit) = relative_head(text, at)?;
     if text[end..].starts_with(|c: char| c.is_alphanumeric()) {
         return None;
     }

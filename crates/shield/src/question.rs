@@ -34,7 +34,8 @@
 use crate::error::ShieldError;
 use crate::lang::{
     default_year, detect_lang, find_literals, find_literals_detected, find_open_periods,
-    fold_units, number_words, parse_iso_date, relative_period, Literal, LiteralSpan, PeriodKind,
+    fold_units, number_words, parse_iso_date, relative_period, relative_phrase_end, unit_spans,
+    Literal, LiteralSpan, PeriodKind, ORDINAL_WORDS,
 };
 use crate::lexicon::{Candidate, Lexicon, Resolve, SpanHit};
 use crate::ner::{DetectError, NameDetector, NameSpan, SpanLabel};
@@ -373,6 +374,11 @@ fn scan(
                 i = end;
                 continue;
             }
+            // Review F3: a relative period that does not bind is never
+            // left as text.
+            if let Some(end) = relative_phrase_end(q, i) {
+                return Err((i, end, UNBOUND_WORD));
+            }
         }
         i += c.len_utf8();
     }
@@ -444,8 +450,8 @@ fn period_label(lit: &Literal) -> Option<String> {
 /// [`parameterize`] with explicit options: the language and today's date.
 /// A `today` that is not a calendar date is an `Err`.
 ///
-/// R49-3: unit tokens are folded (`m²` → `m2`) before anything else, so
-/// `Draft::original` and every span refer to the folded question.
+/// R49-3: unit tokens are folded (`m²` → `m2`) in `Draft::text` only;
+/// `Draft::original` and every span stay offsets into `question` (S-1).
 pub fn parameterize_with(
     question: &str,
     o: &ParamOptions,
@@ -456,8 +462,6 @@ pub fn parameterize_with(
     if parse_iso_date(&o.today).is_none() {
         return Err(ShieldError::Corrupt("today is not a calendar date"));
     }
-    let folded = fold_units(question);
-    let question = folded.as_str();
     // Ruling P-27: an explicit language reads `10,000` by its decimal mark;
     // a detected one refuses it as ambiguous.
     let (lang, detected) = match o.lang {
@@ -694,14 +698,6 @@ const SPLIT_WORDS: &[&str] = &[
 const ORDINAL_UNITS: &[&str] = &[
     "month", "months", "måned", "måneder", "week", "weeks", "uge", "uger", "day", "days",
     "dag", "dage",
-];
-
-/// Ordinal number words, English and Danish.
-#[rustfmt::skip]
-const ORDINAL_WORDS: &[&str] = &[
-    "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
-    "tenth", "eleventh", "twelfth", "første", "anden", "andet", "tredje", "fjerde", "femte",
-    "sjette", "syvende", "ottende", "niende", "tiende", "ellevte", "tolvte",
 ];
 
 /// Period codes: left as text anywhere in a question with a literal, they
@@ -959,7 +955,10 @@ fn build(lang: Lang, original: String, items: Vec<Item>) -> Result<Draft, Shield
         if it.start < at {
             return Err(bad_span());
         }
-        text.push_str(original.get(at..it.start).ok_or_else(bad_span)?);
+        // Unit tokens are always plain text: fold them here only.
+        text.push_str(&fold_units(
+            original.get(at..it.start).ok_or_else(bad_span)?,
+        ));
         let written = slice(&original, it.start, it.end)?;
         at = it.end;
         let name = format!("p{}", params.len() + 1);
@@ -1014,7 +1013,7 @@ fn build(lang: Lang, original: String, items: Vec<Item>) -> Result<Draft, Shield
             display,
         });
     }
-    text.push_str(original.get(at..).ok_or_else(bad_span)?);
+    text.push_str(&fold_units(original.get(at..).ok_or_else(bad_span)?));
     Ok(Draft {
         lang,
         original,
@@ -1148,6 +1147,40 @@ fn starts(s: &str, seg: &str) -> Vec<usize> {
 /// one placement that fits, or `Err` when none or several do (fail closed).
 /// Every offset is found by matching on `original` itself (S-1).
 fn locate(original: &str, segs: &[&str], n: usize, w: &str) -> Result<(usize, usize), ShieldError> {
+    // `text` holds the unit tokens folded (`m²` → `m2`): match on the
+    // folded question, then map the span back into `original` (S-1).
+    let fo = fold_units(original);
+    let (p, q) = locate_folded(&fo, segs, n, &fold_units(w))?;
+    Ok((unfold_at(original, p)?, unfold_at(original, q)?))
+}
+
+/// The offset in `original` of offset `x` in `fold_units(original)`.
+fn unfold_at(original: &str, x: usize) -> Result<usize, ShieldError> {
+    let units = unit_spans(original);
+    let mut fp = 0usize;
+    for (op, c) in original.char_indices() {
+        if fp == x {
+            return Ok(op);
+        }
+        let folds = matches!(c, '²' | '³') && units.iter().any(|&(a, b)| a <= op && op < b);
+        fp += if folds { 1 } else { c.len_utf8() };
+        if fp > x {
+            return Err(bad_draft());
+        }
+    }
+    if fp == x {
+        Ok(original.len())
+    } else {
+        Err(bad_draft())
+    }
+}
+
+fn locate_folded(
+    original: &str,
+    segs: &[&str],
+    n: usize,
+    w: &str,
+) -> Result<(usize, usize), ShieldError> {
     let k = segs.len().checked_sub(1).ok_or_else(bad_draft)?;
     if n == 0 || n > k || w.is_empty() || !original.starts_with(segs[0]) {
         return Err(bad_draft());

@@ -1259,13 +1259,9 @@ fn an_unbound_period_ordinal_or_scale_word_refuses() {
 #[test]
 fn numbers_side_by_side_refuse() {
     let f = fx();
-    // Plan 49 R49-3: a lone ordinal is text now, so `the first 10` refuses
-    // as an ordinal word beside a number.
-    assert_eq!(
-        bad_literal_why(run(&f, "Show the first 10 customers", &none())),
-        UNBOUND_WORD
-    );
     for q in [
+        // Review F1: an ordinal before digits is a number (fail closed).
+        "Show the first 10 customers",
         "What was the revenue in 2023/2024?",
         "Who has number 010203-4560?",
         "Hvad var omsætningen i uge 12 2024?",
@@ -1665,13 +1661,19 @@ fn relative_periods_bind() {
         assert!(d.params[0].display.contains("2026"), "{q}");
     }
     // No year, `of` or number after it, but `of the year`: no binding,
-    // and nothing in it is a number.
-    let d = ready(run_on(
-        &f,
+    // refuses locally: the cloud never resolves a relative period with its
+    // own clock (review F3).
+    for q in [
         "How many invoices in the last quarter of the year?",
-        "2026-11-18",
-    ));
-    assert!(d.params.is_empty());
+        "Hvor mange fakturaer i sidste kvartal af året?",
+        "How many invoices in this quarter of 2025?",
+    ] {
+        assert_eq!(
+            bad_literal_why(run_on(&f, q, "2026-11-18")),
+            UNBOUND_WORD,
+            "{q}"
+        );
+    }
     // A number after it: the period word beside it refuses.
     assert!(matches!(
         run_on(
@@ -1761,7 +1763,8 @@ fn ordinal_word_alone_is_text() {
         )),
         UNBOUND_WORD
     );
-    // Beside an unconsumed literal: refused.
+    // Beside an unconsumed literal: refused (review F1: an ordinal before
+    // digits is a number, so two numbers side by side).
     for q in [
         "Hvad skylder en anden 2025?",
         "Show the first 10 customers",
@@ -1770,10 +1773,6 @@ fn ordinal_word_alone_is_text() {
         let w = bad_literal_why(run_on(&f, q, "2026-11-18"));
         assert!(w == UNBOUND_WORD || w == SIDE_BY_SIDE, "{q}: {w}");
     }
-    assert_eq!(
-        bad_literal_why(run_on(&f, "Hvad skylder en anden 2025?", "2026-11-18")),
-        UNBOUND_WORD
-    );
 }
 
 #[test]
@@ -1826,5 +1825,77 @@ fn followup_forms_unchanged() {
             ),
             "{q}"
         );
+    }
+}
+
+// ----------------------------------------- plan 49 T4 review fix round 1 ----
+
+/// F1: an ordinal word is plain text only before a plain word; at the end,
+/// before punctuation, a hyphen or digits it is a number (bound or refused,
+/// never left as text).
+#[test]
+fn ordinal_word_fails_closed() {
+    let f = fx();
+    let today = "2026-11-18";
+    for (q, word) in [
+        ("Hvad skylder kunden den anden", "anden"),
+        ("Hvad skylder kunde nummer tredje?", "tredje"),
+        ("Who owes the second.", "second"),
+        ("Hvad skylder kunde fjerde-7?", "fjerde"),
+        ("Hvad skylder kunde 7 fjerde kunde?", "fjerde"),
+        ("Hvad skylder den anden tredje kunde?", "anden"),
+        ("Who is the second may customer?", "second"),
+    ] {
+        match run_on(&f, q, today) {
+            Step::Refuse(_) => {}
+            Step::Ready(d) | Step::Ask(d) => {
+                assert!(
+                    !d.text.contains(word),
+                    "{q} left {word} as text: {:?}",
+                    d.params
+                )
+            }
+        }
+    }
+    // A plain word after it: text.
+    let d = ready(run_on(&f, "Hvad skylder den anden kunde?", today));
+    assert!(d.text.contains("anden"));
+    assert!(d.params.iter().all(|p| p.ty != ParamType::Integer));
+    let d = ready(run_on(
+        &f,
+        "Hvad var omsætningen i andet kvartal 2025?",
+        today,
+    ));
+    assert_eq!(d.params[0].bound, date_range("2025-04-01", "2025-07-01"));
+}
+
+/// F2: spans and `original` refer to the question as written; only
+/// `text` holds the folded unit.
+#[test]
+fn spans_point_into_the_question() {
+    let f = fx();
+    let q = "Area m² over ⅓";
+    let at = q.find('⅓').unwrap();
+    match run_on(&f, q, "2026-11-18") {
+        Step::Refuse(Refusal::BadLiteral { span, .. }) => {
+            assert_eq!(span, (at, at + '⅓'.len_utf8()))
+        }
+        other => panic!("{other:?}"),
+    }
+    let q = "Hvor mange m² Klinker over 12 m2?";
+    let d = ready(run_on(&f, q, "2026-11-18"));
+    assert_eq!(d.original, q);
+    assert_eq!(d.text, "Hvor mange m2 Klinker over :p1 m2?");
+    // A declined year after a unit: the span is the period's bytes in the
+    // question as written.
+    let q = "How many m² in Q3?";
+    let d = ask(run_on(&f, q, "2026-11-18"));
+    assert_eq!(d.original, q);
+    let at = q.find("Q3").unwrap();
+    match answer(d, Answer::PeriodYear(None), &f.lex).unwrap() {
+        Step::Refuse(Refusal::BadLiteral { span, why }) => {
+            assert_eq!((span, why), ((at, at + 2), NO_YEAR))
+        }
+        other => panic!("{other:?}"),
     }
 }

@@ -1763,3 +1763,32 @@ fn ordinal_word_alone_passes_firewall() {
         assert!(!number_hits(&f, lang, &d).is_empty(), "{text}");
     }
 }
+
+/// Review F1: on draft text, an ordinal word is exempt only before a plain
+/// word; at the end, before punctuation, a hyphen or digits, or beside
+/// another number word it is a number.
+#[test]
+fn ordinal_word_fails_closed_in_firewall() {
+    let f = fx();
+    for (lang, text) in [
+        (Lang::Da, "Hvad skylder kunden den anden"),
+        (Lang::Da, "Hvad skylder kunde nummer tredje?"),
+        (Lang::En, "Who owes the second."),
+        (Lang::Da, "Hvad skylder kunde fjerde-7?"),
+        (Lang::Da, "Hvad skylder kunde fjerde-kunde?"),
+        (Lang::Da, "Hvad skylder den anden tredje kunde?"),
+        (Lang::Da, "Hvad skylder den femte tusind kunde?"),
+        (Lang::En, "Who is the second may customer?"),
+        (Lang::En, "Who is the 7 second customer?"),
+    ] {
+        let d = draft(lang, text, vec![]);
+        assert!(!number_hits(&f, lang, &d).is_empty(), "{text}");
+    }
+    for (lang, text) in [
+        (Lang::Da, "Hvad skylder den anden kunde?"),
+        (Lang::En, "What does the second customer owe?"),
+    ] {
+        let d = draft(lang, text, vec![]);
+        assert_eq!(number_hits(&f, lang, &d), Vec::<String>::new(), "{text}");
+    }
+}
