@@ -16,7 +16,7 @@ use crate::leak::LeakIndex;
 use crate::method::{Ctx, Fail, MethodEngine};
 use crate::ner::NerSource;
 use crate::planner::Planner;
-use crate::questions::{Expect, Question};
+use crate::questions::{Expect, Question, YearReply};
 use crate::shield::Opened;
 use rusqlite::types::ValueRef;
 use rusqlite::Connection;
@@ -336,6 +336,15 @@ impl Runner<'_> {
                         Pending::KeepName { .. } => {
                             o.prompts.push("keep_name");
                             Answer::KeepName(coworker::keep_name(q))
+                        }
+                        Pending::PeriodYear { default_year, .. } => {
+                            o.prompts.push("period_year");
+                            Answer::PeriodYear(match coworker::period_year(q) {
+                                YearReply::Accept => Some(*default_year),
+                                // A year that is not a u32 is a decline.
+                                YearReply::Year(y) => u32::try_from(y).ok(),
+                                YearReply::Decline => None,
+                            })
                         }
                     };
                     answered = true;

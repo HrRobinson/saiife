@@ -12,9 +12,8 @@
 //!   touch: never given.
 //! - [`period_year`]: what they answer to "<period> has no year. <period>
 //!   <year> (the last finished one)?" (plan 49): the question's
-//!   [`Question::year_reply`], by default accepting the offered year. No
-//!   prompt of plan 44 asks it yet; the task that adds `Pending::PeriodYear`
-//!   wires it in `run.rs`.
+//!   [`Question::year_reply`], by default accepting the offered year
+//!   (`Pending::PeriodYear`, plan 49 T4).
 
 use crate::questions::{Question, YearReply};
 use saiife_shield::lexicon::Candidate;
