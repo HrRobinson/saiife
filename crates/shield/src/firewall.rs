@@ -25,8 +25,11 @@
 //!    this one, Danish `to` and `fire` in English, are left out), every
 //!    unreadable numeric ([`find_unreadable_numerics`]) and every number
 //!    word. Exempt: `:pN` when `pN` is a parameter of that same part (P-21;
-//!    any other `:p<digits>` is a hit), and digits inside an allow-list
-//!    word that also has a letter (`address2`).
+//!    any other `:p<digits>` is a hit), digits inside an allow-list
+//!    word that also has a letter (`address2`), a whole unit token of
+//!    [`crate::lang::UNIT_TOKENS`] (`m2`, `km²`; R49-3) and an ordinal word
+//!    no ordinal unit or period word follows ([`lone_ordinal`]: `en anden
+//!    kunde`).
 //! 4. **Patterns** over every string: email (except the two exact stand-in
 //!    forms of ruling P-19), phone, IBAN (mod 97), CPR (`DDMMYY-?SSSS` with
 //!    a real day and month); in free text also a date before today minus 15
@@ -83,7 +86,9 @@ use crate::envelope::{
 };
 use crate::error::ShieldError;
 use crate::index::{AllowList, KnownIndex};
-use crate::lang::{find_dates, find_numbers, find_unreadable_numerics, number_words};
+use crate::lang::{
+    find_dates, find_numbers, find_unreadable_numerics, lone_ordinal, number_words, unit_spans,
+};
 use crate::ner::{NameDetector, SpanLabel};
 use crate::norm::{normalize, token_spans};
 use crate::schema::{rows_band, ColType, ColumnClass, Decimal, Lang};
@@ -1077,7 +1082,7 @@ fn cutoff_from_days(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -1192,13 +1197,18 @@ fn number_hits(
         let lw = w.to_lowercase();
         for lang in [Lang::En, Lang::Da] {
             let own = primary.contains(&lang);
-            if number_words(lang).is_number_word(&lw) && (own || !ambiguous_in_other(lang, w)) {
+            if number_words(lang).is_number_word(&lw)
+                && (own || !ambiguous_in_other(lang, w))
+                && !lone_ordinal(s, *a, *b)
+            {
                 spans.push((*a, *b));
             }
         }
     }
 
     let mut ex = t.exempt.clone();
+    // R49-3: a whole unit token (`m2`, `km²`) is a unit, not a number.
+    ex.extend(unit_spans(s));
     for (a, b, name) in param_refs(s) {
         if t.params.iter().any(|p| p == name) {
             ex.push((a, b));

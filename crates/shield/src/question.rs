@@ -4,7 +4,12 @@
 //! A question becomes a [`Draft`]: its text with every literal and entity
 //! replaced by `:p1`, `:p2`, ... and the typed parameters bound locally.
 //! Whatever needs the user (a pick between namesakes, "did you mean", keeping
-//! an unknown name as text) is a [`Pending`] step answered with [`answer`].
+//! an unknown name as text, the year of a year-less period) is a [`Pending`]
+//! step answered with [`answer`].
+//!
+//! Plan 49 R49-3: unit tokens (`m²`) are folded and stay text, vulgar
+//! fractions are amounts, `last quarter` binds on [`ParamOptions::today`],
+//! `Q3` with no year asks for one, and a lone ordinal word stays text.
 //!
 //! Spans are claimed in this order (ruling P-12): the literals
 //! ([`find_literals`]) first; then the lexicon spans, searched in each part of
@@ -28,7 +33,8 @@
 
 use crate::error::ShieldError;
 use crate::lang::{
-    detect_lang, find_literals, find_literals_detected, number_words, Literal, LiteralSpan,
+    default_year, detect_lang, find_literals, find_literals_detected, find_open_periods,
+    fold_units, number_words, parse_iso_date, relative_period, Literal, LiteralSpan, PeriodKind,
 };
 use crate::lexicon::{Candidate, Lexicon, Resolve, SpanHit};
 use crate::ner::{DetectError, NameDetector, NameSpan, SpanLabel};
@@ -91,6 +97,16 @@ pub enum Pending {
     },
     /// An unknown name kept as plain text needs a `blind:name` touch (R44-9).
     KeepName { span: (usize, usize), name: String },
+    /// R49-3 (owner decision D3): a period with no year (`Q3`, `andet
+    /// halvår`). `param` is an unbound `DateRange`; `written` is the period
+    /// as written; `default_year` is the latest year in which it has fully
+    /// ended on [`ParamOptions::today`].
+    PeriodYear {
+        param: String,
+        written: String,
+        kind: PeriodKind,
+        default_year: u32,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +116,22 @@ pub enum Answer {
     DidYouMean(bool),
     /// True only after the touch was verified (plan 48).
     KeepName(bool),
+    /// `Some(year)` binds the period in that year (1000..=9998); `None`
+    /// declines and refuses with [`NO_YEAR`].
+    PeriodYear(Option<u32>),
+}
+
+/// Refused: the user gave no year for a year-less period (R49-3).
+pub const NO_YEAR: &str = "no year given";
+
+/// How [`parameterize_with`] reads a question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamOptions {
+    /// The question's language; `None` detects it (ruling P-27).
+    pub lang: Option<Lang>,
+    /// Today as ISO `YYYY-MM-DD`: resolves `last quarter` and the default
+    /// year of `Q3`.
+    pub today: String,
 }
 
 pub enum Step {
@@ -154,6 +186,11 @@ enum State {
     },
     /// Waiting for KeepName.
     KeepAsk,
+    /// Waiting for PeriodYear.
+    PeriodAsk {
+        kind: PeriodKind,
+        default_year: u32,
+    },
 }
 
 /// An entity table's parameter type and its word in the question's language.
@@ -208,6 +245,10 @@ fn slice(s: &str, a: usize, b: usize) -> Result<&str, ShieldError> {
 /// A span found before resolution.
 enum Raw {
     Lit(Literal),
+    /// `last quarter`: bound, shown with the period it names.
+    Relative(Literal),
+    /// `Q3` with no year.
+    Open(PeriodKind),
     Entity(String),
     Text(String, String, String),
     Person,
@@ -268,6 +309,7 @@ fn uncovered(a: usize, b: usize, claimed: &[(usize, usize)]) -> Vec<(usize, usiz
 
 /// Turns a question into a draft: the literals and entities become
 /// parameters, and each name that does not resolve becomes a pending step.
+/// [`parameterize_with`] with today's date (UTC) from the system clock.
 pub fn parameterize(
     question: &str,
     lang: Option<Lang>,
@@ -275,9 +317,150 @@ pub fn parameterize(
     lex: &Lexicon,
     det: &dyn NameDetector,
 ) -> Result<Step, ShieldError> {
+    let o = ParamOptions {
+        lang,
+        today: today_utc()?,
+    };
+    parameterize_with(question, &o, schema, lex, det)
+}
+
+/// Today (UTC) as `YYYY-MM-DD`. A clock before 1970 is an error.
+fn today_utc() -> Result<String, ShieldError> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ShieldError::Corrupt("the system clock is before 1970"))?
+        .as_secs();
+    let (y, m, d) = crate::firewall::civil_from_days((secs / 86_400) as i64);
+    Ok(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// What the literal scan found at a span.
+#[derive(Clone, PartialEq, Eq)]
+enum Found {
+    Lit(Literal),
+    Relative(Literal),
+    Open(PeriodKind),
+}
+
+/// Steps 1 and 1b: the literals, the relative periods and the year-less
+/// periods of `q`, in order and not overlapping, checked for split meanings.
+/// `Err` is a refusal: (span, why).
+///
+/// R49-3: a relative period (`last quarter of 2025`) takes the literals
+/// inside it. A year-less period (`Q3`, `3. kvartal`) is open only when no
+/// other date is in the question (`Q2 in 2025` refuses as before); a bad
+/// number (`Q5`) always refuses. A literal that crosses a period's edge
+/// refuses.
+#[allow(clippy::type_complexity)]
+fn scan(
+    q: &str,
+    lang: Lang,
+    detected: bool,
+    today: &str,
+) -> Result<Vec<(usize, usize, Found)>, (usize, usize, &'static str)> {
+    let found = if detected {
+        find_literals_detected(q, lang)
+    } else {
+        find_literals(q, lang)
+    };
+    let lits = found.map_err(|e| (e.start, e.end, e.why))?;
+    let mut periods: Vec<(usize, usize, Found)> = Vec::new();
+    let mut i = 0;
+    while let Some(c) = q.get(i..).and_then(|t| t.chars().next()) {
+        if c.is_alphabetic() {
+            if let Some((end, lit)) = relative_period(q, i, lang, today) {
+                periods.push((i, end, Found::Relative(lit)));
+                i = end;
+                continue;
+            }
+        }
+        i += c.len_utf8();
+    }
+    let overlaps = |a: usize, b: usize, set: &[(usize, usize, Found)]| {
+        set.iter().find(|p| a < p.1 && p.0 < b).map(|p| (p.0, p.1))
+    };
+    let has_date = !periods.is_empty()
+        || lits.iter().any(|l| {
+            matches!(l.lit, Literal::Date(_) | Literal::DateRange { .. })
+                && overlaps(l.start, l.end, &periods).is_none()
+        });
+    for o in find_open_periods(q, lang) {
+        if overlaps(o.start, o.end, &periods).is_some() {
+            continue;
+        }
+        if !o.kind.is_valid() {
+            return Err((o.start, o.end, o.kind.why()));
+        }
+        if !has_date {
+            periods.push((o.start, o.end, Found::Open(o.kind)));
+        }
+    }
+    let mut out = periods.clone();
+    for l in lits {
+        match overlaps(l.start, l.end, &periods) {
+            Some((a, b)) if a <= l.start && l.end <= b => {}
+            Some(_) => return Err((l.start, l.end, UNBOUND_WORD)),
+            None => out.push((l.start, l.end, Found::Lit(l.lit))),
+        }
+    }
+    out.sort_by_key(|x| x.0);
+    let spans: Vec<LiteralSpan> = out
+        .iter()
+        .map(|(a, b, f)| LiteralSpan {
+            start: *a,
+            end: *b,
+            lit: match f {
+                Found::Lit(l) | Found::Relative(l) => l.clone(),
+                Found::Open(_) => Literal::DateRange {
+                    from: String::new(),
+                    to_exclusive: String::new(),
+                },
+            },
+        })
+        .collect();
+    // Bench item 1: never a period, ordinal or scale meaning split across
+    // a parameter and plain words (fail closed).
+    if let Some(x) = split_meaning(q, &spans) {
+        return Err(x);
+    }
+    Ok(out)
+}
+
+/// `Q3 2026`, `H1 2026`: the period a quarter or half-year range names.
+fn period_label(lit: &Literal) -> Option<String> {
+    let Literal::DateRange { from, to_exclusive } = lit else {
+        return None;
+    };
+    let (y, m, _) = parse_iso_date(from)?;
+    let (y2, m2, _) = parse_iso_date(to_exclusive)?;
+    let months = (y2 * 12 + m2).checked_sub(y * 12 + m)?;
+    match months {
+        3 => Some(format!("Q{} {y}", (m - 1) / 3 + 1)),
+        6 => Some(format!("H{} {y}", (m - 1) / 6 + 1)),
+        _ => None,
+    }
+}
+
+/// [`parameterize`] with explicit options: the language and today's date.
+/// A `today` that is not a calendar date is an `Err`.
+///
+/// R49-3: unit tokens are folded (`m²` → `m2`) before anything else, so
+/// `Draft::original` and every span refer to the folded question.
+pub fn parameterize_with(
+    question: &str,
+    o: &ParamOptions,
+    schema: &Schema,
+    lex: &Lexicon,
+    det: &dyn NameDetector,
+) -> Result<Step, ShieldError> {
+    if parse_iso_date(&o.today).is_none() {
+        return Err(ShieldError::Corrupt("today is not a calendar date"));
+    }
+    let folded = fold_units(question);
+    let question = folded.as_str();
     // Ruling P-27: an explicit language reads `10,000` by its decimal mark;
     // a detected one refuses it as ambiguous.
-    let (lang, detected) = match lang {
+    let (lang, detected) = match o.lang {
         Some(l) => (l, false),
         None => (detect_lang(question), true),
     };
@@ -291,40 +474,17 @@ pub fn parameterize(
         }));
     }
 
-    // 1. Literals.
-    let found = if detected {
-        find_literals_detected(question, lang)
-    } else {
-        find_literals(question, lang)
-    };
-    let lits: Vec<LiteralSpan> = match found {
+    // 1. Literals and periods.
+    let found = match scan(question, lang, detected, &o.today) {
         Ok(v) => v,
-        Err(e) => {
-            return Ok(Step::Refuse(Refusal::BadLiteral {
-                span: (e.start, e.end),
-                why: e.why,
-            }))
-        }
+        Err((a, b, why)) => return Ok(Step::Refuse(Refusal::BadLiteral { span: (a, b), why })),
     };
-    // Bench item 1: never a period, ordinal or scale meaning split across
-    // a parameter and plain words (fail closed).
-    if let Some((a, b, why)) = split_meaning(question, &lits) {
-        return Ok(Step::Refuse(Refusal::BadLiteral { span: (a, b), why }));
-    }
     // A decomposed letter (`halva` + U+030A from macOS input or a PDF)
     // hides a word from the parsers: the composed text must read the same.
     if !is_nfc(question) {
         let nfc: String = question.nfc().collect();
-        let found = if detected {
-            find_literals_detected(&nfc, lang)
-        } else {
-            find_literals(&nfc, lang)
-        };
-        let same = found.is_ok_and(|n| {
-            n.len() == lits.len()
-                && n.iter().zip(&lits).all(|(a, b)| a.lit == b.lit)
-                && split_meaning(&nfc, &n).is_none()
-        });
+        let same = scan(&nfc, lang, detected, &o.today)
+            .is_ok_and(|n| n.len() == found.len() && n.iter().zip(&found).all(|(a, b)| a.2 == b.2));
         if !same {
             return Ok(Step::Refuse(Refusal::BadLiteral {
                 span: (0, question.len()),
@@ -335,14 +495,19 @@ pub fn parameterize(
     let mut raw: Vec<(usize, usize, Raw)> = Vec::new();
     let mut segments: Vec<(usize, usize)> = Vec::new();
     let mut at = 0;
-    for l in lits {
-        if l.start < at {
+    for (start, end, f) in found {
+        if start < at {
             return Err(bad_span());
         }
-        slice(question, l.start, l.end)?;
-        segments.push((at, l.start));
-        at = l.end;
-        raw.push((l.start, l.end, Raw::Lit(l.lit)));
+        slice(question, start, end)?;
+        segments.push((at, start));
+        at = end;
+        let r = match f {
+            Found::Lit(l) => Raw::Lit(l),
+            Found::Relative(l) => Raw::Relative(l),
+            Found::Open(k) => Raw::Open(k),
+        };
+        raw.push((start, end, r));
     }
     segments.push((at, question.len()));
 
@@ -439,6 +604,18 @@ pub fn parameterize(
         let written = slice(question, start, end)?;
         let state = match r {
             Raw::Lit(l) => literal_state(l, written),
+            Raw::Relative(l) => {
+                let label = period_label(&l);
+                let mut st = literal_state(l, written);
+                if let (State::Bound { display, .. }, Some(label)) = (&mut st, label) {
+                    *display = format!("{written} ({label})");
+                }
+                st
+            }
+            Raw::Open(kind) => State::PeriodAsk {
+                kind,
+                default_year: default_year(kind, &o.today),
+            },
             Raw::Text(table, column, value) => State::Bound {
                 ty: ParamType::Text { table, column },
                 bound: Bound::Text(value),
@@ -818,6 +995,15 @@ fn build(lang: Lang, original: String, items: Vec<Item>) -> Result<Draft, Shield
                 });
                 (ent.ty, None, written.to_string())
             }
+            State::PeriodAsk { kind, default_year } => {
+                pending.push(Pending::PeriodYear {
+                    param: name.clone(),
+                    written: written.to_string(),
+                    kind,
+                    default_year,
+                });
+                (ParamType::DateRange, None, written.to_string())
+            }
         };
         text.push(':');
         text.push_str(&name);
@@ -927,6 +1113,18 @@ fn check(d: &Draft) -> Result<(), ShieldError> {
                     return Err(bad_draft());
                 }
             }
+            Pending::PeriodYear { param, kind, .. } => {
+                let i = param_index(d, param)?;
+                let p = &d.params[i];
+                if p.bound.is_some()
+                    || p.ty != ParamType::DateRange
+                    || !kind.is_valid()
+                    || asked.contains(&i)
+                {
+                    return Err(bad_draft());
+                }
+                asked.push(i);
+            }
         }
     }
     // Every unbound param waits for an answer.
@@ -1033,7 +1231,9 @@ fn unbind(d: &mut Draft, i: usize, written: String) -> Result<(), ShieldError> {
     };
     for p in d.pending.iter_mut() {
         match p {
-            Pending::Pick { param, .. } | Pending::DidYouMean { param, .. } => rename(param)?,
+            Pending::Pick { param, .. }
+            | Pending::DidYouMean { param, .. }
+            | Pending::PeriodYear { param, .. } => rename(param)?,
             Pending::KeepName { .. } => {}
         }
     }
@@ -1126,6 +1326,32 @@ pub fn answer(draft: Draft, a: Answer, lex: &Lexicon) -> Result<Step, ShieldErro
             let i = param_index(&d, &param)?;
             unbind(&mut d, i, written)?;
         }
+        (
+            Pending::PeriodYear {
+                param,
+                written,
+                kind,
+                ..
+            },
+            Answer::PeriodYear(year),
+        ) => {
+            let i = param_index(&d, &param)?;
+            let range = year.and_then(|y| kind.range(y).map(|r| (y, r)));
+            match range {
+                Some((y, Literal::DateRange { from, to_exclusive })) => {
+                    let p = &mut d.params[i];
+                    p.bound = Some(Bound::DateRange(from, to_exclusive));
+                    p.display = format!("{written} {y}");
+                }
+                _ => {
+                    // Declined, or a year out of range: refuse at the span.
+                    let segs = split_text(&d.text, d.params.len())?;
+                    let span = locate(&d.original, &segs, i + 1, &written)?;
+                    let why = if year.is_none() { NO_YEAR } else { kind.why() };
+                    return Ok(Step::Refuse(Refusal::BadLiteral { span, why }));
+                }
+            }
+        }
         (Pending::KeepName { .. }, Answer::KeepName(true)) => {}
         (Pending::KeepName { name, .. }, Answer::KeepName(false)) => {
             return Ok(Step::Refuse(Refusal::NameRefused { name }))
@@ -1188,6 +1414,18 @@ impl fmt::Debug for Pending {
                 .field("span", span)
                 .field("name", &"<hidden>")
                 .finish(),
+            Pending::PeriodYear {
+                param,
+                kind,
+                default_year,
+                ..
+            } => f
+                .debug_struct("PeriodYear")
+                .field("param", param)
+                .field("written", &"<hidden>")
+                .field("kind", kind)
+                .field("default_year", default_year)
+                .finish(),
         }
     }
 }
@@ -1198,6 +1436,7 @@ impl fmt::Debug for Answer {
             Answer::Pick(n) => write!(f, "Pick({n})"),
             Answer::DidYouMean(b) => write!(f, "DidYouMean({b})"),
             Answer::KeepName(b) => write!(f, "KeepName({b})"),
+            Answer::PeriodYear(y) => write!(f, "PeriodYear({y:?})"),
         }
     }
 }

@@ -1270,12 +1270,26 @@ fn digit_literal(
     span_start: usize,
     detected: bool,
 ) -> Result<(usize, Literal), LiteralError> {
-    let (end, mut value, grouped) =
-        scan_digits(text, i, lang).map_err(|(s, e)| lit_err(s, e, "bad digit grouping"))?;
-    if detected && ambiguous_grouping(text, i, end) {
-        return Err(lit_err(span_start, end, AMBIGUOUS_NUMBER));
-    }
-    let digits_len = end - i;
+    // R49-3: `½`, `1½`, `2¾` are amounts.
+    let (end, mut value, grouped, digits_len) = if let Some((fe, fv)) = fraction_at(text, i) {
+        (fe, fv, false, 0)
+    } else {
+        let (end, value, grouped) =
+            scan_digits(text, i, lang).map_err(|(s, e)| lit_err(s, e, "bad digit grouping"))?;
+        if detected && ambiguous_grouping(text, i, end) {
+            return Err(lit_err(span_start, end, AMBIGUOUS_NUMBER));
+        }
+        match fraction_at(text, end) {
+            Some((fe, fv)) => {
+                let v = (end - i == digits_at(text.as_bytes(), i))
+                    .then(|| add_fraction(value, fv))
+                    .flatten()
+                    .ok_or_else(|| lit_err(span_start, fe, NON_ASCII_DIGIT))?;
+                (fe, v, false, 0)
+            }
+            None => (end, value, grouped, end - i),
+        }
+    };
     let mut end = end;
     let mut currency: Option<&'static str> = prefix_cur;
     let mut scaled = false;
@@ -1359,6 +1373,11 @@ fn word_literal(text: &str, i: usize, lang: Lang) -> Option<(usize, Literal)> {
         return None;
     }
     let (end, value) = nw.parse_at(text, i)?;
+    // R49-3: an ordinal word away from a period, a date or an ordinal unit
+    // (`en anden kunde`) is plain text.
+    if lone_ordinal(text, i, end) {
+        return None;
+    }
     if let Some(e) = percent_suffix(text, end) {
         return Some((e, Literal::Percent(value)));
     }
@@ -1409,9 +1428,15 @@ pub fn find_literals_detected(text: &str, lang: Lang) -> Result<Vec<LiteralSpan>
 }
 
 fn literals(text: &str, lang: Lang, detected: bool) -> Result<Vec<LiteralSpan>, LiteralError> {
-    // Fail closed: a digit this parser cannot read is never passed through.
-    if let Some(&(st, en)) = non_ascii_numeric_runs(text).first() {
-        return Err(lit_err(st, en, "non-ASCII digit"));
+    // Fail closed: a digit this parser cannot read is never passed through
+    // (R49-3: a `²`/`³` inside a unit token and a lone or glued vulgar
+    // fraction are read).
+    let units = unit_spans(text);
+    if let Some(&(st, en)) = non_ascii_numeric_runs(text)
+        .iter()
+        .find(|&&(s, e)| !inside_any(&units, s, e) && !fraction_ok(text, s, e))
+    {
+        return Err(lit_err(st, en, NON_ASCII_DIGIT));
     }
     let mut out = Vec::new();
     let mut i = 0;
@@ -1423,6 +1448,11 @@ fn literals(text: &str, lang: Lang, detected: bool) -> Result<Vec<LiteralSpan>, 
         let starts_word = c.is_alphabetic() && word_start(text, i);
         if c.is_alphabetic() && !starts_word {
             i += w;
+            continue;
+        }
+        // R49-3: a unit token (`m2`, `km²`) is a unit, not a number.
+        if let Some(e) = starts_word.then(|| unit_at(text, i)).flatten() {
+            i = e;
             continue;
         }
         // P-29: a digit glued to the letter before it stays text.
@@ -1451,7 +1481,7 @@ fn literals(text: &str, lang: Lang, detected: bool) -> Result<Vec<LiteralSpan>, 
             i = end;
             continue;
         }
-        if c.is_ascii_digit() {
+        if c.is_ascii_digit() || vulgar(c).is_some() {
             let (end, lit) = digit_literal(text, i, lang, None, i, detected)?;
             if glued_after(text, end) {
                 // P-29: `12abc` stays text.
@@ -1495,6 +1525,15 @@ pub fn find_numbers(text: &str, lang: Lang) -> Vec<(usize, usize, Decimal)> {
         if c.is_ascii_digit() {
             match scan_digits(text, i, lang) {
                 Ok((mut end, mut value, _)) => {
+                    // `1½`: one number.
+                    if let Some((fe, fv)) = fraction_at(text, end) {
+                        if end - i == digits_at(b, i) {
+                            if let Some(v) = add_fraction(value, fv) {
+                                value = v;
+                                end = fe;
+                            }
+                        }
+                    }
                     match attached_suffix(text, end) {
                         Some((e, Suffix::Pow(p))) => match mul_pow10(value, p) {
                             Some(v) => {
@@ -1534,7 +1573,11 @@ pub fn find_numbers(text: &str, lang: Lang) -> Vec<(usize, usize, Decimal)> {
         if c.is_numeric() {
             // non-ASCII numeric run (ASCII digits were handled above)
             let e = non_ascii_run_end(text, i);
-            if let Some(v) = folded_value(&text[i..e]) {
+            if let Some(v) = folded_value(&text[i..e]).or_else(|| {
+                fraction_at(text, i)
+                    .filter(|&(fe, _)| fe == e)
+                    .map(|(_, v)| v)
+            }) {
                 out.push((i, e, v));
             }
             i = e;
@@ -1542,9 +1585,15 @@ pub fn find_numbers(text: &str, lang: Lang) -> Vec<(usize, usize, Decimal)> {
         }
         if c.is_alphabetic() {
             let (_, we) = word_at(text, i).unwrap_or((i, i + w));
+            if let Some(e) = unit_at(text, i) {
+                i = e;
+                continue;
+            }
             if word_start(text, i) {
                 if let Some((end, v)) = number_words(lang).parse_at(text, i) {
-                    out.push((i, end, v));
+                    if !lone_ordinal(text, i, end) {
+                        out.push((i, end, v));
+                    }
                     i = end;
                     continue;
                 }
@@ -1601,6 +1650,521 @@ pub fn find_unreadable_numerics(text: &str) -> Vec<(usize, usize)> {
         .into_iter()
         .filter(|&(s, e)| folded_value(&text[s..e]).is_none())
         .collect()
+}
+
+// ------------------------------------------------- plan 49 R49-3: units ----
+
+/// The reason a numeric character the parser cannot read refuses.
+pub const NON_ASCII_DIGIT: &str = "non-ASCII digit";
+
+/// R49-3: the closed list of unit tokens. A whole token of this list (any
+/// case) is a unit, not a number, for [`find_literals`], [`find_numbers`]
+/// and the firewall's number scan.
+pub const UNIT_TOKENS: &[&str] = &[
+    "m2", "m3", "km2", "cm2", "cm3", "dm3", "m²", "m³", "km²", "cm²", "cm³", "dm³",
+];
+
+/// True when `word` is a unit token of [`UNIT_TOKENS`], in any case.
+pub fn is_unit_token(word: &str) -> bool {
+    UNIT_TOKENS.contains(&word.to_lowercase().as_str())
+}
+
+/// End of the run of letters and digits (including `²`) starting at `i`.
+fn alnum_end(text: &str, i: usize) -> usize {
+    let n: usize = text
+        .get(i..)
+        .unwrap_or("")
+        .chars()
+        .take_while(|c| c.is_alphanumeric())
+        .map(char::len_utf8)
+        .sum();
+    i + n
+}
+
+/// The end of a whole unit token starting at `i`: no letter or digit right
+/// before or after it (`10m2` and `m2x` are no unit).
+fn unit_at(text: &str, i: usize) -> Option<usize> {
+    if !text.is_char_boundary(i) || prev_char(text, i).is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    let e = alnum_end(text, i);
+    (e > i && is_unit_token(text.get(i..e)?)).then_some(e)
+}
+
+/// Every whole unit token in the text, as byte spans.
+pub fn unit_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(c) = text.get(i..).and_then(|t| t.chars().next()) {
+        if c.is_alphanumeric() {
+            let e = alnum_end(text, i);
+            if unit_at(text, i) == Some(e) {
+                out.push((i, e));
+            }
+            i = e;
+        } else {
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
+/// `²` → `2` and `³` → `3` inside unit tokens only; everything else as is.
+pub fn fold_units(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (a, b) in unit_spans(text) {
+        out.push_str(&text[at..a]);
+        out.extend(text[a..b].chars().map(|c| match c {
+            '²' => '2',
+            '³' => '3',
+            c => c,
+        }));
+        at = b;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn inside_any(spans: &[(usize, usize)], s: usize, e: usize) -> bool {
+    spans.iter().any(|&(a, b)| a <= s && e <= b)
+}
+
+// --------------------------------------------- plan 49 R49-3: fractions ----
+
+/// The value of a vulgar fraction `½`, `¼` or `¾`.
+fn vulgar(c: char) -> Option<Decimal> {
+    let (units, scale) = match c {
+        '½' => (5, 1),
+        '¼' => (25, 2),
+        '¾' => (75, 2),
+        _ => return None,
+    };
+    Some(Decimal { units, scale })
+}
+
+/// A vulgar fraction at `i`: its end and value.
+fn fraction_at(text: &str, i: usize) -> Option<(usize, Decimal)> {
+    let c = text.get(i..)?.chars().next()?;
+    Some((i + c.len_utf8(), vulgar(c)?))
+}
+
+/// `int + f` for an integer `int`, exact.
+fn add_fraction(int: Decimal, f: Decimal) -> Option<Decimal> {
+    if int.scale != 0 {
+        return None;
+    }
+    let units = int
+        .units
+        .checked_mul(10i128.checked_pow(u32::from(f.scale))?)?
+        .checked_add(f.units)?;
+    Some(Decimal {
+        units,
+        scale: f.scale,
+    })
+}
+
+/// The non-ASCII numeric run `s..e` is one vulgar fraction, alone or glued
+/// to a plain digit run (`1½`), with no letter, digit or decimal mark around
+/// the whole (`x½`, `½2`, `1,5½` refuse).
+fn fraction_ok(text: &str, s: usize, e: usize) -> bool {
+    if fraction_at(text, s).map(|x| x.0) != Some(e) {
+        return false;
+    }
+    let b = text.as_bytes();
+    let mut p = s;
+    while p > 0 && b[p - 1].is_ascii_digit() {
+        p -= 1;
+    }
+    let before_ok = prev_char(text, p).is_none_or(|c| !c.is_alphanumeric())
+        && !(p < s && matches!(prev_char(text, p), Some('.' | ',')));
+    let after_ok = text
+        .get(e..)
+        .and_then(|t| t.chars().next())
+        .is_none_or(|c| !c.is_alphanumeric());
+    before_ok && after_ok
+}
+
+// ---------------------------------------------- plan 49 R49-3: ordinals ----
+
+/// Ordinal words, English and Danish, that stay text when alone.
+#[rustfmt::skip]
+const ORDINAL_WORDS: &[&str] = &[
+    "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+    "tenth", "eleventh", "twelfth", "første", "anden", "andet", "tredje", "fjerde", "femte",
+    "sjette", "syvende", "ottende", "niende", "tiende", "ellevte", "tolvte",
+];
+
+/// After an ordinal word, these make it a number: ordinal units, period
+/// words, months and period codes.
+#[rustfmt::skip]
+const ORDINAL_FOLLOW: &[&str] = &[
+    "month", "months", "måned", "måneder", "week", "weeks", "uge", "uger", "day", "days",
+    "dag", "dage",
+    "quarter", "quarters", "kvartal", "kvartaler", "kvartalet", "kvartals", "kvt", "qtr",
+    "qtrs", "half", "halves", "halvår", "halvåret", "halvårs", "halvdel", "halvdelen",
+    "semester", "semestre", "semesters", "trimester", "q1", "q2", "q3", "q4", "h1", "h2",
+    "january", "januar", "february", "februar", "march", "marts", "april", "may", "maj",
+    "june", "juni", "july", "juli", "august", "september", "october", "oktober", "november",
+    "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "okt",
+    "nov", "dec",
+];
+
+/// R49-3: `text[start..end]` is one ordinal word (`anden`, `second`) that no
+/// ordinal unit, period word, month or period code follows (past spaces,
+/// `-` and `of`/`af`/`the`). Such a word is plain text, not a number.
+pub fn lone_ordinal(text: &str, start: usize, end: usize) -> bool {
+    let Some(w) = text.get(start..end) else {
+        return false;
+    };
+    if !ORDINAL_WORDS.contains(&w.to_lowercase().as_str()) {
+        return false;
+    }
+    let mut p = end;
+    loop {
+        let q = p + text
+            .get(p..)
+            .unwrap_or("")
+            .chars()
+            .take_while(|c| c.is_whitespace() || *c == '-')
+            .map(char::len_utf8)
+            .sum::<usize>();
+        let e = alnum_end(text, q);
+        if e == q {
+            return true;
+        }
+        let next = text[q..e].to_lowercase();
+        if q > p && matches!(next.as_str(), "of" | "af" | "the") {
+            p = e;
+            continue;
+        }
+        return !ORDINAL_FOLLOW.contains(&next.as_str());
+    }
+}
+
+// ------------------------------------------------ plan 49 R49-3: periods ----
+
+/// A quarter or a half-year by its number (which may be out of range in a
+/// period [`find_open_periods`] found: `Q5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeriodKind {
+    Quarter(u8),
+    Half(u8),
+}
+
+impl PeriodKind {
+    fn period(self) -> (Period, u32) {
+        match self {
+            PeriodKind::Quarter(n) => (Period::Quarter, u32::from(n)),
+            PeriodKind::Half(n) => (Period::Half, u32::from(n)),
+        }
+    }
+
+    /// True for `Quarter(1..=4)` and `Half(1..=2)`.
+    pub fn is_valid(self) -> bool {
+        match self {
+            PeriodKind::Quarter(n) => (1..=4).contains(&n),
+            PeriodKind::Half(n) => (1..=2).contains(&n),
+        }
+    }
+
+    /// `Q3`, `H2`.
+    pub fn code(self) -> String {
+        match self {
+            PeriodKind::Quarter(n) => format!("Q{n}"),
+            PeriodKind::Half(n) => format!("H{n}"),
+        }
+    }
+
+    /// The fixed reason a bad number or year refuses: `not a quarter`,
+    /// `not a half-year`.
+    pub fn why(self) -> &'static str {
+        match self {
+            PeriodKind::Quarter(_) => "not a quarter",
+            PeriodKind::Half(_) => "not a half-year",
+        }
+    }
+
+    /// The period in `year` as a `DateRange`; `None` for a bad number or a
+    /// year outside 1000..=9998.
+    pub fn range(self, year: u32) -> Option<Literal> {
+        let (unit, n) = self.period();
+        unit.range(year, n, 0, 0).ok()
+    }
+}
+
+/// A year-less period in a question: its byte span and kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPeriod {
+    pub start: usize,
+    pub end: usize,
+    pub kind: PeriodKind,
+}
+
+/// The period word at `i` (`quarter`, `kvartal`, `half`, `halvår`,
+/// `halvdel`): its end and unit.
+fn period_word_at(text: &str, i: usize) -> Option<(usize, Period)> {
+    let (ws, we) = word_at(text, i)?;
+    let p = Period::word(&text[ws..we].to_lowercase())?;
+    (!glued_after(text, we) && !text[we..].starts_with(|c: char| c.is_ascii_digit()))
+        .then_some((we, p))
+}
+
+/// A year after a period ending at `end`: `/2026`, `-2026`, ` 2026`,
+/// ` of 2026`, ` af 2026`.
+fn year_follows(text: &str, end: usize) -> bool {
+    let mut p = end;
+    if matches!(text.as_bytes().get(p), Some(b'/' | b'-')) {
+        p += 1;
+    }
+    let q = skip_ws(text, p);
+    year_at(text, q).is_some() || (q > p && year_at(text, skip_of(text, q)).is_some())
+}
+
+/// A period-shaped form with no year at `i`: `Q3`, `H1`, `3. kvartal`,
+/// `3rd quarter`, `første kvartal`, `second half`. The number may be out of
+/// range (`Q5`).
+fn open_period_at(text: &str, i: usize) -> Option<(usize, PeriodKind)> {
+    if !text.is_char_boundary(i) || prev_char(text, i).is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    let b = text.as_bytes();
+    let kind = |p: Period, n: u32| {
+        let n = u8::try_from(n).ok()?;
+        Some(match p {
+            Period::Quarter => PeriodKind::Quarter(n),
+            Period::Half => PeriodKind::Half(n),
+        })
+    };
+    // `Q3`, `h2`: one letter and one digit, a whole token.
+    if let (Some(l), Some(d)) = (b.get(i), b.get(i + 1)) {
+        let unit = match l {
+            b'Q' | b'q' => Some(Period::Quarter),
+            b'H' | b'h' => Some(Period::Half),
+            _ => None,
+        };
+        if let Some(unit) = unit {
+            if d.is_ascii_digit() && alnum_end(text, i) == i + 2 {
+                return Some((i + 2, kind(unit, u32::from(d - b'0'))?));
+            }
+            return None;
+        }
+    }
+    // `3. kvartal`, `3rd quarter`.
+    if b.get(i).is_some_and(u8::is_ascii_digit) {
+        let n = digits_at(b, i);
+        if n > 2 || matches!(prev_char(text, i), Some('.' | ',')) {
+            return None;
+        }
+        let v = parse_u32(&text[i..i + n])?;
+        let e = if b.get(i + n) == Some(&b'.') {
+            i + n + 1
+        } else {
+            match attached_suffix(text, i + n) {
+                Some((e, Suffix::Ordinal)) => e,
+                _ => return None,
+            }
+        };
+        let p = skip_ws(text, e);
+        if p == e {
+            return None;
+        }
+        let (pe, unit) = period_word_at(text, p)?;
+        return Some((pe, kind(unit, v)?));
+    }
+    // `første kvartal`, `second half`.
+    let (ws, we) = word_at(text, i)?;
+    let w = text[ws..we].to_lowercase();
+    if !ORDINAL_WORDS.contains(&w.as_str()) {
+        return None;
+    }
+    let v = match number_words(Lang::En)
+        .lex(&w)
+        .or_else(|| number_words(Lang::Da).lex(&w))
+    {
+        Some(Tok::Ord(v)) => u32::try_from(v).ok()?,
+        _ => return None,
+    };
+    let p = skip_ws(text, we);
+    if p == we {
+        return None;
+    }
+    let (pe, unit) = period_word_at(text, p)?;
+    Some((pe, kind(unit, v)?))
+}
+
+/// R49-3 (owner decision D3): the year-less periods in the text, in order,
+/// outside every dated literal: `Q1`–`Q4`, `H1`/`H2`, `1.`–`4. kvartal`,
+/// `første`…`fjerde kvartal`, `first`…`fourth quarter`, `første`/`andet
+/// halvår`, `first`/`second half`. Ordinal words of both languages are
+/// read. A form whose number is out of range (`Q5`, `5. kvartal`) is
+/// reported too, with or without a year after it, so the caller refuses
+/// it. Relative periods (`last quarter`) are not here: see
+/// [`relative_period`].
+pub fn find_open_periods(text: &str, lang: Lang) -> Vec<OpenPeriod> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        if !text.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let c = text[i..].chars().next().unwrap_or('\0');
+        if c.is_ascii_digit() || (c.is_alphabetic() && word_start(text, i)) {
+            if let Ok(Some((end, _))) = date_at(text, i, lang) {
+                i = end;
+                continue;
+            }
+            if let Some((end, kind)) = open_period_at(text, i) {
+                if !kind.is_valid() || !year_follows(text, end) {
+                    out.push(OpenPeriod {
+                        start: i,
+                        end,
+                        kind,
+                    });
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += c.len_utf8().max(1);
+        if c.is_alphanumeric() {
+            i = alnum_end(text, i);
+        }
+    }
+    out
+}
+
+/// A number word of either language at `q`, except Danish `to` (English
+/// `to`: `this quarter to date`).
+fn number_after(text: &str, q: usize) -> bool {
+    let Some((ws, we)) = word_at(text, q) else {
+        return false;
+    };
+    !text[ws..we].eq_ignore_ascii_case("to")
+        && (number_words(Lang::En).parse_at(text, q).is_some()
+            || number_words(Lang::Da).parse_at(text, q).is_some())
+}
+
+/// A valid ISO date `YYYY-MM-DD`.
+pub fn parse_iso_date(s: &str) -> Option<(u32, u32, u32)> {
+    let b = s.as_bytes();
+    if s.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let digits = |r: std::ops::Range<usize>| -> Option<u32> {
+        let t = s.get(r)?;
+        t.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| parse_u32(t))?
+    };
+    let (y, m, d) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    valid_ymd(y, m, d).then_some((y, m, d))
+}
+
+/// The latest year in which `kind` has fully ended on `today` (ISO): on
+/// 2026-11-18, `Q3` is 2026 and `Q4` 2025; on 2026-10-01, `Q3` is 2026.
+/// A `today` that is not a date gives 0.
+pub fn default_year(kind: PeriodKind, today: &str) -> u32 {
+    let Some((y, _, _)) = parse_iso_date(today) else {
+        return 0;
+    };
+    match kind.range(y) {
+        Some(Literal::DateRange { to_exclusive, .. }) if to_exclusive.as_str() <= today => y,
+        _ => y.saturating_sub(1),
+    }
+}
+
+/// R49-3: a relative period at `at`, resolved on `today` (ISO):
+/// `this quarter`/`dette kvartal`/`indeværende kvartal` (the quarter that
+/// holds today), `last quarter`/`sidste kvartal`/`forrige kvartal` (the last
+/// full one), and the same with `half-year`/`half year`/`halvår`. Both
+/// languages' words are read. It binds only when no year, `of`/`af` or
+/// number follows; `last quarter of 2025`, `sidste kvartal 2025` and
+/// `sidste halvår 2025` are the last quarter or half of that year. Any
+/// other year form (`this quarter of 2025`) is `None`.
+pub fn relative_period(
+    text: &str,
+    at: usize,
+    _lang: Lang,
+    today: &str,
+) -> Option<(usize, Literal)> {
+    if !text.is_char_boundary(at) || !word_start(text, at) {
+        return None;
+    }
+    let (ty, mo, _) = parse_iso_date(today)?;
+    let (ws, we) = word_at(text, at)?;
+    if ws != at {
+        return None;
+    }
+    let last = match text[ws..we].to_lowercase().as_str() {
+        "this" | "dette" | "indeværende" => false,
+        "last" | "sidste" | "forrige" => true,
+        _ => return None,
+    };
+    let p = skip_ws(text, we);
+    if p == we {
+        return None;
+    }
+    let (nws, nwe) = word_at(text, p)?;
+    let noun = text[nws..nwe].to_lowercase();
+    let (unit, end) = match noun.as_str() {
+        "quarter" | "kvartal" => (Period::Quarter, nwe),
+        "halvår" => (Period::Half, nwe),
+        "half" => {
+            let rest = &text[nwe..];
+            let sep = rest.chars().next().filter(|c| *c == '-' || *c == ' ')?;
+            let (yws, ywe) = word_at(text, nwe + sep.len_utf8())?;
+            if !text[yws..ywe].eq_ignore_ascii_case("year") {
+                return None;
+            }
+            (Period::Half, ywe)
+        }
+        _ => return None,
+    };
+    if text[end..].starts_with(|c: char| c.is_alphanumeric()) {
+        return None;
+    }
+    let count = match unit {
+        Period::Quarter => 4,
+        Period::Half => 2,
+    };
+    // What follows: a year, `of`/`af`, a number, or none of these.
+    let q = skip_ws(text, end);
+    let mut year = None;
+    let mut yend = end;
+    if q > end {
+        if let Some((ofs, ofe)) = word_at(text, q) {
+            if matches!(text[ofs..ofe].to_lowercase().as_str(), "of" | "af") {
+                let r = skip_ws(text, ofe);
+                let (e, y) = year_at(text, r).filter(|_| r > ofe)?;
+                year = Some(y);
+                yend = e;
+            }
+        }
+        if year.is_none() {
+            if let Some((e, y)) = year_at(text, q) {
+                year = Some(y);
+                yend = e;
+            } else if text[q..].starts_with(|c: char| c.is_ascii_digit()) || number_after(text, q) {
+                return None;
+            }
+        }
+    }
+    if let Some(y) = year {
+        if !last || text[yend..].starts_with(|c: char| c.is_alphanumeric()) {
+            return None;
+        }
+        return unit.range(y, count, 0, 0).ok().map(|l| (yend, l));
+    }
+    let months = 12 / count;
+    let current = (mo - 1) / months + 1;
+    let (y, n) = match (last, current) {
+        (false, n) => (ty, n),
+        (true, 1) => (ty.checked_sub(1)?, count),
+        (true, n) => (ty, n - 1),
+    };
+    unit.range(y, n, 0, 0).ok().map(|l| (end, l))
 }
 
 #[cfg(test)]

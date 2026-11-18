@@ -5,10 +5,12 @@
 mod fixtures;
 
 use fixtures::Rng;
+use saiife_shield::lang::PeriodKind;
 use saiife_shield::lexicon::{build_lexicon, Lexicon, MAX_CANDIDATES};
 use saiife_shield::ner::{DetectError, ListDetector, NameDetector, NameSpan, SpanLabel};
 use saiife_shield::question::{
-    answer, parameterize, template_key, Answer, Draft, Pending, Refusal, Step,
+    answer, parameterize, parameterize_with, template_key, Answer, Draft, ParamOptions, Pending,
+    Refusal, Step, NO_YEAR,
 };
 use saiife_shield::schema::{
     Bound, ColType, ColumnClass, ColumnInfo, Decimal, EntitySpec, Lang, ParamType, Schema,
@@ -741,6 +743,10 @@ fn check(step: Result<Step, saiife_shield::ShieldError>, f: &Fx, r: &mut Rng, t:
             }
             Pending::DidYouMean { .. } => (Answer::DidYouMean(r.below(2) == 0), false),
             Pending::KeepName { .. } => (Answer::KeepName(r.below(2) == 0), false),
+            Pending::PeriodYear { .. } => {
+                let y = [None, Some(2025), Some(999)][r.below(3) as usize];
+                (Answer::PeriodYear(y), false)
+            }
         };
         answered = true;
         match answer(d, a, &f.lex) {
@@ -1228,14 +1234,11 @@ fn bench_cases_bind_as_one_parameter() {
 #[test]
 fn an_unbound_period_ordinal_or_scale_word_refuses() {
     let f = fx();
+    // Plan 49 R49-3: an ordinal period with no year is a year prompt now
+    // (`open_quarter_prompts`), and `the last quarter of 2024` binds as Q4
+    // 2024 (`relative_period_with_year`).
     for q in [
-        // An ordinal period with no year: `:p1 halvår`, `the :p1 quarter`.
-        "Hvad var omsætningen i første halvår?",
-        "Hvad var omsætningen i 1. halvår?",
-        "What was the revenue in the second quarter?",
-        "Hvad var omsætningen i andet kvartal?",
         // A year beside a period it does not cover.
-        "What was the revenue in the last quarter of 2024?",
         "What was the revenue per quarter 2024?",
         "What was the revenue in Q1-Q2 2024?",
         // A fraction beside a scale: `half :p1` (= a million).
@@ -1256,8 +1259,13 @@ fn an_unbound_period_ordinal_or_scale_word_refuses() {
 #[test]
 fn numbers_side_by_side_refuse() {
     let f = fx();
+    // Plan 49 R49-3: a lone ordinal is text now, so `the first 10` refuses
+    // as an ordinal word beside a number.
+    assert_eq!(
+        bad_literal_why(run(&f, "Show the first 10 customers", &none())),
+        UNBOUND_WORD
+    );
     for q in [
-        "Show the first 10 customers",
         "What was the revenue in 2023/2024?",
         "Who has number 010203-4560?",
         "Hvad var omsætningen i uge 12 2024?",
@@ -1453,4 +1461,370 @@ fn review_binding_cases() {
         &none(),
     ));
     assert_eq!(d.text, "What was the revenue in the last :p1 months?");
+}
+
+// ------------------------------- plan 49 T4: units, fractions, periods ----
+
+fn run_on(f: &Fx, q: &str, today: &str) -> Step {
+    let o = ParamOptions {
+        lang: None,
+        today: today.into(),
+    };
+    parameterize_with(q, &o, &f.schema, &f.lex, &none()).unwrap()
+}
+
+fn date_range(a: &str, b: &str) -> Option<Bound> {
+    Some(Bound::DateRange(a.into(), b.into()))
+}
+
+/// The `PeriodYear` step of a draft: (param, written, kind, default year).
+fn period_year(d: &Draft) -> (String, String, PeriodKind, u32) {
+    match &d.pending[0] {
+        Pending::PeriodYear {
+            param,
+            written,
+            kind,
+            default_year,
+        } => (param.clone(), written.clone(), *kind, *default_year),
+        other => panic!("expected PeriodYear, got {other:?}"),
+    }
+}
+
+#[test]
+fn units_and_fractions_bind() {
+    let f = fx();
+    let d = ready(run(&f, "Hvor mange m² Klinker over 12 m2?", &none()));
+    assert_eq!(d.text, "Hvor mange m2 Klinker over :p1 m2?");
+    assert_eq!(d.params.len(), 1);
+    assert_eq!(d.params[0].bound, Some(Bound::Integer(12)));
+    let d = ready(run(&f, "Which orders weigh over 1½ kg?", &none()));
+    assert_eq!(d.text, "Which orders weigh over :p1 kg?");
+    assert_eq!(d.params[0].bound, Some(Bound::Amount(dec("1.5"))));
+    let d = ready(run(&f, "Which orders hold under ¾ L?", &none()));
+    assert_eq!(d.params[0].bound, Some(Bound::Amount(dec("0.75"))));
+    // `2 ¾` with a space is two numbers side by side.
+    assert_eq!(
+        bad_literal_why(run(&f, "Which orders weigh over 2 ¾ kg?", &none())),
+        SIDE_BY_SIDE
+    );
+    // A lone `²` and `⅓` still refuse.
+    for q in ["Which areas are over 12 ²?", "Which orders hold ⅓ L?"] {
+        assert_eq!(
+            bad_literal_why(run(&f, q, &none())),
+            "non-ASCII digit",
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn open_quarter_prompts() {
+    let f = fx();
+    let d = ask(run_on(&f, "How many invoices in Q3?", "2026-11-18"));
+    assert_eq!(d.text, "How many invoices in :p1?");
+    assert_eq!(d.params.len(), 1);
+    assert_eq!(d.params[0].ty, ParamType::DateRange);
+    assert_eq!(d.params[0].bound, None);
+    assert_eq!(
+        period_year(&d),
+        ("p1".into(), "Q3".into(), PeriodKind::Quarter(3), 2026)
+    );
+    let r = ready(answer(d.clone(), Answer::PeriodYear(Some(2026)), &f.lex).unwrap());
+    assert_eq!(r.text, "How many invoices in :p1?");
+    assert_eq!(r.params[0].bound, date_range("2026-07-01", "2026-10-01"));
+    assert!(
+        r.params[0].display.contains("2026"),
+        "{}",
+        r.params[0].display
+    );
+    // A typed year binds that year.
+    let r = ready(answer(d.clone(), Answer::PeriodYear(Some(2024)), &f.lex).unwrap());
+    assert_eq!(r.params[0].bound, date_range("2024-07-01", "2024-10-01"));
+    // A year out of range refuses.
+    for y in [999, 9999] {
+        assert!(matches!(
+            answer(d.clone(), Answer::PeriodYear(Some(y)), &f.lex).unwrap(),
+            Step::Refuse(Refusal::BadLiteral { .. })
+        ));
+    }
+    // Danish forms ask too, in question order with other steps.
+    for (q, w, k) in [
+        (
+            "Hvor mange fakturaer i 3. kvartal?",
+            "3. kvartal",
+            PeriodKind::Quarter(3),
+        ),
+        (
+            "Hvor mange fakturaer i første kvartal?",
+            "første kvartal",
+            PeriodKind::Quarter(1),
+        ),
+        (
+            "Hvor mange fakturaer i andet halvår?",
+            "andet halvår",
+            PeriodKind::Half(2),
+        ),
+        (
+            "How many invoices in the first half?",
+            "first half",
+            PeriodKind::Half(1),
+        ),
+        ("How many invoices in H1?", "H1", PeriodKind::Half(1)),
+    ] {
+        let d = ask(run_on(&f, q, "2026-11-18"));
+        let (p, written, kind, _) = period_year(&d);
+        assert_eq!((p.as_str(), written.as_str(), kind), ("p1", w, k), "{q}");
+        assert!(!split_beside_param(&d.text), "{q}");
+    }
+    // The prompt hides what the user wrote in Debug.
+    let d = ask(run_on(&f, "How many invoices in Q3?", "2026-11-18"));
+    let dbg = format!("{:?}", d.pending[0]);
+    assert!(dbg.contains("PeriodYear") && !dbg.contains("Q3"), "{dbg}");
+    assert_eq!(
+        format!("{:?}", Answer::PeriodYear(Some(2026))),
+        "PeriodYear(Some(2026))"
+    );
+}
+
+#[test]
+fn period_default_on_boundaries() {
+    let f = fx();
+    for (q, today, want) in [
+        ("How many invoices in Q3?", "2026-10-01", 2026),
+        ("How many invoices in Q3?", "2026-09-30", 2025),
+        ("How many invoices in Q4?", "2026-12-31", 2025),
+        ("How many invoices in Q4?", "2026-11-18", 2025),
+        ("Hvor mange fakturaer i andet halvår?", "2026-11-18", 2025),
+        ("Hvor mange fakturaer i første halvår?", "2026-11-18", 2026),
+    ] {
+        let d = ask(run_on(&f, q, today));
+        assert_eq!(period_year(&d).3, want, "{q} on {today}");
+    }
+}
+
+#[test]
+fn relative_period_with_year() {
+    let f = fx();
+    for (q, text, want) in [
+        (
+            "What was the revenue in the last quarter of 2025?",
+            "What was the revenue in the :p1?",
+            date_range("2025-10-01", "2026-01-01"),
+        ),
+        (
+            "Hvad var omsætningen i sidste kvartal 2025?",
+            "Hvad var omsætningen i :p1?",
+            date_range("2025-10-01", "2026-01-01"),
+        ),
+        (
+            "Hvad var omsætningen i sidste halvår 2025?",
+            "Hvad var omsætningen i :p1?",
+            date_range("2025-07-01", "2026-01-01"),
+        ),
+    ] {
+        let d = ready(run_on(&f, q, "2026-11-18"));
+        assert_eq!(d.text, text, "{q}");
+        assert_eq!(d.params.len(), 1, "{q}");
+        assert_eq!(d.params[0].ty, ParamType::DateRange, "{q}");
+        assert_eq!(d.params[0].bound, want, "{q}");
+    }
+}
+
+#[test]
+fn relative_periods_bind() {
+    let f = fx();
+    for (q, want) in [
+        (
+            "How many invoices in the last quarter?",
+            date_range("2026-07-01", "2026-10-01"),
+        ),
+        (
+            "Hvor mange fakturaer i dette kvartal?",
+            date_range("2026-10-01", "2027-01-01"),
+        ),
+        (
+            "Hvor mange fakturaer i sidste halvår?",
+            date_range("2026-01-01", "2026-07-01"),
+        ),
+        (
+            "How many invoices this quarter?",
+            date_range("2026-10-01", "2027-01-01"),
+        ),
+        (
+            "Hvor mange fakturaer i forrige kvartal?",
+            date_range("2026-07-01", "2026-10-01"),
+        ),
+        (
+            "Hvor mange fakturaer i indeværende kvartal?",
+            date_range("2026-10-01", "2027-01-01"),
+        ),
+    ] {
+        let d = ready(run_on(&f, q, "2026-11-18"));
+        assert_eq!(d.params.len(), 1, "{q}");
+        assert_eq!(d.params[0].bound, want, "{q}");
+        assert!(d.params[0].display.contains("2026"), "{q}");
+    }
+    // No year, `of` or number after it, but `of the year`: no binding,
+    // and nothing in it is a number.
+    let d = ready(run_on(
+        &f,
+        "How many invoices in the last quarter of the year?",
+        "2026-11-18",
+    ));
+    assert!(d.params.is_empty());
+    // A number after it: the period word beside it refuses.
+    assert!(matches!(
+        run_on(
+            &f,
+            "How many invoices in the last quarter 10?",
+            "2026-11-18"
+        ),
+        Step::Refuse(Refusal::BadLiteral { .. })
+    ));
+    // A bad `today` is an error, never a guess.
+    let o = ParamOptions {
+        lang: None,
+        today: "2026-13-01".into(),
+    };
+    assert!(parameterize_with("in Q3", &o, &f.schema, &f.lex, &none()).is_err());
+}
+
+#[test]
+fn declined_year_refuses() {
+    let f = fx();
+    let q = "How many invoices in Q3?";
+    let d = ask(run_on(&f, q, "2026-11-18"));
+    let at = q.find("Q3").unwrap();
+    match answer(d, Answer::PeriodYear(None), &f.lex).unwrap() {
+        Step::Refuse(Refusal::BadLiteral { span, why }) => {
+            assert_eq!(why, NO_YEAR);
+            assert_eq!(NO_YEAR, "no year given");
+            assert_eq!(span, (at, at + 2));
+        }
+        other => panic!("{other:?}"),
+    }
+    // A wrong kind of answer is an error.
+    let d = ask(run_on(&f, q, "2026-11-18"));
+    assert!(answer(d, Answer::Pick(1), &f.lex).is_err());
+}
+
+#[test]
+fn bad_open_period_refuses() {
+    let f = fx();
+    for q in [
+        "How many invoices in Q5?",
+        "Hvor mange fakturaer i 5. kvartal?",
+        "How many invoices in H3?",
+    ] {
+        assert!(
+            matches!(
+                run_on(&f, q, "2026-11-18"),
+                Step::Refuse(Refusal::BadLiteral { .. })
+            ),
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn ordinal_word_alone_is_text() {
+    let f = fx();
+    for (q, word) in [
+        ("Hvad skylder en anden kunde i Odense?", "anden"),
+        ("What does the second customer in Odense owe?", "second"),
+        ("Hvem er den første kunde?", "første"),
+    ] {
+        let d = ready(run_on(&f, q, "2026-11-18"));
+        assert!(
+            d.params.iter().all(|p| p.ty != ParamType::Integer),
+            "{q}: {:?}",
+            d.params
+        );
+        assert!(d.text.contains(word), "{q}");
+    }
+    // Part of a period or a date: still a number.
+    let d = ready(run_on(
+        &f,
+        "Hvad var omsætningen i andet kvartal 2025?",
+        "2026-11-18",
+    ));
+    assert_eq!(d.params[0].bound, date_range("2025-04-01", "2025-07-01"));
+    let d = ready(run_on(&f, "Hvad skete der 2. juni 2025?", "2026-11-18"));
+    assert_eq!(d.params[0].bound, Some(Bound::Date("2025-06-02".into())));
+    // An ordinal unit after it: still a number, so the unit beside it
+    // refuses as before.
+    assert_eq!(
+        bad_literal_why(run_on(
+            &f,
+            "What happened in the second month?",
+            "2026-11-18"
+        )),
+        UNBOUND_WORD
+    );
+    // Beside an unconsumed literal: refused.
+    for q in [
+        "Hvad skylder en anden 2025?",
+        "Show the first 10 customers",
+        "Hvad skylder den femte 500 kr?",
+    ] {
+        let w = bad_literal_why(run_on(&f, q, "2026-11-18"));
+        assert!(w == UNBOUND_WORD || w == SIDE_BY_SIDE, "{q}: {w}");
+    }
+    assert_eq!(
+        bad_literal_why(run_on(&f, "Hvad skylder en anden 2025?", "2026-11-18")),
+        UNBOUND_WORD
+    );
+}
+
+#[test]
+fn followup_forms_unchanged() {
+    let f = fx();
+    let today = "2026-11-18";
+    for (q, want) in [
+        (
+            "Hvad var omsætningen i første halvår 2024?",
+            date_range("2024-01-01", "2024-07-01"),
+        ),
+        (
+            "What was the revenue in H1 2024?",
+            date_range("2024-01-01", "2024-07-01"),
+        ),
+        (
+            "What was the revenue in the second quarter of 2025?",
+            date_range("2025-04-01", "2025-07-01"),
+        ),
+        (
+            "Hvad var omsætningen i 2025 Q2?",
+            date_range("2025-04-01", "2025-07-01"),
+        ),
+        (
+            "Hvad var omsætningen i Q2 af 2025?",
+            date_range("2025-04-01", "2025-07-01"),
+        ),
+        (
+            "How many invoices are over 1,5 thousand?",
+            Some(Bound::Amount(dec("1500"))),
+        ),
+    ] {
+        let d = ready(run_on(&f, q, today));
+        assert_eq!(d.params.len(), 1, "{q}");
+        assert_eq!(d.params[0].bound, want, "{q}");
+    }
+    for q in [
+        "What was the revenue in Q2 in 2025?",
+        "What was the revenue for H1 FY 2024?",
+        "What was the revenue in Q1 and Q2 2024?",
+        "What was the revenue in H1 (2024)?",
+        "Hvad var omsætningen i første og andet halvår 2024?",
+        "What was the revenue in the 3rd month of 2024?",
+        "What was one quarter of 2025 revenue?",
+    ] {
+        assert!(
+            matches!(
+                run_on(&f, q, today),
+                Step::Refuse(Refusal::BadLiteral { .. })
+            ),
+            "{q}"
+        );
+    }
 }

@@ -1005,11 +1005,13 @@ fn number_words_and_odd_numerals_block() {
     let _ = &mut s;
     for (lang, text) in [
         (Lang::Da, "Hvem skylder mere end tre tusind?"),
-        (Lang::Da, "Hvem er den første kunde?"),
+        // Plan 49 R49-3: an ordinal is a number before an ordinal unit.
+        (Lang::Da, "Hvad skete der den første måned?"),
         (Lang::En, "Who owes over twenty-one?"),
         (Lang::En, "Who has tre invoices?"),
         (Lang::En, "Who owes ½?"),
-        (Lang::En, "Area in m²"),
+        // Plan 49 R49-3: `m²` is a unit token; `m⁴` is not.
+        (Lang::En, "Area in m⁴"),
         (Lang::En, "Who owes ５?"),
         (Lang::En, "Who owes ١٢٣?"),
         (Lang::En, "customer4711"),
@@ -1695,4 +1697,69 @@ fn released_name_passes_in_follow_up_turns() {
             "{h:?}"
         );
     });
+}
+
+// ------------------------------------- plan 49 T4: units and ordinals ----
+
+fn number_hits(f: &Fx, lang: Lang, d: &Draft) -> Vec<String> {
+    let nodet = none();
+    let w = fw(f, &nodet, &[]);
+    let mut s = session(f);
+    let e = envelope(f, &mut s, d);
+    hits(w.check_outgoing(&e, lang).unwrap())
+        .iter()
+        .filter(|x| x.kind == "number" && x.part == "question")
+        .map(|x| {
+            let (a, b) = x.span.unwrap();
+            d.text[a..b].to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn units_pass_firewall() {
+    let f = fx();
+    for text in [
+        "How many m2 of :p1 are booked?",
+        "How many M2 or km2 or cm³ of :p1 are booked?",
+    ] {
+        let d = draft(Lang::En, text, vec![customer(401)]);
+        assert_eq!(
+            number_hits(&f, Lang::En, &d),
+            Vec::<String>::new(),
+            "{text}"
+        );
+    }
+    for (text, hit) in [
+        ("How many m7 of :p1 are booked?", "7"),
+        ("How many 10m2 of :p1 are booked?", "10"),
+        ("How many m2x of :p1 are booked?", "2"),
+    ] {
+        let d = draft(Lang::En, text, vec![customer(401)]);
+        let h = number_hits(&f, Lang::En, &d);
+        assert!(h.iter().any(|x| x == hit), "{text}: {h:?}");
+    }
+}
+
+#[test]
+fn ordinal_word_alone_passes_firewall() {
+    let f = fx();
+    for (lang, q) in [
+        (Lang::Da, "Hvad skylder en anden kunde i Odense?"),
+        (Lang::En, "What does the second customer in Odense owe?"),
+    ] {
+        let d = match parameterize(q, Some(lang), f.schema(), &f.lex, &none()).unwrap() {
+            Step::Ready(d) => d,
+            other => panic!("{q}: {other:?}"),
+        };
+        assert_eq!(number_hits(&f, lang, &d), Vec::<String>::new(), "{q}");
+    }
+    // Before an ordinal unit or a period word it is a number.
+    for (lang, text) in [
+        (Lang::Da, "Hvad skete der i anden uge?"),
+        (Lang::En, "What happened in the second quarter?"),
+    ] {
+        let d = draft(lang, text, vec![]);
+        assert!(!number_hits(&f, lang, &d).is_empty(), "{text}");
+    }
 }
