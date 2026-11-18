@@ -1082,7 +1082,9 @@ fn minus_sign_stays_in_the_text() {
 
 // ------------------------------- plan 44 follow-up: bench item 1 (meaning) ----
 
-use saiife_shield::question::{DECOMPOSED, ONE_SCALE_TWO_NUMBERS, SIDE_BY_SIDE, UNBOUND_WORD};
+use saiife_shield::question::{
+    DECOMPOSED, FORMAT_CHAR, ONE_SCALE_TWO_NUMBERS, SIDE_BY_SIDE, UNBOUND_WORD,
+};
 
 /// The closed word list the parameterizer must never leave beside a `:pN`
 /// (with `of`/`af`/`the` skipped): a period, an ordinal, a fraction or a
@@ -1729,53 +1731,6 @@ fn bad_open_period_refuses() {
 }
 
 #[test]
-fn ordinal_word_alone_is_text() {
-    let f = fx();
-    for (q, word) in [
-        ("Hvad skylder en anden kunde i Odense?", "anden"),
-        ("What does the second customer in Odense owe?", "second"),
-        ("Hvem er den første kunde?", "første"),
-    ] {
-        let d = ready(run_on(&f, q, "2026-11-18"));
-        assert!(
-            d.params.iter().all(|p| p.ty != ParamType::Integer),
-            "{q}: {:?}",
-            d.params
-        );
-        assert!(d.text.contains(word), "{q}");
-    }
-    // Part of a period or a date: still a number.
-    let d = ready(run_on(
-        &f,
-        "Hvad var omsætningen i andet kvartal 2025?",
-        "2026-11-18",
-    ));
-    assert_eq!(d.params[0].bound, date_range("2025-04-01", "2025-07-01"));
-    let d = ready(run_on(&f, "Hvad skete der 2. juni 2025?", "2026-11-18"));
-    assert_eq!(d.params[0].bound, Some(Bound::Date("2025-06-02".into())));
-    // An ordinal unit after it: still a number, so the unit beside it
-    // refuses as before.
-    assert_eq!(
-        bad_literal_why(run_on(
-            &f,
-            "What happened in the second month?",
-            "2026-11-18"
-        )),
-        UNBOUND_WORD
-    );
-    // Beside an unconsumed literal: refused (review F1: an ordinal before
-    // digits is a number, so two numbers side by side).
-    for q in [
-        "Hvad skylder en anden 2025?",
-        "Show the first 10 customers",
-        "Hvad skylder den femte 500 kr?",
-    ] {
-        let w = bad_literal_why(run_on(&f, q, "2026-11-18"));
-        assert_eq!(w, SIDE_BY_SIDE, "{q}");
-    }
-}
-
-#[test]
 fn followup_forms_unchanged() {
     let f = fx();
     let today = "2026-11-18";
@@ -1830,45 +1785,6 @@ fn followup_forms_unchanged() {
 
 // ----------------------------------------- plan 49 T4 review fix round 1 ----
 
-/// F1: an ordinal word is plain text only before a plain word; at the end,
-/// before punctuation, a hyphen or digits it is a number (bound or refused,
-/// never left as text).
-#[test]
-fn ordinal_word_fails_closed() {
-    let f = fx();
-    let today = "2026-11-18";
-    for (q, word) in [
-        ("Hvad skylder kunden den anden", "anden"),
-        ("Hvad skylder kunde nummer tredje?", "tredje"),
-        ("Who owes the second.", "second"),
-        ("Hvad skylder kunde fjerde-7?", "fjerde"),
-        ("Hvad skylder kunde 7 fjerde kunde?", "fjerde"),
-        ("Hvad skylder den anden tredje kunde?", "anden"),
-        ("Who is the second may customer?", "second"),
-    ] {
-        match run_on(&f, q, today) {
-            Step::Refuse(_) => {}
-            Step::Ready(d) | Step::Ask(d) => {
-                assert!(
-                    !d.text.contains(word),
-                    "{q} left {word} as text: {:?}",
-                    d.params
-                )
-            }
-        }
-    }
-    // A plain word after it: text.
-    let d = ready(run_on(&f, "Hvad skylder den anden kunde?", today));
-    assert!(d.text.contains("anden"));
-    assert!(d.params.iter().all(|p| p.ty != ParamType::Integer));
-    let d = ready(run_on(
-        &f,
-        "Hvad var omsætningen i andet kvartal 2025?",
-        today,
-    ));
-    assert_eq!(d.params[0].bound, date_range("2025-04-01", "2025-07-01"));
-}
-
 /// F2: spans and `original` refer to the question as written; only
 /// `text` holds the folded unit.
 #[test]
@@ -1900,48 +1816,142 @@ fn spans_point_into_the_question() {
     }
 }
 
-/// Review round 2 (G1, G2): a period, unit or year word up to three words
-/// ahead, or a numbering word before it, makes an ordinal a number.
+// ------------------------------- plan 49 T4 round 3: no ordinal exemption ----
+
+/// An ordinal word is a number, as before T4: bound or refused, never left
+/// as text. Inside a period or date literal it is part of that literal.
 #[test]
-fn ordinal_look_ahead_fails_closed() {
+fn ordinal_word_alone_is_a_number() {
     let f = fx();
     let today = "2026-11-18";
     for (q, word) in [
-        (
-            "What was the revenue in the second fiscal quarter?",
-            "second",
-        ),
-        ("Hvad var omsætningen i første hele kvartal?", "første"),
-        ("Hvad var omsætningen i andet år?", "andet"),
-        ("What was the revenue in the second year?", "second"),
-        ("Hvad stod der i anden kvartalsrapport?", "anden"),
-        ("Hvad skylder anden af de fem kunder?", "anden"),
-        ("Hvad skylder kunde nummer tredje i Odense?", "tredje"),
-        ("Hvad skylder kunde nr. tredje i Odense?", "tredje"),
-        ("Who owes the #second customer?", "second"),
-        ("What did the third calendar month bring?", "third"),
-        ("What was the second quarterly result?", "second"),
-    ] {
-        match run_on(&f, q, today) {
-            Step::Refuse(_) => {}
-            Step::Ready(d) | Step::Ask(d) => {
-                assert!(
-                    !d.text.contains(word),
-                    "{q} left {word} as text: {:?}",
-                    d.params
-                )
-            }
-        }
-    }
-    for (q, word) in [
-        ("Hvad skylder den anden kunde?", "anden"),
+        ("Hvad skylder en anden kunde i Odense?", "anden"),
+        ("What does the second customer in Odense owe?", "second"),
+        ("Hvem er den første kunde?", "første"),
         (
             "Hvor mange fakturaer har en anden status end betalt?",
             "anden",
         ),
     ] {
-        let d = ready(run_on(&f, q, today));
-        assert!(d.text.contains(word), "{q}");
-        assert!(d.params.iter().all(|p| p.ty != ParamType::Integer), "{q}");
+        never_text(run_on(&f, q, today), q, word);
     }
+    let d = ready(run_on(&f, "Hvad skylder en anden kunde i Odense?", today));
+    assert!(d.params.iter().any(|p| p.bound == Some(Bound::Integer(2))));
+    let d = ready(run_on(
+        &f,
+        "Hvad var omsætningen i andet kvartal 2025?",
+        today,
+    ));
+    assert_eq!(d.params[0].bound, date_range("2025-04-01", "2025-07-01"));
+    let d = ready(run_on(&f, "Hvad skete der 2. juni 2025?", today));
+    assert_eq!(d.params[0].bound, Some(Bound::Date("2025-06-02".into())));
+    assert_eq!(
+        bad_literal_why(run_on(&f, "What happened in the second month?", today)),
+        UNBOUND_WORD
+    );
+    for q in [
+        "Hvad skylder en anden 2025?",
+        "Show the first 10 customers",
+        "Hvad skylder den femte 500 kr?",
+    ] {
+        assert_eq!(bad_literal_why(run_on(&f, q, today)), SIDE_BY_SIDE, "{q}");
+    }
+}
+
+/// `q` is refused, or `word` is not in the draft's text.
+fn never_text(s: Step, q: &str, word: &str) {
+    match s {
+        Step::Refuse(_) => {}
+        Step::Ready(d) | Step::Ask(d) => {
+            assert!(
+                !d.text.contains(word),
+                "{q} left {word} as text: {:?}",
+                d.params
+            )
+        }
+    }
+}
+
+/// Every bypass of the old lexical exemption (rounds 1-3), where the
+/// parameterizer can reach it: bound or refused, never text.
+#[test]
+fn ordinal_bypasses_never_text() {
+    let f = fx();
+    let today = "2026-11-18";
+    for (q, word) in [
+        ("Hvad skylder kunden den anden", "anden"),
+        ("Hvad skylder kunde nummer tredje?", "tredje"),
+        ("Who owes the second.", "second"),
+        ("Hvad skylder kunde fjerde-7?", "fjerde"),
+        ("Hvad skylder kunde anden-7?", "anden"),
+        ("Hvad skylder anden kunde-7?", "anden"),
+        ("Hvad skylder kunde nummer #. tredje?", "tredje"),
+        ("Hvad skylder kunde № tredje?", "tredje"),
+        ("Hvad skylder kunde ＃tredje?", "tredje"),
+        ("Hvad skylder kunde nummer tredje i Odense?", "tredje"),
+        ("Hvad skylder kunde nummer: tredje i Odense?", "tredje"),
+        (
+            "What was the revenue in the second fiscal quarter?",
+            "second",
+        ),
+        (
+            "What was the revenue in the second fiscal-quarter?",
+            "second",
+        ),
+        (
+            "What was the revenue in the second fiscal/calendar quarter?",
+            "second",
+        ),
+        (
+            "What was the revenue in the second of our most recent fiscal quarters?",
+            "second",
+        ),
+        ("Hvad var omsætningen i andet regnskabsår?", "andet"),
+        ("Hvad var omsætningen i andet kv. 2025?", "andet"),
+        ("Hvad var omsætningen i anden md.?", "anden"),
+        ("Hvad var omsætningen for kvartal anden i Odense?", "anden"),
+        ("Hvad var omsætningen i første hele kvartal?", "første"),
+        ("Hvad stod der i anden kvartalsrapport?", "anden"),
+        ("Hvad skylder anden af de fem kunder?", "anden"),
+    ] {
+        never_text(run_on(&f, q, today), q, word);
+    }
+}
+
+/// A format character (soft hyphen, zero-width space or joiner, BOM, bidi
+/// control) refuses the question up front.
+#[test]
+fn format_chars_refuse() {
+    let f = fx();
+    for q in [
+        "Hvad skylder an\u{ad}den kunde?",
+        "Hvad skylder an\u{200b}den kunde?",
+        "Hvad skylder an\u{200d}den kunde?",
+        "What was the second quar\u{ad}ter?",
+        "\u{feff}Hvad skylder Anna Berg?",
+        "Hvad skylder \u{202e}Anna Berg?",
+    ] {
+        assert_eq!(
+            bad_literal_why(run_on(&f, q, "2026-11-18")),
+            FORMAT_CHAR,
+            "{q}"
+        );
+    }
+    let q = "Hvad skylder an\u{ad}den kunde?";
+    match run_on(&f, q, "2026-11-18") {
+        Step::Refuse(Refusal::BadLiteral { span, .. }) => {
+            let at = q.find('\u{ad}').unwrap();
+            assert_eq!(span, (at, at + 2));
+        }
+        other => panic!("{other:?}"),
+    }
+    // A decomposed question with an ordinal refuses as decomposed.
+    assert_eq!(
+        bad_literal_why(run_on(
+            &f,
+            "Hvad var omsætningen i andet halva\u{30a}r?",
+            "2026-11-18"
+        )),
+        DECOMPOSED
+    );
 }

@@ -26,10 +26,16 @@
 //!    unreadable numeric ([`find_unreadable_numerics`]) and every number
 //!    word. Exempt: `:pN` when `pN` is a parameter of that same part (P-21;
 //!    any other `:p<digits>` is a hit), digits inside an allow-list
-//!    word that also has a letter (`address2`), a whole unit token of
-//!    [`crate::lang::UNIT_TOKENS`] (`m2`, `km²`; R49-3) and an ordinal word
-//!    no ordinal unit or period word follows ([`lone_ordinal`]: `en anden
-//!    kunde`).
+//!    word that also has a letter (`address2`), and a whole unit token of
+//!    [`crate::lang::UNIT_TOKENS`] (`m2`, `km²`; R49-3). An ordinal word is
+//!    always a number word.
+//!
+//!    Before these lexical scans, every free text is checked for its form
+//!    ([`TEXT_FORM`], plan 49 review round 3): a format character
+//!    (category Cf), a control character other than whitespace, text that
+//!    is not NFKC, or a word whose letters come from more than one script
+//!    (Latin, Greek, Cyrillic, other) is a hit, so no lexical check can be
+//!    dodged by a hidden or look-alike character.
 //! 4. **Patterns** over every string: email (except the two exact stand-in
 //!    forms of ruling P-19), phone, IBAN (mod 97), CPR (`DDMMYY-?SSSS` with
 //!    a real day and month); in free text also a date before today minus 15
@@ -87,7 +93,7 @@ use crate::envelope::{
 use crate::error::ShieldError;
 use crate::index::{AllowList, KnownIndex};
 use crate::lang::{
-    find_dates, find_numbers, find_unreadable_numerics, lone_ordinal, number_words, unit_spans,
+    find_dates, find_numbers, find_unreadable_numerics, is_format_char, number_words, unit_spans,
 };
 use crate::ner::{NameDetector, SpanLabel};
 use crate::norm::{normalize, token_spans};
@@ -101,6 +107,9 @@ use std::fmt;
 pub const KNOWN_VALUE: &str = "known_value";
 pub const KNOWN_PHRASE: &str = "known_phrase";
 pub const NUMBER: &str = "number";
+/// Review round 3: a format character, a control character other than
+/// whitespace, text that is not NFKC, or a word that mixes scripts.
+pub const TEXT_FORM: &str = "text_form";
 pub const EMAIL: &str = "pattern:email";
 pub const PHONE: &str = "pattern:phone";
 pub const IBAN: &str = "pattern:iban";
@@ -1128,6 +1137,59 @@ fn pattern_hits(t: &Text, which: Patterns, cutoff: &str, hits: &mut Vec<Hit>) {
     }
 }
 
+// ------------------------------------------------------------ text form ----
+
+/// The script class of a letter: Latin (with Latin-1 and the Latin
+/// extensions), Greek, Cyrillic, or any other.
+fn script(c: char) -> u8 {
+    match c {
+        'a'..='z' | 'A'..='Z' | '\u{aa}' | '\u{ba}' | '\u{c0}'..='\u{24f}' => 0,
+        '\u{1e00}'..='\u{1eff}' | '\u{2c60}'..='\u{2c7f}' | '\u{a720}'..='\u{a7ff}' => 0,
+        '\u{370}'..='\u{3ff}' | '\u{1f00}'..='\u{1fff}' => 1,
+        '\u{400}'..='\u{52f}' | '\u{1c80}'..='\u{1c8f}' | '\u{2de0}'..='\u{2dff}' => 2,
+        '\u{a640}'..='\u{a69f}' => 2,
+        _ => 3,
+    }
+}
+
+/// Plan 49 review round 3: the free text's form, before any lexical scan.
+/// A hit for each format or control character (whitespace aside), for
+/// each word that mixes scripts, and for the whole text when it is not
+/// NFKC.
+fn form_hits(t: &Text, hits: &mut Vec<Hit>) {
+    let s = t.text.as_str();
+    for (i, c) in s.char_indices() {
+        if is_format_char(c) || (c.is_control() && !c.is_whitespace()) {
+            hit(hits, TEXT_FORM, &t.part, Some((i, i + c.len_utf8())));
+        }
+    }
+    // Words: runs of letters and digits; a word whose letters come from
+    // two script classes is a hit.
+    let mut start: Option<usize> = None;
+    let mut first: Option<u8> = None;
+    let mut mixed = false;
+    for (i, c) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
+        if c.is_alphanumeric() {
+            start.get_or_insert(i);
+            if c.is_alphabetic() {
+                let k = script(c);
+                mixed |= first.is_some_and(|f| f != k);
+                first.get_or_insert(k);
+            }
+            continue;
+        }
+        if let (Some(a), true) = (start, mixed) {
+            hit(hits, TEXT_FORM, &t.part, Some((a, i)));
+        }
+        start = None;
+        first = None;
+        mixed = false;
+    }
+    if !unicode_normalization::is_nfkc(s) {
+        hit(hits, TEXT_FORM, &t.part, None);
+    }
+}
+
 // -------------------------------------------------------------- numbers ----
 
 /// Danish number words that are common English words: not a hit in an
@@ -1198,10 +1260,7 @@ fn number_hits(
         let lw = w.to_lowercase();
         for lang in [Lang::En, Lang::Da] {
             let own = primary.contains(&lang);
-            if number_words(lang).is_number_word(&lw)
-                && (own || !ambiguous_in_other(lang, w))
-                && !lone_ordinal(s, *a, *b)
-            {
+            if number_words(lang).is_number_word(&lw) && (own || !ambiguous_in_other(lang, w)) {
                 spans.push((*a, *b));
             }
         }
@@ -1394,6 +1453,13 @@ impl Firewall<'_> {
                 (t, toks, marks)
             })
             .collect();
+        // Plan 49 review round 3: the form of free text, before any
+        // lexical scan.
+        for (t, _, _) in &prepared {
+            if t.class == Class::Free {
+                form_hits(t, hits);
+            }
+        }
         for (t, toks, marks) in &prepared {
             if t.class != Class::Typed {
                 self.known_hits(t, toks, marks, false, hits)?;

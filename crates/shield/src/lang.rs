@@ -1373,11 +1373,6 @@ fn word_literal(text: &str, i: usize, lang: Lang) -> Option<(usize, Literal)> {
         return None;
     }
     let (end, value) = nw.parse_at(text, i)?;
-    // R49-3: an ordinal word away from a period, a date or an ordinal unit
-    // (`en anden kunde`) is plain text.
-    if lone_ordinal(text, i, end) {
-        return None;
-    }
     if let Some(e) = percent_suffix(text, end) {
         return Some((e, Literal::Percent(value)));
     }
@@ -1591,9 +1586,7 @@ pub fn find_numbers(text: &str, lang: Lang) -> Vec<(usize, usize, Decimal)> {
             }
             if word_start(text, i) {
                 if let Some((end, v)) = number_words(lang).parse_at(text, i) {
-                    if !lone_ordinal(text, i, end) {
-                        out.push((i, end, v));
-                    }
+                    out.push((i, end, v));
                     i = end;
                     continue;
                 }
@@ -1788,7 +1781,8 @@ fn fraction_ok(text: &str, s: usize, e: usize) -> bool {
 // ---------------------------------------------- plan 49 R49-3: ordinals ----
 
 /// Ordinal number words, English and Danish (first..twelfth,
-/// første..tolvte): plain text only where [`lone_ordinal`] says so.
+/// første..tolvte). Review round 3: always a number unless a period or
+/// date literal holds it.
 #[rustfmt::skip]
 pub const ORDINAL_WORDS: &[&str] = &[
     "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
@@ -1796,138 +1790,34 @@ pub const ORDINAL_WORDS: &[&str] = &[
     "sjette", "syvende", "ottende", "niende", "tiende", "ellevte", "tolvte",
 ];
 
-/// After an ordinal word, these make it a number: ordinal units, period
-/// words, months and period codes.
-#[rustfmt::skip]
-const ORDINAL_FOLLOW: &[&str] = &[
-    "month", "months", "måned", "måneder", "week", "weeks", "uge", "uger", "day", "days",
-    "dag", "dage",
-    "quarter", "quarters", "kvartal", "kvartaler", "kvartalet", "kvartals", "kvt", "qtr",
-    "qtrs", "half", "halves", "halvår", "halvåret", "halvårs", "halvdel", "halvdelen",
-    "semester", "semestre", "semesters", "trimester", "q1", "q2", "q3", "q4", "h1", "h2",
-    "january", "januar", "february", "februar", "march", "marts", "april", "may", "maj",
-    "june", "juni", "july", "juli", "august", "september", "october", "oktober", "november",
-    "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "okt",
-    "nov", "dec",
-];
-
-/// Scale and count words that make a number of the word before them.
-#[rustfmt::skip]
-const SCALE_FOLLOW: &[&str] = &[
-    "hundred", "hundreds", "thousand", "thousands", "million", "millions", "billion",
-    "billions", "trillion", "trillions", "hundrede", "tusind", "tusinde", "tusinder",
-    "millioner", "milliard", "milliarder", "billioner", "mio", "mia", "mn", "bn", "mill", "mln",
-    "bln", "k", "tkr", "mkr", "dozen", "dozens", "dusin", "snes",
-];
-
-/// A number word or ordinal word of either language (Danish `to` too: fail
-/// closed).
-fn numberish(w: &str) -> bool {
-    ORDINAL_WORDS.contains(&w)
-        || number_words(Lang::En).is_number_word(w)
-        || number_words(Lang::Da).is_number_word(w)
-}
-
-/// Stems of period, unit and year words: a word starting with one makes
-/// the ordinal before it a number (`quarterly`, `kvartalsrapport`,
-/// `måneden`, `året`, `annual`).
-#[rustfmt::skip]
-const FOLLOW_STEMS: &[&str] = &[
-    "quarter", "kvartal", "kvt", "qtr", "halvår", "half", "halv", "måned", "month", "uge",
-    "week", "dag", "day", "år", "year", "annual", "hverdag", "semest", "trimest",
-];
-
-/// Words before an ordinal that make it a number (`nummer tredje`).
-#[rustfmt::skip]
-const NUMBERING_WORDS: &[&str] = &[
-    "nummer", "number", "nr", "no", "num", "nº", "række", "rank", "plads", "place",
-];
-
-/// A word (lower case) that makes an ordinal near it a number: a period,
-/// unit or year stem, a month or period code, or a scale word.
-fn follow_word(w: &str) -> bool {
-    FOLLOW_STEMS.iter().any(|s| w.starts_with(s))
-        || ORDINAL_FOLLOW.contains(&w)
-        || SCALE_FOLLOW.contains(&w)
-}
-
-/// R49-3, fail closed (review F1, G1-G3): `text[start..end]` is one
-/// ordinal word (`anden`, `second`) that is plain text, not a number.
-/// Only when:
-/// - the text is in composed form (NFC): a decomposed letter could hide a
-///   period word (`halva` + U+030A);
-/// - the token before it (past whitespace) is not a digit, hyphen, `#`,
-///   number or ordinal word, or numbering word (`nummer`, `nr.`, `no`);
-/// - the next token comes after whitespace only (no end of text,
-///   punctuation, hyphen or digit), is a word of letters only, and is not
-///   a number or ordinal word of either language;
-/// - none of the next three words (past `of`/`af`/`the`/`de`/`den`/`det`,
-///   up to punctuation or a digit) is a period, unit or year word
-///   (prefix: `quarterly`, `kvartalsrapport`, `året`), a month (`may`
-///   too), a period code or a scale word.
-///
-/// Anything else is a number for the parameterizer, the checker and the
-/// firewall's number scan: one rule for all three.
-pub fn lone_ordinal(text: &str, start: usize, end: usize) -> bool {
-    let Some(w) = text.get(start..end) else {
-        return false;
-    };
-    if !ORDINAL_WORDS.contains(&w.to_lowercase().as_str()) || !unicode_normalization::is_nfc(text) {
-        return false;
-    }
-    // The token before.
-    let before = text.get(..start).unwrap_or("").trim_end();
-    if let Some(c) = before.chars().next_back() {
-        if c.is_numeric() || matches!(c, '-' | '\u{2013}' | '\u{2014}' | '#') {
-            return false;
-        }
-        let b2 = before.strip_suffix('.').unwrap_or(before);
-        let pw: Vec<char> = b2
-            .chars()
-            .rev()
-            .take_while(|c| c.is_alphanumeric())
-            .collect();
-        let pw: String = pw.into_iter().rev().collect::<String>().to_lowercase();
-        if !pw.is_empty() && (numberish(&pw) || NUMBERING_WORDS.contains(&pw.as_str())) {
-            return false;
-        }
-    }
-    // The words after.
-    let mut p = end;
-    let mut seen = 0usize;
-    loop {
-        let ws: usize = text
-            .get(p..)
-            .unwrap_or("")
-            .chars()
-            .take_while(|c| c.is_whitespace())
-            .map(char::len_utf8)
-            .sum();
-        let q = p + ws;
-        let e = alnum_end(text, q);
-        let next = text.get(q..e).unwrap_or("");
-        let word = ws > 0 && !next.is_empty() && next.chars().all(char::is_alphabetic);
-        if seen == 0 && !word {
-            // End of text, punctuation, a hyphen or a digit right after it.
-            return false;
-        }
-        if !word {
-            return true;
-        }
-        let next = next.to_lowercase();
-        if matches!(next.as_str(), "of" | "af" | "the" | "de" | "den" | "det") {
-            p = e;
-            continue;
-        }
-        if (seen == 0 && numberish(&next)) || follow_word(&next) {
-            return false;
-        }
-        seen += 1;
-        if seen == 3 {
-            return true;
-        }
-        p = e;
-    }
+/// Review round 3: a Unicode format character (general category Cf: soft
+/// hyphen, zero-width space and joiners, word joiner, BOM, bidi controls,
+/// tags, ...). Such a character can hide a word from every lexical check.
+pub fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 // ------------------------------------------------ plan 49 R49-3: periods ----

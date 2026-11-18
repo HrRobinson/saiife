@@ -34,7 +34,7 @@
 use crate::error::ShieldError;
 use crate::lang::{
     default_year, detect_lang, find_literals, find_literals_detected, find_open_periods,
-    fold_units, lone_ordinal, number_words, parse_iso_date, relative_period, relative_phrase_end,
+    fold_units, is_format_char, number_words, parse_iso_date, relative_period, relative_phrase_end,
     unit_spans, Literal, LiteralSpan, PeriodKind, ORDINAL_WORDS,
 };
 use crate::lexicon::{Candidate, Lexicon, Resolve, SpanHit};
@@ -429,10 +429,8 @@ fn scan(
     if let Some(x) = split_meaning(q, &spans) {
         return Err(x);
     }
-    // Review round 2: an ordinal word left as text (in either language,
-    // whatever language the question was read in) must be one that
-    // `lone_ordinal` calls plain; any other refuses, the same rule the
-    // firewall applies.
+    // Review round 3: an ordinal word is a number. One left as text (a
+    // language the question was not read in) refuses: never sent as text.
     let mut at = 0;
     while let Some(c) = q.get(at..).and_then(|t| t.chars().next()) {
         if !c.is_alphabetic() {
@@ -447,7 +445,7 @@ fn scan(
                 .sum::<usize>();
         let w = q[at..e].to_lowercase();
         let covered = out.iter().any(|(a, b, _)| *a < e && at < *b);
-        if !covered && ORDINAL_WORDS.contains(&w.as_str()) && !lone_ordinal(q, at, e) {
+        if !covered && ORDINAL_WORDS.contains(&w.as_str()) {
             return Err((at, e, UNBOUND_WORD));
         }
         at = e;
@@ -492,6 +490,13 @@ pub fn parameterize_with(
         None => (detect_lang(question), true),
     };
 
+    // Review round 3: a format character can hide a word from every check.
+    if let Some((a, c)) = question.char_indices().find(|&(_, c)| is_format_char(c)) {
+        return Ok(Step::Refuse(Refusal::BadLiteral {
+            span: (a, a + c.len_utf8()),
+            why: FORMAT_CHAR,
+        }));
+    }
     // 0. A typed `:p9` would read as a parameter name (and R44-8 skips
     // those in the number scan): refuse it like a bad literal.
     if let Some((a, b)) = param_token(question, 0) {
@@ -501,17 +506,17 @@ pub fn parameterize_with(
         }));
     }
 
-    // 1. Literals and periods.
-    let found = match scan(question, lang, detected, &o.today) {
-        Ok(v) => v,
-        Err((a, b, why)) => return Ok(Step::Refuse(Refusal::BadLiteral { span: (a, b), why })),
-    };
-    // A decomposed letter (`halva` + U+030A from macOS input or a PDF)
-    // hides a word from the parsers: the composed text must read the same.
+    // 1. Literals and periods. A decomposed letter (`halva` + U+030A from
+    // macOS input or a PDF) hides a word from the parsers: the composed
+    // text must read the same, and is checked first, so such a question
+    // refuses as decomposed.
+    let found = scan(question, lang, detected, &o.today);
     if !is_nfc(question) {
         let nfc: String = question.nfc().collect();
-        let same = scan(&nfc, lang, detected, &o.today)
-            .is_ok_and(|n| n.len() == found.len() && n.iter().zip(&found).all(|(a, b)| a.2 == b.2));
+        let same = match (&found, scan(&nfc, lang, detected, &o.today)) {
+            (Ok(a), Ok(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.2 == y.2),
+            _ => false,
+        };
         if !same {
             return Ok(Step::Refuse(Refusal::BadLiteral {
                 span: (0, question.len()),
@@ -519,6 +524,10 @@ pub fn parameterize_with(
             }));
         }
     }
+    let found = match found {
+        Ok(v) => v,
+        Err((a, b, why)) => return Ok(Step::Refuse(Refusal::BadLiteral { span: (a, b), why })),
+    };
     let mut raw: Vec<(usize, usize, Raw)> = Vec::new();
     let mut segments: Vec<(usize, usize)> = Vec::new();
     let mut at = 0;
@@ -680,6 +689,9 @@ pub fn parameterize_with(
 /// Refused: a period, ordinal or scale word beside a literal that does not
 /// cover it (`:p1 halvår :p2`, `the :p1 quarter`, `half :p1`, `Q2 in :p1`).
 pub const UNBOUND_WORD: &str = "a period, ordinal or scale word next to a number it does not cover";
+/// Refused: a hidden format character (soft hyphen, zero-width space or
+/// joiner, BOM, bidi control) in the question.
+pub const FORMAT_CHAR: &str = "a hidden format character in the question";
 /// Refused: the question read in composed Unicode (NFC) has other numbers,
 /// or splits one: a decomposed letter hid a word.
 pub const DECOMPOSED: &str = "a decomposed letter changes how a number reads; retype the question";
