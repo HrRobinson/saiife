@@ -281,10 +281,17 @@ impl B {
     }
 }
 
+mod literals;
+
+/// The bench's "today" for the parameterizer (relative periods, the year a
+/// year-less period offers): fixed, never the system clock, so a run is
+/// deterministic. The data ends on 2026-10-31.
+pub const TODAY: &str = "2026-11-15";
+
 /// The cases later tasks add, one file each under `questions/`.
 pub fn extra(s: &Subjects) -> Vec<Question> {
-    let b = B::default();
-    let _ = s;
+    let mut b = B::default();
+    literals::add(&mut b, s);
     b.out
 }
 
