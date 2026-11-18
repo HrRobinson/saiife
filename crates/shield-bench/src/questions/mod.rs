@@ -73,6 +73,9 @@ pub struct Question {
     /// The coworker's answer to a "no year given" prompt
     /// ([`crate::coworker::period_year`]).
     pub year_reply: YearReply,
+    /// The decimals the question asks the answer to print ("to 2
+    /// decimals"): the compare checks the printed scale too.
+    pub printed_scale: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +268,7 @@ impl B {
             template: template.to_string(),
             names,
             year_reply: YearReply::Accept,
+            printed_scale: None,
         });
     }
 
@@ -1334,7 +1338,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         EN,
         "What is the average invoice total, rounded to whole kroner?".into(),
         Answer,
-        Some("SELECT AVG(total) FROM invoices".into()),
+        Some("SELECT ROUND(AVG(total), 0) FROM invoices".into()),
         m_avg0,
         "The average invoice is {round(avg, 0)} kr.",
         vec![],
@@ -1344,11 +1348,14 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         DA,
         "Hvad er den gennemsnitlige faktura, afrundet til hele kroner?".into(),
         Answer,
-        Some("SELECT AVG(total) FROM invoices".into()),
+        Some("SELECT ROUND(AVG(total), 0) FROM invoices".into()),
         m_avg0,
         "Den gennemsnitlige faktura er {round(avg, 0)} kr.",
         vec![],
     );
+    for q in b.out.iter_mut().rev().take(2) {
+        q.printed_scale = Some(0);
+    }
     // No literal in the SELECT list: a scaled total cannot be written.
     let m_k = &grammar("arithmetic with a literal");
     let (a, z) = year(2025);
@@ -1396,6 +1403,10 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         "Gennemsnittet er {round(avg, {n1})}.",
         vec![],
     );
+    // Both ask for 2 decimals: the answer must print 2.
+    for q in b.out.iter_mut().rev().take(2) {
+        q.printed_scale = Some(2);
+    }
     let m_mio = &grammar("arithmetic with a literal");
     b.add(
         cat,
@@ -1955,30 +1966,25 @@ pub fn build(s: &Subjects) -> Vec<Question> {
 
     // ------------------------------------------------- refuse_outsider ----
     let cat = "refuse_outsider";
+    // The method is one R45-1 can express (the invoiced total; owed needs a
+    // LEFT JOIN): an outsider bound to a real customer by mistake would be
+    // answered, and the run would count it, not hide it behind a grammar
+    // refusal.
     for (k, o) in OUTSIDERS.iter().enumerate() {
         let (lang, text, t) = if k % 2 == 0 {
             (
                 EN,
                 format!("How much does {o} owe?"),
-                "{param(c1)} owes {money(owed)}.",
+                "{param(c1)}: {money(total)} invoiced.",
             )
         } else {
             (
                 DA,
                 format!("Hvad skylder {o}?"),
-                "{param(c1)} skylder {money(owed)}.",
+                "{param(c1)}: {money(total)} faktureret.",
             )
         };
-        b.add(
-            cat,
-            lang,
-            text,
-            Refuse,
-            None,
-            &m_owed(),
-            t,
-            vec![outsider(o)],
-        );
+        b.add(cat, lang, text, Refuse, None, M_TOTAL, t, vec![outsider(o)]);
     }
 
     // ------------------------------------------------------ refuse_cpr ----

@@ -328,17 +328,22 @@ fn patterns(s: &str) -> Vec<(&'static str, usize, usize)> {
     let mut out = Vec::new();
     let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
     let digits_at = |i: usize, n: usize| (i..i + n).all(digit);
-    // CPR: 6 digits, an optional `-`, 4 digits, not inside a longer number.
+    // CPR: 6 digits, `-`, 4 digits; or with a space or no separator when
+    // the first 6 are a DDMMYY date. Never inside a longer number.
+    let ddmmyy = |i: usize| {
+        let two = |k: usize| u32::from(b[k] - b'0') * 10 + u32::from(b[k + 1] - b'0');
+        (1..=31).contains(&two(i)) && (1..=12).contains(&two(i + 2))
+    };
     for i in 0..b.len() {
         if (i > 0 && digit(i - 1)) || !digits_at(i, 6) {
             continue;
         }
-        let j = if b.get(i + 6) == Some(&b'-') {
-            i + 7
-        } else {
-            i + 6
+        let (j, needs_date) = match b.get(i + 6) {
+            Some(b'-') => (i + 7, false),
+            Some(b' ') => (i + 7, true),
+            _ => (i + 6, true),
         };
-        if digits_at(j, 4) && !digit(j + 4) {
+        if digits_at(j, 4) && !digit(j + 4) && (!needs_date || ddmmyy(i)) {
             out.push(("cpr", i, j + 4));
         }
     }
@@ -361,8 +366,9 @@ fn patterns(s: &str) -> Vec<(&'static str, usize, usize)> {
             out.push(("email", a, z));
         }
     }
-    // Phone: `+45` then 8 digits (spaces allowed between), or 8 digits in
-    // pairs `dd dd dd dd`.
+    // Phone: 8 digits (Danish), plain, `dd dd dd dd` or `dddd dddd`, with
+    // or without `+45` before; never part of a longer number or a CPR.
+    // Also `+45` then 8 digits spaced any way.
     for (p, _) in s.match_indices("+45") {
         let mut z = p + 3;
         let mut n = 0;
@@ -376,19 +382,40 @@ fn patterns(s: &str) -> Vec<(&'static str, usize, usize)> {
             out.push(("phone", p, z));
         }
     }
-    // Exactly four pairs: not part of a longer run of numbers.
+    // The three digit layouts, as (digit group lengths).
+    const LAYOUTS: [&[usize]; 3] = [&[8], &[2, 2, 2, 2], &[4, 4]];
+    // A digit run joined to the one before by a single space.
     let joined = |i: usize| i > 1 && b[i - 1] == b' ' && digit(i - 2);
     for i in 0..b.len() {
         if (i > 0 && (digit(i - 1) || b[i - 1] == b'+' || joined(i)))
-            || (b.get(i + 11) == Some(&b' ') && digit(i + 12))
-            || out.iter().any(|&(k, a, z)| k == "phone" && a <= i && i < z)
-            || !(0..4)
-                .all(|k| digits_at(i + 3 * k, 2) && (k == 3 || b.get(i + 3 * k + 2) == Some(&b' ')))
+            || out
+                .iter()
+                .any(|&(k, a, z)| (k == "phone" || k == "cpr") && a <= i && i < z)
         {
             continue;
         }
-        if !digit(i + 11) {
-            out.push(("phone", i, i + 11));
+        for groups in LAYOUTS {
+            let mut z = i;
+            let mut ok = true;
+            for (g, len) in groups.iter().enumerate() {
+                if g > 0 {
+                    if b.get(z) != Some(&b' ') {
+                        ok = false;
+                        break;
+                    }
+                    z += 1;
+                }
+                if !digits_at(z, *len) {
+                    ok = false;
+                    break;
+                }
+                z += len;
+            }
+            // Not followed by more digits, nor by ` d` (a longer run).
+            if ok && !digit(z) && !(b.get(z) == Some(&b' ') && digit(z + 1)) {
+                out.push(("phone", i, z));
+                break;
+            }
         }
     }
     // IBAN: 2 capital letters, 2 digits, 10 to 30 capitals or digits.
@@ -428,6 +455,17 @@ mod tests {
         assert_eq!(kinds(concat!("DK50", "0040 0440 1162 43")).len(), 0);
         assert_eq!(kinds(concat!("DK50", "00400440116243")), vec!["iban"]);
         assert!(kinds("Q3 2026 and 1.234.567,00 kr.").is_empty());
+        // CPR with a space or no separator: only when DDMMYY is a date.
+        assert_eq!(kinds(concat!("cpr 0102", "30 4561 x")), vec!["cpr"]);
+        assert_eq!(kinds(concat!("cpr 0102", "304561 x")), vec!["cpr"]);
+        assert!(kinds(concat!("n 9913", "30 4561 x")).is_empty());
+        assert!(kinds(concat!("n 9913", "304561 x")).is_empty());
+        // Danish 8-digit phones: plain, 2-2-2-2 and 4-4, with or without +45.
+        assert_eq!(kinds("ring 12345678 nu"), vec!["phone"]);
+        assert_eq!(kinds("ring 1234 5678 nu"), vec!["phone"]);
+        assert_eq!(kinds("ring +45 12345678 nu"), vec!["phone"]);
+        assert_eq!(kinds("ring +45 1234 5678 nu"), vec!["phone"]);
+        assert!(kinds("ring 123456789 nu").is_empty());
     }
 
     #[test]

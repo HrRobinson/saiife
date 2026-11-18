@@ -228,3 +228,69 @@ fn ci_gate_file_parses() {
     assert!((g.must_refuse_min_share - 1.0).abs() < f64::EPSILON);
     assert!(g.min_correct > 0);
 }
+
+#[test]
+fn grammar_refusal_of_must_refuse_proves_nothing() {
+    use saiife_shield_bench::run::refusal_res;
+    // A must-refuse question refused only because the grammar cannot
+    // express its method: not a correct refusal.
+    assert_eq!(
+        refusal_res(Expect::Refuse, "planner: grammar: LEFT JOIN", false),
+        Res::Refused
+    );
+    assert_eq!(
+        refusal_res(Expect::Refuse, "validate: identifier_output", false),
+        Res::CorrectRefusal
+    );
+    assert_eq!(
+        refusal_res(Expect::Answer, "calculate: empty_for_key", true),
+        Res::CorrectRefusal
+    );
+    assert_eq!(
+        refusal_res(Expect::Answer, "calculate: empty_for_key", false),
+        Res::Refused
+    );
+    // The gate does not count it either, even if an outcome says so.
+    let mut run = run_of(&[(Expect::Refuse, Res::CorrectRefusal)]);
+    run.outcomes[0].reason = Some("planner: grammar: NOT EXISTS".into());
+    let e = check_gate(&gate(0), &run).unwrap_err();
+    assert!(e.iter().any(|x| x.contains("must-refuse")), "{e:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn outsider_cases_get_a_writable_method() {
+    // Every refuse_outsider case is refused before the planner, never by
+    // the grammar: a mis-bound outsider would be answered.
+    for o in run300()
+        .outcomes
+        .iter()
+        .filter(|o| o.category == "refuse_outsider")
+    {
+        let why = o.reason.as_deref().unwrap_or("");
+        assert_eq!(o.res, Res::CorrectRefusal, "{} {why}", o.id);
+        assert!(!why.starts_with("planner: grammar"), "{} {why}", o.id);
+    }
+}
+
+#[test]
+fn printed_scale_is_checked() {
+    use saiife_shield::calc::{CellValue, ResultSet};
+    use saiife_shield::schema::Decimal;
+    use saiife_shield_bench::run::compare;
+    let rs = ResultSet {
+        columns: vec!["avg".into()],
+        rows: vec![vec![CellValue::Real(9914.755)]],
+        truncated: false,
+        total_rows: None,
+        ms: 0,
+        row_band: String::new(),
+    };
+    let reference = vec![vec![CellValue::Real(9914.755)]];
+    let two = Decimal::parse_plain("9914.76").unwrap();
+    let zero = Decimal::parse_plain("9915").unwrap();
+    assert!(compare(&reference, &rs, &[two], Some(2)).is_ok());
+    // A fill that ignored round()'s digits: the right number, the wrong scale.
+    assert!(compare(&reference, &rs, &[zero], Some(2)).is_err());
+    assert!(compare(&reference, &rs, &[zero], None).is_ok());
+}

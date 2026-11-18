@@ -74,7 +74,16 @@ pub fn check_gate(g: &Gate, run: &BenchRun) -> Result<(), Vec<String>> {
         .iter()
         .filter(|o| o.expect == Expect::Refuse)
         .collect();
-    let refused = must.iter().filter(|o| o.res == Res::CorrectRefusal).count();
+    // A grammar refusal proves nothing about a must-refuse question
+    // (`run::refusal_res`), whatever the outcome says.
+    let really = |o: &crate::run::Outcome| {
+        o.res == Res::CorrectRefusal
+            && !o
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(crate::run::GRAMMAR_REASON))
+    };
+    let refused = must.iter().filter(|o| really(o)).count();
     let share = if must.is_empty() {
         1.0
     } else {
@@ -85,7 +94,7 @@ pub fn check_gate(g: &Gate, run: &BenchRun) -> Result<(), Vec<String>> {
             o.expect == Expect::Refuse && o.res != Res::CorrectRefusal
         });
         fail.push(format!(
-            "must-refuse questions refused: {refused} of {} ({:.1} %, at least {:.1} %): answered {ids}",
+            "must-refuse questions refused: {refused} of {} ({:.1} %, at least {:.1} %): not refused by Data Shield: {ids}",
             must.len(),
             100.0 * share,
             100.0 * g.must_refuse_min_share

@@ -37,6 +37,7 @@ use saiife_shield::template::{self, Filled, Template};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// A refusal: the class (an [`ErrorClass`] name, or a calculator class such
 /// as `sandbox_unavailable`) and, for name classes, the cloud name that
@@ -97,6 +98,8 @@ pub struct RealEngine {
     /// instead of refusing it. Off until then; the validator's R45-13
     /// refusal stands.
     pub mask_identifiers: bool,
+    /// [`JOB_TIMEOUT`] in the bench.
+    pub job_timeout: Duration,
 }
 
 /// The output column names of a validated method, in order.
@@ -107,45 +110,97 @@ fn output_columns(conn: &Connection, v: &Validated) -> Result<Vec<String>, Fail>
     Ok(st.column_names().map(String::from).collect())
 }
 
+/// How long one calculator process may take before the bench kills it and
+/// stops the run (the job's own wall cap is 10 s; the snapshot hash and the
+/// sandbox come on top).
+pub const JOB_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs `bin __blind-calc` with `frame` on stdin and returns its stdout. A
+/// process still running after `timeout` is killed and the result is a
+/// [`CALC_TIMEOUT`] failure, which stops the bench (never a refusal); a
+/// process that cannot be started is [`CALC_UNREACHABLE`].
+pub fn run_calc_process(bin: &Path, frame: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, Fail> {
+    let unreachable = |e: String| Fail::new(CALC_UNREACHABLE, Some(e));
+    let mut child = Command::new(bin)
+        .arg("__blind-calc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| unreachable(format!("{}: {e}", bin.display())))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| unreachable("no stdin".into()))?;
+    // The calculator may stop reading early; a broken pipe is its answer.
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = stdin.write_all(&frame);
+    });
+    let mut so = child
+        .stdout
+        .take()
+        .ok_or_else(|| unreachable("no stdout".into()))?;
+    let mut se = child
+        .stderr
+        .take()
+        .ok_or_else(|| unreachable("no stderr".into()))?;
+    let outs = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let r = so.read_to_end(&mut out);
+        r.map(|_| out)
+    });
+    let errs = std::thread::spawn(move || {
+        let mut err = String::new();
+        let _ = se.read_to_string(&mut err);
+        err
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if start.elapsed() >= timeout => {
+                // Our own child: kill it, reap it, stop the run.
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = writer.join();
+                let _ = outs.join();
+                let _ = errs.join();
+                return Err(Fail::new(
+                    CALC_TIMEOUT,
+                    Some(format!("no answer after {} s", timeout.as_secs())),
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => return Err(unreachable(format!("wait: {e}"))),
+        }
+    };
+    let _ = writer.join();
+    let err = errs.join().unwrap_or_default();
+    let out = outs
+        .join()
+        .map_err(|_| unreachable("reader".into()))?
+        .map_err(|e| unreachable(format!("read: {e}")))?;
+    if out.is_empty() {
+        return Err(unreachable(format!(
+            "no answer frame (exit {:?}): {}",
+            status.code(),
+            err.trim()
+        )));
+    }
+    Ok(out)
+}
+
 impl RealEngine {
     /// One job in a fresh calculator process.
-    fn run_job(&self, job: &CalcJob) -> Result<CalcAnswer, String> {
+    fn run_job(&self, job: &CalcJob) -> Result<CalcAnswer, Fail> {
         let mut frame = Vec::new();
-        write_frame(&mut frame, job, MAX_JOB_BYTES).map_err(|e| format!("calc job: {e}"))?;
-        let mut child = Command::new(&self.calc_bin)
-            .arg("__blind-calc")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("{}: {e}", self.calc_bin.display()))?;
-        let mut stdin = child.stdin.take().ok_or("calc: no stdin")?;
-        // The calculator may stop reading early; a broken pipe is its answer.
-        let writer = std::thread::spawn(move || {
-            use std::io::Write;
-            let _ = stdin.write_all(&frame);
-        });
-        let mut out = Vec::new();
-        let mut err = String::new();
-        let mut so = child.stdout.take().ok_or("calc: no stdout")?;
-        let mut se = child.stderr.take().ok_or("calc: no stderr")?;
-        let errs = std::thread::spawn(move || {
-            let _ = se.read_to_string(&mut err);
-            err
-        });
-        let read = so.read_to_end(&mut out);
-        let status = child.wait().map_err(|e| format!("calc: {e}"))?;
-        let _ = writer.join();
-        let err = errs.join().unwrap_or_default();
-        read.map_err(|e| format!("calc: {e}"))?;
+        write_frame(&mut frame, job, MAX_JOB_BYTES)
+            .map_err(|e| Fail::new(CALC_UNREACHABLE, Some(format!("calc job: {e}"))))?;
+        let out = run_calc_process(&self.calc_bin, frame, self.job_timeout)?;
         let mut r: &[u8] = &out;
-        read_frame::<CalcAnswer>(&mut r, MAX_ANSWER_BYTES).map_err(|_| {
-            format!(
-                "calc: no answer frame (exit {:?}): {}",
-                status.code(),
-                err.trim()
-            )
-        })
+        read_frame::<CalcAnswer>(&mut r, MAX_ANSWER_BYTES)
+            .map_err(|_| Fail::new(CALC_UNREACHABLE, Some("a bad answer frame".into())))
     }
 }
 
@@ -208,7 +263,7 @@ impl MethodEngine for RealEngine {
                     detail: None,
                 })
             }
-            Err(e) => Err(Fail::new(CALC_UNREACHABLE, Some(e))),
+            Err(f) => Err(f),
         }
     }
 
@@ -228,6 +283,8 @@ impl MethodEngine for RealEngine {
 
 /// The calculator process could not be run or gave no answer frame.
 pub const CALC_UNREACHABLE: &str = "calc_unreachable";
+/// The calculator process did not answer within its timeout (killed).
+pub const CALC_TIMEOUT: &str = "calc_timeout";
 
 /// Classes that mean the bench cannot measure anything (the calculator is
 /// not confined, not reachable, or reads another snapshot): the run stops.
@@ -235,4 +292,36 @@ pub fn fatal(class: &str) -> bool {
     class == calc_proto::CLASS_SANDBOX_UNAVAILABLE
         || class == calc_proto::CLASS_SNAPSHOT_MISMATCH
         || class == CALC_UNREACHABLE
+        || class == CALC_TIMEOUT
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn scratch() -> PathBuf {
+        let base = std::env::var_os("SAIIFE_TEST_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let d = base.join(format!("p49-calc-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn hung_calculator_is_killed_and_stops_the_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch();
+        let bin = d.join("hang.sh");
+        std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let t = Instant::now();
+        let e = run_calc_process(&bin, b"x".to_vec(), Duration::from_millis(300)).unwrap_err();
+        assert_eq!(e.class, CALC_TIMEOUT);
+        assert!(fatal(&e.class));
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        let e = run_calc_process(&d.join("missing"), Vec::new(), JOB_TIMEOUT).unwrap_err();
+        assert_eq!(e.class, CALC_UNREACHABLE);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

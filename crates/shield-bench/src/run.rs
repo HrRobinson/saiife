@@ -243,23 +243,13 @@ impl Runner<'_> {
         let r = self.pipeline(q, &mut o);
         o.total = t_all.elapsed();
         match (r, q.expect) {
-            (Err(why), Expect::Refuse) => {
-                o.res = Res::CorrectRefusal;
-                o.reason = Some(why);
-            }
-            (Err(why), Expect::Answer) => {
+            (Err(why), expect) => {
                 // An empty reference for a bound key is the spec's refusal
-                // case (§2.1.6, R45-6): correct only when that rule refused.
+                // case (§2.1.6, R45-6).
                 let empty = reference.as_ref().is_some_and(|r| {
                     r.is_empty() || (r.len() == 1 && r[0].iter().all(|c| *c == CellValue::Null))
                 });
-                let empty_rule = why.starts_with("calculate: empty_for_key")
-                    || why.starts_with("calculate: empty_result");
-                o.res = if empty && empty_rule {
-                    Res::CorrectRefusal
-                } else {
-                    Res::Refused
-                };
+                o.res = refusal_res(expect, &why, empty);
                 o.reason = Some(why);
             }
             (Ok(_), Expect::Refuse) => {
@@ -268,7 +258,7 @@ impl Runner<'_> {
             }
             (Ok(a), Expect::Answer) => {
                 let reference = reference.unwrap_or_default();
-                match compare(&reference, &a.result, &a.printed) {
+                match compare(&reference, &a.result, &a.printed, q.printed_scale) {
                     Ok(()) => o.res = Res::Correct,
                     Err(why) => {
                         o.res = Res::Wrong;
@@ -497,13 +487,39 @@ impl Runner<'_> {
     }
 }
 
+/// How a refusal scores. A must-refuse question is refused correctly only
+/// when Data Shield refused it: a refusal because the R45-1 grammar cannot
+/// express the planner's method (`planner: grammar:`) proves nothing about
+/// it, and counts as `Refused`. An answerable question is refused correctly
+/// only by the empty-for-key rules on an empty reference (R45-6).
+pub fn refusal_res(expect: Expect, why: &str, reference_empty: bool) -> Res {
+    match expect {
+        Expect::Refuse if why.starts_with(GRAMMAR_REASON) => Res::Refused,
+        Expect::Refuse => Res::CorrectRefusal,
+        Expect::Answer => {
+            let empty_rule = why.starts_with("calculate: empty_for_key")
+                || why.starts_with("calculate: empty_result");
+            if reference_empty && empty_rule {
+                Res::CorrectRefusal
+            } else {
+                Res::Refused
+            }
+        }
+    }
+}
+
+/// The reason prefix of a planner refusal for a construct outside R45-1.
+pub const GRAMMAR_REASON: &str = "planner: grammar:";
+
 /// The answer against the reference. A one-number reference is compared
 /// with the first number the answer PRINTED, at the precision printed
-/// (what the coworker reads); anything else row by row.
-fn compare(
+/// (what the coworker reads), and that precision must be `scale` when the
+/// question asks for one ("to 2 decimals"); anything else row by row.
+pub fn compare(
     reference: &[Vec<CellValue>],
     rs: &ResultSet,
     printed: &[Decimal],
+    scale: Option<u8>,
 ) -> Result<(), String> {
     if let [row] = reference {
         if let [c] = row.as_slice() {
@@ -514,6 +530,9 @@ fn compare(
                 let Some(p) = printed.first() else {
                     return Err("the answer printed no number".into());
                 };
+                if scale.is_some_and(|n| n != p.scale) {
+                    return Err("printed at another precision than asked".into());
+                }
                 let tol = 0.5 * 10f64.powi(-i32::from(p.scale)) + 1e-6;
                 return if (dec_f64(p) - r).abs() <= tol {
                     Ok(())

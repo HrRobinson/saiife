@@ -272,6 +272,10 @@ jobs:
   shield-bench:
     needs: test
     runs-on: ubuntu-latest
+    # A cold release build of saiife is most of it; the bench itself takes
+    # seconds (each calculator process is killed after 120 s, which stops
+    # the run).
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -279,6 +283,7 @@ jobs:
       - name: build the calculator (saiife) and the bench
         run: cargo build --release --locked -p saiife --bin saiife -p saiife-shield-bench
       - name: bench SMALL with the gate
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           rc=0

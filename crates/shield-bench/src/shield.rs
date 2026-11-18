@@ -63,17 +63,20 @@ pub fn build(source: &Path, root: &Path) -> Result<Built, String> {
     };
     let mut phases: Vec<BuildPhase> = Vec::new();
     let mut src = SqliteSource::open(source).map_err(|e| format!("open source: {e}"))?;
-    let peak = || rss::peak_mib().ok();
+    // A phase's peak is only known when the reset before it worked: a
+    // failed reset gives `None` (the gate fails closed on it), never the
+    // process's lifetime peak.
+    let peak = |reset: bool| if reset { rss::peak_mib().ok() } else { None };
     let t = Instant::now();
-    let _ = rss::reset_peak();
+    let reset = rss::reset_peak().is_ok();
     let info = stage_snapshot(&dir, &mut src, &mut |_p: BuildProgress| {})
         .map_err(|e| format!("snapshot: {e}"))?;
-    phases.push(BuildPhase::new("snapshot", t.elapsed(), peak()));
+    phases.push(BuildPhase::new("snapshot", t.elapsed(), peak(reset)));
     drop(src);
     let t = Instant::now();
-    let _ = rss::reset_peak();
+    let reset = rss::reset_peak().is_ok();
     let props = propose(&info.path, DEFAULT_K).map_err(|e| format!("propose: {e}"))?;
-    phases.push(BuildPhase::new("propose", t.elapsed(), peak()));
+    phases.push(BuildPhase::new("propose", t.elapsed(), peak(reset)));
 
     let mut tables: Vec<TableInfo> = Vec::new();
     let mut classes = Vec::new();
@@ -114,7 +117,7 @@ pub fn build(source: &Path, root: &Path) -> Result<Built, String> {
     let mut cur: Option<(Phase, Instant)> = None;
     let phase_name = |p: Phase| format!("{p:?}").to_lowercase();
     let t0 = Instant::now();
-    let _ = rss::reset_peak();
+    let mut reset = rss::reset_peak().is_ok();
     let m = finish(
         &dir,
         &schema,
@@ -125,8 +128,8 @@ pub fn build(source: &Path, root: &Path) -> Result<Built, String> {
             if cur.map(|c| c.0) != Some(p.phase) {
                 let now = Instant::now();
                 if let Some((lp, t)) = cur {
-                    timeline.push(BuildPhase::new(&phase_name(lp), now - t, peak()));
-                    let _ = rss::reset_peak();
+                    timeline.push(BuildPhase::new(&phase_name(lp), now - t, peak(reset)));
+                    reset = rss::reset_peak().is_ok();
                 }
                 cur = Some((p.phase, now));
             }
@@ -134,10 +137,10 @@ pub fn build(source: &Path, root: &Path) -> Result<Built, String> {
     )
     .map_err(|e| format!("finish: {e}"))?;
     if let Some((lp, t)) = cur {
-        timeline.push(BuildPhase::new(&phase_name(lp), t.elapsed(), peak()));
+        timeline.push(BuildPhase::new(&phase_name(lp), t.elapsed(), peak(reset)));
     }
     if timeline.is_empty() {
-        timeline.push(BuildPhase::new("finish", t0.elapsed(), peak()));
+        timeline.push(BuildPhase::new("finish", t0.elapsed(), peak(reset)));
     }
     phases.extend(timeline);
     Ok(Built {

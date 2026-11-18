@@ -142,6 +142,7 @@ pub fn bench(work: &Path, opts: &BenchOpts) -> Result<BenchRun, String> {
         },
         calc_bin: opts.calc_bin.clone(),
         mask_identifiers: false,
+        job_timeout: method::JOB_TIMEOUT,
     };
     let leaks = leak::LeakIndex::load(&src, &opened.manifest.schema)?;
     let runner = run::Runner {
@@ -161,7 +162,7 @@ pub fn bench(work: &Path, opts: &BenchOpts) -> Result<BenchRun, String> {
     let mut outcomes: Vec<run::Outcome> = Vec::with_capacity(qs.len());
     for q in &qs {
         let o = runner.run(q);
-        // The calculator not confined, not reachable or on another snapshot:
+        // The calculator not confined, not reachable, timed out or on another snapshot:
         // nothing can be measured, stop (never count it as a refusal).
         if let Some(r) = &o.reason {
             if let Some(class) = r.strip_prefix("calculate: ") {
