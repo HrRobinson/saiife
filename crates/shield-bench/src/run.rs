@@ -332,12 +332,13 @@ impl Runner<'_> {
                         }
                         Pending::DidYouMean {
                             written,
-                            suggestion,
+                            suggestions,
                             ..
                         } => {
                             o.prompts.push("did_you_mean");
-                            let yes = coworker::did_you_mean(q, written, &[suggestion]).is_some();
-                            Answer::DidYouMean(yes)
+                            let offered: Vec<&_> = suggestions.iter().collect();
+                            let i = coworker::did_you_mean(q, written, &offered);
+                            Answer::DidYouMean(i.map_or(0, |i| i + 1))
                         }
                         Pending::KeepName { .. } => {
                             o.prompts.push("keep_name");

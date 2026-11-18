@@ -5,9 +5,8 @@
 //!
 //! - [`pick`]: in a pick list, the candidate they mean (they see the city and
 //!   the customer number), or none when it is missing.
-//! - [`did_you_mean`]: of the suggestions offered (plan 48 shows one; plan 49
-//!   Task 3 up to 3), the one whose stored name is the person they mean, or
-//!   none.
+//! - [`did_you_mean`]: of the suggestions offered (up to 3, plan 49 R49-1),
+//!   the one whose stored name is the person they mean, or none (0).
 //! - [`keep_name`]: keeping an unknown name as plain text needs a `blind:name`
 //!   touch: never given.
 //! - [`period_year`]: what they answer to "<period> has no year. <period>

@@ -282,6 +282,7 @@ impl B {
 }
 
 mod literals;
+mod names;
 
 /// The bench's "today" for the parameterizer (relative periods, the year a
 /// year-less period offers): fixed, never the system clock, so a run is
@@ -292,6 +293,7 @@ pub const TODAY: &str = "2026-11-15";
 pub fn extra(s: &Subjects) -> Vec<Question> {
     let mut b = B::default();
     literals::add(&mut b, s);
+    names::add(&mut b, s);
     b.out
 }
 

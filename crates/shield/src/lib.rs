@@ -17,6 +17,7 @@ pub mod lexicon;
 pub mod methods;
 pub mod ner;
 pub mod ner_proto;
+pub mod nicknames;
 pub mod norm;
 pub mod plan;
 pub mod preview;

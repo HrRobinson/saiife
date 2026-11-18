@@ -77,6 +77,11 @@ struct Fx {
 fn fx() -> Fx {
     let mut names: Vec<(&str, &str, &str)> = PEOPLE.to_vec();
     names.extend(std::iter::repeat_n(("Mette", "Hansen", "Leeds"), METTES));
+    fx_with(&names)
+}
+
+/// A fixture with these (first, last, city) rows: ids 1, 2, 3, ... in order.
+fn fx_with(names: &[(&str, &str, &str)]) -> Fx {
     let rows: Vec<Vec<Cell>> = names
         .iter()
         .enumerate()
@@ -220,7 +225,7 @@ fn pick_none_of_these_and_out_of_range() {
     }
     assert!(answer(d.clone(), Answer::Pick(3), &f.lex).is_err());
     // An answer of the wrong kind is a caller bug.
-    assert!(answer(d.clone(), Answer::DidYouMean(true), &f.lex).is_err());
+    assert!(answer(d.clone(), Answer::DidYouMean(1), &f.lex).is_err());
     assert!(answer(d, Answer::KeepName(true), &f.lex).is_err());
 }
 
@@ -281,17 +286,20 @@ fn typo_offers_did_you_mean() {
             param,
             word,
             written,
-            suggestion,
+            suggestions,
+            more,
         } => {
             assert_eq!(word, "customer");
             assert_eq!(param, "p1");
             assert_eq!(written, "Ana Berg");
-            assert_eq!(suggestion.display, "Anna Berg");
+            assert_eq!(suggestions.len(), 1);
+            assert_eq!(suggestions[0].display, "Anna Berg");
+            assert!(!more);
         }
         other => panic!("{other:?}"),
     }
     // Yes: the suggestion resolves again, to the two Annas.
-    let yes = ask(answer(d.clone(), Answer::DidYouMean(true), &f.lex).unwrap());
+    let yes = ask(answer(d.clone(), Answer::DidYouMean(1), &f.lex).unwrap());
     match &yes.pending[0] {
         Pending::Pick { candidates, .. } => assert_eq!(candidates.len(), 2),
         other => panic!("{other:?}"),
@@ -300,7 +308,7 @@ fn typo_offers_did_you_mean() {
     assert_eq!(yes.params[0].bound, Some(Bound::Keys(vec![1])));
     assert_eq!(yes.params[0].ty, customers());
     // No: keeping the name as text needs the touch.
-    let no = ask(answer(d, Answer::DidYouMean(false), &f.lex).unwrap());
+    let no = ask(answer(d, Answer::DidYouMean(0), &f.lex).unwrap());
     assert_eq!(no.text, "What does Ana Berg owe?");
     assert!(no.params.is_empty());
     assert!(matches!(&no.pending[0], Pending::KeepName { name, .. } if name == "Ana Berg"));
@@ -312,7 +320,7 @@ fn typo_with_one_match_resolves_on_yes() {
     let det = ListDetector::new(&[("Sören Ærø", SpanLabel::Person)]);
     let d = ask(run(&f, "Hvad skylder Sören Ærø?", &det));
     assert_eq!(d.lang, Lang::Da);
-    let d = ready(answer(d, Answer::DidYouMean(true), &f.lex).unwrap());
+    let d = ready(answer(d, Answer::DidYouMean(1), &f.lex).unwrap());
     assert_eq!(d.params[0].bound, Some(Bound::Keys(vec![3])));
     assert_eq!(d.params[0].display, "Søren Ærø, Aalborg (kunde #3)");
     assert_eq!(d.text, "Hvad skylder :p1?");
@@ -545,7 +553,7 @@ fn debug_hides_names_and_text() {
     let d = ask(run(&f, "Did Anna Berg pay Zed Zulu 500?", &det));
     let ready_d = ready(run(&f, "What does Søren Ærø owe in Aarhus?", &none()));
     let typo = ask(run(&f, "What does Ana Berg owe?", &det));
-    let keep = ask(answer(typo.clone(), Answer::DidYouMean(false), &f.lex).unwrap());
+    let keep = ask(answer(typo.clone(), Answer::DidYouMean(0), &f.lex).unwrap());
     let refused = answer(keep.clone(), Answer::KeepName(false), &f.lex).unwrap();
     let nomatch = answer(d.clone(), Answer::Pick(0), &f.lex).unwrap();
     let texts = [
@@ -756,7 +764,10 @@ fn check(step: Result<Step, saiife_shield::ShieldError>, f: &Fx, r: &mut Rng, t:
                 let n = r.below(candidates.len() as u64 + 2) as usize;
                 (Answer::Pick(n), n > candidates.len())
             }
-            Pending::DidYouMean { .. } => (Answer::DidYouMean(r.below(2) == 0), false),
+            Pending::DidYouMean { suggestions, .. } => {
+                let n = r.below(suggestions.len() as u64 + 2) as usize;
+                (Answer::DidYouMean(n), n > suggestions.len())
+            }
             Pending::KeepName { .. } => (Answer::KeepName(r.below(2) == 0), false),
             Pending::PeriodYear { .. } => {
                 let y = [None, Some(2025), Some(999)][r.below(3) as usize];
@@ -855,7 +866,7 @@ fn did_you_mean_no_renumbers_and_maps_the_span() {
     let q = "Søren Ærø paid Ana Berg 500 and Ana Berg";
     let d = ask(run(&f, q, &det));
     assert_eq!(d.text, ":p1 paid :p2 :p3 and :p4");
-    let d = ask(answer(d, Answer::DidYouMean(false), &f.lex).unwrap());
+    let d = ask(answer(d, Answer::DidYouMean(0), &f.lex).unwrap());
     assert_eq!(d.text, ":p1 paid Ana Berg :p2 and :p3");
     let names: Vec<&str> = d.params.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, vec!["p1", "p2", "p3"]);
@@ -870,7 +881,7 @@ fn did_you_mean_no_renumbers_and_maps_the_span() {
     }
     assert!(matches!(&d.pending[1], Pending::DidYouMean { param, .. } if param == "p3"));
     let d = ask(answer(d, Answer::KeepName(true), &f.lex).unwrap());
-    let d = ask(answer(d, Answer::DidYouMean(false), &f.lex).unwrap());
+    let d = ask(answer(d, Answer::DidYouMean(0), &f.lex).unwrap());
     assert_eq!(d.text, ":p1 paid Ana Berg :p2 and Ana Berg");
     match &d.pending[0] {
         Pending::KeepName { span, .. } => assert_eq!(*span, (q.len() - 8, q.len())),
@@ -1009,10 +1020,11 @@ fn hand_made_draft_answers() {
             param: "p2".into(),
             word: "customer".into(),
             written: "Ana Berg".into(),
-            suggestion: anna(1, "Aarhus"),
+            suggestions: vec![anna(1, "Aarhus")],
+            more: false,
         }],
     };
-    let k = ask(answer(d.clone(), Answer::DidYouMean(false), &f.lex).unwrap());
+    let k = ask(answer(d.clone(), Answer::DidYouMean(0), &f.lex).unwrap());
     assert_eq!(k.text, ":p1 to Ana Berg, :p2");
     assert!(matches!(&k.pending[0], Pending::KeepName { span, .. } if *span == (6, 14)));
     // A written name that is not in the original cannot be put back.
@@ -1020,14 +1032,14 @@ fn hand_made_draft_answers() {
     if let Pending::DidYouMean { written, .. } = &mut x.pending[0] {
         *written = "Zed Zulu".into();
     }
-    assert!(answer(x, Answer::DidYouMean(false), &f.lex).is_err());
+    assert!(answer(x, Answer::DidYouMean(0), &f.lex).is_err());
     // A suggestion from another table than the param's type.
     let mut x = d;
     x.params[1].ty = ParamType::Entity {
         table: "orders".into(),
         word: "order".into(),
     };
-    assert!(answer(x, Answer::DidYouMean(true), &f.lex).is_err());
+    assert!(answer(x, Answer::DidYouMean(1), &f.lex).is_err());
 }
 
 // ---------------------------------------- final review fix wave (I1, I3) ----
@@ -2058,23 +2070,24 @@ fn did_you_mean_no_folds_the_written_name() {
             param: "p1".into(),
             word: "customer".into(),
             written: written.into(),
-            suggestion: Candidate {
+            suggestions: vec![Candidate {
                 key: 1,
                 table: "customers".into(),
                 display: "Anna Berg".into(),
                 show: vec![],
-            },
+            }],
+            more: false,
         }],
     };
     let d = ask(answer(
         mk("who is Ana\u{a0}Berg", "Ana\u{a0}Berg"),
-        Answer::DidYouMean(false),
+        Answer::DidYouMean(0),
         &f.lex,
     )
     .unwrap());
     assert_eq!(d.text, "who is Ana Berg");
     let q = "who is Ana Berg…";
-    match answer(mk(q, "Ana Berg…"), Answer::DidYouMean(false), &f.lex).unwrap() {
+    match answer(mk(q, "Ana Berg…"), Answer::DidYouMean(0), &f.lex).unwrap() {
         Step::Refuse(Refusal::BadLiteral { span, why }) => {
             assert_eq!(why, TEXT_FORM_LOCAL);
             let at = q.find('…').unwrap();
@@ -2101,4 +2114,214 @@ fn twentieth_and_hundredth_are_numbers() {
         };
         never_text(run_on(&f, q, "2026-11-18"), q, w);
     }
+}
+
+// ------------------------------- plan 49 T3: nicknames, did you mean ----
+
+/// (first, last, city): ids 1, 2, 3, ... in order. Made-up names.
+const NICKS: [(&str, &str, &str); 10] = [
+    ("Robert", "Ravn", "Aarhus"),
+    ("Bob", "Juhl", "Odense"),
+    ("Lars", "Højer", "Aalborg"),
+    ("Katrine", "Lindqvist", "Esbjerg"),
+    ("Margrethe", "Øhlenschlæger", "Odense"),
+    ("Sara", "Linde", "Aarhus"),
+    ("Sara", "Lindh", "Odense"),
+    ("Sara", "Lindt", "Vejle"),
+    ("Thomas", "Krog", "Aarhus"),
+    ("Thomas", "Krog", "Odense"),
+];
+
+fn nicks() -> Fx {
+    fx_with(&NICKS)
+}
+
+fn person(name: &str) -> ListDetector {
+    ListDetector::new(&[(name, SpanLabel::Person)])
+}
+
+/// The names offered for `written` in "How much does <written> owe?".
+fn offered(f: &Fx, written: &str) -> (Draft, Vec<String>, bool) {
+    let d = ask(run(
+        f,
+        &format!("How much does {written} owe?"),
+        &person(written),
+    ));
+    match &d.pending[0] {
+        Pending::DidYouMean {
+            param,
+            word,
+            written: w,
+            suggestions,
+            more,
+        } => {
+            assert_eq!(param, "p1");
+            assert_eq!(word, "customer");
+            assert_eq!(w, written);
+            assert!((1..=3).contains(&suggestions.len()));
+            let names = suggestions.iter().map(|c| c.display.clone()).collect();
+            let more = *more;
+            (d, names, more)
+        }
+        other => panic!("{written}: expected DidYouMean, got {other:?}"),
+    }
+}
+
+#[test]
+fn nickname_suggests_formal() {
+    let f = nicks();
+    let (d, names, more) = offered(&f, "Bob Ravn");
+    assert_eq!(names, vec!["Robert Ravn"]);
+    assert!(!more);
+    // A pick past the list is a caller error.
+    assert!(answer(d.clone(), Answer::DidYouMean(2), &f.lex).is_err());
+    let d = ready(answer(d, Answer::DidYouMean(1), &f.lex).unwrap());
+    assert_eq!(d.text, "How much does :p1 owe?");
+    assert_eq!(d.params[0].bound, Some(Bound::Keys(vec![1])));
+    assert_eq!(d.params[0].display, "Robert Ravn, Aarhus (customer #1)");
+}
+
+#[test]
+fn formal_suggests_nickname() {
+    let f = nicks();
+    let (d, names, _) = offered(&f, "Robert Juhl");
+    assert_eq!(names, vec!["Bob Juhl"]);
+    let d = ready(answer(d, Answer::DidYouMean(1), &f.lex).unwrap());
+    assert_eq!(d.params[0].bound, Some(Bound::Keys(vec![2])));
+}
+
+#[test]
+fn danish_nicknames() {
+    let f = nicks();
+    for (written, formal, key) in [
+        ("Lasse Højer", "Lars Højer", 3),
+        ("Trine Lindqvist", "Katrine Lindqvist", 4),
+        ("Grethe Øhlenschlæger", "Margrethe Øhlenschlæger", 5),
+    ] {
+        let q = format!("Hvad skylder {written}?");
+        let d = ask(run(&f, &q, &person(written)));
+        assert_eq!(d.lang, Lang::Da);
+        let names: Vec<&str> = match &d.pending[0] {
+            Pending::DidYouMean {
+                word, suggestions, ..
+            } => {
+                assert_eq!(word, "kunde");
+                suggestions.iter().map(|c| c.display.as_str()).collect()
+            }
+            other => panic!("{written}: {other:?}"),
+        };
+        assert_eq!(names, vec![formal], "{written}");
+        let d = ready(answer(d, Answer::DidYouMean(1), &f.lex).unwrap());
+        assert_eq!(d.params[0].bound, Some(Bound::Keys(vec![key])), "{written}");
+        assert_eq!(d.text, "Hvad skylder :p1?");
+    }
+}
+
+#[test]
+fn nickname_needs_exact_surname() {
+    let f = nicks();
+    // `bob ravvn` → `robert ravvn` is no name, and `robert ravn` is more
+    // than 2 edits away: nothing is suggested, the name waits for the touch.
+    let d = ask(run(
+        &f,
+        "How much does Bob Ravvn owe?",
+        &person("Bob Ravvn"),
+    ));
+    assert!(d.params.is_empty());
+    match &d.pending[0] {
+        Pending::KeepName { name, .. } => assert_eq!(name, "Bob Ravvn"),
+        other => panic!("expected KeepName, got {other:?}"),
+    }
+    assert_eq!(d.pending.len(), 1);
+}
+
+#[test]
+fn three_suggestions_pick_second() {
+    let f = nicks();
+    let (d, names, more) = offered(&f, "Sara Lind");
+    assert_eq!(names, vec!["Sara Linde", "Sara Lindh", "Sara Lindt"]);
+    assert!(!more);
+    let d = ready(answer(d, Answer::DidYouMean(2), &f.lex).unwrap());
+    assert_eq!(d.params[0].bound, Some(Bound::Keys(vec![7])));
+    assert_eq!(d.params[0].display, "Sara Lindh, Odense (customer #7)");
+    // A fourth name as close is not listed, and says so.
+    let mut four = NICKS.to_vec();
+    four.push(("Sara", "Linds", "Vejle"));
+    let f = fx_with(&four);
+    let (_, names, more) = offered(&f, "Sara Lind");
+    assert_eq!(names.len(), 3);
+    assert!(more);
+}
+
+#[test]
+fn suggestion_then_namesakes() {
+    let f = nicks();
+    let (d, names, _) = offered(&f, "Tom Krog");
+    assert_eq!(names, vec!["Thomas Krog"]);
+    let d = ask(answer(d, Answer::DidYouMean(1), &f.lex).unwrap());
+    match &d.pending[0] {
+        Pending::Pick { candidates, .. } => {
+            let keys: Vec<i64> = candidates.iter().map(|c| c.key).collect();
+            assert_eq!(keys, vec![9, 10]);
+        }
+        other => panic!("expected Pick, got {other:?}"),
+    }
+    assert_eq!(d.params[0].bound, None);
+    let d = ready(answer(d, Answer::Pick(2), &f.lex).unwrap());
+    assert_eq!(d.params[0].bound, Some(Bound::Keys(vec![10])));
+}
+
+#[test]
+fn suggestion_never_binds_without_a_pick() {
+    let f = nicks();
+    let (d, _, _) = offered(&f, "Bob Ravn");
+    let k = ask(answer(d, Answer::DidYouMean(0), &f.lex).unwrap());
+    assert!(k.params.is_empty());
+    assert_eq!(k.text, "How much does Bob Ravn owe?");
+    match &k.pending[0] {
+        Pending::KeepName { name, .. } => assert_eq!(name, "Bob Ravn"),
+        other => panic!("expected KeepName, got {other:?}"),
+    }
+    match refusal(answer(k, Answer::KeepName(false), &f.lex).unwrap()) {
+        Refusal::NameRefused { name } => assert_eq!(name, "Bob Ravn"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn table_is_normalized_and_symmetric() {
+    use saiife_shield::nicknames::{counterparts, pairs};
+    use saiife_shield::norm::normalize;
+    let pairs = pairs().expect("every line parses");
+    assert!(pairs.len() >= 50);
+    let mut names: Vec<&str> = Vec::new();
+    for (a, b) in &pairs {
+        for x in [*a, *b] {
+            assert_eq!(normalize(x), x, "not normalized: {x}");
+            assert!(!x.contains(' '), "one token: {x}");
+            names.push(x);
+        }
+        assert!(counterparts(a).contains(b), "{a} -> {b}");
+        assert!(counterparts(b).contains(a), "{b} -> {a}");
+    }
+    names.sort_unstable();
+    names.dedup();
+    for a in &names {
+        for b in counterparts(a) {
+            assert!(counterparts(b).contains(a), "{a} <-> {b}");
+        }
+    }
+    // The pairs the plan names, a few of each language.
+    for (a, b) in [
+        ("bob", "robert"),
+        ("robert", "robbie"),
+        ("lasse", "lars"),
+        ("soes", "susanne"),
+        ("grethe", "margrethe"),
+        ("nick", "nikolaj"),
+        ("kim", "kimberly"),
+    ] {
+        assert!(counterparts(a).contains(&b), "{a} -> {b}");
+    }
+    assert!(counterparts("zzz").is_empty());
 }
