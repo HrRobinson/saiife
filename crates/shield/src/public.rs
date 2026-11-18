@@ -333,6 +333,13 @@ pub fn public_values(
             "a value looks like a name, ID or contact detail",
         ));
     }
+    // Plan 49 review round 4: a value out of the firewall's text form (an
+    // NBSP, `½`, `m²`, a soft hyphen) would block the envelope whenever it
+    // is drawn as a synthetic value: it is never passing.
+    let passing = passing
+        .into_iter()
+        .filter(|v| crate::lang::text_form_bad(v).is_none())
+        .collect();
     Ok(PublicValues {
         column: format!("{table}.{column}"),
         passing,

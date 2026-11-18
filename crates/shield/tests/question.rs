@@ -5,7 +5,7 @@
 mod fixtures;
 
 use fixtures::Rng;
-use saiife_shield::lang::PeriodKind;
+use saiife_shield::lang::{text_form_bad, PeriodKind};
 use saiife_shield::lexicon::{build_lexicon, Lexicon, MAX_CANDIDATES};
 use saiife_shield::ner::{DetectError, ListDetector, NameDetector, NameSpan, SpanLabel};
 use saiife_shield::question::{
@@ -509,12 +509,13 @@ fn case_folding_never_shifts_offsets() {
     let f = fx();
     let q = "İİİ \u{212A}\u{212A} straße søren ærø, SØREN ÆRØ? ẞ";
     let d = ready(run(&f, q, &none()));
-    assert_eq!(d.text, "İİİ \u{212A}\u{212A} straße :p1, :p2? ẞ");
+    // Plan 49 review round 4: the draft text is NFC (the Kelvin sign is K).
+    assert_eq!(d.text, "İİİ KK straße :p1, :p2? ẞ");
     assert_eq!(d.original, q);
     let q = "Ze\u{301}lie İstanbul Anna Berg";
     let det = ListDetector::new(&[("Ze\u{301}lie İstanbul", SpanLabel::Person)]);
     let d = ask(run(&f, q, &det));
-    assert_eq!(d.text, "Ze\u{301}lie İstanbul :p1");
+    assert_eq!(d.text, "Zélie İstanbul :p1");
     assert!(
         matches!(&d.pending[0], Pending::KeepName { name, .. } if name == "Ze\u{301}lie İstanbul")
     );
@@ -706,10 +707,21 @@ struct Tally {
     parsed: usize,
     asked: usize,
     answered_ready: usize,
+    /// Refused locally for a character out of the firewall's text form.
+    form_refused: usize,
 }
 
 fn check(step: Result<Step, saiife_shield::ShieldError>, f: &Fx, r: &mut Rng, t: &mut Tally) {
     let Ok(mut step) = step else { return };
+    if matches!(
+        step,
+        Step::Refuse(Refusal::BadLiteral {
+            why: TEXT_FORM_LOCAL,
+            ..
+        })
+    ) {
+        t.form_refused += 1;
+    }
     if !matches!(step, Step::Refuse(_)) {
         t.parsed += 1;
     }
@@ -722,6 +734,8 @@ fn check(step: Result<Step, saiife_shield::ShieldError>, f: &Fx, r: &mut Rng, t:
         let d = match step {
             Step::Ask(d) => d,
             Step::Ready(d) => {
+                // Review round 4: a draft never fails the firewall's form.
+                assert_eq!(text_form_bad(&d.text), None, "{:?}", d.text);
                 let (k, _) = template_key(&d);
                 assert!(!k.ends_with('?'));
                 for (i, p) in d.params.iter().enumerate() {
@@ -736,6 +750,7 @@ fn check(step: Result<Step, saiife_shield::ShieldError>, f: &Fx, r: &mut Rng, t:
             }
             Step::Refuse(_) => return,
         };
+        assert_eq!(text_form_bad(&d.text), None, "{:?}", d.text);
         let (a, past_list) = match &d.pending[0] {
             Pending::Pick { candidates, .. } => {
                 let n = r.below(candidates.len() as u64 + 2) as usize;
@@ -802,8 +817,11 @@ fn never_panics_on_arbitrary_text() {
     // A floor: most generated questions parse, many ask, and answers lead
     // to Ready drafts. (Random pieces often put two literals side by side
     // or beside a period word, which the split-meaning rules refuse.)
+    // Review round 4: the Hebrew, Arabic, lone combining mark and
+    // fullwidth digit pieces now refuse locally by design (text form), so
+    // the floors are lower and those refusals have a floor of their own.
     assert!(
-        t.parsed >= 250 && t.asked >= 50 && t.answered_ready >= 20,
+        t.parsed >= 150 && t.asked >= 40 && t.answered_ready >= 12 && t.form_refused >= 50,
         "{t:?}"
     );
 }
@@ -1083,7 +1101,7 @@ fn minus_sign_stays_in_the_text() {
 // ------------------------------- plan 44 follow-up: bench item 1 (meaning) ----
 
 use saiife_shield::question::{
-    DECOMPOSED, FORMAT_CHAR, ONE_SCALE_TWO_NUMBERS, SIDE_BY_SIDE, UNBOUND_WORD,
+    DECOMPOSED, FORMAT_CHAR, ONE_SCALE_TWO_NUMBERS, SIDE_BY_SIDE, TEXT_FORM_LOCAL, UNBOUND_WORD,
 };
 
 /// The closed word list the parameterizer must never leave beside a `:pN`
@@ -1954,4 +1972,133 @@ fn format_chars_refuse() {
         )),
         DECOMPOSED
     );
+}
+
+// ------------------------------------------- review round 4: text form ----
+
+/// The draft text is the NFC question with every space separator a plain
+/// space: a decomposed letter or a no-break space never reaches the
+/// firewall's form check.
+#[test]
+fn draft_text_is_nfc_with_plain_spaces() {
+    let f = fx();
+    let d = ready(run(
+        &f,
+        "what does Søren Ærø owe to Bjo\u{308}rn A\u{30a}s",
+        &none(),
+    ));
+    assert_eq!(d.text, "what does :p1 owe to Björn Ås");
+    assert_eq!(text_form_bad(&d.text), None);
+    let d = ready(run(&f, "what\u{a0}does Søren Ærø owe\u{202f}?", &none()));
+    assert_eq!(d.text, "what does :p1 owe ?");
+    assert_eq!(text_form_bad(&d.text), None);
+    let d = ready(run(&f, "what\u{2007}does Søren Ærø\u{3000}owe", &none()));
+    assert_eq!(d.text, "what does :p1 owe");
+}
+
+/// A character the firewall would refuse is refused here, with a local
+/// reason and its span in the question: an ellipsis, a micro sign, an
+/// invisible joiner or variation selector, small caps, Lisu, Greek.
+#[test]
+fn odd_characters_refuse_locally() {
+    let f = fx();
+    for (q, bad) in [
+        ("what does Søren Ærø owe…", "…"),
+        ("what does Søren Ærø owe in µg", "µ"),
+        ("what does Søren Ærø owe in 2ª", "ª"),
+        ("Hvad skylder an\u{34f}den kunde?", "\u{34f}"),
+        ("Hvad skylder an\u{fe0f}den kunde?", "\u{fe0f}"),
+        ("Hvad skylder an\u{e0100}den kunde?", "\u{e0100}"),
+        ("Hvad skylder an\u{180b}den kunde?", "\u{180b}"),
+        ("Hvad skylder an\u{2800}den kunde?", "\u{2800}"),
+        ("Hvad skylder an\u{3164}den kunde?", "\u{3164}"),
+        ("Hvad skylder ᴀɴᴅᴇɴ kunde?", "ᴀ"),
+        ("Hvad skylder den ᴛʀᴇᴅᴊᴇ kunde?", "ᴛ"),
+        ("Hvad skylder ꓝꓲꓣꓢꓔ kunde?", "ꓝ"),
+        ("Who is the δεύτερος customer?", "δ"),
+        ("what does Søren Ærø owe in kΩ", "Ω"),
+    ] {
+        match run_on(&f, q, "2026-11-18") {
+            Step::Refuse(Refusal::BadLiteral { span, why }) => {
+                assert_eq!(why, TEXT_FORM_LOCAL, "{q}");
+                let at = q.find(bad).unwrap();
+                assert_eq!(span, (at, at + bad.len()), "{q}");
+            }
+            other => panic!("{q}: {other:?}"),
+        }
+    }
+    // Composed Danish and Latin letters pass.
+    for q in [
+        "what does Søren Ærø owe in Århus",
+        "what does Søren Ærø owe in café Müller, Straße Œuvre",
+    ] {
+        let d = ready(run(&f, q, &none()));
+        assert_eq!(text_form_bad(&d.text), None, "{q}");
+    }
+}
+
+/// A DidYouMean "no" puts the written name back in its draft form, and
+/// refuses locally when that would fail the firewall's form check.
+#[test]
+fn did_you_mean_no_folds_the_written_name() {
+    use saiife_shield::lexicon::Candidate;
+    use saiife_shield::schema::Param;
+    let f = fx();
+    let mk = |original: &str, written: &str| Draft {
+        lang: Lang::En,
+        original: original.into(),
+        text: "who is :p1".into(),
+        params: vec![Param {
+            name: "p1".into(),
+            ty: customers(),
+            bound: None,
+            display: written.into(),
+        }],
+        pending: vec![Pending::DidYouMean {
+            param: "p1".into(),
+            word: "customer".into(),
+            written: written.into(),
+            suggestion: Candidate {
+                key: 1,
+                table: "customers".into(),
+                display: "Anna Berg".into(),
+                show: vec![],
+            },
+        }],
+    };
+    let d = ask(answer(
+        mk("who is Ana\u{a0}Berg", "Ana\u{a0}Berg"),
+        Answer::DidYouMean(false),
+        &f.lex,
+    )
+    .unwrap());
+    assert_eq!(d.text, "who is Ana Berg");
+    let q = "who is Ana Berg…";
+    match answer(mk(q, "Ana Berg…"), Answer::DidYouMean(false), &f.lex).unwrap() {
+        Step::Refuse(Refusal::BadLiteral { span, why }) => {
+            assert_eq!(why, TEXT_FORM_LOCAL);
+            let at = q.find('…').unwrap();
+            assert_eq!(span, (at, at + 3));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Review round 4 (H4): `twentieth` and `hundredth` are ordinal words too.
+#[test]
+fn twentieth_and_hundredth_are_numbers() {
+    let f = fx();
+    for q in [
+        "Who is the twentieth customer?",
+        "Who is the hundredth customer?",
+        "Hvad skylder den twentieth kunde?",
+        "Hvad skylder den hundredth kunde?",
+    ] {
+        let w = if q.contains("hundredth") {
+            "hundredth"
+        } else {
+            "twentieth"
+        };
+        never_text(run_on(&f, q, "2026-11-18"), q, w);
+    }
 }

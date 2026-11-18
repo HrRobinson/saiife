@@ -12,6 +12,7 @@ use saiife_shield::envelope::{
 };
 use saiife_shield::firewall::{Expected, Firewall, Hit, Verdict, MAX_FREE_TEXT_CHARS, TEXT_FORM};
 use saiife_shield::index::{read_allow, AllowList, KnownIndex, ALLOW_FILE};
+use saiife_shield::lang::text_form_bad;
 use saiife_shield::lexicon::Lexicon;
 use saiife_shield::ner::{DetectError, ListDetector, NameDetector, NameSpan, SpanLabel};
 use saiife_shield::question::{parameterize, Draft, Step};
@@ -1847,6 +1848,70 @@ fn t4_drafts_pass_the_form_check() {
         assert!(
             !question_kinds(&f, Lang::En, &d).contains(&TEXT_FORM),
             "{q}"
+        );
+    }
+}
+
+/// Review round 4 (H3): invisible non-Cf characters, look-alike letters
+/// outside the Latin blocks and combining marks are TEXT_FORM hits;
+/// composed Latin letters are not. The firewall and the parameterizer use
+/// one predicate.
+#[test]
+fn invisible_and_look_alike_letters_block() {
+    let f = fx();
+    let bad = [
+        "Hvad skylder an\u{34f}den kunde?",
+        "Hvad skylder an\u{fe0f}den kunde?",
+        "Hvad skylder an\u{e0100}den kunde?",
+        "Hvad skylder an\u{180b}den kunde?",
+        "Hvad skylder an\u{2800}den kunde?",
+        "Hvad skylder an\u{3164}den kunde?",
+        "Hvad skylder an\u{115f}den kunde?",
+        "Hvad skylder ᴀɴᴅᴇɴ kunde?",
+        "Hvad skylder den ᴛʀᴇᴅᴊᴇ kunde?",
+        "Hvad skylder ꓝꓲꓣꓢꓔ kunde?",
+        "Hvad skylder δεύτερος kunde?",
+        "Hvad skylder вторую kunde?",
+        "Hvad skylder an\u{301} kunde?",
+        "Hvad skylder kunden 5 kΩ?",
+        "Hvad skylder kunden…",
+        "Hvad\u{a0}skylder kunden?",
+    ];
+    for text in bad {
+        let d = draft(Lang::Da, text, vec![]);
+        assert!(
+            question_kinds(&f, Lang::Da, &d).contains(&TEXT_FORM),
+            "{text}"
+        );
+        assert!(text_form_bad(text).is_some(), "{text}");
+    }
+    for text in [
+        "Hvad skylder Søren Ærø i Århus?",
+        "Hvad skylder café é ü ß Œ Łódź ẞ?",
+        "Hvad\tskylder kunden?",
+    ] {
+        let d = draft(Lang::Da, text, vec![]);
+        assert!(
+            !question_kinds(&f, Lang::Da, &d).contains(&TEXT_FORM),
+            "{text}"
+        );
+        assert_eq!(text_form_bad(text), None, "{text}");
+    }
+}
+
+/// Review round 4 (H4): `twentieth` and `hundredth` in Danish text are
+/// number words.
+#[test]
+fn twentieth_and_hundredth_block_in_danish_text() {
+    let f = fx();
+    for text in [
+        "Hvad skylder den twentieth kunde?",
+        "Hvad skylder den hundredth kunde?",
+    ] {
+        let d = draft(Lang::Da, text, vec![]);
+        assert!(
+            question_kinds(&f, Lang::Da, &d).contains(&"number"),
+            "{text}"
         );
     }
 }

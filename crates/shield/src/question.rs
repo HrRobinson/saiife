@@ -33,16 +33,18 @@
 
 use crate::error::ShieldError;
 use crate::lang::{
-    default_year, detect_lang, find_literals, find_literals_detected, find_open_periods,
-    fold_units, is_format_char, number_words, parse_iso_date, relative_period, relative_phrase_end,
-    unit_spans, Literal, LiteralSpan, PeriodKind, ORDINAL_WORDS,
+    char_form_ok, default_year, detect_lang, find_literals, find_literals_detected,
+    find_open_periods, is_format_char, number_words, parse_iso_date, relative_period,
+    relative_phrase_end, text_form_bad, unit_spans, Literal, LiteralSpan, PeriodKind,
+    ORDINAL_WORDS,
 };
 use crate::lexicon::{Candidate, Lexicon, Resolve, SpanHit};
 use crate::ner::{DetectError, NameDetector, NameSpan, SpanLabel};
 use crate::norm::token_spans;
 use crate::schema::{Bound, Lang, Param, ParamType, Schema};
 use std::fmt;
-use unicode_normalization::{is_nfc, UnicodeNormalization};
+use unicode_normalization::char::is_combining_mark;
+use unicode_normalization::{is_nfc, is_nfkc, UnicodeNormalization};
 
 /// The longest run of tokens the lexicon span finder tries at each start.
 /// The lexicon does not record its longest entity name, so this is a fixed
@@ -69,7 +71,10 @@ pub const MAX_SPAN_TOKENS: usize = 6;
 pub struct Draft {
     pub lang: Lang,
     pub original: String,
-    /// The question with `:pN` for each parameter.
+    /// The question with `:pN` for each parameter, in draft form (review
+    /// round 4): NFC, each space separator a plain space, unit tokens
+    /// folded (`m²` → `m2`); it always meets the firewall's text form
+    /// ([`crate::lang::text_form_bad`]).
     pub text: String,
     pub params: Vec<Param>,
     /// In question order; `pending[0]` is the one [`answer`] answers.
@@ -677,7 +682,10 @@ pub fn parameterize_with(
         };
         items.push(Item { start, end, state });
     }
-    let d = build(lang, question.to_string(), items)?;
+    let d = match build(lang, question.to_string(), items)? {
+        Ok(d) => d,
+        Err(r) => return Ok(Step::Refuse(r)),
+    };
     // The built draft must meet the invariants `answer` checks (a `:pN`
     // run into a digit, say): otherwise fail closed.
     check(&d)?;
@@ -692,6 +700,10 @@ pub const UNBOUND_WORD: &str = "a period, ordinal or scale word next to a number
 /// Refused: a hidden format character (soft hyphen, zero-width space or
 /// joiner, BOM, bidi control) in the question.
 pub const FORMAT_CHAR: &str = "a hidden format character in the question";
+/// Refused (review round 4): a character the outgoing firewall's form rule
+/// refuses ([`crate::lang::text_form_bad`]: an ellipsis, `µ`, an invisible
+/// joiner or variation selector, a letter outside the Latin blocks).
+pub const TEXT_FORM_LOCAL: &str = "character not allowed";
 /// Refused: the question read in composed Unicode (NFC) has other numbers,
 /// or splits one: a decomposed letter hid a word.
 pub const DECOMPOSED: &str = "a decomposed letter changes how a number reads; retype the question";
@@ -980,9 +992,19 @@ fn suggest(
     })
 }
 
-/// The draft from the items: `:pN` in question order.
-fn build(lang: Lang, original: String, items: Vec<Item>) -> Result<Draft, ShieldError> {
+/// The draft from the items, `:pN` in question order. Its text is the question in draft
+/// form ([`draft_pieces`]) with `:pN` for each parameter; a text the
+/// firewall's form check would refuse is refused here instead, at the
+/// first character out of form (review round 4).
+fn build(
+    lang: Lang,
+    original: String,
+    items: Vec<Item>,
+) -> Result<Result<Draft, Refusal>, ShieldError> {
+    let units = unit_spans(&original);
     let mut text = String::with_capacity(original.len());
+    // (offset in `text`, span in `original`) of each folded piece.
+    let mut map: Vec<(usize, (usize, usize))> = Vec::new();
     let mut params = Vec::new();
     let mut pending = Vec::new();
     let mut at = 0;
@@ -990,16 +1012,13 @@ fn build(lang: Lang, original: String, items: Vec<Item>) -> Result<Draft, Shield
         if it.start < at {
             return Err(bad_span());
         }
-        // Unit tokens are always plain text: fold them here only.
-        text.push_str(&fold_units(
-            original.get(at..it.start).ok_or_else(bad_span)?,
-        ));
+        push_pieces(&mut text, &mut map, &original, &units, at, it.start)?;
         let written = slice(&original, it.start, it.end)?;
         at = it.end;
         let name = format!("p{}", params.len() + 1);
         let (ty, bound, display) = match it.state {
             State::KeepAsk => {
-                text.push_str(written);
+                push_pieces(&mut text, &mut map, &original, &units, it.start, it.end)?;
                 pending.push(Pending::KeepName {
                     span: (it.start, it.end),
                     name: written.to_string(),
@@ -1048,14 +1067,119 @@ fn build(lang: Lang, original: String, items: Vec<Item>) -> Result<Draft, Shield
             display,
         });
     }
-    text.push_str(&fold_units(original.get(at..).ok_or_else(bad_span)?));
-    Ok(Draft {
+    push_pieces(&mut text, &mut map, &original, &units, at, original.len())?;
+    if let Some(span) = form_span(&original, &text, &map, (0, original.len())) {
+        return Ok(Err(Refusal::BadLiteral {
+            span,
+            why: TEXT_FORM_LOCAL,
+        }));
+    }
+    Ok(Ok(Draft {
         lang,
         original,
         text,
         params,
         pending,
-    })
+    }))
+}
+
+/// One piece of the draft form: its span in the question, its text.
+type Piece = ((usize, usize), String);
+
+/// A space separator (general category Zs): folded to a plain space.
+fn space_sep(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+/// Review round 4: the draft form of `original[from..to]`, as pieces
+/// (span in `original`, folded text). A piece is one character with the
+/// combining marks after it, in NFC; a space separator is `' '` and a `²`
+/// or `³` in a unit token (`units`, of the whole question) is its digit.
+fn draft_pieces(
+    original: &str,
+    units: &[(usize, usize)],
+    from: usize,
+    to: usize,
+) -> Result<Vec<Piece>, ShieldError> {
+    let part = original.get(from..to).ok_or_else(bad_span)?;
+    let mut out = Vec::new();
+    let mut it = part.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let mut e = i + c.len_utf8();
+        while let Some(&(j, m)) = it.peek() {
+            if !is_combining_mark(m) {
+                break;
+            }
+            e = j + m.len_utf8();
+            it.next();
+        }
+        let (a, b) = (from + i, from + e);
+        let single = e == i + c.len_utf8();
+        let folded = if single && space_sep(c) {
+            " ".to_string()
+        } else if single && matches!(c, '²' | '³') && units.iter().any(|&(x, y)| x <= a && a < y)
+        {
+            if c == '²' { "2" } else { "3" }.to_string()
+        } else {
+            part.get(i..e).ok_or_else(bad_span)?.nfc().collect()
+        };
+        out.push(((a, b), folded));
+    }
+    Ok(out)
+}
+
+/// Appends the draft form of `original[from..to]` to `text`, recording
+/// each piece in `map`.
+fn push_pieces(
+    text: &mut String,
+    map: &mut Vec<(usize, (usize, usize))>,
+    original: &str,
+    units: &[(usize, usize)],
+    from: usize,
+    to: usize,
+) -> Result<(), ShieldError> {
+    for (span, folded) in draft_pieces(original, units, from, to)? {
+        map.push((text.len(), span));
+        text.push_str(&folded);
+    }
+    Ok(())
+}
+
+/// The draft form of all of `s` (for matching in [`locate`]).
+fn draft_form(s: &str) -> Result<String, ShieldError> {
+    Ok(draft_pieces(s, &unit_spans(s), 0, s.len())?
+        .into_iter()
+        .map(|p| p.1)
+        .collect())
+}
+
+/// Where `text` breaks the firewall's form rule ([`crate::lang::text_form_bad`]),
+/// as a span in `original`: the first character out of form in the piece
+/// (by `map`) that holds the first one of `text` (the whole piece when
+/// only its NFC form is out of form), or `whole` when only the text as a
+/// whole is not NFKC.
+fn form_span(
+    original: &str,
+    text: &str,
+    map: &[(usize, (usize, usize))],
+    whole: (usize, usize),
+) -> Option<(usize, usize)> {
+    let Some((x, _)) = text.char_indices().find(|&(_, c)| !char_form_ok(c)) else {
+        return (!is_nfkc(text)).then_some(whole);
+    };
+    let Some(&(_, (a, b))) = map.iter().rev().find(|(t, _)| *t <= x) else {
+        return Some(whole);
+    };
+    let first = original.get(a..b).and_then(|p| {
+        p.char_indices()
+            .find(|&(_, c)| !char_form_ok(c))
+            .map(|(i, c)| (a + i, a + i + c.len_utf8()))
+    });
+    Some(first.unwrap_or((a, b)))
 }
 
 fn step(d: Draft) -> Step {
@@ -1182,32 +1306,25 @@ fn starts(s: &str, seg: &str) -> Vec<usize> {
 /// one placement that fits, or `Err` when none or several do (fail closed).
 /// Every offset is found by matching on `original` itself (S-1).
 fn locate(original: &str, segs: &[&str], n: usize, w: &str) -> Result<(usize, usize), ShieldError> {
-    // `text` holds the unit tokens folded (`m²` → `m2`): match on the
-    // folded question, then map the span back into `original` (S-1).
-    let fo = fold_units(original);
-    let (p, q) = locate_folded(&fo, segs, n, &fold_units(w))?;
-    Ok((unfold_at(original, p)?, unfold_at(original, q)?))
-}
-
-/// The offset in `original` of offset `x` in `fold_units(original)`.
-fn unfold_at(original: &str, x: usize) -> Result<usize, ShieldError> {
-    let units = unit_spans(original);
-    let mut fp = 0usize;
-    for (op, c) in original.char_indices() {
-        if fp == x {
-            return Ok(op);
-        }
-        let folds = matches!(c, '²' | '³') && units.iter().any(|&(a, b)| a <= op && op < b);
-        fp += if folds { 1 } else { c.len_utf8() };
-        if fp > x {
-            return Err(bad_draft());
-        }
+    // `text` holds the question in draft form (NFC, spaces plain, units
+    // folded): match on the draft form of the question, then map the span
+    // back into `original` (S-1).
+    let pieces = draft_pieces(original, &unit_spans(original), 0, original.len())?;
+    let mut fo = String::with_capacity(original.len());
+    let mut at: Vec<(usize, usize)> = Vec::with_capacity(pieces.len() + 1);
+    for ((a, _), folded) in &pieces {
+        at.push((fo.len(), *a));
+        fo.push_str(folded);
     }
-    if fp == x {
-        Ok(original.len())
-    } else {
-        Err(bad_draft())
-    }
+    at.push((fo.len(), original.len()));
+    let (p, q) = locate_folded(&fo, segs, n, &draft_form(w)?)?;
+    let back = |x: usize| {
+        at.iter()
+            .find(|(f, _)| *f == x)
+            .map(|(_, o)| *o)
+            .ok_or_else(bad_draft)
+    };
+    Ok((back(p)?, back(q)?))
 }
 
 fn locate_folded(
@@ -1260,12 +1377,15 @@ fn locate_folded(
 /// DidYouMean "no": the written name goes back in place of `:pN`, the param
 /// is dropped, the later ones are renumbered, and the name waits for the
 /// keep-as-text touch (at the front of `pending`).
-fn unbind(d: &mut Draft, i: usize, written: String) -> Result<(), ShieldError> {
+/// A written name that would fail the firewall's form check refuses
+/// locally at its first character out of form (review round 4).
+fn unbind(d: &mut Draft, i: usize, written: String) -> Result<Option<Refusal>, ShieldError> {
     let k = d.params.len();
     let n = i + 1;
     let (text, span) = {
         let segs = split_text(&d.text, k)?;
         let span = locate(&d.original, &segs, n, &written)?;
+        let units = unit_spans(&d.original);
         let mut t = String::with_capacity(d.text.len() + written.len());
         for (j, seg) in segs.iter().enumerate() {
             t.push_str(seg);
@@ -1274,7 +1394,16 @@ fn unbind(d: &mut Draft, i: usize, written: String) -> Result<(), ShieldError> {
                 break;
             }
             if m == n {
-                t.push_str(&written);
+                let mut map = Vec::new();
+                let mut w = String::new();
+                push_pieces(&mut w, &mut map, &d.original, &units, span.0, span.1)?;
+                if let Some(bad) = form_span(&d.original, &w, &map, span) {
+                    return Ok(Some(Refusal::BadLiteral {
+                        span: bad,
+                        why: TEXT_FORM_LOCAL,
+                    }));
+                }
+                t.push_str(&w);
             } else {
                 let num = if m > n { m - 1 } else { m };
                 t.push_str(&format!(":p{num}"));
@@ -1312,7 +1441,13 @@ fn unbind(d: &mut Draft, i: usize, written: String) -> Result<(), ShieldError> {
             name: written,
         },
     );
-    Ok(())
+    if text_form_bad(&d.text).is_some() {
+        return Ok(Some(Refusal::BadLiteral {
+            span,
+            why: TEXT_FORM_LOCAL,
+        }));
+    }
+    Ok(None)
 }
 
 /// Answers `draft.pending[0]`, working from the draft's public fields only.
@@ -1392,7 +1527,9 @@ pub fn answer(draft: Draft, a: Answer, lex: &Lexicon) -> Result<Step, ShieldErro
         }
         (Pending::DidYouMean { param, written, .. }, Answer::DidYouMean(false)) => {
             let i = param_index(&d, &param)?;
-            unbind(&mut d, i, written)?;
+            if let Some(r) = unbind(&mut d, i, written)? {
+                return Ok(Step::Refuse(r));
+            }
         }
         (
             Pending::PeriodYear {

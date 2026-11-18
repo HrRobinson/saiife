@@ -1780,14 +1780,15 @@ fn fraction_ok(text: &str, s: usize, e: usize) -> bool {
 
 // ---------------------------------------------- plan 49 R49-3: ordinals ----
 
-/// Ordinal number words, English and Danish (first..twelfth,
-/// første..tolvte). Review round 3: always a number unless a period or
+/// Ordinal number words, English and Danish (first..twelfth, twentieth,
+/// hundredth, første..tolvte: those the number lexers know). Review round 3: always a number unless a period or
 /// date literal holds it.
 #[rustfmt::skip]
 pub const ORDINAL_WORDS: &[&str] = &[
     "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
-    "tenth", "eleventh", "twelfth", "første", "anden", "andet", "tredje", "fjerde", "femte",
-    "sjette", "syvende", "ottende", "niende", "tiende", "ellevte", "tolvte",
+    "tenth", "eleventh", "twelfth", "twentieth", "hundredth", "første", "anden", "andet",
+    "tredje", "fjerde", "femte", "sjette", "syvende", "ottende", "niende", "tiende", "ellevte",
+    "tolvte",
 ];
 
 /// Review round 3: a Unicode format character (general category Cf: soft
@@ -1818,6 +1819,76 @@ pub fn is_format_char(c: char) -> bool {
             | '\u{e0001}'
             | '\u{e0020}'..='\u{e007f}'
     )
+}
+
+/// Review round 4: a Default_Ignorable_Code_Point (or the braille blank,
+/// which renders as nothing too). Each can split a word invisibly.
+fn is_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+/// Review round 4: the letters outgoing free text may hold: Basic Latin,
+/// the Latin-1 Supplement letters, Latin Extended-A and -B and Latin
+/// Extended Additional.
+fn is_latin_letter(c: char) -> bool {
+    matches!(
+        c,
+        'a'..='z'
+            | 'A'..='Z'
+            | '\u{aa}'
+            | '\u{b5}'
+            | '\u{ba}'
+            | '\u{c0}'..='\u{d6}'
+            | '\u{d8}'..='\u{f6}'
+            | '\u{f8}'..='\u{24f}'
+            | '\u{1e00}'..='\u{1eff}'
+    )
+}
+
+/// Review round 4: one character of outgoing free text is in form: not a
+/// format, control (whitespace aside), default-ignorable or combining
+/// character, a letter only from the Latin blocks of [`is_latin_letter`],
+/// and NFKC on its own.
+pub fn char_form_ok(c: char) -> bool {
+    !is_format_char(c)
+        && !(c.is_control() && !c.is_whitespace())
+        && !is_ignorable(c)
+        && !unicode_normalization::char::is_combining_mark(c)
+        && (!c.is_alphabetic() || is_latin_letter(c))
+        && unicode_normalization::UnicodeNormalization::nfkc(std::iter::once(c))
+            .eq(std::iter::once(c))
+}
+
+/// Review round 4: THE text-form rule, shared by the outgoing firewall
+/// (`text_form` hits) and the parameterizer (which refuses a draft locally
+/// rather than send one the firewall blocks). `None` when the text is in
+/// form; otherwise the byte span of the first character out of form, or
+/// the whole text when only the text as a whole is not NFKC.
+pub fn text_form_bad(s: &str) -> Option<(usize, usize)> {
+    if let Some((i, c)) = s.char_indices().find(|&(_, c)| !char_form_ok(c)) {
+        return Some((i, i + c.len_utf8()));
+    }
+    (!unicode_normalization::is_nfkc(s)).then_some((0, s.len()))
 }
 
 // ------------------------------------------------ plan 49 R49-3: periods ----

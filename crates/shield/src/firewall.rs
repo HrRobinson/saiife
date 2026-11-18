@@ -31,11 +31,14 @@
 //!    always a number word.
 //!
 //!    Before these lexical scans, every free text is checked for its form
-//!    ([`TEXT_FORM`], plan 49 review round 3): a format character
-//!    (category Cf), a control character other than whitespace, text that
-//!    is not NFKC, or a word whose letters come from more than one script
-//!    (Latin, Greek, Cyrillic, other) is a hit, so no lexical check can be
-//!    dodged by a hidden or look-alike character.
+//!    ([`TEXT_FORM`], plan 49 review rounds 3 and 4, the rule of
+//!    [`crate::lang::text_form_bad`] that the parameterizer shares): a
+//!    format character (category Cf), a control character other than
+//!    whitespace, a default-ignorable character or the braille blank, a
+//!    combining mark, a letter outside Basic Latin, the Latin-1 letters,
+//!    Latin Extended-A/-B and Latin Extended Additional, or text that is not
+//!    NFKC is a hit, so no lexical check can be dodged by a hidden or
+//!    look-alike character.
 //! 4. **Patterns** over every string: email (except the two exact stand-in
 //!    forms of ruling P-19), phone, IBAN (mod 97), CPR (`DDMMYY-?SSSS` with
 //!    a real day and month); in free text also a date before today minus 15
@@ -93,7 +96,7 @@ use crate::envelope::{
 use crate::error::ShieldError;
 use crate::index::{AllowList, KnownIndex};
 use crate::lang::{
-    find_dates, find_numbers, find_unreadable_numerics, is_format_char, number_words, unit_spans,
+    char_form_ok, find_dates, find_numbers, find_unreadable_numerics, number_words, unit_spans,
 };
 use crate::ner::{NameDetector, SpanLabel};
 use crate::norm::{normalize, token_spans};
@@ -1139,51 +1142,17 @@ fn pattern_hits(t: &Text, which: Patterns, cutoff: &str, hits: &mut Vec<Hit>) {
 
 // ------------------------------------------------------------ text form ----
 
-/// The script class of a letter: Latin (with Latin-1 and the Latin
-/// extensions), Greek, Cyrillic, or any other.
-fn script(c: char) -> u8 {
-    match c {
-        'a'..='z' | 'A'..='Z' | '\u{aa}' | '\u{ba}' | '\u{c0}'..='\u{24f}' => 0,
-        '\u{1e00}'..='\u{1eff}' | '\u{2c60}'..='\u{2c7f}' | '\u{a720}'..='\u{a7ff}' => 0,
-        '\u{370}'..='\u{3ff}' | '\u{1f00}'..='\u{1fff}' => 1,
-        '\u{400}'..='\u{52f}' | '\u{1c80}'..='\u{1c8f}' | '\u{2de0}'..='\u{2dff}' => 2,
-        '\u{a640}'..='\u{a69f}' => 2,
-        _ => 3,
-    }
-}
-
-/// Plan 49 review round 3: the free text's form, before any lexical scan.
-/// A hit for each format or control character (whitespace aside), for
-/// each word that mixes scripts, and for the whole text when it is not
+/// Plan 49 review rounds 3 and 4: the free text's form, before any
+/// lexical scan, by the one rule the parameterizer also uses
+/// ([`crate::lang::char_form_ok`], [`crate::lang::text_form_bad`]): a hit
+/// for each character out of form, and for the whole text when it is not
 /// NFKC.
 fn form_hits(t: &Text, hits: &mut Vec<Hit>) {
     let s = t.text.as_str();
     for (i, c) in s.char_indices() {
-        if is_format_char(c) || (c.is_control() && !c.is_whitespace()) {
+        if !char_form_ok(c) {
             hit(hits, TEXT_FORM, &t.part, Some((i, i + c.len_utf8())));
         }
-    }
-    // Words: runs of letters and digits; a word whose letters come from
-    // two script classes is a hit.
-    let mut start: Option<usize> = None;
-    let mut first: Option<u8> = None;
-    let mut mixed = false;
-    for (i, c) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
-        if c.is_alphanumeric() {
-            start.get_or_insert(i);
-            if c.is_alphabetic() {
-                let k = script(c);
-                mixed |= first.is_some_and(|f| f != k);
-                first.get_or_insert(k);
-            }
-            continue;
-        }
-        if let (Some(a), true) = (start, mixed) {
-            hit(hits, TEXT_FORM, &t.part, Some((a, i)));
-        }
-        start = None;
-        first = None;
-        mixed = false;
     }
     if !unicode_normalization::is_nfkc(s) {
         hit(hits, TEXT_FORM, &t.part, None);
