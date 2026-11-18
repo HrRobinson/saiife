@@ -1828,47 +1828,73 @@ fn numberish(w: &str) -> bool {
         || number_words(Lang::Da).is_number_word(w)
 }
 
-/// R49-3, fail closed (review F1): `text[start..end]` is one ordinal word
-/// (`anden`, `second`) that is plain text, not a number. Only when:
-/// - the next token is a word of letters only, after whitespace only (no
-///   end of text, punctuation, hyphen or digit), and that word is not an
-///   ordinal unit, period word, month (`may` too), scale, number or ordinal
-///   word of either language; `of`/`af`/`the` are passed over to the word
-///   after them under the same rules;
-/// - the token before it (past whitespace) is not a digit, hyphen, number
-///   or ordinal word.
+/// Stems of period, unit and year words: a word starting with one makes
+/// the ordinal before it a number (`quarterly`, `kvartalsrapport`,
+/// `måneden`, `året`, `annual`).
+#[rustfmt::skip]
+const FOLLOW_STEMS: &[&str] = &[
+    "quarter", "kvartal", "kvt", "qtr", "halvår", "half", "halv", "måned", "month", "uge",
+    "week", "dag", "day", "år", "year", "annual", "hverdag", "semest", "trimest",
+];
+
+/// Words before an ordinal that make it a number (`nummer tredje`).
+#[rustfmt::skip]
+const NUMBERING_WORDS: &[&str] = &[
+    "nummer", "number", "nr", "no", "num", "nº", "række", "rank", "plads", "place",
+];
+
+/// A word (lower case) that makes an ordinal near it a number: a period,
+/// unit or year stem, a month or period code, or a scale word.
+fn follow_word(w: &str) -> bool {
+    FOLLOW_STEMS.iter().any(|s| w.starts_with(s))
+        || ORDINAL_FOLLOW.contains(&w)
+        || SCALE_FOLLOW.contains(&w)
+}
+
+/// R49-3, fail closed (review F1, G1-G3): `text[start..end]` is one
+/// ordinal word (`anden`, `second`) that is plain text, not a number.
+/// Only when:
+/// - the text is in composed form (NFC): a decomposed letter could hide a
+///   period word (`halva` + U+030A);
+/// - the token before it (past whitespace) is not a digit, hyphen, `#`,
+///   number or ordinal word, or numbering word (`nummer`, `nr.`, `no`);
+/// - the next token comes after whitespace only (no end of text,
+///   punctuation, hyphen or digit), is a word of letters only, and is not
+///   a number or ordinal word of either language;
+/// - none of the next three words (past `of`/`af`/`the`/`de`/`den`/`det`,
+///   up to punctuation or a digit) is a period, unit or year word
+///   (prefix: `quarterly`, `kvartalsrapport`, `året`), a month (`may`
+///   too), a period code or a scale word.
 ///
 /// Anything else is a number for the parameterizer, the checker and the
-/// firewall's number scan.
+/// firewall's number scan: one rule for all three.
 pub fn lone_ordinal(text: &str, start: usize, end: usize) -> bool {
     let Some(w) = text.get(start..end) else {
         return false;
     };
-    if !ORDINAL_WORDS.contains(&w.to_lowercase().as_str()) {
+    if !ORDINAL_WORDS.contains(&w.to_lowercase().as_str()) || !unicode_normalization::is_nfc(text) {
         return false;
     }
     // The token before.
     let before = text.get(..start).unwrap_or("").trim_end();
     if let Some(c) = before.chars().next_back() {
-        if c.is_numeric() || c == '-' || c == '\u{2013}' || c == '\u{2014}' {
+        if c.is_numeric() || matches!(c, '-' | '\u{2013}' | '\u{2014}' | '#') {
             return false;
         }
-        if c.is_alphabetic() {
-            let pw: String = before
-                .chars()
-                .rev()
-                .take_while(|c| c.is_alphanumeric())
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            if numberish(&pw.to_lowercase()) {
-                return false;
-            }
+        let b2 = before.strip_suffix('.').unwrap_or(before);
+        let pw: Vec<char> = b2
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric())
+            .collect();
+        let pw: String = pw.into_iter().rev().collect::<String>().to_lowercase();
+        if !pw.is_empty() && (numberish(&pw) || NUMBERING_WORDS.contains(&pw.as_str())) {
+            return false;
         }
     }
-    // The token after.
+    // The words after.
     let mut p = end;
+    let mut seen = 0usize;
     loop {
         let ws: usize = text
             .get(p..)
@@ -1877,25 +1903,30 @@ pub fn lone_ordinal(text: &str, start: usize, end: usize) -> bool {
             .take_while(|c| c.is_whitespace())
             .map(char::len_utf8)
             .sum();
-        if ws == 0 {
-            return false;
-        }
         let q = p + ws;
         let e = alnum_end(text, q);
-        let Some(next) = text.get(q..e) else {
-            return false;
-        };
-        if next.is_empty() || !next.chars().all(char::is_alphabetic) {
+        let next = text.get(q..e).unwrap_or("");
+        let word = ws > 0 && !next.is_empty() && next.chars().all(char::is_alphabetic);
+        if seen == 0 && !word {
+            // End of text, punctuation, a hyphen or a digit right after it.
             return false;
         }
+        if !word {
+            return true;
+        }
         let next = next.to_lowercase();
-        if matches!(next.as_str(), "of" | "af" | "the") {
+        if matches!(next.as_str(), "of" | "af" | "the" | "de" | "den" | "det") {
             p = e;
             continue;
         }
-        return !(ORDINAL_FOLLOW.contains(&next.as_str())
-            || SCALE_FOLLOW.contains(&next.as_str())
-            || numberish(&next));
+        if (seen == 0 && numberish(&next)) || follow_word(&next) {
+            return false;
+        }
+        seen += 1;
+        if seen == 3 {
+            return true;
+        }
+        p = e;
     }
 }
 

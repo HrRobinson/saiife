@@ -1771,7 +1771,7 @@ fn ordinal_word_alone_is_text() {
         "Hvad skylder den femte 500 kr?",
     ] {
         let w = bad_literal_why(run_on(&f, q, "2026-11-18"));
-        assert!(w == UNBOUND_WORD || w == SIDE_BY_SIDE, "{q}: {w}");
+        assert_eq!(w, SIDE_BY_SIDE, "{q}");
     }
 }
 
@@ -1897,5 +1897,51 @@ fn spans_point_into_the_question() {
             assert_eq!((span, why), ((at, at + 2), NO_YEAR))
         }
         other => panic!("{other:?}"),
+    }
+}
+
+/// Review round 2 (G1, G2): a period, unit or year word up to three words
+/// ahead, or a numbering word before it, makes an ordinal a number.
+#[test]
+fn ordinal_look_ahead_fails_closed() {
+    let f = fx();
+    let today = "2026-11-18";
+    for (q, word) in [
+        (
+            "What was the revenue in the second fiscal quarter?",
+            "second",
+        ),
+        ("Hvad var omsætningen i første hele kvartal?", "første"),
+        ("Hvad var omsætningen i andet år?", "andet"),
+        ("What was the revenue in the second year?", "second"),
+        ("Hvad stod der i anden kvartalsrapport?", "anden"),
+        ("Hvad skylder anden af de fem kunder?", "anden"),
+        ("Hvad skylder kunde nummer tredje i Odense?", "tredje"),
+        ("Hvad skylder kunde nr. tredje i Odense?", "tredje"),
+        ("Who owes the #second customer?", "second"),
+        ("What did the third calendar month bring?", "third"),
+        ("What was the second quarterly result?", "second"),
+    ] {
+        match run_on(&f, q, today) {
+            Step::Refuse(_) => {}
+            Step::Ready(d) | Step::Ask(d) => {
+                assert!(
+                    !d.text.contains(word),
+                    "{q} left {word} as text: {:?}",
+                    d.params
+                )
+            }
+        }
+    }
+    for (q, word) in [
+        ("Hvad skylder den anden kunde?", "anden"),
+        (
+            "Hvor mange fakturaer har en anden status end betalt?",
+            "anden",
+        ),
+    ] {
+        let d = ready(run_on(&f, q, today));
+        assert!(d.text.contains(word), "{q}");
+        assert!(d.params.iter().all(|p| p.ty != ParamType::Integer), "{q}");
     }
 }

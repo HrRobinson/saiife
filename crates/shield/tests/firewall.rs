@@ -1792,3 +1792,40 @@ fn ordinal_word_fails_closed_in_firewall() {
         assert_eq!(number_hits(&f, lang, &d), Vec::<String>::new(), "{text}");
     }
 }
+
+/// Review round 2 (G1-G3): look-ahead, numbering words and NFD text.
+#[test]
+fn ordinal_look_ahead_fails_closed_in_firewall() {
+    let f = fx();
+    for (lang, text) in [
+        (
+            Lang::En,
+            "What was the revenue in the second fiscal quarter?",
+        ),
+        (Lang::Da, "Hvad var omsætningen i første hele kvartal?"),
+        (Lang::Da, "Hvad var omsætningen i andet år?"),
+        (Lang::En, "What was the revenue in the second year?"),
+        (Lang::Da, "Hvad stod der i anden kvartalsrapport?"),
+        (Lang::Da, "Hvad skylder anden af de fem kunder?"),
+        (Lang::Da, "Hvad skylder kunde nummer tredje i Odense?"),
+        (Lang::Da, "Hvad skylder kunde nr. tredje i Odense?"),
+        (Lang::En, "Who owes the #second customer?"),
+        (Lang::En, "What did the third calendar month bring?"),
+        (Lang::En, "What was the second quarterly result?"),
+        // G3: a decomposed å hides `halvår` from the look-ahead.
+        (Lang::Da, "Hvad var omsætningen i andet halva\u{30a}r?"),
+    ] {
+        let d = draft(lang, text, vec![]);
+        assert!(!number_hits(&f, lang, &d).is_empty(), "{text}");
+    }
+    for (lang, text) in [
+        (Lang::Da, "Hvad skylder den anden kunde?"),
+        (
+            Lang::Da,
+            "Hvor mange fakturaer har en anden status end betalt?",
+        ),
+    ] {
+        let d = draft(lang, text, vec![]);
+        assert_eq!(number_hits(&f, lang, &d), Vec::<String>::new(), "{text}");
+    }
+}

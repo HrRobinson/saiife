@@ -34,8 +34,8 @@
 use crate::error::ShieldError;
 use crate::lang::{
     default_year, detect_lang, find_literals, find_literals_detected, find_open_periods,
-    fold_units, number_words, parse_iso_date, relative_period, relative_phrase_end, unit_spans,
-    Literal, LiteralSpan, PeriodKind, ORDINAL_WORDS,
+    fold_units, lone_ordinal, number_words, parse_iso_date, relative_period, relative_phrase_end,
+    unit_spans, Literal, LiteralSpan, PeriodKind, ORDINAL_WORDS,
 };
 use crate::lexicon::{Candidate, Lexicon, Resolve, SpanHit};
 use crate::ner::{DetectError, NameDetector, NameSpan, SpanLabel};
@@ -428,6 +428,29 @@ fn scan(
     // a parameter and plain words (fail closed).
     if let Some(x) = split_meaning(q, &spans) {
         return Err(x);
+    }
+    // Review round 2: an ordinal word left as text (in either language,
+    // whatever language the question was read in) must be one that
+    // `lone_ordinal` calls plain; any other refuses, the same rule the
+    // firewall applies.
+    let mut at = 0;
+    while let Some(c) = q.get(at..).and_then(|t| t.chars().next()) {
+        if !c.is_alphabetic() {
+            at += c.len_utf8();
+            continue;
+        }
+        let e = at
+            + q[at..]
+                .chars()
+                .take_while(|c| c.is_alphabetic())
+                .map(char::len_utf8)
+                .sum::<usize>();
+        let w = q[at..e].to_lowercase();
+        let covered = out.iter().any(|(a, b, _)| *a < e && at < *b);
+        if !covered && ORDINAL_WORDS.contains(&w.as_str()) && !lone_ordinal(q, at, e) {
+            return Err((at, e, UNBOUND_WORD));
+        }
+        at = e;
     }
     Ok(out)
 }
