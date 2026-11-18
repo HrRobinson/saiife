@@ -1,0 +1,35 @@
+[package]
+name = "saiife-shield-bench"
+description = "Data Shield stage-1 usability and correctness bench: a synthetic company dataset, coworker questions with reference answers, and a runner (never shipped)."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "saiife_shield_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "shield-bench"
+path = "src/main.rs"
+
+[features]
+# The ONNX name detector (`--ner model:<dir>`, plan 46). Off by default and
+# never on in CI: it links tract, and it needs a model on disk.
+ner-model = ["dep:saiife-shield-ner"]
+
+[dependencies]
+saiife-shield = { path = "../shield" }
+saiife-shield-ner = { path = "../shield-ner", optional = true }
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "=1.9.1"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[lints]
+workspace = true

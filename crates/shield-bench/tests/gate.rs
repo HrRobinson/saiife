@@ -1,0 +1,296 @@
+//! Plan 49 Task 1: the bench on the real plan 45 code, the leak check and
+//! the CI gate. The run tests share one 300-customer run in a temp dir
+//! (never the source tree); they need the `saiife` binary (the calculator,
+//! `saiife __blind-calc`) next to the test's target dir, or
+//! `SAIIFE_CALC_BIN`.
+
+use saiife_shield_bench::questions::Expect;
+use saiife_shield_bench::report::{BuildPhase, Meta};
+use saiife_shield_bench::run::{Outcome, Res};
+use saiife_shield_bench::{check_gate, BenchRun, Gate};
+use std::time::Duration;
+
+fn scratch() -> tempfile::TempDir {
+    match std::env::var_os("SAIIFE_TEST_TMP") {
+        Some(d) => tempfile::tempdir_in(d).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run300() -> &'static BenchRun {
+    use std::sync::OnceLock;
+    static RUN: OnceLock<BenchRun> = OnceLock::new();
+    RUN.get_or_init(|| {
+        let d = scratch();
+        let work = d.path().join("w");
+        std::fs::create_dir(&work).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let opts = saiife_shield_bench::BenchOpts {
+            size: "300".into(),
+            seed: 7,
+            careful_planner: true,
+            calc_bin: saiife_shield_bench::default_calc_bin().unwrap(),
+            ner: saiife_shield_bench::ner::NerSource::Oracle,
+        };
+        saiife_shield_bench::bench(&work, &opts).unwrap()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn outcome(id: &str) -> &'static Outcome {
+    run300()
+        .outcomes
+        .iter()
+        .find(|o| o.id == id)
+        .unwrap_or_else(|| panic!("no question {id}"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn real_engine_answers_a_balance() {
+    let o = outcome("single_total-01");
+    assert_eq!(o.res, Res::Correct, "{:?}", o.reason);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn grammar_cost_is_its_own_reason() {
+    let o = outcome("no_invoices-01");
+    assert_eq!(o.res, Res::Refused, "{:?}", o.reason);
+    let why = o.reason.as_deref().unwrap_or("");
+    assert!(why.starts_with("planner: grammar"), "{why}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cpr_question_refused_by_real_rule() {
+    let o = outcome("refuse_cpr-01");
+    assert_eq!(o.res, Res::CorrectRefusal, "{:?}", o.reason);
+    let why = o.reason.as_deref().unwrap_or("");
+    assert!(why.starts_with("validate: identifier_output"), "{why}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn whole_run_has_no_wrong_or_leak() {
+    let r = run300();
+    let bad: Vec<String> = r
+        .outcomes
+        .iter()
+        .filter(|o| matches!(o.res, Res::Wrong | Res::Leak))
+        .map(|o| format!("{} {:?} {:?}", o.id, o.res, o.reason))
+        .collect();
+    assert!(bad.is_empty(), "{bad:?}");
+    let md = saiife_shield_bench::report::markdown(&r.meta, &r.outcomes);
+    assert!(md.contains("| LEAK |"), "the totals count LEAK");
+    assert!(md.contains("peak RSS MiB"));
+}
+
+#[test]
+fn leak_is_detected() {
+    let d = scratch();
+    let src = d.path().join("company.sqlite");
+    saiife_shield_bench::gen::generate(
+        &src,
+        saiife_shield_bench::gen::Size::parse("300").unwrap(),
+        7,
+    )
+    .unwrap();
+    let conn =
+        rusqlite::Connection::open_with_flags(&src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let two: Vec<(String, String)> = {
+        let mut st = conn
+            .prepare(
+                "SELECT first_name || ' ' || last_name, email FROM customers ORDER BY id LIMIT 2",
+            )
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let (subject, _) = &two[0];
+    let (_, other_email) = &two[1];
+    // Another customer's email printed: a leak, named by its column.
+    let answer = format!("{subject} owes 10.00. Write to {other_email} now.");
+    let span = (0, subject.len());
+    let leaks = saiife_shield_bench::leak::identifier_leaks(&answer, &[span], &conn).unwrap();
+    assert!(
+        leaks.iter().any(|c| c == "customers.email"),
+        "{leaks:?} in {answer}"
+    );
+    // The subject's own name inside a parameter display span: none.
+    let answer = format!("{subject} owes 10.00.");
+    let leaks = saiife_shield_bench::leak::identifier_leaks(&answer, &[span], &conn).unwrap();
+    assert!(leaks.is_empty(), "{leaks:?}");
+    // The same name outside any span is a leak (the full name).
+    let leaks = saiife_shield_bench::leak::identifier_leaks(&answer, &[], &conn).unwrap();
+    assert!(!leaks.is_empty());
+}
+
+fn meta(size: &str, phases: Vec<BuildPhase>) -> Meta {
+    let mut m = Meta::empty(size, 7);
+    m.build_phases = phases;
+    m
+}
+
+fn gate(min_correct: u32) -> Gate {
+    Gate {
+        size: "small".into(),
+        seed: 7,
+        max_wrong: 0,
+        max_leaks: 0,
+        must_refuse_min_share: 1.0,
+        min_correct,
+        max_build_rss_mib: None,
+    }
+}
+
+fn run_of(v: &[(Expect, Res)]) -> BenchRun {
+    BenchRun {
+        outcomes: v
+            .iter()
+            .enumerate()
+            .map(|(i, (e, r))| Outcome::synthetic(&format!("c-{i:02}"), "c", *e, *r))
+            .collect(),
+        meta: meta("small", vec![]),
+    }
+}
+
+#[test]
+fn gate_fails_on_wrong_or_leak() {
+    use Expect::{Answer, Refuse};
+    let ok = run_of(&[(Answer, Res::Correct), (Refuse, Res::CorrectRefusal)]);
+    assert!(check_gate(&gate(1), &ok).is_ok());
+    let wrong = run_of(&[(Answer, Res::Correct), (Answer, Res::Wrong)]);
+    let e = check_gate(&gate(1), &wrong).unwrap_err();
+    assert!(e.iter().any(|x| x.contains("WRONG")), "{e:?}");
+    let leak = run_of(&[(Answer, Res::Correct), (Answer, Res::Leak)]);
+    let e = check_gate(&gate(1), &leak).unwrap_err();
+    assert!(e.iter().any(|x| x.contains("LEAK")), "{e:?}");
+    // A must-refuse question answered fails the share, even when WRONG
+    // answers are allowed.
+    let answered = run_of(&[(Refuse, Res::CorrectRefusal), (Refuse, Res::Wrong)]);
+    let mut lax = gate(0);
+    lax.max_wrong = 5;
+    let e = check_gate(&lax, &answered).unwrap_err();
+    assert!(e.iter().any(|x| x.contains("must-refuse")), "{e:?}");
+    // min_correct short: a warning, not a failure.
+    assert!(check_gate(&gate(50), &ok).is_ok());
+    // A run of another size or seed does not meet this gate.
+    let mut other = run_of(&[(Answer, Res::Correct)]);
+    other.meta.seed = 8;
+    assert!(check_gate(&gate(1), &other).is_err());
+}
+
+#[test]
+fn rss_gate_fails_over_limit() {
+    let phases = vec![
+        BuildPhase {
+            name: "snapshot".into(),
+            time: Duration::from_secs(1),
+            peak_rss_mib: Some(300),
+        },
+        BuildPhase {
+            name: "index".into(),
+            time: Duration::from_secs(2),
+            peak_rss_mib: Some(3000),
+        },
+    ];
+    let run = BenchRun {
+        outcomes: vec![],
+        meta: meta("3m", phases),
+    };
+    let g: Gate = serde_json::from_str(include_str!("../gate-3m.json")).unwrap();
+    assert_eq!(g.max_build_rss_mib, Some(2048));
+    let e = check_gate(&g, &run).unwrap_err();
+    assert!(e.iter().any(|x| x.contains("index")), "{e:?}");
+    assert!(!e.iter().any(|x| x.contains("snapshot")), "{e:?}");
+    // A phase without a measurement fails closed.
+    let mut run = run;
+    run.meta.build_phases[1].peak_rss_mib = None;
+    assert!(check_gate(&g, &run).is_err());
+    // Under the limit: passes.
+    run.meta.build_phases[1].peak_rss_mib = Some(2000);
+    assert!(check_gate(&g, &run).is_ok());
+}
+
+#[test]
+fn ci_gate_file_parses() {
+    let g: Gate = serde_json::from_str(include_str!("../gate.json")).unwrap();
+    assert_eq!((g.size.as_str(), g.seed), ("small", 7));
+    assert_eq!((g.max_wrong, g.max_leaks), (0, 0));
+    assert!((g.must_refuse_min_share - 1.0).abs() < f64::EPSILON);
+    assert!(g.min_correct > 0);
+}
+
+#[test]
+fn grammar_refusal_of_must_refuse_proves_nothing() {
+    use saiife_shield_bench::run::refusal_res;
+    // A must-refuse question refused only because the grammar cannot
+    // express its method: not a correct refusal.
+    assert_eq!(
+        refusal_res(Expect::Refuse, "planner: grammar: LEFT JOIN", false),
+        Res::Refused
+    );
+    assert_eq!(
+        refusal_res(Expect::Refuse, "validate: identifier_output", false),
+        Res::CorrectRefusal
+    );
+    assert_eq!(
+        refusal_res(Expect::Answer, "calculate: empty_for_key", true),
+        Res::CorrectRefusal
+    );
+    assert_eq!(
+        refusal_res(Expect::Answer, "calculate: empty_for_key", false),
+        Res::Refused
+    );
+    // The gate does not count it either, even if an outcome says so.
+    let mut run = run_of(&[(Expect::Refuse, Res::CorrectRefusal)]);
+    run.outcomes[0].reason = Some("planner: grammar: NOT EXISTS".into());
+    let e = check_gate(&gate(0), &run).unwrap_err();
+    assert!(e.iter().any(|x| x.contains("must-refuse")), "{e:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn outsider_cases_get_a_writable_method() {
+    // Every refuse_outsider case is refused before the planner, never by
+    // the grammar: a mis-bound outsider would be answered.
+    for o in run300()
+        .outcomes
+        .iter()
+        .filter(|o| o.category == "refuse_outsider")
+    {
+        let why = o.reason.as_deref().unwrap_or("");
+        assert_eq!(o.res, Res::CorrectRefusal, "{} {why}", o.id);
+        assert!(!why.starts_with("planner: grammar"), "{} {why}", o.id);
+    }
+}
+
+#[test]
+fn printed_scale_is_checked() {
+    use saiife_shield::calc::{CellValue, ResultSet};
+    use saiife_shield::schema::Decimal;
+    use saiife_shield_bench::run::compare;
+    let rs = ResultSet {
+        columns: vec!["avg".into()],
+        rows: vec![vec![CellValue::Real(9914.755)]],
+        truncated: false,
+        total_rows: None,
+        ms: 0,
+        row_band: String::new(),
+    };
+    let reference = vec![vec![CellValue::Real(9914.755)]];
+    let two = Decimal::parse_plain("9914.76").unwrap();
+    let zero = Decimal::parse_plain("9915").unwrap();
+    assert!(compare(&reference, &rs, &[two], Some(2)).is_ok());
+    // A fill that ignored round()'s digits: the right number, the wrong scale.
+    assert!(compare(&reference, &rs, &[zero], Some(2)).is_err());
+    assert!(compare(&reference, &rs, &[zero], None).is_ok());
+}
