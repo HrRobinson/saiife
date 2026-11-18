@@ -20,6 +20,7 @@
 
 use crate::dataset::{memory_temp_store, no_dqs, open_part_db, with_private_part};
 use crate::error::ShieldError;
+use crate::nicknames::counterparts;
 use crate::norm::{token_spans, tokens};
 use crate::schema::{ColType, ColumnClass, EntitySpec, Schema};
 use crate::snapshot::{open_ro, SNAPSHOT_FILE};
@@ -610,27 +611,106 @@ impl Lexicon {
         Ok(s.list.pop().map(|x| x.candidate))
     }
 
-    /// R49-1 (spelling part): up to `max` distinct normalized names close to
-    /// `phrase` by Damerau-Levenshtein on normalized full names (in the
-    /// given order or both sorted, whichever is closer). Qualifies at a
-    /// distance <= 2 and <= 25 % of the query's length (rounded down, at
-    /// least 1); ranked by distance, then by normalized name. A name beyond
-    /// `max` at the distance of the last one listed sets `more`.
+    /// R49-1: up to `max` distinct normalized names for `phrase`, from two
+    /// sources merged in this order:
     ///
-    /// The names compared (R-17) are those sharing a two-character prefix
-    /// with a query token or one of its variants ([`prefix_variants`]); for
-    /// a longer query, hits from at least two distinct query tokens. Over
-    /// [`SUGGEST_CAP`] of them, or over [`MAX_PREFIXES`] variants, gives no
-    /// suggestion. Each candidate is the name's first row.
+    /// 1. **Nickname** hits: each query token found in the built-in table
+    ///    ([`crate::nicknames::counterparts`], both directions) is replaced
+    ///    by each counterpart, one token at a time, and the rewritten phrase
+    ///    must be an entity name exactly (name-order-free, as
+    ///    [`Lexicon::resolve`]; any entity table). In query-token order,
+    ///    then counterpart order.
+    /// 2. **Spelling** hits: Damerau-Levenshtein on normalized full names
+    ///    (in the given order or both sorted, whichever is closer).
+    ///    Qualifies at a distance <= 2 and <= 25 % of the query's length
+    ///    (rounded down, at least 1); ranked by distance, then by
+    ///    normalized name.
+    ///
+    /// A name already listed is not listed again. A name beyond `max` as
+    /// close as the last one listed (both nickname hits, or both spelling
+    /// hits at the same distance) sets `more`.
+    ///
+    /// The names compared for spelling (R-17) are those sharing a
+    /// two-character prefix with a query token or one of its variants
+    /// ([`prefix_variants`]); for a longer query, hits from at least two
+    /// distinct query tokens. Over [`SUGGEST_CAP`] of them, or over
+    /// [`MAX_PREFIXES`] variants, gives no spelling suggestion (nickname
+    /// hits still count). Each candidate is the name's first row.
     pub fn suggest(&self, phrase: &str, max: usize) -> Result<Suggestions, ShieldError> {
-        let none = Suggestions {
-            list: Vec::new(),
-            more: false,
-        };
         let qt = tokens(phrase);
         if qt.is_empty() || max == 0 {
-            return Ok(none);
+            return Ok(Suggestions {
+                list: Vec::new(),
+                more: false,
+            });
         }
+        // (rank, norm, why): rank 0 for a nickname hit, 1 + distance for a
+        // spelling hit.
+        let mut found: Vec<(usize, String, SuggestWhy)> = Vec::new();
+        for (i, t) in qt.iter().enumerate() {
+            for formal in counterparts(t) {
+                let mut r = qt.clone();
+                r[i] = (*formal).to_string();
+                r.sort_unstable();
+                let norm: Option<String> = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT norm FROM entity WHERE sorted = ?1 ORDER BY tbl, key, rid LIMIT 1",
+                    )
+                    .map_err(lx)?
+                    .query_row([r.join(" ")], |r| r.get(0))
+                    .optional()
+                    .map_err(lx)?;
+                if let Some(norm) = norm {
+                    if !found.iter().any(|f| f.1 == norm) {
+                        found.push((
+                            0,
+                            norm,
+                            SuggestWhy::Nickname {
+                                written: t.clone(),
+                                formal: (*formal).to_string(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        for (d, norm) in self.spelling(&qt)? {
+            if !found.iter().any(|f| f.1 == norm) {
+                found.push((1 + d, norm, SuggestWhy::Spelling { distance: d as u8 }));
+            }
+        }
+        let more = found.len() > max && found[max].0 == found[max - 1].0;
+        found.truncate(max);
+        let mut list = Vec::with_capacity(found.len());
+        for (_, norm, why) in found {
+            let row: Option<(i64, String, String, i64)> = self
+                .conn
+                .prepare_cached(
+                    "SELECT key, tbl, display, rid FROM entity WHERE norm = ?1
+                     ORDER BY tbl, key, rid LIMIT 1",
+                )
+                .map_err(lx)?
+                .query_row([&norm], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .optional()
+                .map_err(lx)?;
+            let Some((key, tbl, display, rid)) = row else {
+                return Err(ShieldError::Corrupt("the lexicon is damaged"));
+            };
+            list.push(Suggestion {
+                candidate: self.candidate(key, tbl, display, rid)?,
+                why,
+            });
+        }
+        Ok(Suggestions { list, more })
+    }
+
+    /// The spelling part of [`Lexicon::suggest`]: (distance, norm) of every
+    /// qualifying name, sorted; empty over the caps.
+    fn spelling(&self, qt: &[String]) -> Result<Vec<(usize, String)>, ShieldError> {
+        let none = Vec::new();
         let q = qt.join(" ");
         let qs = sorted_join(&q);
         // (prefix, query token index), distinct.
@@ -689,28 +769,7 @@ impl Lexicon {
             }
         }
         close.sort_unstable();
-        let more = close.len() > max && close[max].0 == close[max - 1].0;
-        let mut list = Vec::new();
-        for (d, norm) in close.into_iter().take(max) {
-            let row: Option<(i64, String, String, i64)> = self
-                .conn
-                .prepare_cached(
-                    "SELECT key, tbl, display, rid FROM entity WHERE norm = ?1
-                     ORDER BY tbl, key, rid LIMIT 1",
-                )
-                .map_err(lx)?
-                .query_row([norm], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .optional()
-                .map_err(lx)?;
-            let Some((key, tbl, display, rid)) = row else {
-                return Err(ShieldError::Corrupt("the lexicon is damaged"));
-            };
-            list.push(Suggestion {
-                candidate: self.candidate(key, tbl, display, rid)?,
-                why: SuggestWhy::Spelling { distance: d as u8 },
-            });
-        }
-        Ok(Suggestions { list, more })
+        Ok(close.into_iter().map(|(d, n)| (d, n.to_string())).collect())
     }
 }
 

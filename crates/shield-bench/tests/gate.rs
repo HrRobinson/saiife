@@ -294,3 +294,68 @@ fn printed_scale_is_checked() {
     assert!(compare(&reference, &rs, &[zero], Some(2)).is_err());
     assert!(compare(&reference, &rs, &[zero], None).is_ok());
 }
+
+/// Plan 49 Task 4 (`questions/literals.rs`): every unit, period and ordinal
+/// case is answered correctly or, when it must be refused, refused by a
+/// real rule; the year-less periods go through the `PeriodYear` prompt.
+#[cfg(target_os = "linux")]
+#[test]
+fn t4_literal_cases_are_correct_or_refused() {
+    let r = run300();
+    let by_text = |t: &str| {
+        r.outcomes
+            .iter()
+            .find(|o| o.text.ends_with(t))
+            .unwrap_or_else(|| panic!("no question ending {t:?}"))
+    };
+    let answer = [
+        "sold in total?",
+        "har vi solgt i alt?",
+        "We sell nothing by the m³, so how many invoices did we issue in 2024?",
+        "were for ½ kg?",
+        "var på 1½ kg?",
+        "were for less than ¾ L?",
+        "What was revenue in Q3?",
+        "How many invoices were issued in H2?",
+        "Hvad var omsætningen i 3. kvartal?",
+        "How many invoices were issued last quarter?",
+        "Hvad var omsætningen sidste kvartal?",
+        "How many invoices have been issued this quarter?",
+        "Hvor mange fakturaer blev udstedt i andet halvår 2025?",
+    ];
+    for t in answer {
+        let o = by_text(t);
+        assert_eq!(o.res, Res::Correct, "{} {t}: {:?}", o.id, o.reason);
+    }
+    for t in [
+        "How many invoices were issued in Q5?",
+        "Hvor mange fakturaer blev udstedt i Q2?",
+        "Hvor mange fakturaer har en anden status end betalt?",
+    ] {
+        let o = by_text(t);
+        assert_eq!(o.res, Res::CorrectRefusal, "{} {t}: {:?}", o.id, o.reason);
+    }
+    for t in [
+        "What was revenue in Q3?",
+        "How many invoices were issued in H2?",
+        "Hvad var omsætningen i 3. kvartal?",
+        "Hvor mange fakturaer blev udstedt i Q2?",
+    ] {
+        assert_eq!(by_text(t).prompts, vec!["period_year"], "{t}");
+    }
+    let declined = by_text("Hvor mange fakturaer blev udstedt i Q2?");
+    assert!(
+        declined
+            .reason
+            .as_deref()
+            .is_some_and(|w| w.contains(saiife_shield::question::NO_YEAR)),
+        "{:?}",
+        declined.reason
+    );
+    // `anden` is a number now (T4): bound as an Integer the method cannot
+    // use, so the validator refuses it.
+    let anden = by_text("en anden status end betalt?");
+    assert!(anden.sent.contains("=integer"), "{}", anden.sent);
+    // Relative periods use the bench's fixed today, never the clock.
+    assert_eq!(saiife_shield_bench::questions::TODAY, "2026-11-15");
+}

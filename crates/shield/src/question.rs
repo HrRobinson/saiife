@@ -63,7 +63,8 @@ pub const MAX_SPAN_TOKENS: usize = 6;
 /// `text` holds `:p1`..`:pK` once each, in order, for the K `params` (named
 /// `p1`..`pK`), and nothing else shaped like a parameter; a `Pick` or
 /// `DidYouMean` names an unbound param, each unbound param has exactly one
-/// such step; a `KeepName` span is the name's bytes in `original`.
+/// such step; a `DidYouMean` has 1 to [`MAX_SUGGESTIONS`] suggestions; a
+/// `KeepName` span is the name's bytes in `original`.
 /// [`parameterize`] also copies the text between the parameters from
 /// `original` verbatim and sets each `display` to the text as written, but
 /// [`answer`] does not verify either: a hand-built draft must keep them.
@@ -92,14 +93,18 @@ pub enum Pending {
         candidates: Vec<Candidate>,
         too_many: bool,
     },
-    /// An unknown name close to one known name (R43-8).
-    /// `word` is the entity word in the question's language, as in `Pick`
-    /// (needed when a "yes" leads to a list or a refusal).
+    /// An unknown name close to known names (R49-1, was R43-8): 1 to
+    /// [`MAX_SUGGESTIONS`] suggestions, all of the param's entity table,
+    /// nickname hits first. `more`: more names were as close as the last
+    /// one listed. `word` is the entity word in the question's language, as
+    /// in `Pick` (needed when a pick leads to a list or a refusal). The
+    /// suggestions are local only: nothing binds until the user picks one.
     DidYouMean {
         param: String,
         word: String,
         written: String,
-        suggestion: Candidate,
+        suggestions: Vec<Candidate>,
+        more: bool,
     },
     /// An unknown name kept as plain text needs a `blind:name` touch (R44-9).
     KeepName { span: (usize, usize), name: String },
@@ -119,13 +124,18 @@ pub enum Pending {
 pub enum Answer {
     /// 1-based index into the list; 0 is "none of these".
     Pick(usize),
-    DidYouMean(bool),
+    /// 1-based index into the suggestions; 0 is "none of these" (the name
+    /// then waits for the keep-as-text touch).
+    DidYouMean(usize),
     /// True only after the touch was verified (plan 48).
     KeepName(bool),
     /// `Some(year)` binds the period in that year (1000..=9998); `None`
     /// declines and refuses with [`NO_YEAR`].
     PeriodYear(Option<u32>),
 }
+
+/// The most names a "did you mean" offers (R49-1).
+pub const MAX_SUGGESTIONS: usize = 3;
 
 /// Refused: the user gave no year for a year-less period (R49-3).
 pub const NO_YEAR: &str = "no year given";
@@ -188,15 +198,13 @@ enum State {
     },
     DidYouMean {
         ent: Ent,
-        suggestion: Candidate,
+        suggestions: Vec<Candidate>,
+        more: bool,
     },
     /// Waiting for KeepName.
     KeepAsk,
     /// Waiting for PeriodYear.
-    PeriodAsk {
-        kind: PeriodKind,
-        default_year: u32,
-    },
+    PeriodAsk { kind: PeriodKind, default_year: u32 },
 }
 
 /// An entity table's parameter type and its word in the question's language.
@@ -976,20 +984,35 @@ fn resolve_state(
     })
 }
 
-/// "Did you mean": a pending step with the closest known name, if any.
+/// "Did you mean" (R49-1): a pending step with up to [`MAX_SUGGESTIONS`]
+/// known names, if any. The param's entity table is the first
+/// suggestion's; a suggestion from another table is left out (and counts
+/// as `more`).
 fn suggest(
     lex: &Lexicon,
     schema: &Schema,
     lang: Lang,
     written: &str,
 ) -> Result<Option<State>, ShieldError> {
-    Ok(match lex.did_you_mean(written)? {
-        Some(suggestion) => Some(State::DidYouMean {
-            ent: ent(schema, &suggestion.table, lang)?,
-            suggestion,
-        }),
-        None => None,
-    })
+    let s = lex.suggest(written, MAX_SUGGESTIONS)?;
+    let mut list = s.list.into_iter().map(|x| x.candidate);
+    let Some(first) = list.next() else {
+        return Ok(None);
+    };
+    let mut more = s.more;
+    let mut suggestions = vec![first];
+    for c in list {
+        if c.table == suggestions[0].table {
+            suggestions.push(c);
+        } else {
+            more = true;
+        }
+    }
+    Ok(Some(State::DidYouMean {
+        ent: ent(schema, &suggestions[0].table, lang)?,
+        suggestions,
+        more,
+    }))
 }
 
 /// The draft from the items, `:pN` in question order. Its text is the question in draft
@@ -1039,12 +1062,17 @@ fn build(
                 });
                 (ent.ty, None, written.to_string())
             }
-            State::DidYouMean { ent, suggestion } => {
+            State::DidYouMean {
+                ent,
+                suggestions,
+                more,
+            } => {
                 pending.push(Pending::DidYouMean {
                     param: name.clone(),
                     word: ent.word,
                     written: written.to_string(),
-                    suggestion,
+                    suggestions,
+                    more,
                 });
                 (ent.ty, None, written.to_string())
             }
@@ -1259,9 +1287,21 @@ fn check(d: &Draft) -> Result<(), ShieldError> {
     let mut asked: Vec<usize> = Vec::new();
     for p in &d.pending {
         match p {
-            Pending::Pick { param, .. } | Pending::DidYouMean { param, .. } => {
+            Pending::Pick { param, .. } => {
                 let i = param_index(d, param)?;
                 if d.params[i].bound.is_some() || asked.contains(&i) {
+                    return Err(bad_draft());
+                }
+                asked.push(i);
+            }
+            Pending::DidYouMean {
+                param, suggestions, ..
+            } => {
+                let i = param_index(d, param)?;
+                if d.params[i].bound.is_some()
+                    || asked.contains(&i)
+                    || !(1..=MAX_SUGGESTIONS).contains(&suggestions.len())
+                {
                     return Err(bad_draft());
                 }
                 asked.push(i);
@@ -1374,7 +1414,7 @@ fn locate_folded(
     found.ok_or_else(bad_draft)
 }
 
-/// DidYouMean "no": the written name goes back in place of `:pN`, the param
+/// DidYouMean "none of these" (0): the written name goes back in place of `:pN`, the param
 /// is dropped, the later ones are renumbered, and the name waits for the
 /// keep-as-text touch (at the front of `pending`).
 /// A written name that would fail the firewall's form check refuses
@@ -1493,15 +1533,23 @@ pub fn answer(draft: Draft, a: Answer, lex: &Lexicon) -> Result<Step, ShieldErro
             p.bound = Some(Bound::Keys(vec![c.key]));
             p.display = entity_display(c, &word);
         }
+        (Pending::DidYouMean { param, written, .. }, Answer::DidYouMean(0)) => {
+            let i = param_index(&d, &param)?;
+            if let Some(r) = unbind(&mut d, i, written)? {
+                return Ok(Step::Refuse(r));
+            }
+        }
         (
             Pending::DidYouMean {
                 param,
                 word,
                 written,
-                suggestion,
+                suggestions,
+                ..
             },
-            Answer::DidYouMean(true),
+            Answer::DidYouMean(n),
         ) => {
+            let suggestion = suggestions.get(n - 1).ok_or_else(misfit)?;
             let i = param_index(&d, &param)?;
             if !matches!(&d.params[i].ty, ParamType::Entity { table, .. } if *table == suggestion.table)
             {
@@ -1523,12 +1571,6 @@ pub fn answer(draft: Draft, a: Answer, lex: &Lexicon) -> Result<Step, ShieldErro
                     },
                 ),
                 (Resolve::None, _) => return Ok(Step::Refuse(Refusal::NoMatch { word, written })),
-            }
-        }
-        (Pending::DidYouMean { param, written, .. }, Answer::DidYouMean(false)) => {
-            let i = param_index(&d, &param)?;
-            if let Some(r) = unbind(&mut d, i, written)? {
-                return Ok(Step::Refuse(r));
             }
         }
         (
@@ -1608,11 +1650,17 @@ impl fmt::Debug for Pending {
                 .field("candidates", &candidates.len())
                 .field("too_many", too_many)
                 .finish(),
-            Pending::DidYouMean { param, .. } => f
+            Pending::DidYouMean {
+                param,
+                suggestions,
+                more,
+                ..
+            } => f
                 .debug_struct("DidYouMean")
                 .field("param", param)
                 .field("written", &"<hidden>")
-                .field("suggestion", &"<hidden>")
+                .field("suggestions", &suggestions.len())
+                .field("more", more)
                 .finish(),
             Pending::KeepName { span, .. } => f
                 .debug_struct("KeepName")
@@ -1639,7 +1687,7 @@ impl fmt::Debug for Answer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Answer::Pick(n) => write!(f, "Pick({n})"),
-            Answer::DidYouMean(b) => write!(f, "DidYouMean({b})"),
+            Answer::DidYouMean(n) => write!(f, "DidYouMean({n})"),
             Answer::KeepName(b) => write!(f, "KeepName({b})"),
             Answer::PeriodYear(y) => write!(f, "PeriodYear({y:?})"),
         }
