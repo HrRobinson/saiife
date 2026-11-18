@@ -170,6 +170,7 @@ fn binds_param_kinds() {
         ty: ParamType::Amount,
         bound: Some(Bound::Amount(Decimal::parse_plain("150.50").unwrap())),
         display: "150.50".into(),
+        role: None,
     };
     let ps = vec![entity(1), amount];
     let val = v(&format!("SELECT COUNT(*) AS n {J} AND i.amount > :p2"), &ps);
@@ -180,6 +181,7 @@ fn binds_param_kinds() {
         ty: ParamType::DateRange,
         bound: Some(Bound::DateRange("2026-02-01".into(), "2026-03-06".into())),
         display: "range".into(),
+        role: None,
     };
     let ps = vec![entity(1), range];
     let val = v(
@@ -499,4 +501,114 @@ fn integer_division_is_real() {
         "SELECT SUM(o.units) - SUM(o.qty) AS d FROM orders o",
     );
     assert_eq!(d, CellValue::Int(23));
+}
+
+// ------------------------------------------- plan 49 T7: row counts (R49-4) ----
+
+use saiife_shield::calc::{tie_note, TIE_NOTE_DA, TIE_NOTE_EN};
+use saiife_shield::schema::{Lang, ParamRole};
+
+fn rc(n: i64) -> Param {
+    Param {
+        name: "p1".into(),
+        ty: ParamType::Integer,
+        bound: Some(Bound::Integer(n)),
+        display: n.to_string(),
+        role: Some(ParamRole::RowCount),
+    }
+}
+
+/// 7 invoices over 25, with distinct amounts (1e7+0.01 … 50).
+const DISTINCT_DESC: &str =
+    "SELECT i.status, i.amount FROM invoices i WHERE i.amount > 25 ORDER BY i.amount DESC";
+/// 257 invoices over 5; the 250 of customer 7 are 10 each (the lowest).
+const TIES_ASC: &str =
+    "SELECT i.status, i.amount FROM invoices i WHERE i.amount > 5 ORDER BY i.amount";
+
+#[test]
+fn n_plus_one_hidden() {
+    let mut db = fixture();
+    let ps = vec![rc(5)];
+    let val = v(&format!("{DISTINCT_DESC} LIMIT :p1"), &ps);
+    let rs = run(&mut db, &val, &[], &ps, &caps()).unwrap();
+    assert_eq!(rs.rows.len(), 5);
+    assert!(!rs.truncated);
+    assert_eq!(rs.total_rows.unwrap_or(rs.rows.len() as u64), 5);
+    assert_eq!(rs.rows[4][1], CellValue::Real(100.0));
+    assert_eq!(rs.tie_at_cut, None);
+    // Fewer rows than N: all of them, no tie.
+    let ps = vec![rc(20)];
+    let val = v(&format!("{DISTINCT_DESC} LIMIT :p1"), &ps);
+    let rs = run(&mut db, &val, &[], &ps, &caps()).unwrap();
+    assert_eq!(rs.rows.len(), 7);
+    assert_eq!(rs.tie_at_cut, None);
+    // N above the cap: the cap note counts N, never N + 1.
+    let ps = vec![rc(250)];
+    let val = v(&format!("{TIES_ASC} LIMIT :p1"), &ps);
+    let rs = run(&mut db, &val, &[], &ps, &caps()).unwrap();
+    assert_eq!(rs.rows.len(), 100);
+    assert!(rs.truncated);
+    assert_eq!(rs.total_rows, Some(250));
+    assert_eq!(rs.row_band, saiife_shield::schema::rows_band(250));
+    assert_eq!(rs.tie_at_cut, None);
+}
+
+#[test]
+fn limit_over_cap_notes() {
+    let mut db = fixture();
+    let ps = vec![rc(250)];
+    let val = v(&format!("{TIES_ASC} LIMIT :p1"), &ps);
+    let small = Caps {
+        list_cap: 100,
+        ..caps()
+    };
+    let rs = run(&mut db, &val, &[], &ps, &small).unwrap();
+    assert_eq!((rs.rows.len(), rs.total_rows), (100, Some(250)));
+    // A literal above the cap too.
+    let val = v(&format!("{TIES_ASC} LIMIT 120"), &[]);
+    let rs = run(&mut db, &val, &[], &[], &small).unwrap();
+    assert_eq!((rs.rows.len(), rs.total_rows), (100, Some(120)));
+}
+
+#[test]
+fn tie_at_cut_detected() {
+    let mut db = fixture();
+    let ps = vec![rc(5)];
+    let val = v(&format!("{TIES_ASC} LIMIT :p1"), &ps);
+    let rs = run(&mut db, &val, &[], &ps, &caps()).unwrap();
+    assert_eq!(rs.rows.len(), 5);
+    assert_eq!(rs.tie_at_cut, Some(5));
+    assert_eq!(
+        tie_note(&rs, Lang::En).as_deref(),
+        Some("(the next row ties with row 5; the method's order cut the list here)")
+    );
+    assert_eq!(
+        tie_note(&rs, Lang::Da).as_deref(),
+        Some("(næste række står lige med række 5; metodens rækkefølge skar listen her)")
+    );
+    assert!(TIE_NOTE_EN.contains("<n>") && TIE_NOTE_DA.contains("<n>"));
+    // The literal form is checked the same way.
+    let val = v(&format!("{TIES_ASC} LIMIT 5"), &[]);
+    let rs = run(&mut db, &val, &[], &[], &caps()).unwrap();
+    assert_eq!(rs.tie_at_cut, Some(5));
+    // No tie.
+    let val = v(&format!("{DISTINCT_DESC} LIMIT 5"), &[]);
+    let rs = run(&mut db, &val, &[], &[], &caps()).unwrap();
+    assert_eq!(rs.tie_at_cut, None);
+    assert_eq!(tie_note(&rs, Lang::En), None);
+    // The cap cuts inside the tens (rows 100 and 101 equal), not the
+    // method's LIMIT: the cap note, no tie note.
+    let val = v(&format!("{TIES_ASC} LIMIT 250"), &[]);
+    let rs = run(&mut db, &val, &[], &[], &caps()).unwrap();
+    assert!(rs.truncated);
+    assert_eq!(rs.tie_at_cut, None);
+}
+
+#[test]
+fn bad_row_count_at_run_time() {
+    let mut db = fixture();
+    let ps = vec![rc(5)];
+    let val = v(&format!("{DISTINCT_DESC} LIMIT :p1"), &ps);
+    let f = fail(run(&mut db, &val, &[], &[rc(0)], &caps()));
+    assert_eq!(f.class, ErrorClass::ParamType);
 }

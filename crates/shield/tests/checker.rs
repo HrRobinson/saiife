@@ -20,6 +20,7 @@ fn p1() -> Param {
         },
         bound: Some(Bound::Keys(vec![4411])),
         display: "Anna Berg (customer #4411)".into(),
+        role: None,
     }
 }
 
@@ -36,6 +37,7 @@ fn spec_filled(lang: Lang) -> Filled {
         total_rows: None,
         ms: 0,
         row_band: "1-9".into(),
+        tie_at_cut: None,
     };
     let t = parse_template(
         "{param(p1)} owes {money(owed, NOK)} across {int(n)} open invoices. \
@@ -285,6 +287,7 @@ fn money_filled(v: f64) -> Filled {
         total_rows: None,
         ms: 0,
         row_band: "1".into(),
+        tie_at_cut: None,
     };
     let t = parse_template("Balance is {money(x)}.", &cols, &[], 100).unwrap();
     fill(&t, &rs, &[], Lang::En).unwrap()
@@ -883,6 +886,7 @@ fn total_rs(total: f64, limit: f64) -> ResultSet {
         total_rows: None,
         ms: 0,
         row_band: "1-9".into(),
+        tie_at_cut: None,
     }
 }
 
@@ -892,6 +896,7 @@ fn q3() -> Param {
         ty: ParamType::DateRange,
         bound: Some(Bound::DateRange("2026-07-01".into(), "2026-10-01".into())),
         display: "Q3 2026".into(),
+        role: None,
     }
 }
 
@@ -942,6 +947,7 @@ fn check_refuses_a_shown_entity_the_method_ignores() {
         total_rows: None,
         ms: 0,
         row_band: "1-9".into(),
+        tie_at_cut: None,
     };
     let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
     let r = check(&everyone, &tpl, &ps, &f, "What does Anna owe?", Lang::En).unwrap_err();
@@ -958,6 +964,7 @@ fn check_refuses_an_echoed_threshold_the_method_ignores() {
         ty: ParamType::Amount,
         bound: Some(Bound::Amount(dec("10000"))),
         display: "10,000.00".into(),
+        role: None,
     };
     let mut anna = common::entity(1);
     anna.display = "Anna Berg".into();
@@ -1002,6 +1009,7 @@ fn check_refuses_an_entity_shown_with_snapshot_values() {
         total_rows: None,
         ms: 0,
         row_band: "1-9".into(),
+        tie_at_cut: None,
     };
     let with = |display: &str| {
         let mut p = common::entity(1);

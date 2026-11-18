@@ -484,9 +484,18 @@ impl Runner<'_> {
             .filter(|p| p.from_param)
             .map(|p| (p.start, p.end))
             .collect();
+        // Plan 49 R49-4: after the check, the fixed tie note when the
+        // method's LIMIT cut between two tied rows.
+        let mut text = filled.text.clone();
+        if verdict.is_ok() {
+            if let Some(n) = saiife_shield::calc::tie_note(&rs, draft.lang) {
+                text.push('\n');
+                text.push_str(&n);
+            }
+        }
         // The leak check runs on what is shown: an answer the checker passed.
         if verdict.is_ok() {
-            o.leaks = self.leaks.leaks(&filled.text, &param_spans);
+            o.leaks = self.leaks.leaks(&text, &param_spans);
         }
         verdict.map_err(|f| fmt("checker", f))?;
         Ok(Answered {
@@ -497,7 +506,7 @@ impl Runner<'_> {
                 .flat_map(|p| p.values.iter().cloned())
                 .collect(),
             result: rs,
-            text: filled.text,
+            text,
             param_spans,
         })
     }

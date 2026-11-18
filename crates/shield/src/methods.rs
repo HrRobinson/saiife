@@ -9,8 +9,8 @@ use crate::dataset::replace_private_part;
 use crate::error::ShieldError;
 use crate::plan::PlanReply;
 use crate::public::PublicValues;
-use crate::schema::{DatasetName, Lang, Param, ParamType, Schema};
-use crate::sql::{validate, validate_check, ErrorClass, MethodError};
+use crate::schema::{DatasetName, Lang, Param, ParamRole, ParamType, Schema};
+use crate::sql::{limit_placeholder, validate, validate_check, ErrorClass, MethodError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -123,6 +123,7 @@ fn tag_param(i: usize, tag: &str, schema: &Schema) -> Result<Param, MethodError>
         ty,
         bound: None,
         display: String::new(),
+        role: None,
     })
 }
 
@@ -131,12 +132,20 @@ fn revalidate_one(
     schema: &Schema,
     public: &[PublicValues],
 ) -> Result<(), MethodError> {
-    let params: Vec<Param> = m
+    let mut params: Vec<Param> = m
         .param_tags
         .iter()
         .enumerate()
         .map(|(i, t)| tag_param(i, t, schema))
         .collect::<Result<_, _>>()?;
+    // R49-4: the tags do not carry a row count's role; the method's own
+    // outermost `LIMIT :pN` names it. The validator still refuses that
+    // parameter anywhere else, and a non-Integer one there.
+    if let Some(name) = limit_placeholder(&m.reply.method) {
+        if let Some(p) = params.iter_mut().find(|p| p.name == name) {
+            p.role = Some(ParamRole::RowCount);
+        }
+    }
     validate(&m.reply.method, schema, public, &params)?;
     for c in &m.reply.checks {
         validate_check(c, schema, public, &params)?;

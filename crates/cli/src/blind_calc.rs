@@ -136,6 +136,10 @@ fn info(c: Confinement) -> ConfinementInfo {
     }
 }
 
+// `CalcAnswer` is the calculator's one answer frame (a refusal or the
+// result): it is returned once per process, so its size does not matter
+// (plan 49 T7 grew `ResultSet` by `tie_at_cut`).
+#[allow(clippy::result_large_err)]
 fn answer(input: &mut dyn std::io::Read) -> CalcAnswer {
     let Ok(job) = read_frame::<CalcJob>(input, MAX_JOB_BYTES) else {
         return runtime_error(None);
@@ -188,6 +192,10 @@ fn guarded(conf: ConfinementInfo, f: impl FnOnce() -> Result<ResultSet, CalcAnsw
 }
 
 /// The confined part: open, check the hash, re-validate, run.
+// `CalcAnswer` is the calculator's one answer frame (a refusal or the
+// result): it is returned once per process, so its size does not matter
+// (plan 49 T7 grew `ResultSet` by `tie_at_cut`).
+#[allow(clippy::result_large_err)]
 fn run_job(job: &CalcJob, conf: ConfinementInfo) -> Result<ResultSet, CalcAnswer> {
     let conf = Some(conf);
     // Plan 47 carry 5 (plan 45 M4): the hash and SQLite's reads are of one
@@ -347,6 +355,7 @@ mod probe {
             ms: 0,
             row_band: String::new(),
             rows,
+            tie_at_cut: None,
         }
     }
 }
