@@ -2656,6 +2656,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "saiife-shield-bench"
+version = "0.2.0"
+dependencies = [
+ "rusqlite",
+ "saiife-shield",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "saiife-shield-ner"
 version = "0.2.0"
 dependencies = [
