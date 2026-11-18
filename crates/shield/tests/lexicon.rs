@@ -4,7 +4,9 @@
 #[path = "fixtures.rs"]
 mod fixtures;
 
-use saiife_shield::lexicon::{build_lexicon, Candidate, Lexicon, Resolve, SpanHit};
+use saiife_shield::lexicon::{
+    build_lexicon, Candidate, Lexicon, Resolve, SpanHit, SuggestWhy, Suggestions,
+};
 use saiife_shield::norm::{normalize, sorted_key, tokens};
 use saiife_shield::schema::{ColType, ColumnClass, ColumnInfo, EntitySpec, Schema, TableInfo};
 use saiife_shield::snapshot::build_snapshot;
@@ -492,4 +494,152 @@ fn typo_found_among_many_shared_first_prefixes() {
     let lex = Lexicon::open(&build_from(dir.path(), rs)).unwrap();
     let c = lex.did_you_mean("Ana Berg").unwrap().expect("a suggestion");
     assert_eq!((c.key, c.display.as_str()), (1, "Anna Berg"));
+}
+
+fn fresh(names: &[(&str, &str, &str)]) -> (tempfile::TempDir, Lexicon) {
+    let dir = tempfile::tempdir().unwrap();
+    let lex = Lexicon::open(&build_from(dir.path(), rows(names))).unwrap();
+    (dir, lex)
+}
+
+fn shown(s: &Suggestions) -> Vec<(String, SuggestWhy)> {
+    s.list
+        .iter()
+        .map(|x| (x.candidate.display.clone(), x.why.clone()))
+        .collect()
+}
+
+fn sp(d: u8) -> SuggestWhy {
+    SuggestWhy::Spelling { distance: d }
+}
+
+const TRANSPOSE_NAMES: [(&str, &str, &str); 5] = [
+    ("Åse", "Kristensen", "Aalborg"),
+    ("Katrine", "Lindqvist", "Odense"),
+    ("Astrid", "Christiansen", "Aarhus"),
+    ("Christian", "Knudsen", "Esbjerg"),
+    ("Jonas", "Ulstrup", "Leeds"),
+];
+
+#[test]
+fn transposed_prefix_is_found() {
+    let (_d, lex) = fresh(&TRANSPOSE_NAMES);
+    for (q, want) in [
+        ("Åse Kirstensen", "Åse Kristensen"),
+        ("Katrine Lnidqvist", "Katrine Lindqvist"),
+        ("Astrid Crhistiansen", "Astrid Christiansen"),
+        ("Christian Kundsen", "Christian Knudsen"),
+        ("Jonas Usltrup", "Jonas Ulstrup"),
+    ] {
+        let s = lex.suggest(q, 3).unwrap();
+        assert_eq!(shown(&s), vec![(want.to_string(), sp(1))], "{q}");
+        assert!(!s.more, "{q}");
+    }
+}
+
+#[test]
+fn first_token_transposed() {
+    let (_d, lex) = fresh(&[("Anine", "Hjort", "Aarhus"), ("Freja", "Lund", "Odense")]);
+    let s = lex.suggest("Ainne Hjort", 3).unwrap();
+    assert_eq!(shown(&s), vec![("Anine Hjort".to_string(), sp(1))]);
+}
+
+#[test]
+fn variants_within_prefix_cap() {
+    // A 6-token and a 7-token name, each queried with a one-letter typo.
+    let (_d, lex) = fresh(&[
+        ("Alma Bent Cato Dina Erik", "Fred", "Aarhus"),
+        ("Gust Hans Ivar Jens Knud Lars", "Mads", "Odense"),
+    ]);
+    // 6 tokens x 5 variants = 30 <= 32: searched, the name is suggested.
+    let s = lex.suggest("Alma Bent Cato Dina Erik Frez", 3).unwrap();
+    assert_eq!(
+        shown(&s),
+        vec![("Alma Bent Cato Dina Erik Fred".to_string(), sp(1))]
+    );
+    // 7 tokens x 5 variants = 35 > 32: no spelling suggestion, never a guess.
+    let s = lex
+        .suggest("Gust Hans Ivar Jens Knud Lars Madz", 3)
+        .unwrap();
+    assert!(s.list.is_empty() && !s.more);
+    // A short query is unaffected.
+    let (_d2, lex2) = fresh(&[("Abc", "Def", "Aarhus")]);
+    assert_eq!(lex2.suggest("Acb Def", 3).unwrap().list.len(), 1);
+}
+
+#[test]
+fn three_closest_ranked() {
+    let (_d, lex) = fresh(&[
+        ("Marin", "Holn", "a"),
+        ("Maren", "Holn", "b"),
+        ("Maron", "Holn", "c"),
+        ("Maran", "Holm", "d"),
+        ("Zed", "Zed", "e"),
+    ]);
+    let s = lex.suggest("Maren Holm", 3).unwrap();
+    assert_eq!(
+        shown(&s),
+        vec![
+            ("Maran Holm".to_string(), sp(1)),
+            ("Maren Holn".to_string(), sp(1)),
+            ("Marin Holn".to_string(), sp(2)),
+        ]
+    );
+    assert!(s.more);
+}
+
+#[test]
+fn ties_listed_not_suppressed() {
+    let (_d, lex) = fresh(&[("Anna", "Berg", "Aarhus"), ("Ane", "Berg", "Odense")]);
+    let s = lex.suggest("Ana Berg", 3).unwrap();
+    assert_eq!(
+        shown(&s),
+        vec![
+            ("Ane Berg".to_string(), sp(1)),
+            ("Anna Berg".to_string(), sp(1))
+        ]
+    );
+    assert!(!s.more);
+    // did_you_mean still gives none when two are as close.
+    assert!(lex.did_you_mean("Ana Berg").unwrap().is_none());
+    assert_eq!(lex.suggest("Ana Berg", 1).unwrap().list.len(), 1);
+    assert!(lex.suggest("Ana Berg", 1).unwrap().more);
+}
+
+#[test]
+fn cap_still_holds() {
+    // Same shape as prefix_search_capped: over the cap, no suggestion.
+    let mut rs = rows(&[("Anna", "Berg", "Aarhus")]);
+    let letters: Vec<char> = ('a'..='z').collect();
+    for i in 0..50_001u64 {
+        let mut last = String::from("Be");
+        let mut k = i;
+        for _ in 0..5 {
+            last.push(letters[(k % 26) as usize]);
+            k /= 26;
+        }
+        rs.push(vec![
+            Cell::Int(i as i64 + 2),
+            t("Anders"),
+            t(&last),
+            t("Leeds"),
+            t("vip"),
+            Cell::Null,
+        ]);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let lex = Lexicon::open(&build_from(dir.path(), rs)).unwrap();
+    let s = lex.suggest("Anna Bergx", 3).unwrap();
+    assert!(s.list.is_empty() && !s.more);
+}
+
+#[test]
+fn did_you_mean_unchanged_for_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let lex = standard(dir.path());
+    let c = lex.did_you_mean("Ana Berg").unwrap().expect("a suggestion");
+    assert_eq!(c.display, "Anna Berg");
+    let s = lex.suggest("Ana Berg", 3).unwrap();
+    assert_eq!(shown(&s), vec![("Anna Berg".to_string(), sp(1))]);
+    assert!(lex.did_you_mean("Annika Bergen").unwrap().is_none());
 }
