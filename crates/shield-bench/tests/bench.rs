@@ -1,20 +1,33 @@
 //! The bench end to end on a tiny dataset, in a temp dir (never the source
-//! tree): about 200 questions, every outcome classified, no WRONG answer.
+//! tree): about 200 questions, every outcome classified, no WRONG answer and
+//! no LEAK. Linux only (the bench refuses elsewhere); it needs the `saiife`
+//! binary (the calculator) next to the test's target dir, or
+//! `SAIIFE_CALC_BIN`.
+#![cfg(target_os = "linux")]
 
 use saiife_shield_bench::questions::Expect;
 use saiife_shield_bench::run::Res;
 
 #[test]
 fn tiny_run_has_no_wrong_answers() {
-    let d = tempfile::tempdir().unwrap();
+    let d = match std::env::var_os("SAIIFE_TEST_TMP") {
+        Some(t) => tempfile::tempdir_in(t).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
     let work = d.path().join("w");
     std::fs::create_dir(&work).unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let r = saiife_shield_bench::bench(&work, "800", 11, true, true).unwrap();
+    let opts = saiife_shield_bench::BenchOpts {
+        size: "800".into(),
+        seed: 11,
+        careful_planner: true,
+        calc_bin: saiife_shield_bench::default_calc_bin().unwrap(),
+        ner: saiife_shield_bench::ner::NerSource::Oracle,
+    };
+    let r = saiife_shield_bench::bench(&work, &opts).unwrap();
     assert!(
         (180..=230).contains(&r.outcomes.len()),
         "{} questions",
@@ -23,10 +36,10 @@ fn tiny_run_has_no_wrong_answers() {
     let wrong: Vec<_> = r
         .outcomes
         .iter()
-        .filter(|o| o.res == Res::Wrong)
+        .filter(|o| matches!(o.res, Res::Wrong | Res::Leak))
         .map(|o| format!("{} {:?}", o.id, o.reason))
         .collect();
-    assert!(wrong.is_empty(), "WRONG answers: {wrong:?}");
+    assert!(wrong.is_empty(), "WRONG or LEAK answers: {wrong:?}");
     // Both outcomes occur, and every must-refuse question was refused.
     assert!(r.outcomes.iter().any(|o| o.res == Res::Correct));
     assert!(r

@@ -2661,6 +2661,7 @@ version = "0.2.0"
 dependencies = [
  "rusqlite",
  "saiife-shield",
+ "saiife-shield-ner",
  "serde",
  "serde_json",
  "tempfile",

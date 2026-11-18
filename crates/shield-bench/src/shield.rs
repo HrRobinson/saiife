@@ -4,6 +4,8 @@
 //! `public` becomes `sensitive`), declare the two entities, finish (lexicon,
 //! public values, keyed index, allow list) with a fixed test key.
 
+use crate::report::BuildPhase;
+use crate::rss;
 use saiife_shield::dataset::{
     finish, load_manifest, propose, stage_snapshot, BuildProgress, DatasetDir, Manifest, Phase,
     DEFAULT_K,
@@ -14,7 +16,7 @@ use saiife_shield::schema::{ColumnClass, ColumnInfo, EntitySpec, Schema, TableIn
 use saiife_shield::source::SqliteSource;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use zeroize::Zeroizing;
 
 /// The fixed bench key: never use it for real data.
@@ -29,8 +31,9 @@ pub fn test_key() -> IndexKey {
 
 pub struct Built {
     pub manifest: Manifest,
-    /// Wall time per build phase (snapshot, propose, lexicon, index, ...).
-    pub phases: Vec<(String, Duration)>,
+    /// Wall time and peak RSS per build phase (snapshot, propose, lexicon,
+    /// index, ...).
+    pub phases: Vec<BuildPhase>,
     /// (table.column, class, reason) as accepted.
     pub classes: Vec<(String, String, String)>,
     pub bytes: u64,
@@ -58,16 +61,19 @@ pub fn build(source: &Path, root: &Path) -> Result<Built, String> {
     let dir = DatasetDir {
         root: root.to_path_buf(),
     };
-    let mut phases: Vec<(String, Duration)> = Vec::new();
+    let mut phases: Vec<BuildPhase> = Vec::new();
     let mut src = SqliteSource::open(source).map_err(|e| format!("open source: {e}"))?;
+    let peak = || rss::peak_mib().ok();
     let t = Instant::now();
+    let _ = rss::reset_peak();
     let info = stage_snapshot(&dir, &mut src, &mut |_p: BuildProgress| {})
         .map_err(|e| format!("snapshot: {e}"))?;
-    phases.push(("snapshot".into(), t.elapsed()));
+    phases.push(BuildPhase::new("snapshot", t.elapsed(), peak()));
     drop(src);
     let t = Instant::now();
+    let _ = rss::reset_peak();
     let props = propose(&info.path, DEFAULT_K).map_err(|e| format!("propose: {e}"))?;
-    phases.push(("propose".into(), t.elapsed()));
+    phases.push(BuildPhase::new("propose", t.elapsed(), peak()));
 
     let mut tables: Vec<TableInfo> = Vec::new();
     let mut classes = Vec::new();
@@ -97,7 +103,55 @@ pub fn build(source: &Path, root: &Path) -> Result<Built, String> {
             }),
         }
     }
-    let entities = vec![
+    let entities = entities();
+    let schema = Schema {
+        dataset: name.parse().map_err(|_| "a bad dataset name".to_string())?,
+        tables,
+        entities,
+        joins: vec![],
+    };
+    let mut timeline: Vec<BuildPhase> = Vec::new();
+    let mut cur: Option<(Phase, Instant)> = None;
+    let phase_name = |p: Phase| format!("{p:?}").to_lowercase();
+    let t0 = Instant::now();
+    let _ = rss::reset_peak();
+    let m = finish(
+        &dir,
+        &schema,
+        DEFAULT_K,
+        &test_key(),
+        &mut |_| Ok(()),
+        &mut |p: BuildProgress| {
+            if cur.map(|c| c.0) != Some(p.phase) {
+                let now = Instant::now();
+                if let Some((lp, t)) = cur {
+                    timeline.push(BuildPhase::new(&phase_name(lp), now - t, peak()));
+                    let _ = rss::reset_peak();
+                }
+                cur = Some((p.phase, now));
+            }
+        },
+    )
+    .map_err(|e| format!("finish: {e}"))?;
+    if let Some((lp, t)) = cur {
+        timeline.push(BuildPhase::new(&phase_name(lp), t.elapsed(), peak()));
+    }
+    if timeline.is_empty() {
+        timeline.push(BuildPhase::new("finish", t0.elapsed(), peak()));
+    }
+    phases.extend(timeline);
+    Ok(Built {
+        manifest: m,
+        phases,
+        classes,
+        bytes: dir_bytes(root),
+    })
+}
+
+/// The bench's two entities: customers (first and last name, shown with the
+/// city) and products (name, shown with the category).
+pub fn entities() -> Vec<EntitySpec> {
+    vec![
         EntitySpec {
             table: "customers".into(),
             key: "id".into(),
@@ -114,46 +168,7 @@ pub fn build(source: &Path, root: &Path) -> Result<Built, String> {
             word: "product".into(),
             word_da: "produkt".into(),
         },
-    ];
-    let schema = Schema {
-        dataset: name.parse().map_err(|_| "a bad dataset name".to_string())?,
-        tables,
-        entities,
-    };
-    let mut timeline: Vec<(String, Duration)> = Vec::new();
-    let mut cur: Option<(Phase, Instant)> = None;
-    let phase_name = |p: Phase| format!("{p:?}").to_lowercase();
-    let t0 = Instant::now();
-    let m = finish(
-        &dir,
-        &schema,
-        DEFAULT_K,
-        &test_key(),
-        &mut |_| Ok(()),
-        &mut |p: BuildProgress| {
-            if cur.map(|c| c.0) != Some(p.phase) {
-                let now = Instant::now();
-                if let Some((lp, t)) = cur {
-                    timeline.push((phase_name(lp), now - t));
-                }
-                cur = Some((p.phase, now));
-            }
-        },
-    )
-    .map_err(|e| format!("finish: {e}"))?;
-    if let Some((lp, t)) = cur {
-        timeline.push((phase_name(lp), t.elapsed()));
-    }
-    if timeline.is_empty() {
-        timeline.push(("finish".into(), t0.elapsed()));
-    }
-    phases.extend(timeline);
-    Ok(Built {
-        manifest: m,
-        phases,
-        classes,
-        bytes: dir_bytes(root),
-    })
+    ]
 }
 
 /// The opened pieces the questions run against.

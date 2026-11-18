@@ -15,8 +15,14 @@ path = "src/lib.rs"
 name = "shield-bench"
 path = "src/main.rs"
 
+[features]
+# The ONNX name detector (`--ner model:<dir>`, plan 46). Off by default and
+# never on in CI: it links tract, and it needs a model on disk.
+ner-model = ["dep:saiife-shield-ner"]
+
 [dependencies]
 saiife-shield = { path = "../shield" }
+saiife-shield-ner = { path = "../shield-ner", optional = true }
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

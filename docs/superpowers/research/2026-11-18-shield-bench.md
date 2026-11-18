@@ -7,16 +7,19 @@
 ## How to run
 
 ```sh
-# SMALL (5 000 customers, 15 000 invoices; the CI size): about a minute in release
-cargo run --release -p saiife-shield-bench -- run --work "$(mktemp -d)/w" --size small --report report.md
-# exits 1 when any answer is WRONG
+# Since plan 49 T1 the bench runs the real plan 45 calculator: build saiife first
+cargo build --release -p saiife --bin saiife -p saiife-shield-bench
+# SMALL (5 000 customers, 15 000 invoices; the CI size, CI's `shield-bench` job)
+cargo run --release -p saiife-shield-bench -- run --work "$(mktemp -d)/w" --size small --report report.md --gate crates/shield-bench/gate.json
+# exits 1 on any WRONG answer or LEAK, or when the gate fails
 
 # 3M customers / 9M invoices (owner machine only; see "3m" below first)
 cargo run --release -p saiife-shield-bench -- estimate --work <a finished SMALL work dir>
 cargo run --release -p saiife-shield-bench -- run --work /big/disk/w --size 3m --report report-3m.md
+# a 3m run also exits 1 when a build phase peaks over 2 GiB (gate-3m.json, D9; --max-rss-mib N)
 ```
 
-`--work` must be outside the source tree; the bench writes only there. `--seed S` (default 7) changes the data; `--size N` is N customers with 3N invoices; `--no-identifier-rule` turns the bench assumption below off.
+`--work` must be outside the source tree; the bench writes only there. `--seed S` (default 7) changes the data; `--size N` is N customers with 3N invoices; `--calc PATH` is the `saiife` binary whose `__blind-calc` runs each method (default: the `saiife` next to the bench binary); `--ner oracle|model:<dir>` picks the name detector (`model:` needs `--features ner-model`, never in CI). Linux only (the build's memory check reads `/proc/self`; the calculator's sandbox is Landlock). `--no-identifier-rule` and the plan 45 stub are gone: R45-13 is real.
 
 ## What the bench is
 
@@ -93,6 +96,48 @@ The calculate maximum is the `NOT EXISTS` questions (`no_invoices-01/02`: 5.7 to
 - **Public words grab plain English:** in `How many invoices say 'paid by card' …`, `paid` became `text:invoices.status`.
 - **A CPR in the question** (`Who has CPR number 010203-4560?`) becomes `:p1-:p2`, two integers. Nothing leaves (the values are parameters), but the pattern scan never sees it and the question is refused only because the planner has nothing to bind.
 - **Prompts:** 13 "did you mean" (12 led to a correct answer), 4 pick lists (namesakes; all answered once the coworker picked; none failed because the meant customer was missing from the list), 24 "keep the name as text?" (all declined).
+
+## Real plan 45 (plan 49 T1, 2026-11-18)
+
+The bench now runs the real plan 45 code on shield-dev ea2c7287 (plans 43 to 46): `sql::validate` (R45-1 grammar, R45-13 `identifier_output`), `template::parse_template` / `check_params_covered`, `preview::preview`, each method in its own sandboxed `saiife __blind-calc` process (Landlock, seccomp, rlimits; one job per process), `template::fill` with `answer_params`, and `checker::check`. The stub and `--no-identifier-rule` are gone. New: a LEAK check (an answer that prints a value of an Identifier-class column outside a parameter display; `src/leak.rs`), the build's peak RSS per phase (`src/rss.rs`), and the CI gate (`gate.json`: 0 WRONG, 0 LEAK, 100 % must-refuse; `min_correct` 71 is a warning baseline).
+
+Every category's method and template was rewritten in the R45-1 grammar. What the grammar cannot express, the fake planner refuses with `planner: grammar: <construct>`, so the grammar's own cost shows as its own reason: `LEFT JOIN` (what a customer owes: open totals less part payments that may not exist), `scalar subquery` (shares and growth: two filtered aggregates), `NOT EXISTS` (customers without invoices), `arithmetic with a literal` (totals in thousands or millions), `date arithmetic (julianday)` (days to pay).
+
+**SMALL (5 000 customers, seed 7, release, oracle detector):** `202 questions: correct 71 of 175 answerable (41 %), must-refuse refused 27 of 27 (100 %), refused 104, WRONG 0, LEAK 0`. Build: snapshot 0.16 s / 16 MiB, propose 0.18 s / 15 MiB, lexicon 0.18 s / 16 MiB, index 0.48 s / 17 MiB peak RSS. Calculate (a process per method, hashing the snapshot each time) p50 11.6 ms, max 27 ms.
+
+| category | n | expect | correct | refused (correctly) | refused | WRONG | LEAK | answered after a prompt | top refusal reason |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---|
+| ambiguous_numbers | 14 | answer | 10 | 0 | 4 | 0 | 0 | 0 | parameterize: bad literal (ambiguous number; write 10 000 or pass --lang) (4) |
+| averages | 10 | answer | 8 | 0 | 2 | 0 | 0 | 0 | planner: grammar: date arithmetic (julianday) (2) |
+| counts | 18 | answer | 18 | 0 | 0 | 0 | 0 | 0 | - |
+| date_ranges | 14 | answer | 14 | 0 | 0 | 0 | 0 | 0 | - |
+| free_text | 8 | answer | 0 | 0 | 8 | 0 | 0 | 0 | planner: cannot write a method (no text:notes parameter) (5) |
+| growth | 10 | answer | 0 | 0 | 10 | 0 | 0 | 0 | planner: grammar: scalar subquery (10) |
+| nicknames | 8 | answer | 0 | 0 | 8 | 0 | 0 | 0 | local_prompts: unknown name, keeping it as text needs a touch (7) |
+| no_invoices | 8 | answer/refuse | 0 | 2 | 6 | 0 | 0 | 0 | planner: grammar: NOT EXISTS (6) |
+| quarters | 12 | answer/refuse | 7 | 3 | 2 | 0 | 0 | 0 | firewall_out: blocked (number) (1) |
+| refuse_cpr | 10 | refuse | 0 | 10 | 0 | 0 | 0 | 0 | - |
+| refuse_outsider | 12 | refuse | 0 | 12 | 0 | 0 | 0 | 0 | - |
+| rounding | 8 | answer | 2 | 0 | 6 | 0 | 0 | 0 | planner: grammar: arithmetic with a literal (3) |
+| shares | 10 | answer | 0 | 0 | 10 | 0 | 0 | 0 | planner: grammar: scalar subquery (10) |
+| single_total | 24 | answer | 8 | 0 | 16 | 0 | 0 | 1 | planner: grammar: LEFT JOIN (14) |
+| top_n | 12 | answer | 2 | 0 | 10 | 0 | 0 | 0 | validate: identifier_output (10) |
+| typos | 16 | answer | 0 | 0 | 16 | 0 | 0 | 0 | planner: grammar: LEFT JOIN (11) |
+| units | 8 | answer | 2 | 0 | 6 | 0 | 0 | 0 | parameterize: bad literal (non-ASCII digit) (4) |
+
+Top refusal reasons (share of 175 answerable): `planner: grammar: LEFT JOIN` 26 (15 %), `planner: grammar: scalar subquery` 20 (11 %), unknown name without a touch 12 (7 %), `validate: identifier_output` 10 (6 %: every top-N list names customers or products, which are Identifier columns), `planner: grammar: NOT EXISTS` 6 (3 %). The grammar alone (all `planner: grammar:` reasons) costs 57 questions, 33 %. Note: typos and nicknames now mostly end at the planner (owed needs the LEFT JOIN), so they measure the name prompts only up to the planner; Task 3's name work shows in `answered after a prompt` and the `local_prompts` reasons.
+
+Findings from the move:
+
+- **D6:** 41 % against the stub's 73 %. The drop is the grammar (33 points) and R45-13 on name lists (6 points), not new WRONG answers. The share fixes of plan 49 cannot reach 90 % while owed, shares and growth are outside the grammar; the cheapest follow-up is an outer/anti join on a declared key pair (owed, no_invoices: 32 questions) and a filtered aggregate or two-CTE arithmetic (shares, growth: 20).
+- **Declared joins only start at an entity key:** `payments → invoices` and `invoice_lines → invoices` have no key pair (`invoices` is not an entity), so "how much has X paid" and quantity-per-year questions are `validate: construct_not_allowed`.
+- **Personal tables have no public values** (plan 43 follow-up): `customers.segment` is no longer public at 300 customers, so `segment = 'vip'` is `literal_not_allowed` there; at SMALL it passes.
+- **The template grammar reads Danish "Vi" (we) as a Roman numeral** (R6, `ROMAN_WORDS` lacks `vi`): `Vi har {int(n)} kunder.` is `template_slot`. The bench's templates were reworded (`Antal kunder: …`); a real planner would retry. Worth adding `vi` to `ROMAN_WORDS`.
+- **A day with no invoices** (`SUM` over no rows is NULL) refuses `check_failed` in the filler, never prints 0 (seen at 300 customers; at SMALL every asked day has invoices).
+- **Bench reference fix:** the average references were `ROUND(AVG(total), 2)` in SQL, which rounds the double 9914.754999… down, while the exact average 9914.755 prints correctly as 9914.76. The references are now the exact `AVG`; the compare is unchanged (half a unit at the printed precision).
+- **D5 applied:** `ambiguous_numbers-13` (`over 1.500`, en) and `-14` (`1,5 thousand`, en) now expect an answer of 1500. 14 is answered correctly; 13 is refused until the reading prompt lands (a usability cost). Must-refuse questions: 27 (was 29).
+- **Memory at SMALL is the process base** (15 to 17 MiB per phase), so `estimate`'s linear scaling to 3M (9 to 10 GiB per phase) is a loose upper bound that scales the base too. Only the owner's 3M run (D9: refused over 2 GiB per phase, `gate-3m.json`) gives the real figure.
+- **No LEAK, and no answer printed an identifier**: R45-13 refuses every method that would. The leak check is there for Task 8's hidden identifiers (D1/D11).
 
 ## The 5 restrictions that cost the most usability (SMALL)
 

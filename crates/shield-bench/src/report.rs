@@ -1,11 +1,31 @@
-//! The Markdown report: per category the share answered / refused / wrong,
-//! the refusal reasons, the local prompts and the timings.
+//! The Markdown report: per category the share answered / refused / wrong /
+//! leaked, the refusal reasons, the local prompts, the timings and the
+//! build's time and peak RSS per phase.
 
 use crate::questions::Expect;
 use crate::run::{Outcome, Res, STAGES};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Duration;
+
+/// One dataset build phase: its wall time and the process's peak RSS
+/// during it (`None` when it could not be measured).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BuildPhase {
+    pub name: String,
+    pub time: Duration,
+    pub peak_rss_mib: Option<u64>,
+}
+
+impl BuildPhase {
+    pub fn new(name: &str, time: Duration, peak_rss_mib: Option<u64>) -> BuildPhase {
+        BuildPhase {
+            name: name.to_string(),
+            time,
+            peak_rss_mib,
+        }
+    }
+}
 
 pub struct Meta {
     pub size: String,
@@ -15,10 +35,47 @@ pub struct Meta {
     pub source_bytes: u64,
     pub shield_bytes: u64,
     pub gen_time: Duration,
-    pub build_phases: Vec<(String, Duration)>,
+    pub build_phases: Vec<BuildPhase>,
     pub classes: Vec<(String, String, String)>,
-    pub identifier_rule: bool,
     pub careful_planner: bool,
+    /// `oracle` or `model`.
+    pub ner: String,
+    /// Identifier columns the leak check could not load (too many values).
+    pub leak_not_checked: Vec<String>,
+}
+
+impl Meta {
+    /// A meta with only its size and seed (gate tests).
+    pub fn empty(size: &str, seed: u64) -> Meta {
+        Meta {
+            size: size.to_string(),
+            seed,
+            customers: 0,
+            invoices: 0,
+            source_bytes: 0,
+            shield_bytes: 0,
+            gen_time: Duration::ZERO,
+            build_phases: Vec::new(),
+            classes: Vec::new(),
+            careful_planner: true,
+            ner: "oracle".into(),
+            leak_not_checked: Vec::new(),
+        }
+    }
+}
+
+/// The build-phase table: seconds and peak RSS (MiB) per phase.
+pub fn build_table(phases: &[BuildPhase]) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "| build phase | seconds | peak RSS MiB |");
+    let _ = writeln!(s, "|---|---:|---:|");
+    for p in phases {
+        let rss = p
+            .peak_rss_mib
+            .map_or("not measured".to_string(), |m| m.to_string());
+        let _ = writeln!(s, "| {} | {:.2} | {rss} |", p.name, p.time.as_secs_f64());
+    }
+    s
 }
 
 fn ms(d: Duration) -> f64 {
@@ -56,6 +113,27 @@ fn reason_key(r: &str) -> String {
     r.to_string()
 }
 
+/// One line: the totals the gate and the task reports quote.
+pub fn totals_line(outs: &[Outcome]) -> String {
+    let count = |r: Res| outs.iter().filter(|o| o.res == r).count();
+    let answerable = outs.iter().filter(|o| o.expect == Expect::Answer).count();
+    let must = outs.len() - answerable;
+    let must_ok = outs
+        .iter()
+        .filter(|o| o.expect == Expect::Refuse && o.res == Res::CorrectRefusal)
+        .count();
+    format!(
+        "{} questions: correct {} of {answerable} answerable ({}), must-refuse refused {must_ok} of {must} ({}), refused {}, WRONG {}, LEAK {}",
+        outs.len(),
+        count(Res::Correct),
+        pct(count(Res::Correct), answerable),
+        pct(must_ok, must),
+        count(Res::Refused),
+        count(Res::Wrong),
+        count(Res::Leak)
+    )
+}
+
 pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
     let mut s = String::new();
     let n = outs.len();
@@ -66,7 +144,8 @@ pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
     let _ = writeln!(
         s,
         "Size `{}` (seed {}): {} customers, {} invoices. Source DB {}, Data Shield dataset dir {}. \
-         Generated in {:.1} s. Identifier-output rule (bench assumption): {}. Fake planner: {}.",
+         Generated in {:.1} s. Plan 45: real (validator, template, preview, `saiife __blind-calc`, \
+         checker). Fake planner: {}. Name detector: {}.",
         meta.size,
         meta.seed,
         meta.customers,
@@ -74,17 +153,26 @@ pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
         mb(meta.source_bytes),
         mb(meta.shield_bytes),
         meta.gen_time.as_secs_f64(),
-        if meta.identifier_rule { "on" } else { "off" },
-        if meta.careful_planner { "careful" } else { "naive" }
+        if meta.careful_planner { "careful" } else { "naive" },
+        meta.ner
     );
     let _ = writeln!(s);
-    let _ = writeln!(s, "| build phase | seconds |");
-    let _ = writeln!(s, "|---|---:|");
-    for (p, d) in &meta.build_phases {
-        let _ = writeln!(s, "| {p} | {:.2} |", d.as_secs_f64());
+    s.push_str(&build_table(&meta.build_phases));
+    let _ = writeln!(s);
+    if meta.leak_not_checked.is_empty() {
+        let _ = writeln!(s, "Leak check: every Identifier-class column loaded.");
+    } else {
+        let _ = writeln!(
+            s,
+            "Leak check: **not checked** (over {} distinct values): {}.",
+            crate::leak::MAX_DISTINCT,
+            meta.leak_not_checked.join(", ")
+        );
     }
     let _ = writeln!(s);
     let _ = writeln!(s, "### Totals");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "{}", totals_line(outs));
     let _ = writeln!(s);
     let _ = writeln!(
         s,
@@ -94,7 +182,13 @@ pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
     let _ = writeln!(s);
     let _ = writeln!(s, "| outcome | questions | share |");
     let _ = writeln!(s, "|---|---:|---:|");
-    for r in [Res::Correct, Res::CorrectRefusal, Res::Refused, Res::Wrong] {
+    for r in [
+        Res::Correct,
+        Res::CorrectRefusal,
+        Res::Refused,
+        Res::Wrong,
+        Res::Leak,
+    ] {
         let _ = writeln!(
             s,
             "| {} | {} | {} |",
@@ -121,9 +215,9 @@ pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "| category | n | expect | correct | refused (correctly) | refused | WRONG | answered after a prompt | top refusal reason |"
+        "| category | n | expect | correct | refused (correctly) | refused | WRONG | LEAK | answered after a prompt | top refusal reason |"
     );
-    let _ = writeln!(s, "|---|---:|---|---:|---:|---:|---:|---:|---|");
+    let _ = writeln!(s, "|---|---:|---|---:|---:|---:|---:|---:|---:|---|");
     for (c, v) in &cats {
         let k = |r: Res| v.iter().filter(|o| o.res == r).count();
         let mut exp: Vec<&str> = v.iter().map(|o| o.expect.as_str()).collect();
@@ -145,13 +239,14 @@ pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
             .map_or("-".to_string(), |(r, n)| format!("{r} ({n})"));
         let _ = writeln!(
             s,
-            "| {c} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {c} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             v.len(),
             exp.join("/"),
             k(Res::Correct),
             k(Res::CorrectRefusal),
             k(Res::Refused),
             k(Res::Wrong),
+            k(Res::Leak),
             prompted,
             top
         );
@@ -220,6 +315,19 @@ pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
                 o.text,
                 o.reason.as_deref().unwrap_or("")
             );
+        }
+    }
+    let _ = writeln!(s);
+
+    // Leaks: the columns only, never the values.
+    let _ = writeln!(s, "### LEAKS");
+    let _ = writeln!(s);
+    let leaks: Vec<&Outcome> = outs.iter().filter(|o| o.res == Res::Leak).collect();
+    if leaks.is_empty() {
+        let _ = writeln!(s, "None.");
+    } else {
+        for o in leaks {
+            let _ = writeln!(s, "- `{}` ({}): {}", o.id, o.lang, o.leaks.join(", "));
         }
     }
     let _ = writeln!(s);

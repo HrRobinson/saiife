@@ -16,17 +16,41 @@
 //! text parameter of a column (or the literal, which the planner may read in
 //! the cloud schema's public values). In templates `param(KEY)` names the
 //! parameter and `{nN}` inside a slot is its name.
+//!
+//! Every method is written in plan 45's R45-1 grammar (`sql.rs`). A question
+//! the grammar cannot express has a method `!grammar: <construct>`
+//! ([`grammar`]): the planner answers `needs_judgment` with that why, so the
+//! report shows the grammar's own cost as its own reason (`planner:
+//! grammar: NOT EXISTS`), apart from the validator's refusals of methods a
+//! planner can write.
 
 use saiife_shield::envelope::Envelope;
+use saiife_shield::plan::{parse_reply, PlanReply};
 
-/// What the planner returns (the plan 45 `PlanReply` shape, reduced).
+/// What the planner returns: plan 45's `PlanReply`, and the bench's reason
+/// when it says `needs_judgment` (the real reply carries no reason).
 #[derive(Debug, Clone)]
 pub struct Reply {
-    pub method: String,
-    pub template: String,
-    pub intent: String,
-    /// The planner says exact mode cannot answer; `why` is the missing kind.
-    pub needs_judgment: Option<String>,
+    pub reply: PlanReply,
+    pub why: Option<String>,
+}
+
+/// The method of a question the R45-1 grammar cannot express.
+pub fn grammar(construct: &str) -> String {
+    format!("!grammar: {construct}")
+}
+
+fn judgment(why: String) -> Reply {
+    Reply {
+        reply: PlanReply {
+            method: String::new(),
+            template: String::new(),
+            checks: Vec::new(),
+            intent: String::new(),
+            needs_judgment: true,
+        },
+        why: Some(why),
+    }
 }
 
 /// The seam for the real planner (plan 47's model client). TODO(plan 47):
@@ -234,29 +258,31 @@ fn fill_template(t: &str, k: &Kinds) -> String {
 impl Planner for FakePlanner {
     fn plan(&self, envelope: &Envelope, method: &str, template: &str) -> Reply {
         let k = Kinds { e: envelope };
+        if let Some(why) = method.strip_prefix('!') {
+            return judgment(why.to_string());
+        }
         if self.careful {
             if let Some(why) = trap(envelope, method) {
-                return Reply {
-                    method: String::new(),
-                    template: String::new(),
-                    intent: String::new(),
-                    needs_judgment: Some(why.to_string()),
-                };
+                return judgment(why.to_string());
             }
         }
         match fill_method(method, &k) {
-            Ok(m) => Reply {
-                method: m,
-                template: fill_template(template, &k),
-                intent: "Computes the asked figure from the schema.".into(),
-                needs_judgment: None,
-            },
-            Err(why) => Reply {
-                method: String::new(),
-                template: String::new(),
-                intent: String::new(),
-                needs_judgment: Some(why),
-            },
+            Ok(m) => {
+                let reply = PlanReply {
+                    method: m,
+                    template: fill_template(template, &k),
+                    checks: Vec::new(),
+                    intent: "Computes the asked figure from the schema.".into(),
+                    needs_judgment: false,
+                };
+                // The reply as the planner would send it: the size caps.
+                let text = serde_json::to_string(&reply).unwrap_or_default();
+                match parse_reply(&text) {
+                    Ok(reply) => Reply { reply, why: None },
+                    Err(c) => judgment(format!("reply refused ({})", c.as_str())),
+                }
+            }
+            Err(why) => judgment(why),
         }
     }
 }

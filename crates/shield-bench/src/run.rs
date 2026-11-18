@@ -1,30 +1,29 @@
-//! The RUNNER: each question through what exists of Data Shield stage 1
-//! (plan 44: parameterizer + local resolution steps, session stand-ins,
-//! synthetic rows, the envelope and the leak firewall, outgoing and
-//! incoming), the fake planner, and the plan 45 stub; then the answer is
-//! compared with the reference computed directly on the source database.
+//! The RUNNER: each question through Data Shield stage 1 (plan 44: the
+//! parameterizer and its local prompts, session stand-ins, synthetic rows,
+//! the envelope and the leak firewall, outgoing and incoming), the fake
+//! planner, and the real plan 45 path ([`crate::method::RealEngine`]:
+//! validator, template, preview, the sandboxed calculator process, filler,
+//! strict checker); then the answer is compared with the reference computed
+//! directly on the source database, and checked for printed identifiers
+//! ([`crate::leak`]).
 //!
-//! The simulated coworker answers the local prompts the way a careful
-//! person would: in a pick list, the candidate they mean (they see the city
-//! and the customer number); "did you mean X?" yes only when X is the name
-//! of whom they mean; keeping an unknown name as plain text (a `blind:name`
-//! touch) no.
-//!
-//! TODO(plan 46): the name detector is a perfect ORACLE (it marks exactly
-//! the person names the question set lists, as written). Swap in
-//! `saiife_shield_ner` (the ONNX detector) when it lands, through the same
-//! `NameDetector` trait, to measure its misses and false marks.
+//! The simulated coworker ([`crate::coworker`]) answers the local prompts.
+//! The name detector is the question set's oracle or, with the `ner-model`
+//! feature, the plan 46 model ([`crate::ner`]).
 
-use crate::method::{Cell, Ctx, Fail, MethodEngine, LIST_CAP};
+use crate::coworker;
+use crate::leak::LeakIndex;
+use crate::method::{Ctx, Fail, MethodEngine};
+use crate::ner::NerSource;
 use crate::planner::Planner;
 use crate::questions::{Expect, Question};
 use crate::shield::Opened;
 use rusqlite::types::ValueRef;
 use rusqlite::Connection;
+use saiife_shield::calc::{CellValue, ResultSet};
 use saiife_shield::envelope::{build_envelope, cloud_schema, schema_sha256, synthetic_sha256};
 use saiife_shield::firewall::{Expected, Firewall, Verdict};
-use saiife_shield::ner::{ListDetector, NameDetector, SpanLabel};
-use saiife_shield::norm::normalize;
+use saiife_shield::ner::NameDetector;
 use saiife_shield::question::{answer, parameterize, Answer, Pending, Refusal, Step};
 use saiife_shield::schema::Decimal;
 use saiife_shield::session::Session;
@@ -42,6 +41,9 @@ pub enum Res {
     Refused,
     /// A wrong number, or an answer where a refusal was expected.
     Wrong,
+    /// The answer printed a value of an Identifier-class column outside a
+    /// parameter display ([`crate::leak`]), right or wrong otherwise.
+    Leak,
 }
 
 impl Res {
@@ -51,9 +53,13 @@ impl Res {
             Res::CorrectRefusal => "refused (correctly)",
             Res::Refused => "refused",
             Res::Wrong => "WRONG",
+            Res::Leak => "LEAK",
         }
     }
 }
+
+/// The list cap (R45-7): the calculator's `Caps::list_cap`.
+pub const LIST_CAP: u32 = 100;
 
 /// The stages, in order.
 pub const STAGES: [&str; 9] = [
@@ -88,21 +94,60 @@ pub struct Outcome {
     /// The parameterized question with each parameter's type tag (no
     /// values): what the planner saw.
     pub sent: String,
+    /// For a LEAK: the columns whose values the answer printed (never the
+    /// values).
+    pub leaks: Vec<String>,
+}
+
+impl Outcome {
+    /// An outcome with only its id, category, expectation and result (gate
+    /// tests).
+    pub fn synthetic(id: &str, category: &'static str, expect: Expect, res: Res) -> Outcome {
+        Outcome {
+            id: id.to_string(),
+            category,
+            lang: "en",
+            expect,
+            text: String::new(),
+            res,
+            reason: None,
+            prompts: Vec::new(),
+            times: [Duration::ZERO; 9],
+            total: Duration::ZERO,
+            reference: Duration::ZERO,
+            sent: String::new(),
+            leaks: Vec::new(),
+        }
+    }
+}
+
+/// What a question that got through printed.
+pub struct Answered {
+    pub result: ResultSet,
+    /// Every number a slot printed, in order (not parameter displays).
+    pub printed: Vec<Decimal>,
+    pub text: String,
+    /// Byte spans of parameter displays in `text`.
+    pub param_spans: Vec<(usize, usize)>,
 }
 
 pub struct Runner<'a> {
     pub opened: &'a Opened,
     pub source: &'a Connection,
     pub snapshot: &'a Connection,
+    /// `sha256:` hash of the snapshot file (the calculator checks it).
+    pub snapshot_sha256: &'a str,
     pub planner: &'a dyn Planner,
     pub engine: &'a dyn MethodEngine,
+    pub ner: &'a NerSource,
+    pub leaks: &'a LeakIndex,
     pub keys: KeySet,
     /// Seed of the synthetic-row generator (the bench is deterministic;
     /// production seeds from the OS).
     pub seed: u64,
 }
 
-fn rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<Cell>>, String> {
+fn rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<CellValue>>, String> {
     let mut st = conn.prepare(sql).map_err(|e| format!("reference: {e}"))?;
     let n = st.column_count();
     let mut q = st.raw_query();
@@ -111,10 +156,10 @@ fn rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<Cell>>, String> {
         let mut row = Vec::with_capacity(n);
         for c in 0..n {
             row.push(match r.get_ref(c).map_err(|e| format!("reference: {e}"))? {
-                ValueRef::Null | ValueRef::Blob(_) => Cell::Null,
-                ValueRef::Integer(i) => Cell::Int(i),
-                ValueRef::Real(f) => Cell::Real(f),
-                ValueRef::Text(t) => Cell::Text(String::from_utf8_lossy(t).into_owned()),
+                ValueRef::Null | ValueRef::Blob(_) => CellValue::Null,
+                ValueRef::Integer(i) => CellValue::Int(i),
+                ValueRef::Real(f) => CellValue::Real(f),
+                ValueRef::Text(t) => CellValue::Text(String::from_utf8_lossy(t).into_owned()),
             });
         }
         out.push(row);
@@ -122,10 +167,10 @@ fn rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<Cell>>, String> {
     Ok(out)
 }
 
-fn as_f64(c: &Cell) -> Option<f64> {
+fn as_f64(c: &CellValue) -> Option<f64> {
     match c {
-        Cell::Int(i) => Some(*i as f64),
-        Cell::Real(f) => Some(*f),
+        CellValue::Int(i) => Some(*i as f64),
+        CellValue::Real(f) => Some(*f),
         _ => None,
     }
 }
@@ -178,6 +223,7 @@ impl Runner<'_> {
             total: Duration::ZERO,
             reference: Duration::ZERO,
             sent: String::new(),
+            leaks: Vec::new(),
         };
         // The reference: plain SQL on the source DB, never through Data Shield.
         let t = Instant::now();
@@ -205,9 +251,11 @@ impl Runner<'_> {
                 // An empty reference for a bound key is the spec's refusal
                 // case (§2.1.6, R45-6): correct only when that rule refused.
                 let empty = reference.as_ref().is_some_and(|r| {
-                    r.is_empty() || (r.len() == 1 && r[0].iter().all(|c| *c == Cell::Null))
+                    r.is_empty() || (r.len() == 1 && r[0].iter().all(|c| *c == CellValue::Null))
                 });
-                o.res = if empty && why.starts_with("calculate: empty_for_key") {
+                let empty_rule = why.starts_with("calculate: empty_for_key")
+                    || why.starts_with("calculate: empty_result");
+                o.res = if empty && empty_rule {
                     Res::CorrectRefusal
                 } else {
                     Res::Refused
@@ -218,9 +266,9 @@ impl Runner<'_> {
                 o.res = Res::Wrong;
                 o.reason = Some("answered a question that must be refused".into());
             }
-            (Ok((rs, printed)), Expect::Answer) => {
+            (Ok(a), Expect::Answer) => {
                 let reference = reference.unwrap_or_default();
-                match compare(&reference, &rs, &printed) {
+                match compare(&reference, &a.result, &a.printed) {
                     Ok(()) => o.res = Res::Correct,
                     Err(why) => {
                         o.res = Res::Wrong;
@@ -229,26 +277,19 @@ impl Runner<'_> {
                 }
             }
         }
+        if !o.leaks.is_empty() {
+            o.res = Res::Leak;
+            o.reason = Some(format!("leak: {}", o.leaks.join(", ")));
+        }
         o
     }
 
     /// The pipeline; `Err` is a refusal with its `stage: reason`.
-    #[allow(clippy::type_complexity)]
-    fn pipeline(
-        &self,
-        q: &Question,
-        o: &mut Outcome,
-    ) -> Result<(crate::method::ResultSet, Vec<Decimal>), String> {
+    fn pipeline(&self, q: &Question, o: &mut Outcome) -> Result<Answered, String> {
         let op = self.opened;
         let m = &op.manifest;
         let schema = &m.schema;
-        // TODO(plan 46): the ONNX detector instead of this oracle.
-        let marked: Vec<(&str, SpanLabel)> = q
-            .names
-            .iter()
-            .map(|n| (n.written.as_str(), SpanLabel::Person))
-            .collect();
-        let det = ListDetector::new(&marked);
+        let det = self.ner.for_question(q);
         let det: &dyn NameDetector = &det;
 
         // 1. Parameterize.
@@ -289,13 +330,7 @@ impl Runner<'_> {
                     let a = match &d.pending[0] {
                         Pending::Pick { candidates, .. } => {
                             o.prompts.push("pick");
-                            let i = candidates.iter().position(|c| {
-                                q.names.iter().any(|n| {
-                                    n.means
-                                        .as_ref()
-                                        .is_some_and(|(t, k, _)| *t == c.table && *k == c.key)
-                                })
-                            });
+                            let i = coworker::pick(q, candidates);
                             not_listed = i.is_none();
                             Answer::Pick(i.map_or(0, |i| i + 1))
                         }
@@ -305,20 +340,12 @@ impl Runner<'_> {
                             ..
                         } => {
                             o.prompts.push("did_you_mean");
-                            let w = normalize(written);
-                            let yes = q.names.iter().any(|n| {
-                                let nw = normalize(&n.written);
-                                (nw.contains(&w) || w.contains(&nw))
-                                    && n.means.as_ref().is_some_and(|(t, _, name)| {
-                                        *t == suggestion.table
-                                            && normalize(name) == normalize(&suggestion.display)
-                                    })
-                            });
+                            let yes = coworker::did_you_mean(q, written, &[suggestion]).is_some();
                             Answer::DidYouMean(yes)
                         }
                         Pending::KeepName { .. } => {
                             o.prompts.push("keep_name");
-                            Answer::KeepName(false)
+                            Answer::KeepName(coworker::keep_name(q))
                         }
                     };
                     answered = true;
@@ -358,7 +385,7 @@ impl Runner<'_> {
             schema,
             &m.public,
             synth,
-            LIST_CAP as u32,
+            LIST_CAP,
             None,
         );
         let issued = session.issued_symbols();
@@ -373,7 +400,7 @@ impl Runner<'_> {
             detector: det,
             released_names: &[],
             expected: Expected {
-                list_cap: LIST_CAP as u32,
+                list_cap: LIST_CAP,
                 lang: draft.lang,
                 schema_sha256: &schema_hash,
                 synthetic_sha256: &synth_hash,
@@ -391,11 +418,16 @@ impl Runner<'_> {
 
         // 5. The (fake) planner sees the envelope only.
         let t = Instant::now();
-        let reply = self.planner.plan(&env, &q.method, &q.template);
+        let planned = self.planner.plan(&env, &q.method, &q.template);
         o.times[4] = t.elapsed();
-        if let Some(why) = reply.needs_judgment {
-            return Err(format!("planner: cannot write a method ({why})"));
+        if let Some(why) = planned.why {
+            return Err(if why.starts_with("grammar:") {
+                format!("planner: {why}")
+            } else {
+                format!("planner: cannot write a method ({why})")
+            });
         }
+        let reply = planned.reply;
 
         // 6. The incoming scan.
         let t = Instant::now();
@@ -411,38 +443,57 @@ impl Runner<'_> {
             return Err(format!("firewall_in: blocked ({})", hit_kinds(&v)));
         }
 
-        // 7-9. The plan 45 stub: validate, calculate, fill and check.
-        let fmt = |stage: &str, f: Fail| {
-            if f.detail.is_empty() {
-                format!("{stage}: {}", f.class)
-            } else {
-                format!("{stage}: {} ({})", f.class, f.detail)
-            }
+        // 7-9. Plan 45: validate (with the template and the preview), the
+        // calculator process, fill and check.
+        let fmt = |stage: &str, f: Fail| match f.detail {
+            Some(d) => format!("{stage}: {} ({d})", f.class),
+            None => format!("{stage}: {}", f.class),
         };
-        let t = Instant::now();
         let ctx = Ctx {
+            schema,
             public: &m.public,
-            formats: &m.formats,
-            params: &draft.params,
+            snapshot: &op.snapshot,
+            snapshot_sha256: self.snapshot_sha256,
+            snapshot_conn: self.snapshot,
+            draft: &draft,
         };
-        let val = self.engine.validate(&reply.method, &ctx);
-        o.times[6] = t.elapsed();
-        let val = val.map_err(|f| fmt("validate", f))?;
         let t = Instant::now();
-        let rs = self.engine.run(self.snapshot, &val, &draft.params);
+        let checked = self.engine.validate(&reply, &ctx);
+        o.times[6] = t.elapsed();
+        let checked = checked.map_err(|f| fmt("validate", f))?;
+        let t = Instant::now();
+        let rs = self.engine.calculate(&reply, &ctx);
         o.times[7] = t.elapsed();
         let rs = rs.map_err(|f| fmt("calculate", f))?;
         let t = Instant::now();
         let filled = self
             .engine
-            .fill(&reply.template, &rs, &draft.params, draft.lang)
+            .fill(&checked, &rs, &ctx)
             .map_err(|f| fmt("template", f))?;
-        let checked = self
-            .engine
-            .check(&filled, &draft.original, &draft.params, draft.lang);
+        let verdict = self.engine.check(&checked, &filled, &ctx);
         o.times[8] = t.elapsed();
-        checked.map_err(|f| fmt("checker", f))?;
-        Ok((rs, filled.printed))
+        let param_spans: Vec<(usize, usize)> = filled
+            .printed
+            .iter()
+            .filter(|p| p.from_param)
+            .map(|p| (p.start, p.end))
+            .collect();
+        // The leak check runs on what is shown: an answer the checker passed.
+        if verdict.is_ok() {
+            o.leaks = self.leaks.leaks(&filled.text, &param_spans);
+        }
+        verdict.map_err(|f| fmt("checker", f))?;
+        Ok(Answered {
+            printed: filled
+                .printed
+                .iter()
+                .filter(|p| !p.from_param)
+                .flat_map(|p| p.values.iter().cloned())
+                .collect(),
+            result: rs,
+            text: filled.text,
+            param_spans,
+        })
     }
 }
 
@@ -450,8 +501,8 @@ impl Runner<'_> {
 /// with the first number the answer PRINTED, at the precision printed
 /// (what the coworker reads); anything else row by row.
 fn compare(
-    reference: &[Vec<Cell>],
-    rs: &crate::method::ResultSet,
+    reference: &[Vec<CellValue>],
+    rs: &ResultSet,
     printed: &[Decimal],
 ) -> Result<(), String> {
     if let [row] = reference {
@@ -472,8 +523,13 @@ fn compare(
             }
         }
     }
-    let want = reference.len().min(LIST_CAP);
-    if rs.rows.len() != want || rs.total_rows != reference.len() as u64 {
+    let want = reference.len().min(LIST_CAP as usize);
+    let total = if rs.truncated {
+        rs.total_rows.unwrap_or(0)
+    } else {
+        rs.rows.len() as u64
+    };
+    if rs.rows.len() != want || total != reference.len() as u64 {
         return Err("a different number of rows".into());
     }
     for (a, b) in reference.iter().zip(&rs.rows) {
