@@ -5,10 +5,12 @@
 mod fixtures;
 
 use fixtures::Rng;
+use saiife_shield::lang::{text_form_bad, PeriodKind};
 use saiife_shield::lexicon::{build_lexicon, Lexicon, MAX_CANDIDATES};
 use saiife_shield::ner::{DetectError, ListDetector, NameDetector, NameSpan, SpanLabel};
 use saiife_shield::question::{
-    answer, parameterize, template_key, Answer, Draft, Pending, Refusal, Step,
+    answer, parameterize, parameterize_with, template_key, Answer, Draft, ParamOptions, Pending,
+    Refusal, Step, NO_YEAR,
 };
 use saiife_shield::schema::{
     Bound, ColType, ColumnClass, ColumnInfo, Decimal, EntitySpec, Lang, ParamType, Schema,
@@ -507,12 +509,13 @@ fn case_folding_never_shifts_offsets() {
     let f = fx();
     let q = "İİİ \u{212A}\u{212A} straße søren ærø, SØREN ÆRØ? ẞ";
     let d = ready(run(&f, q, &none()));
-    assert_eq!(d.text, "İİİ \u{212A}\u{212A} straße :p1, :p2? ẞ");
+    // Plan 49 review round 4: the draft text is NFC (the Kelvin sign is K).
+    assert_eq!(d.text, "İİİ KK straße :p1, :p2? ẞ");
     assert_eq!(d.original, q);
     let q = "Ze\u{301}lie İstanbul Anna Berg";
     let det = ListDetector::new(&[("Ze\u{301}lie İstanbul", SpanLabel::Person)]);
     let d = ask(run(&f, q, &det));
-    assert_eq!(d.text, "Ze\u{301}lie İstanbul :p1");
+    assert_eq!(d.text, "Zélie İstanbul :p1");
     assert!(
         matches!(&d.pending[0], Pending::KeepName { name, .. } if name == "Ze\u{301}lie İstanbul")
     );
@@ -704,10 +707,21 @@ struct Tally {
     parsed: usize,
     asked: usize,
     answered_ready: usize,
+    /// Refused locally for a character out of the firewall's text form.
+    form_refused: usize,
 }
 
 fn check(step: Result<Step, saiife_shield::ShieldError>, f: &Fx, r: &mut Rng, t: &mut Tally) {
     let Ok(mut step) = step else { return };
+    if matches!(
+        step,
+        Step::Refuse(Refusal::BadLiteral {
+            why: TEXT_FORM_LOCAL,
+            ..
+        })
+    ) {
+        t.form_refused += 1;
+    }
     if !matches!(step, Step::Refuse(_)) {
         t.parsed += 1;
     }
@@ -720,6 +734,8 @@ fn check(step: Result<Step, saiife_shield::ShieldError>, f: &Fx, r: &mut Rng, t:
         let d = match step {
             Step::Ask(d) => d,
             Step::Ready(d) => {
+                // Review round 4: a draft never fails the firewall's form.
+                assert_eq!(text_form_bad(&d.text), None, "{:?}", d.text);
                 let (k, _) = template_key(&d);
                 assert!(!k.ends_with('?'));
                 for (i, p) in d.params.iter().enumerate() {
@@ -734,6 +750,7 @@ fn check(step: Result<Step, saiife_shield::ShieldError>, f: &Fx, r: &mut Rng, t:
             }
             Step::Refuse(_) => return,
         };
+        assert_eq!(text_form_bad(&d.text), None, "{:?}", d.text);
         let (a, past_list) = match &d.pending[0] {
             Pending::Pick { candidates, .. } => {
                 let n = r.below(candidates.len() as u64 + 2) as usize;
@@ -741,6 +758,10 @@ fn check(step: Result<Step, saiife_shield::ShieldError>, f: &Fx, r: &mut Rng, t:
             }
             Pending::DidYouMean { .. } => (Answer::DidYouMean(r.below(2) == 0), false),
             Pending::KeepName { .. } => (Answer::KeepName(r.below(2) == 0), false),
+            Pending::PeriodYear { .. } => {
+                let y = [None, Some(2025), Some(999)][r.below(3) as usize];
+                (Answer::PeriodYear(y), false)
+            }
         };
         answered = true;
         match answer(d, a, &f.lex) {
@@ -796,8 +817,11 @@ fn never_panics_on_arbitrary_text() {
     // A floor: most generated questions parse, many ask, and answers lead
     // to Ready drafts. (Random pieces often put two literals side by side
     // or beside a period word, which the split-meaning rules refuse.)
+    // Review round 4: the Hebrew, Arabic, lone combining mark and
+    // fullwidth digit pieces now refuse locally by design (text form), so
+    // the floors are lower and those refusals have a floor of their own.
     assert!(
-        t.parsed >= 250 && t.asked >= 50 && t.answered_ready >= 20,
+        t.parsed >= 150 && t.asked >= 40 && t.answered_ready >= 12 && t.form_refused >= 50,
         "{t:?}"
     );
 }
@@ -1076,7 +1100,9 @@ fn minus_sign_stays_in_the_text() {
 
 // ------------------------------- plan 44 follow-up: bench item 1 (meaning) ----
 
-use saiife_shield::question::{DECOMPOSED, ONE_SCALE_TWO_NUMBERS, SIDE_BY_SIDE, UNBOUND_WORD};
+use saiife_shield::question::{
+    DECOMPOSED, FORMAT_CHAR, ONE_SCALE_TWO_NUMBERS, SIDE_BY_SIDE, TEXT_FORM_LOCAL, UNBOUND_WORD,
+};
 
 /// The closed word list the parameterizer must never leave beside a `:pN`
 /// (with `of`/`af`/`the` skipped): a period, an ordinal, a fraction or a
@@ -1228,14 +1254,11 @@ fn bench_cases_bind_as_one_parameter() {
 #[test]
 fn an_unbound_period_ordinal_or_scale_word_refuses() {
     let f = fx();
+    // Plan 49 R49-3: an ordinal period with no year is a year prompt now
+    // (`open_quarter_prompts`), and `the last quarter of 2024` binds as Q4
+    // 2024 (`relative_period_with_year`).
     for q in [
-        // An ordinal period with no year: `:p1 halvår`, `the :p1 quarter`.
-        "Hvad var omsætningen i første halvår?",
-        "Hvad var omsætningen i 1. halvår?",
-        "What was the revenue in the second quarter?",
-        "Hvad var omsætningen i andet kvartal?",
         // A year beside a period it does not cover.
-        "What was the revenue in the last quarter of 2024?",
         "What was the revenue per quarter 2024?",
         "What was the revenue in Q1-Q2 2024?",
         // A fraction beside a scale: `half :p1` (= a million).
@@ -1257,6 +1280,7 @@ fn an_unbound_period_ordinal_or_scale_word_refuses() {
 fn numbers_side_by_side_refuse() {
     let f = fx();
     for q in [
+        // Review F1: an ordinal before digits is a number (fail closed).
         "Show the first 10 customers",
         "What was the revenue in 2023/2024?",
         "Who has number 010203-4560?",
@@ -1453,4 +1477,628 @@ fn review_binding_cases() {
         &none(),
     ));
     assert_eq!(d.text, "What was the revenue in the last :p1 months?");
+}
+
+// ------------------------------- plan 49 T4: units, fractions, periods ----
+
+fn run_on(f: &Fx, q: &str, today: &str) -> Step {
+    let o = ParamOptions {
+        lang: None,
+        today: today.into(),
+    };
+    parameterize_with(q, &o, &f.schema, &f.lex, &none()).unwrap()
+}
+
+fn date_range(a: &str, b: &str) -> Option<Bound> {
+    Some(Bound::DateRange(a.into(), b.into()))
+}
+
+/// The `PeriodYear` step of a draft: (param, written, kind, default year).
+fn period_year(d: &Draft) -> (String, String, PeriodKind, u32) {
+    match &d.pending[0] {
+        Pending::PeriodYear {
+            param,
+            written,
+            kind,
+            default_year,
+        } => (param.clone(), written.clone(), *kind, *default_year),
+        other => panic!("expected PeriodYear, got {other:?}"),
+    }
+}
+
+#[test]
+fn units_and_fractions_bind() {
+    let f = fx();
+    let d = ready(run(&f, "Hvor mange m² Klinker over 12 m2?", &none()));
+    assert_eq!(d.text, "Hvor mange m2 Klinker over :p1 m2?");
+    assert_eq!(d.params.len(), 1);
+    assert_eq!(d.params[0].bound, Some(Bound::Integer(12)));
+    let d = ready(run(&f, "Which orders weigh over 1½ kg?", &none()));
+    assert_eq!(d.text, "Which orders weigh over :p1 kg?");
+    assert_eq!(d.params[0].bound, Some(Bound::Amount(dec("1.5"))));
+    let d = ready(run(&f, "Which orders hold under ¾ L?", &none()));
+    assert_eq!(d.params[0].bound, Some(Bound::Amount(dec("0.75"))));
+    // `2 ¾` with a space is two numbers side by side.
+    assert_eq!(
+        bad_literal_why(run(&f, "Which orders weigh over 2 ¾ kg?", &none())),
+        SIDE_BY_SIDE
+    );
+    // A lone `²` and `⅓` still refuse.
+    for q in ["Which areas are over 12 ²?", "Which orders hold ⅓ L?"] {
+        assert_eq!(
+            bad_literal_why(run(&f, q, &none())),
+            "non-ASCII digit",
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn open_quarter_prompts() {
+    let f = fx();
+    let d = ask(run_on(&f, "How many invoices in Q3?", "2026-11-18"));
+    assert_eq!(d.text, "How many invoices in :p1?");
+    assert_eq!(d.params.len(), 1);
+    assert_eq!(d.params[0].ty, ParamType::DateRange);
+    assert_eq!(d.params[0].bound, None);
+    assert_eq!(
+        period_year(&d),
+        ("p1".into(), "Q3".into(), PeriodKind::Quarter(3), 2026)
+    );
+    let r = ready(answer(d.clone(), Answer::PeriodYear(Some(2026)), &f.lex).unwrap());
+    assert_eq!(r.text, "How many invoices in :p1?");
+    assert_eq!(r.params[0].bound, date_range("2026-07-01", "2026-10-01"));
+    assert!(
+        r.params[0].display.contains("2026"),
+        "{}",
+        r.params[0].display
+    );
+    // A typed year binds that year.
+    let r = ready(answer(d.clone(), Answer::PeriodYear(Some(2024)), &f.lex).unwrap());
+    assert_eq!(r.params[0].bound, date_range("2024-07-01", "2024-10-01"));
+    // A year out of range refuses.
+    for y in [999, 9999] {
+        assert!(matches!(
+            answer(d.clone(), Answer::PeriodYear(Some(y)), &f.lex).unwrap(),
+            Step::Refuse(Refusal::BadLiteral { .. })
+        ));
+    }
+    // Danish forms ask too, in question order with other steps.
+    for (q, w, k) in [
+        (
+            "Hvor mange fakturaer i 3. kvartal?",
+            "3. kvartal",
+            PeriodKind::Quarter(3),
+        ),
+        (
+            "Hvor mange fakturaer i første kvartal?",
+            "første kvartal",
+            PeriodKind::Quarter(1),
+        ),
+        (
+            "Hvor mange fakturaer i andet halvår?",
+            "andet halvår",
+            PeriodKind::Half(2),
+        ),
+        (
+            "How many invoices in the first half?",
+            "first half",
+            PeriodKind::Half(1),
+        ),
+        ("How many invoices in H1?", "H1", PeriodKind::Half(1)),
+    ] {
+        let d = ask(run_on(&f, q, "2026-11-18"));
+        let (p, written, kind, _) = period_year(&d);
+        assert_eq!((p.as_str(), written.as_str(), kind), ("p1", w, k), "{q}");
+        assert!(!split_beside_param(&d.text), "{q}");
+    }
+    // The prompt hides what the user wrote in Debug.
+    let d = ask(run_on(&f, "How many invoices in Q3?", "2026-11-18"));
+    let dbg = format!("{:?}", d.pending[0]);
+    assert!(dbg.contains("PeriodYear") && !dbg.contains("Q3"), "{dbg}");
+    assert_eq!(
+        format!("{:?}", Answer::PeriodYear(Some(2026))),
+        "PeriodYear(Some(2026))"
+    );
+}
+
+#[test]
+fn period_default_on_boundaries() {
+    let f = fx();
+    for (q, today, want) in [
+        ("How many invoices in Q3?", "2026-10-01", 2026),
+        ("How many invoices in Q3?", "2026-09-30", 2025),
+        ("How many invoices in Q4?", "2026-12-31", 2025),
+        ("How many invoices in Q4?", "2026-11-18", 2025),
+        ("Hvor mange fakturaer i andet halvår?", "2026-11-18", 2025),
+        ("Hvor mange fakturaer i første halvår?", "2026-11-18", 2026),
+    ] {
+        let d = ask(run_on(&f, q, today));
+        assert_eq!(period_year(&d).3, want, "{q} on {today}");
+    }
+}
+
+#[test]
+fn relative_period_with_year() {
+    let f = fx();
+    for (q, text, want) in [
+        (
+            "What was the revenue in the last quarter of 2025?",
+            "What was the revenue in the :p1?",
+            date_range("2025-10-01", "2026-01-01"),
+        ),
+        (
+            "Hvad var omsætningen i sidste kvartal 2025?",
+            "Hvad var omsætningen i :p1?",
+            date_range("2025-10-01", "2026-01-01"),
+        ),
+        (
+            "Hvad var omsætningen i sidste halvår 2025?",
+            "Hvad var omsætningen i :p1?",
+            date_range("2025-07-01", "2026-01-01"),
+        ),
+    ] {
+        let d = ready(run_on(&f, q, "2026-11-18"));
+        assert_eq!(d.text, text, "{q}");
+        assert_eq!(d.params.len(), 1, "{q}");
+        assert_eq!(d.params[0].ty, ParamType::DateRange, "{q}");
+        assert_eq!(d.params[0].bound, want, "{q}");
+    }
+}
+
+#[test]
+fn relative_periods_bind() {
+    let f = fx();
+    for (q, want) in [
+        (
+            "How many invoices in the last quarter?",
+            date_range("2026-07-01", "2026-10-01"),
+        ),
+        (
+            "Hvor mange fakturaer i dette kvartal?",
+            date_range("2026-10-01", "2027-01-01"),
+        ),
+        (
+            "Hvor mange fakturaer i sidste halvår?",
+            date_range("2026-01-01", "2026-07-01"),
+        ),
+        (
+            "How many invoices this quarter?",
+            date_range("2026-10-01", "2027-01-01"),
+        ),
+        (
+            "Hvor mange fakturaer i forrige kvartal?",
+            date_range("2026-07-01", "2026-10-01"),
+        ),
+        (
+            "Hvor mange fakturaer i indeværende kvartal?",
+            date_range("2026-10-01", "2027-01-01"),
+        ),
+    ] {
+        let d = ready(run_on(&f, q, "2026-11-18"));
+        assert_eq!(d.params.len(), 1, "{q}");
+        assert_eq!(d.params[0].bound, want, "{q}");
+        assert!(d.params[0].display.contains("2026"), "{q}");
+    }
+    // No year, `of` or number after it, but `of the year`: no binding,
+    // refuses locally: the cloud never resolves a relative period with its
+    // own clock (review F3).
+    for q in [
+        "How many invoices in the last quarter of the year?",
+        "Hvor mange fakturaer i sidste kvartal af året?",
+        "How many invoices in this quarter of 2025?",
+    ] {
+        assert_eq!(
+            bad_literal_why(run_on(&f, q, "2026-11-18")),
+            UNBOUND_WORD,
+            "{q}"
+        );
+    }
+    // A number after it: the period word beside it refuses.
+    assert!(matches!(
+        run_on(
+            &f,
+            "How many invoices in the last quarter 10?",
+            "2026-11-18"
+        ),
+        Step::Refuse(Refusal::BadLiteral { .. })
+    ));
+    // A bad `today` is an error, never a guess.
+    let o = ParamOptions {
+        lang: None,
+        today: "2026-13-01".into(),
+    };
+    assert!(parameterize_with("in Q3", &o, &f.schema, &f.lex, &none()).is_err());
+}
+
+#[test]
+fn declined_year_refuses() {
+    let f = fx();
+    let q = "How many invoices in Q3?";
+    let d = ask(run_on(&f, q, "2026-11-18"));
+    let at = q.find("Q3").unwrap();
+    match answer(d, Answer::PeriodYear(None), &f.lex).unwrap() {
+        Step::Refuse(Refusal::BadLiteral { span, why }) => {
+            assert_eq!(why, NO_YEAR);
+            assert_eq!(NO_YEAR, "no year given");
+            assert_eq!(span, (at, at + 2));
+        }
+        other => panic!("{other:?}"),
+    }
+    // A wrong kind of answer is an error.
+    let d = ask(run_on(&f, q, "2026-11-18"));
+    assert!(answer(d, Answer::Pick(1), &f.lex).is_err());
+}
+
+#[test]
+fn bad_open_period_refuses() {
+    let f = fx();
+    for q in [
+        "How many invoices in Q5?",
+        "Hvor mange fakturaer i 5. kvartal?",
+        "How many invoices in H3?",
+    ] {
+        assert!(
+            matches!(
+                run_on(&f, q, "2026-11-18"),
+                Step::Refuse(Refusal::BadLiteral { .. })
+            ),
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn followup_forms_unchanged() {
+    let f = fx();
+    let today = "2026-11-18";
+    for (q, want) in [
+        (
+            "Hvad var omsætningen i første halvår 2024?",
+            date_range("2024-01-01", "2024-07-01"),
+        ),
+        (
+            "What was the revenue in H1 2024?",
+            date_range("2024-01-01", "2024-07-01"),
+        ),
+        (
+            "What was the revenue in the second quarter of 2025?",
+            date_range("2025-04-01", "2025-07-01"),
+        ),
+        (
+            "Hvad var omsætningen i 2025 Q2?",
+            date_range("2025-04-01", "2025-07-01"),
+        ),
+        (
+            "Hvad var omsætningen i Q2 af 2025?",
+            date_range("2025-04-01", "2025-07-01"),
+        ),
+        (
+            "How many invoices are over 1,5 thousand?",
+            Some(Bound::Amount(dec("1500"))),
+        ),
+    ] {
+        let d = ready(run_on(&f, q, today));
+        assert_eq!(d.params.len(), 1, "{q}");
+        assert_eq!(d.params[0].bound, want, "{q}");
+    }
+    for q in [
+        "What was the revenue in Q2 in 2025?",
+        "What was the revenue for H1 FY 2024?",
+        "What was the revenue in Q1 and Q2 2024?",
+        "What was the revenue in H1 (2024)?",
+        "Hvad var omsætningen i første og andet halvår 2024?",
+        "What was the revenue in the 3rd month of 2024?",
+        "What was one quarter of 2025 revenue?",
+    ] {
+        assert!(
+            matches!(
+                run_on(&f, q, today),
+                Step::Refuse(Refusal::BadLiteral { .. })
+            ),
+            "{q}"
+        );
+    }
+}
+
+// ----------------------------------------- plan 49 T4 review fix round 1 ----
+
+/// F2: spans and `original` refer to the question as written; only
+/// `text` holds the folded unit.
+#[test]
+fn spans_point_into_the_question() {
+    let f = fx();
+    let q = "Area m² over ⅓";
+    let at = q.find('⅓').unwrap();
+    match run_on(&f, q, "2026-11-18") {
+        Step::Refuse(Refusal::BadLiteral { span, .. }) => {
+            assert_eq!(span, (at, at + '⅓'.len_utf8()))
+        }
+        other => panic!("{other:?}"),
+    }
+    let q = "Hvor mange m² Klinker over 12 m2?";
+    let d = ready(run_on(&f, q, "2026-11-18"));
+    assert_eq!(d.original, q);
+    assert_eq!(d.text, "Hvor mange m2 Klinker over :p1 m2?");
+    // A declined year after a unit: the span is the period's bytes in the
+    // question as written.
+    let q = "How many m² in Q3?";
+    let d = ask(run_on(&f, q, "2026-11-18"));
+    assert_eq!(d.original, q);
+    let at = q.find("Q3").unwrap();
+    match answer(d, Answer::PeriodYear(None), &f.lex).unwrap() {
+        Step::Refuse(Refusal::BadLiteral { span, why }) => {
+            assert_eq!((span, why), ((at, at + 2), NO_YEAR))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+// ------------------------------- plan 49 T4 round 3: no ordinal exemption ----
+
+/// An ordinal word is a number, as before T4: bound or refused, never left
+/// as text. Inside a period or date literal it is part of that literal.
+#[test]
+fn ordinal_word_alone_is_a_number() {
+    let f = fx();
+    let today = "2026-11-18";
+    for (q, word) in [
+        ("Hvad skylder en anden kunde i Odense?", "anden"),
+        ("What does the second customer in Odense owe?", "second"),
+        ("Hvem er den første kunde?", "første"),
+        (
+            "Hvor mange fakturaer har en anden status end betalt?",
+            "anden",
+        ),
+    ] {
+        never_text(run_on(&f, q, today), q, word);
+    }
+    let d = ready(run_on(&f, "Hvad skylder en anden kunde i Odense?", today));
+    assert!(d.params.iter().any(|p| p.bound == Some(Bound::Integer(2))));
+    let d = ready(run_on(
+        &f,
+        "Hvad var omsætningen i andet kvartal 2025?",
+        today,
+    ));
+    assert_eq!(d.params[0].bound, date_range("2025-04-01", "2025-07-01"));
+    let d = ready(run_on(&f, "Hvad skete der 2. juni 2025?", today));
+    assert_eq!(d.params[0].bound, Some(Bound::Date("2025-06-02".into())));
+    assert_eq!(
+        bad_literal_why(run_on(&f, "What happened in the second month?", today)),
+        UNBOUND_WORD
+    );
+    for q in [
+        "Hvad skylder en anden 2025?",
+        "Show the first 10 customers",
+        "Hvad skylder den femte 500 kr?",
+    ] {
+        assert_eq!(bad_literal_why(run_on(&f, q, today)), SIDE_BY_SIDE, "{q}");
+    }
+}
+
+/// `q` is refused, or `word` is not in the draft's text.
+fn never_text(s: Step, q: &str, word: &str) {
+    match s {
+        Step::Refuse(_) => {}
+        Step::Ready(d) | Step::Ask(d) => {
+            assert!(
+                !d.text.contains(word),
+                "{q} left {word} as text: {:?}",
+                d.params
+            )
+        }
+    }
+}
+
+/// Every bypass of the old lexical exemption (rounds 1-3), where the
+/// parameterizer can reach it: bound or refused, never text.
+#[test]
+fn ordinal_bypasses_never_text() {
+    let f = fx();
+    let today = "2026-11-18";
+    for (q, word) in [
+        ("Hvad skylder kunden den anden", "anden"),
+        ("Hvad skylder kunde nummer tredje?", "tredje"),
+        ("Who owes the second.", "second"),
+        ("Hvad skylder kunde fjerde-7?", "fjerde"),
+        ("Hvad skylder kunde anden-7?", "anden"),
+        ("Hvad skylder anden kunde-7?", "anden"),
+        ("Hvad skylder kunde nummer #. tredje?", "tredje"),
+        ("Hvad skylder kunde № tredje?", "tredje"),
+        ("Hvad skylder kunde ＃tredje?", "tredje"),
+        ("Hvad skylder kunde nummer tredje i Odense?", "tredje"),
+        ("Hvad skylder kunde nummer: tredje i Odense?", "tredje"),
+        (
+            "What was the revenue in the second fiscal quarter?",
+            "second",
+        ),
+        (
+            "What was the revenue in the second fiscal-quarter?",
+            "second",
+        ),
+        (
+            "What was the revenue in the second fiscal/calendar quarter?",
+            "second",
+        ),
+        (
+            "What was the revenue in the second of our most recent fiscal quarters?",
+            "second",
+        ),
+        ("Hvad var omsætningen i andet regnskabsår?", "andet"),
+        ("Hvad var omsætningen i andet kv. 2025?", "andet"),
+        ("Hvad var omsætningen i anden md.?", "anden"),
+        ("Hvad var omsætningen for kvartal anden i Odense?", "anden"),
+        ("Hvad var omsætningen i første hele kvartal?", "første"),
+        ("Hvad stod der i anden kvartalsrapport?", "anden"),
+        ("Hvad skylder anden af de fem kunder?", "anden"),
+    ] {
+        never_text(run_on(&f, q, today), q, word);
+    }
+}
+
+/// A format character (soft hyphen, zero-width space or joiner, BOM, bidi
+/// control) refuses the question up front.
+#[test]
+fn format_chars_refuse() {
+    let f = fx();
+    for q in [
+        "Hvad skylder an\u{ad}den kunde?",
+        "Hvad skylder an\u{200b}den kunde?",
+        "Hvad skylder an\u{200d}den kunde?",
+        "What was the second quar\u{ad}ter?",
+        "\u{feff}Hvad skylder Anna Berg?",
+        "Hvad skylder \u{202e}Anna Berg?",
+    ] {
+        assert_eq!(
+            bad_literal_why(run_on(&f, q, "2026-11-18")),
+            FORMAT_CHAR,
+            "{q}"
+        );
+    }
+    let q = "Hvad skylder an\u{ad}den kunde?";
+    match run_on(&f, q, "2026-11-18") {
+        Step::Refuse(Refusal::BadLiteral { span, .. }) => {
+            let at = q.find('\u{ad}').unwrap();
+            assert_eq!(span, (at, at + 2));
+        }
+        other => panic!("{other:?}"),
+    }
+    // A decomposed question with an ordinal refuses as decomposed.
+    assert_eq!(
+        bad_literal_why(run_on(
+            &f,
+            "Hvad var omsætningen i andet halva\u{30a}r?",
+            "2026-11-18"
+        )),
+        DECOMPOSED
+    );
+}
+
+// ------------------------------------------- review round 4: text form ----
+
+/// The draft text is the NFC question with every space separator a plain
+/// space: a decomposed letter or a no-break space never reaches the
+/// firewall's form check.
+#[test]
+fn draft_text_is_nfc_with_plain_spaces() {
+    let f = fx();
+    let d = ready(run(
+        &f,
+        "what does Søren Ærø owe to Bjo\u{308}rn A\u{30a}s",
+        &none(),
+    ));
+    assert_eq!(d.text, "what does :p1 owe to Björn Ås");
+    assert_eq!(text_form_bad(&d.text), None);
+    let d = ready(run(&f, "what\u{a0}does Søren Ærø owe\u{202f}?", &none()));
+    assert_eq!(d.text, "what does :p1 owe ?");
+    assert_eq!(text_form_bad(&d.text), None);
+    let d = ready(run(&f, "what\u{2007}does Søren Ærø\u{3000}owe", &none()));
+    assert_eq!(d.text, "what does :p1 owe");
+}
+
+/// A character the firewall would refuse is refused here, with a local
+/// reason and its span in the question: an ellipsis, a micro sign, an
+/// invisible joiner or variation selector, small caps, Lisu, Greek.
+#[test]
+fn odd_characters_refuse_locally() {
+    let f = fx();
+    for (q, bad) in [
+        ("what does Søren Ærø owe…", "…"),
+        ("what does Søren Ærø owe in µg", "µ"),
+        ("what does Søren Ærø owe in 2ª", "ª"),
+        ("Hvad skylder an\u{34f}den kunde?", "\u{34f}"),
+        ("Hvad skylder an\u{fe0f}den kunde?", "\u{fe0f}"),
+        ("Hvad skylder an\u{e0100}den kunde?", "\u{e0100}"),
+        ("Hvad skylder an\u{180b}den kunde?", "\u{180b}"),
+        ("Hvad skylder an\u{2800}den kunde?", "\u{2800}"),
+        ("Hvad skylder an\u{3164}den kunde?", "\u{3164}"),
+        ("Hvad skylder ᴀɴᴅᴇɴ kunde?", "ᴀ"),
+        ("Hvad skylder den ᴛʀᴇᴅᴊᴇ kunde?", "ᴛ"),
+        ("Hvad skylder ꓝꓲꓣꓢꓔ kunde?", "ꓝ"),
+        ("Who is the δεύτερος customer?", "δ"),
+        ("what does Søren Ærø owe in kΩ", "Ω"),
+    ] {
+        match run_on(&f, q, "2026-11-18") {
+            Step::Refuse(Refusal::BadLiteral { span, why }) => {
+                assert_eq!(why, TEXT_FORM_LOCAL, "{q}");
+                let at = q.find(bad).unwrap();
+                assert_eq!(span, (at, at + bad.len()), "{q}");
+            }
+            other => panic!("{q}: {other:?}"),
+        }
+    }
+    // Composed Danish and Latin letters pass.
+    for q in [
+        "what does Søren Ærø owe in Århus",
+        "what does Søren Ærø owe in café Müller, Straße Œuvre",
+    ] {
+        let d = ready(run(&f, q, &none()));
+        assert_eq!(text_form_bad(&d.text), None, "{q}");
+    }
+}
+
+/// A DidYouMean "no" puts the written name back in its draft form, and
+/// refuses locally when that would fail the firewall's form check.
+#[test]
+fn did_you_mean_no_folds_the_written_name() {
+    use saiife_shield::lexicon::Candidate;
+    use saiife_shield::schema::Param;
+    let f = fx();
+    let mk = |original: &str, written: &str| Draft {
+        lang: Lang::En,
+        original: original.into(),
+        text: "who is :p1".into(),
+        params: vec![Param {
+            name: "p1".into(),
+            ty: customers(),
+            bound: None,
+            display: written.into(),
+        }],
+        pending: vec![Pending::DidYouMean {
+            param: "p1".into(),
+            word: "customer".into(),
+            written: written.into(),
+            suggestion: Candidate {
+                key: 1,
+                table: "customers".into(),
+                display: "Anna Berg".into(),
+                show: vec![],
+            },
+        }],
+    };
+    let d = ask(answer(
+        mk("who is Ana\u{a0}Berg", "Ana\u{a0}Berg"),
+        Answer::DidYouMean(false),
+        &f.lex,
+    )
+    .unwrap());
+    assert_eq!(d.text, "who is Ana Berg");
+    let q = "who is Ana Berg…";
+    match answer(mk(q, "Ana Berg…"), Answer::DidYouMean(false), &f.lex).unwrap() {
+        Step::Refuse(Refusal::BadLiteral { span, why }) => {
+            assert_eq!(why, TEXT_FORM_LOCAL);
+            let at = q.find('…').unwrap();
+            assert_eq!(span, (at, at + 3));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Review round 4 (H4): `twentieth` and `hundredth` are ordinal words too.
+#[test]
+fn twentieth_and_hundredth_are_numbers() {
+    let f = fx();
+    for q in [
+        "Who is the twentieth customer?",
+        "Who is the hundredth customer?",
+        "Hvad skylder den twentieth kunde?",
+        "Hvad skylder den hundredth kunde?",
+    ] {
+        let w = if q.contains("hundredth") {
+            "hundredth"
+        } else {
+            "twentieth"
+        };
+        never_text(run_on(&f, q, "2026-11-18"), q, w);
+    }
 }

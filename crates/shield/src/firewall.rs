@@ -25,8 +25,20 @@
 //!    this one, Danish `to` and `fire` in English, are left out), every
 //!    unreadable numeric ([`find_unreadable_numerics`]) and every number
 //!    word. Exempt: `:pN` when `pN` is a parameter of that same part (P-21;
-//!    any other `:p<digits>` is a hit), and digits inside an allow-list
-//!    word that also has a letter (`address2`).
+//!    any other `:p<digits>` is a hit), digits inside an allow-list
+//!    word that also has a letter (`address2`), and a whole unit token of
+//!    [`crate::lang::UNIT_TOKENS`] (`m2`, `km²`; R49-3). An ordinal word is
+//!    always a number word.
+//!
+//!    Before these lexical scans, every free text is checked for its form
+//!    ([`TEXT_FORM`], plan 49 review rounds 3 and 4, the rule of
+//!    [`crate::lang::text_form_bad`] that the parameterizer shares): a
+//!    format character (category Cf), a control character other than
+//!    whitespace, a default-ignorable character or the braille blank, a
+//!    combining mark, a letter outside Basic Latin, the Latin-1 letters,
+//!    Latin Extended-A/-B and Latin Extended Additional, or text that is not
+//!    NFKC is a hit, so no lexical check can be dodged by a hidden or
+//!    look-alike character.
 //! 4. **Patterns** over every string: email (except the two exact stand-in
 //!    forms of ruling P-19), phone, IBAN (mod 97), CPR (`DDMMYY-?SSSS` with
 //!    a real day and month); in free text also a date before today minus 15
@@ -83,7 +95,9 @@ use crate::envelope::{
 };
 use crate::error::ShieldError;
 use crate::index::{AllowList, KnownIndex};
-use crate::lang::{find_dates, find_numbers, find_unreadable_numerics, number_words};
+use crate::lang::{
+    char_form_ok, find_dates, find_numbers, find_unreadable_numerics, number_words, unit_spans,
+};
 use crate::ner::{NameDetector, SpanLabel};
 use crate::norm::{normalize, token_spans};
 use crate::schema::{rows_band, ColType, ColumnClass, Decimal, Lang};
@@ -96,6 +110,9 @@ use std::fmt;
 pub const KNOWN_VALUE: &str = "known_value";
 pub const KNOWN_PHRASE: &str = "known_phrase";
 pub const NUMBER: &str = "number";
+/// Review round 3: a format character, a control character other than
+/// whitespace, text that is not NFKC, or a word that mixes scripts.
+pub const TEXT_FORM: &str = "text_form";
 pub const EMAIL: &str = "pattern:email";
 pub const PHONE: &str = "pattern:phone";
 pub const IBAN: &str = "pattern:iban";
@@ -1078,7 +1095,7 @@ fn cutoff_from_days(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -1120,6 +1137,25 @@ fn pattern_hits(t: &Text, which: Patterns, cutoff: &str, hits: &mut Vec<Hit>) {
         if !inside(&t.exempt, a, b) {
             hit(hits, kind, &t.part, Some((a, b)));
         }
+    }
+}
+
+// ------------------------------------------------------------ text form ----
+
+/// Plan 49 review rounds 3 and 4: the free text's form, before any
+/// lexical scan, by the one rule the parameterizer also uses
+/// ([`crate::lang::char_form_ok`], [`crate::lang::text_form_bad`]): a hit
+/// for each character out of form, and for the whole text when it is not
+/// NFKC.
+fn form_hits(t: &Text, hits: &mut Vec<Hit>) {
+    let s = t.text.as_str();
+    for (i, c) in s.char_indices() {
+        if !char_form_ok(c) {
+            hit(hits, TEXT_FORM, &t.part, Some((i, i + c.len_utf8())));
+        }
+    }
+    if !unicode_normalization::is_nfkc(s) {
+        hit(hits, TEXT_FORM, &t.part, None);
     }
 }
 
@@ -1200,6 +1236,8 @@ fn number_hits(
     }
 
     let mut ex = t.exempt.clone();
+    // R49-3: a whole unit token (`m2`, `km²`) is a unit, not a number.
+    ex.extend(unit_spans(s));
     for (a, b, name) in param_refs(s) {
         if t.params.iter().any(|p| p == name) {
             ex.push((a, b));
@@ -1384,6 +1422,13 @@ impl Firewall<'_> {
                 (t, toks, marks)
             })
             .collect();
+        // Plan 49 review round 3: the form of free text, before any
+        // lexical scan.
+        for (t, _, _) in &prepared {
+            if t.class == Class::Free {
+                form_hits(t, hits);
+            }
+        }
         for (t, toks, marks) in &prepared {
             if t.class != Class::Typed {
                 self.known_hits(t, toks, marks, false, hits)?;

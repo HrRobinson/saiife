@@ -10,8 +10,9 @@ use saiife_shield::envelope::{
     build_envelope, cloud_schema, method_sha256, schema_sha256, sha256_hex, synthetic_sha256,
     CloudParam, CloudTurn, Envelope, Retry, SyntheticRows,
 };
-use saiife_shield::firewall::{Expected, Firewall, Hit, Verdict, MAX_FREE_TEXT_CHARS};
+use saiife_shield::firewall::{Expected, Firewall, Hit, Verdict, MAX_FREE_TEXT_CHARS, TEXT_FORM};
 use saiife_shield::index::{read_allow, AllowList, KnownIndex, ALLOW_FILE};
+use saiife_shield::lang::text_form_bad;
 use saiife_shield::lexicon::Lexicon;
 use saiife_shield::ner::{DetectError, ListDetector, NameDetector, NameSpan, SpanLabel};
 use saiife_shield::question::{parameterize, Draft, Step};
@@ -1005,11 +1006,13 @@ fn number_words_and_odd_numerals_block() {
     let _ = &mut s;
     for (lang, text) in [
         (Lang::Da, "Hvem skylder mere end tre tusind?"),
-        (Lang::Da, "Hvem er den første kunde?"),
+        // Plan 49 R49-3: an ordinal is a number before an ordinal unit.
+        (Lang::Da, "Hvad skete der den første måned?"),
         (Lang::En, "Who owes over twenty-one?"),
         (Lang::En, "Who has tre invoices?"),
         (Lang::En, "Who owes ½?"),
-        (Lang::En, "Area in m²"),
+        // Plan 49 R49-3: `m²` is a unit token; `m⁴` is not.
+        (Lang::En, "Area in m⁴"),
         (Lang::En, "Who owes ５?"),
         (Lang::En, "Who owes ١٢٣?"),
         (Lang::En, "customer4711"),
@@ -1695,4 +1698,220 @@ fn released_name_passes_in_follow_up_turns() {
             "{h:?}"
         );
     });
+}
+
+// ------------------------------------- plan 49 T4: units and ordinals ----
+
+fn number_hits(f: &Fx, lang: Lang, d: &Draft) -> Vec<String> {
+    let nodet = none();
+    let w = fw(f, &nodet, &[]);
+    let mut s = session(f);
+    let e = envelope(f, &mut s, d);
+    hits(w.check_outgoing(&e, lang).unwrap())
+        .iter()
+        .filter(|x| x.kind == "number" && x.part == "question")
+        .map(|x| {
+            let (a, b) = x.span.unwrap();
+            d.text[a..b].to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn units_pass_firewall() {
+    let f = fx();
+    for text in [
+        "How many m2 of :p1 are booked?",
+        "How many M2 or km2 or cm³ of :p1 are booked?",
+    ] {
+        let d = draft(Lang::En, text, vec![customer(401)]);
+        assert_eq!(
+            number_hits(&f, Lang::En, &d),
+            Vec::<String>::new(),
+            "{text}"
+        );
+    }
+    for (text, hit) in [
+        ("How many m7 of :p1 are booked?", "7"),
+        ("How many 10m2 of :p1 are booked?", "10"),
+        ("How many m2x of :p1 are booked?", "2"),
+    ] {
+        let d = draft(Lang::En, text, vec![customer(401)]);
+        let h = number_hits(&f, Lang::En, &d);
+        assert!(h.iter().any(|x| x == hit), "{text}: {h:?}");
+    }
+}
+
+// ------------------------------- plan 49 T4 round 3: no ordinal exemption ----
+
+/// Every hit kind on the question part of a draft's envelope.
+fn question_kinds(f: &Fx, lang: Lang, d: &Draft) -> Vec<&'static str> {
+    let nodet = none();
+    let w = fw(f, &nodet, &[]);
+    let mut s = session(f);
+    let e = envelope(f, &mut s, d);
+    let mut k: Vec<&'static str> = hits(w.check_outgoing(&e, lang).unwrap())
+        .iter()
+        .filter(|x| x.part == "question")
+        .map(|x| x.kind)
+        .collect();
+    k.sort_unstable();
+    k.dedup();
+    k
+}
+
+/// A stray ordinal word is a number word again (pre-T4), and every
+/// lexical bypass is blocked on draft text.
+#[test]
+fn ordinal_bypasses_block_in_firewall() {
+    let f = fx();
+    for (lang, text) in [
+        (Lang::Da, "Hvad skylder en anden kunde i Odense?"),
+        (Lang::En, "What does the second customer in Odense owe?"),
+        (Lang::Da, "Hvad skylder kunden den anden"),
+        (Lang::En, "Who owes the second."),
+        (Lang::Da, "Hvad skylder kunde fjerde-7?"),
+        (Lang::Da, "Hvad skylder kunde anden-7?"),
+        (Lang::Da, "Hvad skylder anden kunde-7?"),
+        (Lang::Da, "Hvad skylder kunde nummer #. tredje i Odense?"),
+        (Lang::Da, "Hvad skylder kunde № tredje i Odense?"),
+        (Lang::Da, "Hvad skylder kunde ＃tredje i Odense?"),
+        (Lang::Da, "Hvad skylder kunde nummer tredje i Odense?"),
+        (Lang::Da, "Hvad skylder kunde nummer: tredje i Odense?"),
+        (
+            Lang::En,
+            "What was the revenue in the second fiscal quarter?",
+        ),
+        (
+            Lang::En,
+            "What was the revenue in the second fiscal-quarter?",
+        ),
+        (Lang::Da, "Hvad var omsætningen i andet regnskabsår?"),
+        (Lang::Da, "Hvad var omsætningen for kvartal anden i Odense?"),
+        (Lang::Da, "Hvad skylder anden af de fem kunder?"),
+    ] {
+        let d = draft(lang, text, vec![]);
+        assert!(question_kinds(&f, lang, &d).contains(&"number"), "{text}");
+    }
+}
+
+/// Format characters, non-NFKC text and mixed-script words are refused
+/// before any lexical check.
+#[test]
+fn format_and_script_tricks_block() {
+    let f = fx();
+    for (lang, text) in [
+        (Lang::Da, "Hvad skylder an\u{ad}den kunde?"),
+        (Lang::Da, "Hvad skylder an\u{200b}den kunde?"),
+        (Lang::Da, "Hvad skylder an\u{200d}den kunde?"),
+        (Lang::Da, "Hvad skylder an\u{200c}den kunde?"),
+        (Lang::Da, "\u{feff}Hvad skylder kunden?"),
+        (Lang::Da, "Hvad skylder \u{202e}kunden?"),
+        (Lang::Da, "Hvad skylder kunden\u{7}?"),
+        (Lang::En, "What was the second quar\u{ad}ter?"),
+        (Lang::Da, "Hvad skylder ａｎｄｅｎ kunde?"),
+        (Lang::En, "What was the second ｑｕａｒｔｅｒ?"),
+        (Lang::En, "Who is the \u{fb01}rst customer?"),
+        (Lang::Da, "Hvad skylder \u{430}nden kunde?"),
+        (Lang::En, "Who is the s\u{3b5}cond customer?"),
+        (Lang::Da, "Hvad var omsætningen i andet halva\u{30a}r?"),
+    ] {
+        let d = draft(lang, text, vec![]);
+        assert!(question_kinds(&f, lang, &d).contains(&TEXT_FORM), "{text}");
+    }
+    // Ordinary text passes the form check: Danish letters, a tab.
+    for text in ["Hvad skylder Søren Ærø i Århus?", "Hvad\tskylder kunden?"] {
+        let d = draft(Lang::Da, text, vec![]);
+        assert!(
+            !question_kinds(&f, Lang::Da, &d).contains(&TEXT_FORM),
+            "{text}"
+        );
+    }
+}
+
+/// T4 drafts are NFKC: units are folded, fractions are parameters.
+#[test]
+fn t4_drafts_pass_the_form_check() {
+    let f = fx();
+    for q in [
+        "How many m² of :p9 are there?",
+        "Which orders weigh over ½ kg?",
+        "Which orders weigh over 1½ kg?",
+        "Which orders hold 2¾ L in 12 m² rooms?",
+    ] {
+        let q = q.replace(" of :p9", "");
+        let d = match parameterize(&q, Some(Lang::En), f.schema(), &f.lex, &none()).unwrap() {
+            Step::Ready(d) => d,
+            other => panic!("{q}: {other:?}"),
+        };
+        assert!(unicode_normalization::is_nfkc(&d.text), "{q}");
+        assert!(
+            !question_kinds(&f, Lang::En, &d).contains(&TEXT_FORM),
+            "{q}"
+        );
+    }
+}
+
+/// Review round 4 (H3): invisible non-Cf characters, look-alike letters
+/// outside the Latin blocks and combining marks are TEXT_FORM hits;
+/// composed Latin letters are not. The firewall and the parameterizer use
+/// one predicate.
+#[test]
+fn invisible_and_look_alike_letters_block() {
+    let f = fx();
+    let bad = [
+        "Hvad skylder an\u{34f}den kunde?",
+        "Hvad skylder an\u{fe0f}den kunde?",
+        "Hvad skylder an\u{e0100}den kunde?",
+        "Hvad skylder an\u{180b}den kunde?",
+        "Hvad skylder an\u{2800}den kunde?",
+        "Hvad skylder an\u{3164}den kunde?",
+        "Hvad skylder an\u{115f}den kunde?",
+        "Hvad skylder ᴀɴᴅᴇɴ kunde?",
+        "Hvad skylder den ᴛʀᴇᴅᴊᴇ kunde?",
+        "Hvad skylder ꓝꓲꓣꓢꓔ kunde?",
+        "Hvad skylder δεύτερος kunde?",
+        "Hvad skylder вторую kunde?",
+        "Hvad skylder an\u{301} kunde?",
+        "Hvad skylder kunden 5 kΩ?",
+        "Hvad skylder kunden…",
+        "Hvad\u{a0}skylder kunden?",
+    ];
+    for text in bad {
+        let d = draft(Lang::Da, text, vec![]);
+        assert!(
+            question_kinds(&f, Lang::Da, &d).contains(&TEXT_FORM),
+            "{text}"
+        );
+        assert!(text_form_bad(text).is_some(), "{text}");
+    }
+    for text in [
+        "Hvad skylder Søren Ærø i Århus?",
+        "Hvad skylder café é ü ß Œ Łódź ẞ?",
+        "Hvad\tskylder kunden?",
+    ] {
+        let d = draft(Lang::Da, text, vec![]);
+        assert!(
+            !question_kinds(&f, Lang::Da, &d).contains(&TEXT_FORM),
+            "{text}"
+        );
+        assert_eq!(text_form_bad(text), None, "{text}");
+    }
+}
+
+/// Review round 4 (H4): `twentieth` and `hundredth` in Danish text are
+/// number words.
+#[test]
+fn twentieth_and_hundredth_block_in_danish_text() {
+    let f = fx();
+    for text in [
+        "Hvad skylder den twentieth kunde?",
+        "Hvad skylder den hundredth kunde?",
+    ] {
+        let d = draft(Lang::Da, text, vec![]);
+        assert!(
+            question_kinds(&f, Lang::Da, &d).contains(&"number"),
+            "{text}"
+        );
+    }
 }
