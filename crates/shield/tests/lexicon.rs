@@ -546,15 +546,25 @@ fn first_token_transposed() {
 
 #[test]
 fn variants_within_prefix_cap() {
-    let (_d, lex) = fresh(&[("Abc", "Def", "Aarhus")]);
-    // 6 tokens x 5 variants = 30 <= 32: still searched.
-    let s = lex.suggest("Abc Dfe ghi jkl mno pqr", 3).unwrap();
-    assert!(s.list.is_empty()); // far from any name, but searched
-                                // 7 tokens x 5 variants = 35 > 32: no spelling suggestion, never a guess.
-    let s = lex.suggest("Abc Dfe ghi jkl mno pqr stu", 3).unwrap();
+    // A 6-token and a 7-token name, each queried with a one-letter typo.
+    let (_d, lex) = fresh(&[
+        ("Alma Bent Cato Dina Erik", "Fred", "Aarhus"),
+        ("Gust Hans Ivar Jens Knud Lars", "Mads", "Odense"),
+    ]);
+    // 6 tokens x 5 variants = 30 <= 32: searched, the name is suggested.
+    let s = lex.suggest("Alma Bent Cato Dina Erik Frez", 3).unwrap();
+    assert_eq!(
+        shown(&s),
+        vec![("Alma Bent Cato Dina Erik Fred".to_string(), sp(1))]
+    );
+    // 7 tokens x 5 variants = 35 > 32: no spelling suggestion, never a guess.
+    let s = lex
+        .suggest("Gust Hans Ivar Jens Knud Lars Madz", 3)
+        .unwrap();
     assert!(s.list.is_empty() && !s.more);
-    let s = lex.suggest("Acb Def", 3).unwrap();
-    assert_eq!(s.list.len(), 1);
+    // A short query is unaffected.
+    let (_d2, lex2) = fresh(&[("Abc", "Def", "Aarhus")]);
+    assert_eq!(lex2.suggest("Acb Def", 3).unwrap().list.len(), 1);
 }
 
 #[test]
