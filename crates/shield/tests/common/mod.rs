@@ -111,6 +111,7 @@ pub fn entity_named(name: &str, key: i64) -> Param {
         },
         bound: Some(Bound::Keys(vec![key])),
         display: format!("Customer #{key}"),
+        role: None,
     }
 }
 

@@ -30,7 +30,12 @@
 //!   on one stay allowed when it is not output.
 //! - `GROUP BY` plain columns or date expressions; `HAVING` an AND of
 //!   `aggregate op (:pN | literal)`; `ORDER BY` any item above, ASC/DESC;
-//!   `LIMIT n` with an integer literal `n >= 1`; no `OFFSET`.
+//!   `LIMIT n` with an integer literal `n >= 1`, or (plan 49 R49-4, the
+//!   outermost block only) `LIMIT :pN` for an Integer parameter whose role
+//!   is `RowCount`; every `LIMIT` needs an `ORDER BY` whose every key is an
+//!   output column ([`Validated::order_outputs`]); no `OFFSET`. A RowCount
+//!   parameter anywhere else, or a plain Integer in `LIMIT`, is
+//!   `param_misuse`.
 //! - In an aggregating block a plain column must be grouped, except (in the
 //!   outermost block) a column of the entity table its `key = :pN` pins.
 //! - Entity key and declared FK columns are structural (judged by origin through
@@ -65,7 +70,10 @@
 
 use crate::plan::{SelfCheck, METHOD_MAX};
 use crate::public::PublicValues;
-use crate::schema::{Bound, ColType, ColumnClass, EntitySpec, Param, ParamType, Schema, TableInfo};
+use crate::schema::{
+    Bound, ColType, ColumnClass, EntitySpec, Param, ParamRole, ParamType, Schema, TableInfo,
+    MAX_ROW_COUNT,
+};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, Distinct, DuplicateTreatment, Expr, Function, FunctionArg,
@@ -303,6 +311,15 @@ pub struct JoinEdge {
     pub fan: bool,
 }
 
+/// Plan 49 R49-4: the outermost `LIMIT` of a method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LimitSpec {
+    /// `LIMIT n`.
+    Literal(u64),
+    /// `LIMIT :pN`: a RowCount Integer parameter (`pN`), bound locally.
+    Param(String),
+}
+
 /// A validated method.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Validated {
@@ -334,6 +351,56 @@ pub struct Validated {
     /// or a plain column the outermost block groups by. Then a linked table
     /// with no rows for the key gives a computed 0, not `empty_for_key`.
     pub count_only: bool,
+    /// R49-4: the outermost `LIMIT`, if any.
+    pub limit: Option<LimitSpec>,
+    /// R49-4: with a `LIMIT`, the output column index of each `ORDER BY`
+    /// key, in order (the executor's tie check); empty without one.
+    pub order_outputs: Vec<usize>,
+}
+
+/// R49-4: the row count a validated method's `LIMIT` stands for. A
+/// parameter must be an Integer with the RowCount role, bound to a value in
+/// 1..=[`MAX_ROW_COUNT`]; anything else is `param_type` (the parameterizer
+/// refuses such a count first, so it is never a planner retry).
+pub fn limit_value(v: &Validated, params: &[Param]) -> Result<Option<u64>, MethodError> {
+    match &v.limit {
+        None => Ok(None),
+        Some(LimitSpec::Literal(n)) => Ok(Some(*n)),
+        Some(LimitSpec::Param(name)) => match params.iter().find(|p| &p.name == name) {
+            Some(Param {
+                ty: ParamType::Integer,
+                bound: Some(Bound::Integer(n)),
+                role: Some(ParamRole::RowCount),
+                ..
+            }) if (1..=MAX_ROW_COUNT).contains(n) => Ok(Some(*n as u64)),
+            _ => fail(ErrorClass::ParamType),
+        },
+    }
+}
+
+/// R49-4: the parameter (`pN`) of a method's outermost `LIMIT :pN`, read
+/// from the SQL as written; `None` when it does not parse or has none. Only
+/// a hint for re-validating a stored method (the tags carry no role): the
+/// validator decides.
+pub fn limit_placeholder(sql: &str) -> Option<String> {
+    let stmts = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
+    let [Statement::Query(q)] = stmts.as_slice() else {
+        return None;
+    };
+    let Some(LimitClause::LimitOffset {
+        limit: Some(Expr::Value(v)),
+        ..
+    }) = &q.limit_clause
+    else {
+        return None;
+    };
+    let Value::Placeholder(t) = &v.value else {
+        return None;
+    };
+    match split_placeholder(t)? {
+        (base, Suffix::None) => Some(base.to_string()),
+        _ => None,
+    }
 }
 
 /// A validated self-check, ready for the executor.
@@ -446,6 +513,9 @@ fn validate_cols(
         agg_seen: false,
         outer: true,
         outer_view: None,
+        limited: false,
+        limit: None,
+        order_outputs: Vec::new(),
     };
     let out = w.query(&mut q, true)?;
     // Plan 45 final review part 3 (ruling F-h): a date range applied by one
@@ -516,6 +586,8 @@ fn validate_cols(
             aggregates_nullable,
             entity_filters,
             count_only,
+            limit: w.limit,
+            order_outputs: w.order_outputs,
         },
         out.len(),
     ))
@@ -805,7 +877,7 @@ fn number_ok(s: &str) -> bool {
 
 /// A `LIMIT` count: an integer literal of at least 1 (G2: `LIMIT 0` gives a
 /// false "no rows" for an existing entity).
-fn limit_literal(e: &Expr) -> R<()> {
+fn limit_literal(e: &Expr) -> R<u64> {
     match e {
         Expr::Value(v) => match &v.value {
             Value::Number(s, false)
@@ -814,7 +886,7 @@ fn limit_literal(e: &Expr) -> R<()> {
                     && s.bytes().all(|b| b.is_ascii_digit())
                     && s.bytes().any(|b| b != b'0') =>
             {
-                Ok(())
+                s.parse::<u64>().or_else(|_| construct())
             }
             _ => construct(),
         },
@@ -937,6 +1009,11 @@ struct Walk<'a> {
     outer: bool,
     /// The outermost block's sources, join edges and pinned sources.
     outer_view: Option<(Vec<String>, Vec<JoinEdge>, Vec<usize>)>,
+    /// R49-4: the outermost block has a `LIMIT`: its ORDER BY keys must be
+    /// output columns.
+    limited: bool,
+    limit: Option<LimitSpec>,
+    order_outputs: Vec<usize>,
 }
 
 impl<'a> Walk<'a> {
@@ -989,12 +1066,6 @@ impl<'a> Walk<'a> {
         if !outer && (order_by.is_some() || limit_clause.is_some()) {
             return construct();
         }
-        let saved = std::mem::replace(&mut self.agg_seen, false);
-        let saved_outer = std::mem::replace(&mut self.outer, outer);
-        let r = self.select(sel, order_by.as_mut(), outer);
-        self.agg_seen = saved;
-        self.outer = saved_outer;
-        let out = r?;
         // G2: an OFFSET can skip the entity's only row; none in stage 1.
         let limit = match limit_clause {
             None => None,
@@ -1005,8 +1076,24 @@ impl<'a> Walk<'a> {
             }) if limit_by.is_empty() => limit.as_ref(),
             Some(_) => return construct(),
         };
+        // R49-4: a LIMIT cuts a list in its order: it needs one.
+        if limit.is_some() && order_by.is_none() {
+            return construct();
+        }
+        let saved = std::mem::replace(&mut self.agg_seen, false);
+        let saved_outer = std::mem::replace(&mut self.outer, outer);
+        let saved_limited = std::mem::replace(&mut self.limited, outer && limit.is_some());
+        let r = self.select(sel, order_by.as_mut(), outer);
+        self.agg_seen = saved;
+        self.outer = saved_outer;
+        self.limited = saved_limited;
+        let out = r?;
         if let Some(l) = limit {
-            limit_literal(l)?;
+            self.limit = Some(if is_placeholder(l) {
+                LimitSpec::Param(self.limit_param(l)?)
+            } else {
+                LimitSpec::Literal(limit_literal(l)?)
+            });
         }
         Ok(out)
     }
@@ -1236,6 +1323,14 @@ impl<'a> Walk<'a> {
                 let it = self.term(&mut o.expr, &sc, true)?;
                 if self.structural(&it) {
                     return construct();
+                }
+                // R49-4: under a LIMIT, every key is an output column (the
+                // executor compares the cut rows on them).
+                if self.limited && outer {
+                    let Some(k) = items.iter().position(|(_, x)| x.fp == it.fp) else {
+                        return construct();
+                    };
+                    self.order_outputs.push(k);
                 }
             }
         }
@@ -2139,6 +2234,35 @@ impl<'a> Walk<'a> {
         fail(ErrorClass::LiteralNotAllowed)
     }
 
+    /// R49-4: the outermost `LIMIT :pN`. `pN` is an Integer parameter with
+    /// the RowCount role (a plain Integer there is `param_misuse`, another
+    /// type `param_type`); it counts as used (R45-6).
+    fn limit_param(&mut self, e: &Expr) -> R<String> {
+        let misuse = || fail(ErrorClass::ParamMisuse);
+        let Expr::Value(v) = e else {
+            return construct();
+        };
+        let Value::Placeholder(t) = &v.value else {
+            return construct();
+        };
+        let Some((base, Suffix::None)) = split_placeholder(t) else {
+            return misuse();
+        };
+        let Some(p) = self.params.iter().find(|p| p.name == base) else {
+            return misuse();
+        };
+        if p.ty != ParamType::Integer || !matches!(p.bound, None | Some(Bound::Integer(_))) {
+            return fail(ErrorClass::ParamType);
+        }
+        if p.role != Some(ParamRole::RowCount) {
+            return misuse();
+        }
+        if !self.params_used.iter().any(|n| n == base) {
+            self.params_used.push(base.to_string());
+        }
+        Ok(base.to_string())
+    }
+
     /// R45-3: a placeholder compared with `partner` (as `partner OP param`).
     fn param(
         &mut self,
@@ -2155,6 +2279,10 @@ impl<'a> Walk<'a> {
         let Some(p) = self.params.iter().find(|p| p.name == base) else {
             return misuse();
         };
+        // R49-4: a row count stands in the outermost LIMIT and nowhere else.
+        if p.role.is_some() {
+            return misuse();
+        }
         // G1: on a key or FK column only the entity pin below is allowed.
         if self.structural(partner) {
             match &p.ty {

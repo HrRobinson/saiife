@@ -222,6 +222,7 @@ fn customer(key: i64) -> Param {
         },
         bound: Some(Bound::Keys(vec![key])),
         display: "local only".into(),
+        role: None,
     }
 }
 
@@ -1914,4 +1915,49 @@ fn twentieth_and_hundredth_block_in_danish_text() {
             "{text}"
         );
     }
+}
+
+// ------------------------------------------- plan 49 T7: row counts (R49-4) ----
+
+/// The row-count role is local only: the envelope lists the parameter as a
+/// plain `integer`, and the row-count drafts pass the firewall. A bare
+/// ordinal in draft text is still a number.
+#[test]
+fn role_never_in_envelope() {
+    use saiife_shield::schema::ParamRole;
+    let f = fx();
+    let det = none();
+    let w = fw(&f, &det, &[]);
+    for (q, lang) in [
+        ("Show the first 10 customers by credit limit", Lang::En),
+        ("Show the top 5 cities by credit limit", Lang::En),
+        ("Vis de 10 første kunder efter kreditgrænse", Lang::Da),
+        ("Vis de første 3 byer", Lang::Da),
+    ] {
+        let d = match parameterize(q, Some(lang), f.schema(), &f.lex, &none()).unwrap() {
+            Step::Ready(d) => d,
+            other => panic!("{q}: expected Ready, got {other:?}"),
+        };
+        assert_eq!(d.params.len(), 1, "{q}");
+        assert_eq!(d.params[0].role, Some(ParamRole::RowCount), "{q}");
+        let mut s = session(&f);
+        let e = envelope(&f, &mut s, &d);
+        let c = String::from_utf8(e.canonical()).unwrap();
+        assert!(c.contains("\"ty\":\"integer\""), "{q}: {c}");
+        assert!(!c.contains("role") && !c.contains("row_count"), "{q}");
+        assert_eq!(w.check_outgoing(&e, lang).unwrap(), Verdict::Pass, "{q}");
+    }
+    // Why the ordinal is inside the bound span: as draft text it is a hit.
+    let p = Param {
+        name: "p1".into(),
+        ty: ParamType::Integer,
+        bound: Some(Bound::Integer(10)),
+        display: "10".into(),
+        role: Some(ParamRole::RowCount),
+    };
+    let d = draft(Lang::En, "Show the first :p1 customers", vec![p]);
+    let mut s = session(&f);
+    let e = envelope(&f, &mut s, &d);
+    let h = hits(w.check_outgoing(&e, Lang::En).unwrap());
+    assert!(kinds(&h).contains(&"number"), "{:?}", kinds(&h));
 }

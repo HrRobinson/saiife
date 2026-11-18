@@ -41,7 +41,7 @@ use crate::lang::{
 use crate::lexicon::{Candidate, Lexicon, Resolve, SpanHit};
 use crate::ner::{DetectError, NameDetector, NameSpan, SpanLabel};
 use crate::norm::token_spans;
-use crate::schema::{Bound, Lang, Param, ParamType, Schema};
+use crate::schema::{Bound, Lang, Param, ParamRole, ParamType, Schema};
 use std::fmt;
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::{is_nfc, is_nfkc, UnicodeNormalization};
@@ -182,6 +182,8 @@ struct Item {
     start: usize,
     end: usize,
     state: State,
+    /// R49-4: a row count's role, carried into its `Param`.
+    role: Option<ParamRole>,
 }
 
 #[derive(Clone)]
@@ -259,6 +261,8 @@ fn slice(s: &str, a: usize, b: usize) -> Result<&str, ShieldError> {
 /// A span found before resolution.
 enum Raw {
     Lit(Literal),
+    /// R49-4: the N of a row-count phrase, in 1..=[`MAX_ROW_COUNT`].
+    RowCount(i64),
     /// `last quarter`: bound, shown with the period it names.
     Relative(Literal),
     /// `Q3` with no year.
@@ -352,6 +356,7 @@ fn today_utc() -> Result<String, ShieldError> {
 #[derive(Clone, PartialEq, Eq)]
 enum Found {
     Lit(Literal),
+    RowCount(i64),
     Relative(Literal),
     Open(PeriodKind),
 }
@@ -378,6 +383,9 @@ fn scan(
         find_literals(q, lang)
     };
     let lits = found.map_err(|e| (e.start, e.end, e.why))?;
+    // R49-4: the closed list of row-count phrases, before anything reads
+    // `first 10` as two numbers.
+    let lits = row_counts(q, lits)?;
     let mut periods: Vec<(usize, usize, Found)> = Vec::new();
     let mut i = 0;
     while let Some(c) = q.get(i..).and_then(|t| t.chars().next()) {
@@ -399,7 +407,7 @@ fn scan(
         set.iter().find(|p| a < p.1 && p.0 < b).map(|p| (p.0, p.1))
     };
     let has_date = !periods.is_empty()
-        || lits.iter().any(|l| {
+        || lits.iter().any(|(l, _)| {
             matches!(l.lit, Literal::Date(_) | Literal::DateRange { .. })
                 && overlaps(l.start, l.end, &periods).is_none()
         });
@@ -415,11 +423,14 @@ fn scan(
         }
     }
     let mut out = periods.clone();
-    for l in lits {
+    for (l, rows) in lits {
         match overlaps(l.start, l.end, &periods) {
             Some((a, b)) if a <= l.start && l.end <= b => {}
             Some(_) => return Err((l.start, l.end, UNBOUND_WORD)),
-            None => out.push((l.start, l.end, Found::Lit(l.lit))),
+            None => match (rows, l.lit) {
+                (true, Literal::Integer(n)) => out.push((l.start, l.end, Found::RowCount(n))),
+                (_, lit) => out.push((l.start, l.end, Found::Lit(lit))),
+            },
         }
     }
     out.sort_by_key(|x| x.0);
@@ -430,6 +441,7 @@ fn scan(
             end: *b,
             lit: match f {
                 Found::Lit(l) | Found::Relative(l) => l.clone(),
+                Found::RowCount(n) => Literal::Integer(*n),
                 Found::Open(_) => Literal::DateRange {
                     from: String::new(),
                     to_exclusive: String::new(),
@@ -553,6 +565,7 @@ pub fn parameterize_with(
         at = end;
         let r = match f {
             Found::Lit(l) => Raw::Lit(l),
+            Found::RowCount(n) => Raw::RowCount(n),
             Found::Relative(l) => Raw::Relative(l),
             Found::Open(k) => Raw::Open(k),
         };
@@ -651,8 +664,16 @@ pub fn parameterize_with(
     let mut items = Vec::with_capacity(raw.len());
     for (start, end, r) in raw {
         let written = slice(question, start, end)?;
+        let role = matches!(r, Raw::RowCount(_)).then_some(ParamRole::RowCount);
         let state = match r {
             Raw::Lit(l) => literal_state(l, written),
+            // R49-4: shown as the number alone (`the first 10` covers the
+            // ordinal too).
+            Raw::RowCount(n) => State::Bound {
+                ty: ParamType::Integer,
+                bound: Bound::Integer(n),
+                display: n.to_string(),
+            },
             Raw::Relative(l) => {
                 let label = period_label(&l);
                 let mut st = literal_state(l, written);
@@ -688,7 +709,12 @@ pub fn parameterize_with(
             }
             Raw::Person => suggest(lex, schema, lang, written)?.unwrap_or(State::KeepAsk),
         };
-        items.push(Item { start, end, state });
+        items.push(Item {
+            start,
+            end,
+            state,
+            role,
+        });
     }
     let d = match build(lang, question.to_string(), items)? {
         Ok(d) => d,
@@ -698,6 +724,208 @@ pub fn parameterize_with(
     // run into a digit, say): otherwise fail closed.
     check(&d)?;
     Ok(step(d))
+}
+
+// ------------------------------------------------ row counts (R49-4) ----
+
+/// Refused (R49-4): the N of a row-count phrase is outside
+/// 1..=[`MAX_ROW_COUNT`] (`top 0`).
+pub const NOT_ROW_COUNT: &str = "not a row count";
+/// The largest N a row-count phrase binds.
+pub use crate::schema::MAX_ROW_COUNT;
+
+/// `the N <word>` (English) and `de N <word>` (Danish): the closed list of
+/// words after N. Danish `første` is read by the literal parser as an
+/// ordinal, so it is matched as a literal, not here.
+const ROW_COUNT_AFTER_EN: &[&str] = &["largest", "biggest", "smallest", "best", "worst"];
+const ROW_COUNT_AFTER_DA: &[&str] = &["største", "mindste", "sidste", "bedste"];
+
+/// Words that turn a row-count shape into a period (`the last 3 months`,
+/// `top 3 months`, `de 3 sidste måneder`): never a row count then.
+#[rustfmt::skip]
+const ROW_COUNT_TIME: &[&str] = &[
+    "year", "years", "år", "året", "årene", "quarter", "quarters", "kvartal", "kvartaler",
+    "half", "halves", "halvår", "hour", "hours", "time", "timer", "minute", "minutes",
+    "minut", "minutter", "weekend", "weekends",
+];
+
+fn time_word(w: &str) -> bool {
+    ORDINAL_UNITS.contains(&w) || ROW_COUNT_TIME.contains(&w) || SPLIT_WORDS.contains(&w)
+}
+
+/// A whole word ending right before `at`, with only whitespace (at least
+/// one character of it) between: (start, lower case). A word glued to a
+/// `-`, `'` or an alphanumeric before it is not a whole word.
+fn word_before_ws(q: &str, at: usize) -> Option<(usize, String)> {
+    let head = q.get(..at)?;
+    let e = head.trim_end_matches(char::is_whitespace).len();
+    if e == head.len() {
+        return None;
+    }
+    let w: usize = head[..e]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphabetic())
+        .map(char::len_utf8)
+        .sum();
+    let s = e - w;
+    if s == e || q[..s].chars().next_back().is_some_and(glue) {
+        return None;
+    }
+    Some((s, q[s..e].to_lowercase()))
+}
+
+/// A whole word starting right after `at`, with only whitespace (at least
+/// one character of it) between: (end, lower case).
+fn word_after_ws(q: &str, at: usize) -> Option<(usize, String)> {
+    let tail = q.get(at..)?;
+    let s = at + (tail.len() - tail.trim_start_matches(char::is_whitespace).len());
+    if s == at {
+        return None;
+    }
+    let w: usize = q[s..]
+        .chars()
+        .take_while(|c| c.is_alphabetic())
+        .map(char::len_utf8)
+        .sum();
+    let e = s + w;
+    if s == e || q[e..].chars().next().is_some_and(glue) {
+        return None;
+    }
+    Some((e, q[s..e].to_lowercase()))
+}
+
+/// A character that joins two words into one token for the shape match.
+fn glue(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '\'' | '\u{2019}' | '_')
+}
+
+/// Only whitespace (at least one character) between `a` and `b`.
+fn ws_between(q: &str, a: usize, b: usize) -> bool {
+    q.get(a..b)
+        .is_some_and(|g| !g.is_empty() && g.chars().all(char::is_whitespace))
+}
+
+/// The literal is the ordinal word `first` / `første` (Integer 1).
+fn is_first(q: &str, l: &LiteralSpan) -> bool {
+    matches!(l.lit, Literal::Integer(1))
+        && q.get(l.start..l.end)
+            .is_some_and(|w| matches!(w.to_lowercase().as_str(), "first" | "første"))
+}
+
+/// An Integer literal written as a count: digits or number words, not an
+/// ordinal (`3rd`, `3.`, `third`).
+fn count_literal(q: &str, l: &LiteralSpan) -> Option<i64> {
+    match l.lit {
+        Literal::Integer(n) if !ordinal_written(q, l) => Some(n),
+        _ => None,
+    }
+}
+
+/// R49-4: marks the row counts among the literals. The closed list of
+/// shapes, each matched on whole words with only whitespace between:
+/// `top N`, `bottom N`, `the last N`, `the first N`, `de første N`, `the N
+/// largest|biggest|smallest|best|worst`, `de N største|mindste|sidste|
+/// bedste|første`. In `the first N`, `de første N` and `de N første` the
+/// ordinal literal and N become one span, so the ordinal is never a number
+/// beside N and never text in the draft (the firewall reads a bare ordinal
+/// as a number). A time word right after N (or after `første`/`sidste`
+/// following N) means a period: no row count. Any other literal beside the
+/// phrase is left to [`split_meaning`] (`the first 10 2025` is still two
+/// numbers side by side). An N outside 1..=[`MAX_ROW_COUNT`] refuses with
+/// [`NOT_ROW_COUNT`].
+#[allow(clippy::type_complexity)]
+fn row_counts(
+    q: &str,
+    lits: Vec<LiteralSpan>,
+) -> Result<Vec<(LiteralSpan, bool)>, (usize, usize, &'static str)> {
+    let mut out: Vec<(LiteralSpan, bool)> = Vec::with_capacity(lits.len());
+    let mut i = 0;
+    while i < lits.len() {
+        let l = &lits[i];
+        let Some(n) = count_literal(q, l) else {
+            out.push((l.clone(), false));
+            i += 1;
+            continue;
+        };
+        let before = word_before_ws(q, l.start);
+        let after = word_after_ws(q, l.end);
+        let after_is_time = after.as_ref().is_some_and(|(_, w)| time_word(w));
+        // (span start, span end, literals consumed after `l`), or None.
+        let mut hit: Option<(usize, usize, usize)> = None;
+        // `the first N` / `de første N`: the ordinal is the literal before.
+        let prev_first = out
+            .last()
+            .filter(|(p, rc)| !*rc && is_first(q, p) && ws_between(q, p.end, l.start));
+        if let Some((p, _)) = prev_first {
+            let det = word_before_ws(q, p.start).map(|x| x.1);
+            if matches!(det.as_deref(), Some("the" | "de")) && !after_is_time {
+                hit = Some((p.start, l.end, 0));
+            }
+        }
+        if hit.is_none() && !after_is_time {
+            match before.as_ref().map(|x| x.1.as_str()) {
+                Some("top" | "bottom") => hit = Some((l.start, l.end, 0)),
+                Some("last") => {
+                    let det = before
+                        .as_ref()
+                        .and_then(|(s, _)| word_before_ws(q, *s))
+                        .map(|x| x.1);
+                    if det.as_deref() == Some("the") {
+                        hit = Some((l.start, l.end, 0));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let det = before.as_ref().map(|x| x.1.as_str());
+        if hit.is_none() && matches!(det, Some("the" | "de")) {
+            // `de N første`: the ordinal is the literal after.
+            let next_first = lits
+                .get(i + 1)
+                .filter(|x| is_first(q, x) && ws_between(q, l.end, x.start));
+            if let Some(x) = next_first {
+                let then = word_after_ws(q, x.end);
+                if det == Some("de") && !then.is_some_and(|(_, w)| time_word(&w)) {
+                    hit = Some((l.start, x.end, 1));
+                }
+            } else if let Some((e, w)) = &after {
+                let listed = match det {
+                    Some("the") => ROW_COUNT_AFTER_EN.contains(&w.as_str()),
+                    _ => ROW_COUNT_AFTER_DA.contains(&w.as_str()),
+                };
+                let period =
+                    w == "sidste" && word_after_ws(q, *e).is_some_and(|(_, t)| time_word(&t));
+                if listed && !period {
+                    hit = Some((l.start, l.end, 0));
+                }
+            }
+        }
+        match hit {
+            Some((a, b, extra)) => {
+                if !(1..=MAX_ROW_COUNT).contains(&n) {
+                    return Err((a, b, NOT_ROW_COUNT));
+                }
+                if a < l.start {
+                    out.pop();
+                }
+                out.push((
+                    LiteralSpan {
+                        start: a,
+                        end: b,
+                        lit: Literal::Integer(n),
+                    },
+                    true,
+                ));
+                i += 1 + extra;
+            }
+            None => {
+                out.push((l.clone(), false));
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------- split meanings ----
@@ -1093,6 +1321,7 @@ fn build(
             ty,
             bound,
             display,
+            role: it.role,
         });
     }
     push_pieces(&mut text, &mut map, &original, &units, at, original.len())?;

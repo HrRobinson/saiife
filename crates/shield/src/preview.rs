@@ -755,15 +755,31 @@ fn where_phrases(cx: &mut Cx, e: &Expr) -> Vec<String> {
     out
 }
 
-fn limit_of(q: &Query) -> Option<String> {
+/// The `LIMIT` as it reads: the number, or (R49-4) a row-count
+/// parameter's local display.
+fn limit_of(cx: &Cx, q: &Query) -> Option<String> {
     match &q.limit_clause {
-        Some(LimitClause::LimitOffset { limit: Some(l), .. }) => number_of(l),
+        Some(LimitClause::LimitOffset { limit: Some(l), .. }) => number_of(l).or_else(|| {
+            let p = cx.param(placeholder(l)?)?;
+            match (&p.bound, p.display.is_empty()) {
+                (_, false) => Some(p.display.clone()),
+                (Some(Bound::Integer(n)), true) => Some(n.to_string()),
+                _ => None,
+            }
+        }),
         _ => None,
     }
 }
 
 fn order_phrase(cx: &mut Cx, q: &Query) -> Option<String> {
-    let limit = limit_of(q);
+    // A LIMIT with no reading is shown as its fragment, never dropped.
+    let limit = match (limit_of(cx, q), &q.limit_clause) {
+        (Some(n), _) => Some(n),
+        (None, Some(LimitClause::LimitOffset { limit: Some(l), .. })) => {
+            Some(cx.frag(&l.to_string()))
+        }
+        (None, _) => None,
+    };
     let exprs = match q.order_by.as_ref().map(|o| &o.kind) {
         Some(OrderByKind::Expressions(es)) if !es.is_empty() => Some(es),
         Some(_) => {

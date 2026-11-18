@@ -285,6 +285,7 @@ fn printed_scale_is_checked() {
         total_rows: None,
         ms: 0,
         row_band: String::new(),
+        tie_at_cut: None,
     };
     let reference = vec![vec![CellValue::Real(9914.755)]];
     let two = Decimal::parse_plain("9914.76").unwrap();

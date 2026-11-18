@@ -913,12 +913,14 @@ fn hand_made_draft_answers() {
                 ty: customers(),
                 bound: None,
                 display: "Anna Berg".into(),
+                role: None,
             },
             Param {
                 name: "p2".into(),
                 ty: ParamType::Integer,
                 bound: Some(Bound::Integer(10)),
                 display: "10".into(),
+                role: None,
             },
         ],
         pending: vec![Pending::Pick {
@@ -1002,18 +1004,21 @@ fn hand_made_draft_answers() {
                 ty: ParamType::Integer,
                 bound: Some(Bound::Integer(10)),
                 display: "10".into(),
+                role: None,
             },
             Param {
                 name: "p2".into(),
                 ty: customers(),
                 bound: None,
                 display: "Ana Berg".into(),
+                role: None,
             },
             Param {
                 name: "p3".into(),
                 ty: ParamType::Integer,
                 bound: Some(Bound::Integer(10)),
                 display: "10".into(),
+                role: None,
             },
         ],
         pending: vec![Pending::DidYouMean {
@@ -1293,7 +1298,9 @@ fn numbers_side_by_side_refuse() {
     let f = fx();
     for q in [
         // Review F1: an ordinal before digits is a number (fail closed).
-        "Show the first 10 customers",
+        // T7 (R49-4): `the first 10` is a row count; `second` is not in
+        // the closed list of row-count shapes.
+        "Show the second 10 customers",
         "What was the revenue in 2023/2024?",
         "Who has number 010203-4560?",
         "Hvad var omsætningen i uge 12 2024?",
@@ -1881,7 +1888,7 @@ fn ordinal_word_alone_is_a_number() {
     );
     for q in [
         "Hvad skylder en anden 2025?",
-        "Show the first 10 customers",
+        "Show the second 10 customers",
         "Hvad skylder den femte 500 kr?",
     ] {
         assert_eq!(bad_literal_why(run_on(&f, q, today)), SIDE_BY_SIDE, "{q}");
@@ -2065,6 +2072,7 @@ fn did_you_mean_no_folds_the_written_name() {
             ty: customers(),
             bound: None,
             display: written.into(),
+            role: None,
         }],
         pending: vec![Pending::DidYouMean {
             param: "p1".into(),
@@ -2324,4 +2332,180 @@ fn table_is_normalized_and_symmetric() {
         assert!(counterparts(a).contains(&b), "{a} -> {b}");
     }
     assert!(counterparts("zzz").is_empty());
+}
+
+// ------------------------------------------- plan 49 T7: row counts (R49-4) ----
+
+use saiife_shield::question::NOT_ROW_COUNT;
+use saiife_shield::schema::ParamRole;
+
+fn run_lang(f: &Fx, q: &str, lang: Lang) -> Step {
+    parameterize(q, Some(lang), &f.schema, &f.lex, &none()).unwrap()
+}
+
+/// `q` binds exactly one parameter, a RowCount Integer `n`, and reads `text`.
+fn row_count(s: Step, q: &str, text: &str, n: i64) {
+    let d = ready(s);
+    assert_eq!(d.text, text, "{q}");
+    let rc: Vec<_> = d
+        .params
+        .iter()
+        .filter(|p| p.role == Some(ParamRole::RowCount))
+        .collect();
+    assert_eq!(rc.len(), 1, "{q}");
+    assert_eq!(rc[0].ty, ParamType::Integer, "{q}");
+    assert_eq!(rc[0].bound, Some(Bound::Integer(n)), "{q}");
+    assert_eq!(rc[0].display, n.to_string(), "{q}");
+}
+
+#[test]
+fn row_count_phrases_bind() {
+    let f = fx();
+    // The ordinal is inside the bound span: the firewall reads a bare
+    // `first` in draft text as a number word (T4 round 3).
+    row_count(
+        run(&f, "Show the first 10 customers by revenue", &none()),
+        "first",
+        "Show the :p1 customers by revenue",
+        10,
+    );
+    let en: [(&str, &str, i64); 6] = [
+        (
+            "Show the top 5 cities by revenue",
+            "Show the top :p1 cities by revenue",
+            5,
+        ),
+        (
+            "Which are the 3 largest segments?",
+            "Which are the :p1 largest segments?",
+            3,
+        ),
+        (
+            "Show the bottom ten cities by revenue",
+            "Show the bottom :p1 cities by revenue",
+            10,
+        ),
+        (
+            "List the last 4 customers by revenue",
+            "List the last :p1 customers by revenue",
+            4,
+        ),
+        (
+            "Show the 2 worst cities by revenue",
+            "Show the :p1 worst cities by revenue",
+            2,
+        ),
+        (
+            "Show top 7 segments by revenue",
+            "Show top :p1 segments by revenue",
+            7,
+        ),
+    ];
+    for (q, t, n) in en {
+        row_count(run_lang(&f, q, Lang::En), q, t, n);
+    }
+    let da: [(&str, &str, i64); 5] = [
+        (
+            "Vis de 10 første kunder efter omsætning",
+            "Vis de :p1 kunder efter omsætning",
+            10,
+        ),
+        (
+            "Hvilke er de tre største byer?",
+            "Hvilke er de :p1 største byer?",
+            3,
+        ),
+        (
+            "Vis de første 6 kunder efter omsætning",
+            "Vis de :p1 kunder efter omsætning",
+            6,
+        ),
+        ("Vis de 4 bedste byer", "Vis de :p1 bedste byer", 4),
+        (
+            "Vis top 5 byer efter omsætning",
+            "Vis top :p1 byer efter omsætning",
+            5,
+        ),
+    ];
+    for (q, t, n) in da {
+        row_count(run_lang(&f, q, Lang::Da), q, t, n);
+    }
+    // A row count and a year: one RowCount and the DateRange.
+    let d = ready(run(&f, "Show the top 5 cities by revenue in 2025", &none()));
+    assert_eq!(d.text, "Show the top :p1 cities by revenue in :p2");
+    assert_eq!(d.params[0].role, Some(ParamRole::RowCount));
+    assert_eq!(d.params[1].ty, ParamType::DateRange);
+    assert_eq!(d.params[1].role, None);
+    // Any other number beside the phrase still refuses.
+    for q in [
+        "Show the first 10 2025 customers",
+        "Show the top 5 10 cities",
+        "Show the second 10 customers",
+    ] {
+        assert_eq!(
+            bad_literal_why(run_lang(&f, q, Lang::En)),
+            SIDE_BY_SIDE,
+            "{q}"
+        );
+    }
+    // A period is not a row count.
+    let d = ready(run(
+        &f,
+        "What was the revenue in the first quarter of 2025?",
+        &none(),
+    ));
+    assert_eq!(d.params.len(), 1);
+    assert_eq!(d.params[0].ty, ParamType::DateRange);
+    assert_eq!(d.params[0].role, None);
+    // A time unit after N: an Integer as before, no row-count role.
+    for (q, lang) in [
+        ("What did we invoice in the last 3 months?", Lang::En),
+        ("Hvad fakturerede vi de sidste 3 måneder?", Lang::Da),
+        ("Show the top 3 months by revenue", Lang::En),
+        ("Vis de 3 sidste måneder", Lang::Da),
+    ] {
+        let d = ready(run_lang(&f, q, lang));
+        assert_eq!(d.params.len(), 1, "{q}");
+        assert_eq!(d.params[0].ty, ParamType::Integer, "{q}");
+        assert_eq!(d.params[0].bound, Some(Bound::Integer(3)), "{q}");
+        assert_eq!(d.params[0].role, None, "{q}");
+    }
+    // The closed shape list: a compound word after N is not a form.
+    let d = ready(run_lang(
+        &f,
+        "What are the 3 best-selling cities?",
+        Lang::En,
+    ));
+    assert_eq!(d.params[0].role, None);
+    // A plain integer elsewhere has no role.
+    let d = ready(run(
+        &f,
+        "Which customers have more than 3 invoices?",
+        &none(),
+    ));
+    assert_eq!(d.params[0].role, None);
+}
+
+#[test]
+fn row_count_out_of_range_refuses() {
+    let f = fx();
+    for q in [
+        "Show the top 0 cities by revenue",
+        "Show the top 1000001 cities by revenue",
+        "Vis de 0 største byer",
+    ] {
+        let lang = if q.starts_with("Vis") {
+            Lang::Da
+        } else {
+            Lang::En
+        };
+        assert_eq!(bad_literal_why(run_lang(&f, q, lang)), NOT_ROW_COUNT, "{q}");
+    }
+    // The largest row count binds.
+    row_count(
+        run_lang(&f, "Show the top 1000000 cities", Lang::En),
+        "max",
+        "Show the top :p1 cities",
+        1_000_000,
+    );
 }
