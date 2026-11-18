@@ -41,6 +41,13 @@ pub fn bench(
     let source = work.join("company.sqlite");
     let t = Instant::now();
     let gen_time = if source.exists() {
+        let have = gen::generated_with(&source)?;
+        if have != (size.customers, size.invoices, seed) {
+            return Err(format!(
+                "{} was generated with another size or seed; use a fresh --work",
+                source.display()
+            ));
+        }
         Duration::ZERO
     } else {
         gen::generate(&source, size, seed)?;

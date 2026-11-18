@@ -217,23 +217,34 @@ fn iso_date(s: &str) -> bool {
             .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
 }
 
-/// The top-level SELECT list (between the first SELECT and its FROM).
+/// The top-level SELECT list of the final query (after any `WITH`):
+/// between the first SELECT at depth 0 and its FROM. ASCII lower-casing
+/// keeps byte offsets; the scan is over bytes.
 fn select_list(code: &str) -> &str {
-    let l = code.to_lowercase();
-    let a = l.find("select").map_or(0, |i| i + 6);
-    let mut depth = 0i32;
+    let l = code.to_ascii_lowercase();
     let b = l.as_bytes();
-    let mut i = a;
-    while i < l.len() {
+    let kw = |i: usize, w: &[u8]| {
+        b[i..].starts_with(w)
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+            && b.get(i + w.len())
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+    };
+    let mut depth = 0i32;
+    let mut start = None;
+    for i in 0..b.len() {
         match b[i] {
             b'(' => depth += 1,
             b')' => depth -= 1,
-            _ if depth == 0 && l[i..].starts_with(" from ") => return &code[a..i],
+            _ if depth == 0 && start.is_none() && kw(i, b"select") => start = Some(i + 6),
+            _ if depth == 0 && kw(i, b"from") => {
+                if let Some(a) = start {
+                    return &code[a..i];
+                }
+            }
             _ => {}
         }
-        i += 1;
     }
-    &code[a..]
+    start.map_or("", |a| &code[a..])
 }
 
 impl MethodEngine for StubEngine {
@@ -241,10 +252,11 @@ impl MethodEngine for StubEngine {
         let m = method.trim();
         let (code, lits) = strip_strings(m);
         let lower = code.to_lowercase();
-        if !(lower.starts_with("select ") || lower.starts_with("with ")) {
+        let first = lower.split_whitespace().next().unwrap_or("");
+        if !(first == "select" || first == "with") {
             return Err(fail("not_select", "not a SELECT"));
         }
-        if code.contains(';') {
+        if code.trim_end().trim_end_matches(';').contains(';') {
             return Err(fail("multiple_statements", ""));
         }
         let ws: Vec<(usize, &str)> = words(&lower).collect();
@@ -255,7 +267,11 @@ impl MethodEngine for StubEngine {
         }
         // Functions: a word directly followed by `(`.
         for (at, w) in &ws {
-            if lower[at + w.len()..].starts_with('(') && !FUNCS.contains(w) {
+            let keyword = matches!(
+                *w,
+                "in" | "exists" | "not" | "and" | "or" | "as" | "from" | "join" | "on" | "where"
+            );
+            if lower[at + w.len()..].starts_with('(') && !FUNCS.contains(w) && !keyword {
                 return Err(fail("function_not_allowed", *w));
             }
         }
@@ -311,11 +327,22 @@ impl MethodEngine for StubEngine {
                 }
                 (_, Some(_)) => return Err(fail("param_misuse", "a suffix on a non-range")),
                 (ParamType::Entity { .. }, None) => {
+                    // `t.id = :pN` or `:pN = t.id` (R45-3).
                     let before = code[..start].trim_end();
-                    let ok = before.strip_suffix('=').is_some_and(|b| {
-                        let b = b.trim_end().to_lowercase();
+                    let after = code[j..].trim_start();
+                    let key_before = before.strip_suffix('=').is_some_and(|b| {
+                        let b = b.trim_end().to_ascii_lowercase();
                         b.ends_with(".id") || b.ends_with(" id")
                     });
+                    let key_after = after.strip_prefix('=').is_some_and(|a| {
+                        let a = a.trim_start().to_ascii_lowercase();
+                        let w: String = a
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                            .collect();
+                        w == "id" || w.ends_with(".id")
+                    });
+                    let ok = key_before || key_after;
                     if !ok {
                         return Err(fail("param_misuse", "an entity outside a key compare"));
                     }
@@ -353,7 +380,7 @@ impl MethodEngine for StubEngine {
             }
         }
         Ok(Validated {
-            sql: m.to_string(),
+            sql: m.trim_end().trim_end_matches(';').to_string(),
             binds,
             entity_bound,
         })
@@ -416,17 +443,9 @@ impl MethodEngine for StubEngine {
             }
             false
         });
-        let t0 = std::time::Instant::now();
-        let capped = |e: rusqlite::Error| {
-            if t0.elapsed() >= wall {
-                fail("time_cap", "")
-            } else {
-                rt(e)
-            }
-        };
         let res: Result<(), Fail> = (|| {
             let mut q = st.raw_query();
-            while let Some(r) = q.next().map_err(capped)? {
+            while let Some(r) = q.next().map_err(rt)? {
                 total += 1;
                 if rows.len() >= LIST_CAP {
                     continue;
@@ -446,11 +465,12 @@ impl MethodEngine for StubEngine {
             Ok(())
         })();
         let _ = done.send(());
-        let fired = dog.join().unwrap_or(true);
-        res?;
-        if fired {
+        // The watchdog decides: an interrupted query is a time cap, never
+        // a runtime error.
+        if dog.join().unwrap_or(true) {
             return Err(fail("time_cap", ""));
         }
+        res?;
         if v.entity_bound && (rows.is_empty() || (rows.len() == 1 && rows[0].contains(&Cell::Null)))
         {
             return Err(fail("empty_for_key", ""));
@@ -768,6 +788,14 @@ mod tests {
         assert_eq!(
             select_list("SELECT a, (SELECT b FROM t) FROM u").trim(),
             "a, (SELECT b FROM t)"
+        );
+        assert_eq!(
+            select_list("SELECT x AS beløb\nFROM t").trim(),
+            "x AS beløb"
+        );
+        assert_eq!(
+            select_list("WITH w AS (SELECT cpr FROM c) SELECT n FROM w").trim(),
+            "n"
         );
     }
 }

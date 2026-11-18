@@ -134,15 +134,17 @@ fn dec_f64(d: &Decimal) -> f64 {
     d.to_plain().parse().unwrap_or(f64::NAN)
 }
 
-fn refusal_reason(r: &Refusal) -> String {
+/// `stage` is `parameterize` when `parameterize()` refused, and
+/// `local_prompts` when the refusal followed a coworker's answer.
+fn refusal_reason(stage: &str, r: &Refusal) -> String {
     match r {
-        Refusal::NoMatch { .. } => "parameterize: no entity named that".into(),
-        Refusal::BadLiteral { why, .. } => format!("parameterize: bad literal ({why})"),
+        Refusal::NoMatch { .. } => format!("{stage}: no entity named that"),
+        Refusal::BadLiteral { why, .. } => format!("{stage}: bad literal ({why})"),
         Refusal::NameRefused { .. } => {
-            "parameterize: unknown name, keeping it as text needs a touch".into()
+            format!("{stage}: unknown name, keeping it as text needs a touch")
         }
-        Refusal::TooMany { .. } => "parameterize: too many namesakes for the pick list".into(),
-        Refusal::Detector(_) => "parameterize: name detector failed".into(),
+        Refusal::TooMany { .. } => format!("{stage}: too many namesakes for the pick list"),
+        Refusal::Detector(_) => format!("{stage}: name detector failed"),
     }
 }
 
@@ -200,11 +202,12 @@ impl Runner<'_> {
                 o.reason = Some(why);
             }
             (Err(why), Expect::Answer) => {
-                // An empty reference is the spec's refusal case too.
+                // An empty reference for a bound key is the spec's refusal
+                // case (§2.1.6, R45-6): correct only when that rule refused.
                 let empty = reference.as_ref().is_some_and(|r| {
                     r.is_empty() || (r.len() == 1 && r[0].iter().all(|c| *c == Cell::Null))
                 });
-                o.res = if empty {
+                o.res = if empty && why.starts_with("calculate: empty_for_key") {
                     Res::CorrectRefusal
                 } else {
                     Res::Refused
@@ -257,6 +260,10 @@ impl Runner<'_> {
         // 2. The local prompts, answered by the simulated coworker.
         let t = Instant::now();
         let mut guard = 0;
+        // Set when the coworker answered a prompt; a refusal after that is
+        // the prompts' doing, and `not_listed` says why.
+        let mut answered = false;
+        let mut not_listed = false;
         let draft = loop {
             guard += 1;
             if guard > 8 {
@@ -266,7 +273,17 @@ impl Runner<'_> {
                 Step::Ready(d) => break d,
                 Step::Refuse(r) => {
                     o.times[1] = t.elapsed();
-                    return Err(refusal_reason(&r));
+                    if not_listed {
+                        return Err(
+                            "local_prompts: the meant entity was not in the pick list".into()
+                        );
+                    }
+                    let stage = if answered {
+                        "local_prompts"
+                    } else {
+                        "parameterize"
+                    };
+                    return Err(refusal_reason(stage, &r));
                 }
                 Step::Ask(d) => {
                     let a = match &d.pending[0] {
@@ -279,6 +296,7 @@ impl Runner<'_> {
                                         .is_some_and(|(t, k, _)| *t == c.table && *k == c.key)
                                 })
                             });
+                            not_listed = i.is_none();
                             Answer::Pick(i.map_or(0, |i| i + 1))
                         }
                         Pending::DidYouMean {
@@ -303,6 +321,7 @@ impl Runner<'_> {
                             Answer::KeepName(false)
                         }
                     };
+                    answered = true;
                     step =
                         answer(d, a, &op.lex).map_err(|e| format!("local_prompts: error ({e})"))?;
                 }
@@ -393,7 +412,13 @@ impl Runner<'_> {
         }
 
         // 7-9. The plan 45 stub: validate, calculate, fill and check.
-        let fmt = |stage: &str, f: Fail| format!("{stage}: {}", f.class);
+        let fmt = |stage: &str, f: Fail| {
+            if f.detail.is_empty() {
+                format!("{stage}: {}", f.class)
+            } else {
+                format!("{stage}: {} ({})", f.class, f.detail)
+            }
+        };
         let t = Instant::now();
         let ctx = Ctx {
             public: &m.public,
@@ -432,6 +457,9 @@ fn compare(
     if let [row] = reference {
         if let [c] = row.as_slice() {
             if let Some(r) = as_f64(c) {
+                if rs.rows.len() != 1 {
+                    return Err("a different number of rows".into());
+                }
                 let Some(p) = printed.first() else {
                     return Err("the answer printed no number".into());
                 };

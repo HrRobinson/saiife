@@ -50,7 +50,8 @@ fn mb(b: u64) -> String {
     }
 }
 
-/// The reason without its detail in parentheses, for grouping.
+/// The grouping key of a reason: the whole fixed text, detail included
+/// (details are fixed strings, never values).
 fn reason_key(r: &str) -> String {
     r.to_string()
 }

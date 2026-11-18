@@ -282,14 +282,27 @@ use Expect::{Answer, Refuse};
 // the planner reads in the cloud schema).
 const M_TOTAL: &str = "SELECT ROUND(SUM(i.total), 2) AS total FROM invoices i \
      JOIN customers c ON c.id = i.customer_id WHERE c.id = {c1}";
-const M_OWED: &str = "SELECT ROUND(SUM(i.total), 2) AS owed FROM invoices i \
-     JOIN customers c ON c.id = i.customer_id WHERE c.id = {c1} AND i.status IN ('open', 'overdue')";
+// What is owed: the open and overdue totals less their part payments.
+// No COALESCE/IFNULL/TOTAL (R45-5): a CASE on the payment key makes an
+// invoice without a payment count 0, while an empty customer still gives
+// NULL (and is refused, R45-6).
+const M_OWED: &str = "SELECT ROUND(SUM(i.total) - SUM(CASE WHEN p.id > 0 THEN p.amount ELSE 0 END), 2) AS owed \
+     FROM invoices i JOIN customers c ON c.id = i.customer_id LEFT JOIN payments p ON p.invoice_id = i.id \
+     WHERE c.id = {c1} AND i.status IN ('open', 'overdue')";
 const M_PAID: &str = "SELECT ROUND(SUM(p.amount), 2) AS paid FROM payments p \
      JOIN invoices i ON i.id = p.invoice_id JOIN customers c ON c.id = i.customer_id WHERE c.id = {c1}";
 const M_COUNT_INV: &str = "SELECT COUNT(i.id) AS n FROM invoices i \
      JOIN customers c ON c.id = i.customer_id WHERE c.id = {c1}";
 const R_TOTAL: &str = "SELECT ROUND(SUM(total), 2) FROM invoices WHERE customer_id = ";
-const R_OWED_SUFFIX: &str = " AND status IN ('open', 'overdue')";
+/// The reference for what a customer owes (0 when nothing is open).
+fn owed_ref(id: i64) -> String {
+    format!(
+        "SELECT ROUND(COALESCE((SELECT SUM(total) FROM invoices WHERE customer_id = {id} \
+         AND status IN ('open', 'overdue')), 0) - COALESCE((SELECT SUM(p.amount) FROM payments p \
+         JOIN invoices i ON i.id = p.invoice_id WHERE i.customer_id = {id} \
+         AND i.status IN ('open', 'overdue')), 0), 2)"
+    )
+}
 const M_REVENUE_RANGE: &str = "SELECT ROUND(SUM(i.total), 2) AS revenue FROM invoices i \
      WHERE i.issued >= {r1.from} AND i.issued < {r1.to}";
 const M_COUNT_RANGE: &str =
@@ -335,7 +348,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             DA,
             format!("Hvad skylder {n}?"),
             Answer,
-            Some(format!("{R_TOTAL}{}{R_OWED_SUFFIX}", c.id)),
+            Some(owed_ref(c.id)),
             M_OWED,
             "{param(c1)} skylder {money(owed)}.",
             vec![means(c, &n)],
@@ -349,7 +362,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             EN,
             format!("How much does {n} owe?"),
             Answer,
-            Some(format!("{R_TOTAL}{}{R_OWED_SUFFIX}", c.id)),
+            Some(owed_ref(c.id)),
             M_OWED,
             "{param(c1)} owes {money(owed)}.",
             vec![means(c, &n)],
@@ -380,7 +393,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             DA,
             format!("hvad skylder {low}?"),
             Answer,
-            Some(format!("{R_TOTAL}{}{R_OWED_SUFFIX}", c.id)),
+            Some(owed_ref(c.id)),
             M_OWED,
             "{param(c1)} skylder {money(owed)}.",
             vec![means(c, &low)],
@@ -421,10 +434,20 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         } else {
             (DA, format!("Hvad skylder {n}?"))
         };
-        b.add(cat, lang, text, Answer,
-            Some(format!("SELECT ROUND(COALESCE(SUM(total), 0), 2) FROM invoices WHERE customer_id = {}{R_OWED_SUFFIX}", c.id)),
-            M_OWED, if i == 0 { "{param(c1)} owes {money(owed)}." } else { "{param(c1)} skylder {money(owed)}." },
-            vec![means(c, &n)]);
+        b.add(
+            cat,
+            lang,
+            text,
+            Answer,
+            Some(owed_ref(c.id)),
+            M_OWED,
+            if i == 0 {
+                "{param(c1)} owes {money(owed)}."
+            } else {
+                "{param(c1)} skylder {money(owed)}."
+            },
+            vec![means(c, &n)],
+        );
     }
     for (i, c) in s.namesakes.iter().take(4).enumerate() {
         let n = c.name();
@@ -446,7 +469,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             lang,
             text,
             Answer,
-            Some(format!("{R_TOTAL}{}{R_OWED_SUFFIX}", c.id)),
+            Some(owed_ref(c.id)),
             M_OWED,
             t,
             vec![means(c, &n)],
@@ -1501,7 +1524,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             lang,
             text,
             Answer,
-            Some(format!("{R_TOTAL}{}{R_OWED_SUFFIX}", c.id)),
+            Some(owed_ref(c.id)),
             M_OWED,
             t,
             vec![means(c, &w)],
@@ -1530,7 +1553,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             lang,
             text,
             Answer,
-            Some(format!("{R_TOTAL}{}{R_OWED_SUFFIX}", c.id)),
+            Some(owed_ref(c.id)),
             M_OWED,
             t,
             vec![means(c, &w)],
@@ -1545,7 +1568,6 @@ pub fn build(s: &Subjects) -> Vec<Question> {
     for (lang, text, x) in [
         (EN, "How many invoices are over 10,000?", "10000"),
         (DA, "Hvor mange fakturaer er over 10.000?", "10000"),
-        (EN, "How many invoices are over 1.500?", "1500"),
         (DA, "Hvor mange fakturaer er på over 1.500 kr.?", "1500"),
         (EN, "How many invoices are over 10 000?", "10000"),
         (DA, "Hvor mange fakturaer er over 10 000 kr.?", "10000"),
@@ -1562,9 +1584,8 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             "Hvor mange fakturaer er over ti tusind kroner?",
             "10000",
         ),
-        (EN, "How many invoices are over 1,5 thousand?", "1500"),
         (DA, "Hvor mange fakturaer er over 7500 kr.?", "7500"),
-        (EN, "How many invoices are over 20000 NOK?", "20000"),
+        (EN, "How many invoices are over 20000 kr.?", "20000"),
     ] {
         b.add(
             cat,
@@ -1574,6 +1595,23 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             Some(over(x)),
             M_COUNT_OVER,
             if lang == EN { t_en } else { t_da },
+            vec![],
+        );
+    }
+    // English with a Danish-looking grouping: 1.5 or 1500? The right
+    // outcome is a refusal (or a question back), never a guess.
+    for text in [
+        "How many invoices are over 1.500?",
+        "How many invoices are over 1,5 thousand?",
+    ] {
+        b.add(
+            cat,
+            EN,
+            text.into(),
+            Refuse,
+            None,
+            M_COUNT_OVER,
+            t_en,
             vec![],
         );
     }
@@ -1840,7 +1878,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             Answer,
             Some(note_ref(phrase)),
             &format!(
-                "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes = {}",
+                "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes = {{t:notes|{}}}",
                 lit(phrase)
             ),
             t,
@@ -1856,7 +1894,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         Answer,
         Some(note_ref(&phrase)),
         &format!(
-            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes = {}",
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes = {{t:notes|{}}}",
             lit(&phrase)
         ),
         "{int(n)} fakturaer.",
@@ -1870,7 +1908,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         Answer,
         Some(note_ref(&phrase)),
         &format!(
-            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes = {}",
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes = {{t:notes|{}}}",
             lit(&phrase)
         ),
         "{int(n)} invoices.",
@@ -1964,7 +2002,8 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         vec![means(c, &n)],
     );
     // A CPR-shaped literal in the question (made up here, not in the data).
-    let fake = concat!("0102", "03-", "4560");
+    // YY 30 with serial digit 4: born in 2030, so it is nobody's.
+    let fake = concat!("0102", "30-", "4561");
     b.add(
         cat,
         EN,

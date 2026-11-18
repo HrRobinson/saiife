@@ -117,6 +117,14 @@ impl Kinds<'_> {
         }
     }
 
+    /// `'lit'` is in the cloud schema's public values or in the question.
+    fn visible(&self, quoted: &str) -> bool {
+        let lit = quoted.trim_matches('\'').replace("''", "'");
+        let schema = serde_json::to_string(&self.e.schema).unwrap_or_default();
+        let as_json = serde_json::to_string(&lit).unwrap_or_default();
+        schema.contains(&as_json) || self.e.question.to_lowercase().contains(&lit.to_lowercase())
+    }
+
     fn text(&self, col: &str) -> Option<String> {
         let suffix = format!(".{col}");
         self.nth(|t| t.starts_with("text:") && t.ends_with(&suffix), 0)
@@ -152,7 +160,11 @@ fn fill_method(m: &str, k: &Kinds) -> Result<String, String> {
                     out.push(':');
                     out.push_str(&p);
                 }
-                (None, Some(f)) => out.push_str(f),
+                // The planner may write a literal only when it can see it:
+                // a public value in the cloud schema, or text left in the
+                // parameterized question.
+                (None, Some(f)) if k.visible(f) => out.push_str(f),
+                (None, Some(_)) => return Err(format!("no text:{col} parameter")),
                 (None, None) => return Err(format!("no text:{col} parameter")),
             }
             continue;

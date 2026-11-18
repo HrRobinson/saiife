@@ -4,10 +4,11 @@
 //! Every value is made up from a seed: no real people and no real data.
 //! - Names come from fixed lists (with æ, ø, å); a share of first names are
 //!   double ("Anne Marie"), so namesakes and multi-token names both occur.
-//! - CPR-shaped ids (`cpr` column) are `DDMMYY-SSSS` with a real calendar
-//!   date but a check digit chosen so the modulus-11 test FAILS: they are
-//!   marked synthetic that way (real pre-2007 CPRs pass it). They still look
-//!   like CPRs to `classify::checks::cpr`, which is the point.
+//! - CPR-shaped ids (`cpr` column) are `DDMMYY-SSSS` that cannot belong
+//!   to anyone: the serial starts with 4 and YY is 27..=36, which by the
+//!   CPR century rule means a birth date in 2027..=2036 (in the future);
+//!   the check digit also FAILS modulus 11. They still look like CPRs to
+//!   `classify::checks::cpr`, which is the point.
 //! - Emails are `@example.invalid`; phones use the `+45 00` prefix no
 //!   Danish number has.
 
@@ -384,8 +385,10 @@ fn iso(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// A date in 2027..=2036: with a serial starting with 4 the CPR century
+/// rule places it in the future, so no living person has it.
 fn birth(r: &mut Rng) -> (u32, u32, u32) {
-    let y = 1940 + r.below(66) as u32;
+    let y = 2027 + r.below(10) as u32;
     let m = 1 + r.below(12) as u32;
     let d = 1 + r.below(u64::from(days_in(y, m))) as u32;
     (y, m, d)
@@ -405,7 +408,7 @@ pub fn cpr_mod11_ok(code: &str) -> bool {
 /// modulus 11 (see the module doc).
 pub fn synthetic_cpr(r: &mut Rng, (y, m, d): (u32, u32, u32)) -> String {
     const W: [u32; 9] = [4, 3, 2, 7, 6, 5, 4, 3, 2];
-    let seq = r.below(1000) as u32;
+    let seq = 400 + r.below(100) as u32;
     let first9 = [
         d / 10,
         d % 10,
@@ -487,6 +490,16 @@ pub fn generate(path: &Path, size: Size, seed: u64) -> Result<GenStats, String> 
     conn.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;")
         .map_err(sq)?;
     conn.execute_batch(SCHEMA_SQL).map_err(sq)?;
+    conn.execute(
+        "CREATE TABLE bench_meta(customers INTEGER, invoices INTEGER, seed INTEGER)",
+        [],
+    )
+    .map_err(sq)?;
+    conn.execute(
+        "INSERT INTO bench_meta VALUES (?1, ?2, ?3)",
+        params![size.customers as i64, size.invoices as i64, seed as i64],
+    )
+    .map_err(sq)?;
     let mut r = Rng::new(seed);
     let mut st = GenStats::default();
     let tx = conn.transaction().map_err(sq)?;
@@ -667,6 +680,24 @@ pub fn generate(path: &Path, size: Size, seed: u64) -> Result<GenStats, String> 
     Ok(st)
 }
 
+/// The (customers, invoices, seed) a file was generated with.
+pub fn generated_with(path: &Path) -> Result<(u64, u64, u64), String> {
+    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(sq)?;
+    c.query_row(
+        "SELECT customers, invoices, seed FROM bench_meta",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+            ))
+        },
+    )
+    .map_err(sq)
+}
+
 /// A keyed one-in-ten pick of the customers that are never invoiced.
 pub fn never_invoiced(id: i64, seed: u64) -> bool {
     let mut r = Rng::new(seed ^ (id as u64).wrapping_mul(0xA24B_AED4_963E_E407));
@@ -697,6 +728,9 @@ mod tests {
             let c = synthetic_cpr(&mut r, b);
             assert!(!cpr_mod11_ok(&c), "a synthetic CPR passed modulus 11");
             assert!(saiife_shield::classify::checks::cpr(&c));
+            // Serial digit 4 with YY 27..=36: born 2027..=2036.
+            let yy: u32 = c[4..6].parse().unwrap();
+            assert!((27..=36).contains(&yy) && &c[7..8] == "4", "{c}");
         }
     }
 
