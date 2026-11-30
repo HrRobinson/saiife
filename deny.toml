@@ -9,12 +9,14 @@ yanked = "warn"
 unmaintained = "all"
 unsound = "all"
 # No-fix informational advisories only, each to be reviewed by 2027-02-11.
-# Fixable ones (rustls and tokio bumps) are deliberately not listed here.
+# Fixable ones (rustls and tokio bumps) are deliberately not listed here,
+# except time-boxed, owner-approved entries with a removal date.
 ignore = [
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained, no patched release; used by the broker for PEM parsing. Review 2027-02-11" },
     { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained, no patched release; transitive via the Linux keychain (zbus). Review 2027-02-11" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained, no patched release; transitive via the Linux keychain (zbus). Review 2027-02-11" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained, no patched release; transitive via the Linux keychain (zbus). Review 2027-02-11" },
+    { id = "RUSTSEC-2026-0620", reason = "TIME-BOXED, owner-approved 2026-11-30. curve25519-dalek 4.1.3 via ed25519-dalek 2.2 (saiife-audit). The AVX-512 backend is only selected on nightly with avx512ifma+avx512vl, and saiife ships stable-only builds; the fuzz job forces the serial backend. REMOVE by 2026-12-13, when curve25519-dalek 5.1.0 / ed25519-dalek 3 pass the 14-day rule. CI fails after that date while this entry exists." },
 ]
 
 [licenses]

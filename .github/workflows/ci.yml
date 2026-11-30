@@ -284,6 +284,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       # 0.20.2 is from 2026-07-09, older than the 14 day rule.
       - run: cargo install cargo-deny --locked --version 0.20.2
+      # Dated guard: the time-boxed RUSTSEC-2026-0620 ignore must go by 2026-12-13.
+      - name: time-boxed ignore guard
+        run: |
+          if [ "$(date -u +%F)" \> "2026-12-13" ] && grep -q RUSTSEC-2026-0620 deny.toml; then
+            echo "::error::remove the time-boxed RUSTSEC-2026-0620 ignore and upgrade ed25519-dalek"
+            exit 1
+          fi
       - run: cargo deny check advisories licenses bans sources
 
   shellcheck:
@@ -761,6 +768,9 @@ jobs:
     env:
       # Beats rust-toolchain.toml (stable).
       RUSTUP_TOOLCHAIN: nightly-2026-10-01
+      # curve25519-dalek's AVX-512 backend is nightly-only (RUSTSEC-2026-0620):
+      # force the serial backend. Append here if RUSTFLAGS ever gains others.
+      RUSTFLAGS: --cfg curve25519_dalek_backend="serial"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
