@@ -311,6 +311,7 @@ impl B {
 mod literals;
 mod names;
 mod numbers;
+mod subquery;
 mod topn;
 
 /// The bench's "today" for the parameterizer (relative periods, the year a
@@ -325,6 +326,7 @@ pub fn extra(s: &Subjects) -> Vec<Question> {
     names::add(&mut b, s);
     topn::add(&mut b, s);
     numbers::add(&mut b, s);
+    subquery::add(&mut b, s);
     b.out
 }
 
@@ -1315,7 +1317,9 @@ pub fn build(s: &Subjects) -> Vec<Question> {
     // ----------------------------------------------------- no_invoices ----
     let cat = "no_invoices";
     let r_none = "SELECT COUNT(*) FROM customers c WHERE NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)";
-    let m_none = &grammar("NOT EXISTS");
+    // Plan 50 T7: the R50-1 anti-join is in the grammar now.
+    let m_none = "SELECT COUNT(*) AS n FROM customers c WHERE NOT EXISTS \
+                  (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)";
     b.add(
         cat,
         EN,
@@ -1336,7 +1340,9 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         "{int(n)} kunder har ingen fakturaer.",
         vec![],
     );
-    let m_none_city = &grammar("NOT EXISTS");
+    // A list of names: `identifier_output` until plan 49 T8 (masked outputs).
+    let m_none_city = "SELECT c.first_name, c.last_name FROM customers c WHERE c.city = {t:city} \
+                       AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id) ORDER BY c.id";
     let c19 = city(19);
     b.add(cat, EN, format!("Which customers in {c19} have never been invoiced?"), Answer,
         Some(format!("SELECT c.first_name, c.last_name FROM customers c WHERE c.city = {} \
@@ -1347,13 +1353,16 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         Some(format!("SELECT c.first_name, c.last_name FROM customers c WHERE c.city = {} \
                       AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id) ORDER BY c.id", lit(&c18))),
         m_none_city, "{list(first_name, last_name)}", vec![]);
-    let m_none_seg = &grammar("NOT EXISTS");
     b.add(cat, EN, "How many vip customers have never received an invoice?".into(), Answer,
         Some("SELECT COUNT(*) FROM customers c WHERE c.segment = 'vip' AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)".into()),
-        m_none_seg, "{int(n)} vip customers.", vec![]);
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.segment = {t:segment|'vip'} \
+         AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)",
+        "{int(n)} vip customers.", vec![]);
     b.add(cat, DA, "Hvor mange offentlige kunder har ingen fakturaer?".into(), Answer,
         Some("SELECT COUNT(*) FROM customers c WHERE c.segment = 'offentlig' AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)".into()),
-        m_none_seg, "{int(n)} kunder.", vec![]);
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.segment = {t:segment|'offentlig'} \
+         AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)",
+        "{int(n)} kunder.", vec![]);
     // A customer without invoices: the spec's owner rule refuses ("never 0").
     for (k, c) in s.no_invoices.iter().take(2).enumerate() {
         let n = c.name();

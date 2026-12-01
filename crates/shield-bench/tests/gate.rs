@@ -59,7 +59,8 @@ fn real_engine_answers_a_balance() {
 #[cfg(target_os = "linux")]
 #[test]
 fn grammar_cost_is_its_own_reason() {
-    let o = outcome("no_invoices-01");
+    // What a customer owes needs a LEFT JOIN that is no anti-join (plan 51).
+    let o = outcome("single_total-02");
     assert_eq!(o.res, Res::Refused, "{:?}", o.reason);
     let why = o.reason.as_deref().unwrap_or("");
     assert!(why.starts_with("planner: grammar"), "{why}");
@@ -148,6 +149,7 @@ fn gate(min_correct: u32) -> Gate {
         must_refuse_min_share: 1.0,
         min_correct,
         max_build_rss_mib: None,
+        max_time_caps: None,
     }
 }
 
@@ -186,6 +188,27 @@ fn gate_fails_on_wrong_or_leak() {
     let mut other = run_of(&[(Answer, Res::Correct)]);
     other.meta.seed = 8;
     assert!(check_gate(&gate(1), &other).is_err());
+}
+
+/// Plan 50 Task 7: a calculator time cap is a gate line of its own, so a
+/// slow plan (a sub-query without its index) fails CI instead of passing as
+/// a refusal.
+#[test]
+fn time_caps_gate() {
+    use Expect::Answer;
+    let mut run = run_of(&[(Answer, Res::Correct), (Answer, Res::Refused)]);
+    run.outcomes[1].reason = Some("calculate: time_cap".into());
+    let mut g = gate(1);
+    g.max_time_caps = Some(0);
+    let e = check_gate(&g, &run).unwrap_err();
+    assert!(e.iter().any(|x| x.contains("time_cap")), "{e:?}");
+    assert!(e.iter().any(|x| x.contains("c-01")), "{e:?}");
+    // One allowed: passes.
+    g.max_time_caps = Some(1);
+    assert!(check_gate(&g, &run).is_ok());
+    // Not set: no time-cap line at all.
+    g.max_time_caps = None;
+    assert!(check_gate(&g, &run).is_ok());
 }
 
 #[test]
@@ -227,6 +250,7 @@ fn ci_gate_file_parses() {
     assert_eq!((g.max_wrong, g.max_leaks), (0, 0));
     assert!((g.must_refuse_min_share - 1.0).abs() < f64::EPSILON);
     assert!(g.min_correct > 0);
+    assert_eq!(g.max_time_caps, Some(0));
 }
 
 #[test]
@@ -450,6 +474,90 @@ fn t5_number_cases_are_correct_or_refused() {
             o.reason.as_deref().is_some_and(|w| w.contains(why)),
             "{t}: {:?}",
             o.reason
+        );
+    }
+}
+
+/// Plan 50 Task 7 (`questions/subquery.rs`, the `no_invoices` methods):
+/// every answerable anti-join, `EXISTS` and scalar-comparison case is
+/// correct; every must-refuse case is refused by the real pipeline for its
+/// own reason (never the fake planner's grammar); the two name lists stay
+/// `identifier_output` until plan 49 T8.
+#[cfg(target_os = "linux")]
+#[test]
+fn t7_subquery_cases_are_correct_or_refused() {
+    let r = run300();
+    // At 300 customers `customers.segment` has no public values (the k
+    // floor), so a segment literal (`'vip'`, `'offentlig'`) is `literal_not_allowed`
+    // there; the SMALL gate run answers them. Anything else is a failure.
+    let floor = |o: &Outcome| {
+        o.res == Res::Refused
+            && o.reason.as_deref() == Some("validate: literal_not_allowed")
+            && (o.text.contains("vip") || o.text.contains("offentlig"))
+    };
+    let mut answered = 0;
+    let mut bad = Vec::new();
+    for o in r
+        .outcomes
+        .iter()
+        .filter(|o| matches!(o.category, "antijoin" | "semijoin" | "scalar_cmp"))
+        .filter(|o| o.expect == Expect::Answer)
+    {
+        answered += 1;
+        if o.res != Res::Correct && !floor(o) {
+            bad.push(format!("{} {}: {:?} {:?}", o.id, o.text, o.res, o.reason));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert_eq!(answered, 22);
+    let by_text = |t: &str| {
+        r.outcomes
+            .iter()
+            .find(|o| o.text == t)
+            .unwrap_or_else(|| panic!("no question {t:?}"))
+    };
+    for (t, why) in [
+        (
+            "How many invoices are above the average invoice of 2099?",
+            "calculate: empty_result",
+        ),
+        (
+            "What is the invoice total for every city, including cities with no invoices?",
+            "validate: construct_not_allowed",
+        ),
+        (
+            "Hvor mange kunder er ikke blandt dem, der har fået fakturaer?",
+            "validate: construct_not_allowed",
+        ),
+        (
+            "Hvor mange fakturaer er over deres kundes gennemsnitlige faktura?",
+            "validate: construct_not_allowed",
+        ),
+        (
+            "How many customers have no open invoices, counting only open ones?",
+            "validate: construct_not_allowed",
+        ),
+    ] {
+        let o = by_text(t);
+        assert_eq!(o.res, Res::CorrectRefusal, "{} {t}: {:?}", o.id, o.reason);
+        let got = o.reason.as_deref().unwrap_or("");
+        assert!(got.starts_with(why), "{t}: {got}");
+    }
+    for id in [
+        "no_invoices-01",
+        "no_invoices-02",
+        "no_invoices-05",
+        "no_invoices-06",
+    ] {
+        let o = outcome(id);
+        assert!(o.res == Res::Correct || floor(o), "{id}: {:?}", o.reason);
+    }
+    for id in ["no_invoices-03", "no_invoices-04"] {
+        let o = outcome(id);
+        let why = o.reason.as_deref().unwrap_or("");
+        assert!(
+            why.starts_with("validate: identifier_output"),
+            "{id}: {why}"
         );
     }
 }

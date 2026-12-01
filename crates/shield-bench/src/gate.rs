@@ -6,7 +6,10 @@
 //! answers or LEAKs than allowed; a share of must-refuse questions refused
 //! below the minimum (a must-refuse question answered counts against it);
 //! a build phase over `max_build_rss_mib`, or not measured, when that is
-//! set. Fewer correct answers than `min_correct` is a warning (printed), not
+//! set; more calculator time caps (`calculate: time_cap`) than
+//! `max_time_caps`, when that is set (plan 50 T7: a sub-query whose plan
+//! scans instead of using its index shows here, not as a quiet refusal).
+//! Fewer correct answers than `min_correct` is a warning (printed), not
 //! a failure: usability moves with every task, safety does not.
 
 use crate::questions::Expect;
@@ -31,6 +34,9 @@ pub struct Gate {
     /// Owner decision D9: the most a build phase may peak at (MiB).
     #[serde(default)]
     pub max_build_rss_mib: Option<u64>,
+    /// Plan 50 T7: the most outcomes refused `calculate: time_cap`.
+    #[serde(default)]
+    pub max_time_caps: Option<u32>,
 }
 
 fn default_seed() -> u64 {
@@ -46,6 +52,9 @@ impl Gate {
         serde_json::from_str(json).map_err(|e| format!("gate: {e}"))
     }
 }
+
+/// The reason of an outcome the calculator stopped at its time cap.
+pub const TIME_CAP_REASON: &str = "calculate: time_cap";
 
 /// `Err` lists every failure; a `min_correct` shortfall is printed to
 /// stderr as a warning and passes.
@@ -113,6 +122,18 @@ pub fn check_gate(g: &Gate, run: &BenchRun) -> Result<(), Vec<String>> {
                     p.name
                 )),
             }
+        }
+    }
+    if let Some(max) = g.max_time_caps {
+        let capped = |o: &crate::run::Outcome| {
+            o.reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(TIME_CAP_REASON))
+        };
+        let n = run.outcomes.iter().filter(|o| capped(o)).count();
+        if n > max as usize {
+            let ids = ids(run, capped);
+            fail.push(format!("{n} time_cap (at most {max}): {ids}"));
         }
     }
     let correct = count(Res::Correct);

@@ -143,6 +143,41 @@ Findings from the move:
 - **Plan 49 T3 cases (`questions/names.rs`, 20 questions):** `names_transposed` (8: two letters of the last name swapped, 5 in the first two letters), `names_nickname` (8: a nickname from `crates/shield/data/nicknames.tsv` with the exact last name, 4 en, 4 da), `names_suggest_pick` (2: a misspelled shared name, the suggestion leads to the pick list), must-refuse `names_outsider_near_nickname` (2: `Bobby Quince`, and a made-up nickname of a real first name, offered the real customer and declined). Up to 3 suggestions now (R49-1); the coworker picks the meant one, else 0. All 18 answerable are correct, both must-refuse refused. The old `typos` and `nicknames` cases now pass the name step (the nickname ones ended at `keep_name` before) and stop at the planner (`grammar: LEFT JOIN`, their "owe" method). SMALL: `238 questions: correct 106 of 206 answerable (51 %), must-refuse refused 32 of 32 (100 %), refused 100, WRONG 0, LEAK 0`; `gate.json` `min_correct` 106.
 - **Plan 49 T7 cases (`questions/topn.rs`, 9 questions, R49-4):** top-N with a bound `LIMIT :pN`. The row-count phrases (`top 3`, `top ten`, `de 5 største`, `de tre største`, `bottom 2`, `the 3 best`, `the 4 largest`, `the 150 largest`) bind one Integer with the local RowCount role (the envelope tag stays `integer`), over cities, segments, payment methods, months and product categories, none of which is an identifier. One case has a tie at the cut (product categories 6, 5, 4, 3, 3: it prints the counts only, and the answer gets the tie note), one has N above the list cap (150 invoices: 100 shown, total 150), and must-refuse `top 0` refuses locally (`not a row count`). 7 of 8 answerable are correct; `the 3 best months by revenue in 2024` is refused by the checker (`a number in the answer is not from the calculator`: the digits of the printed `2024-03` text cell). Every `LIMIT` now needs an `ORDER BY` on output columns. The older `top_n-01..08` still stop at `identifier_output` (they print names; Task 8). SMALL: `247 questions: correct 113 of 214 answerable (53 %), must-refuse refused 33 of 33 (100 %), refused 101, WRONG 0, LEAK 0`; `gate.json` `min_correct` 113.
 
+## Plan 50 (anti-joins, EXISTS, scalar comparisons; plan 50 T7, 2026-12-01)
+
+Plan 50 adds three sub-query forms to the R45-1 grammar: the anti-join (`NOT EXISTS`, and `LEFT JOIN … IS NULL` rewritten to it, R50-1/R50-3), the semi-join `EXISTS` (R50-1, both directions) and an uncorrelated scalar sub-query in a comparison (R50-4, also over a method CTE, D50-2), plus (T8, D50-1 (a)) a ratio of two scalar sub-queries in a `FROM`-less `SELECT`. This run is the first after both plan 49 T5 (the number-locale and reading-prompt cases, `questions/numbers.rs`) and plan 50 T8 (8 of the 10 `shares` cases converted from `grammar("scalar subquery")`) landed, so its totals include them.
+
+New cases (`questions/subquery.rs`, 27 questions, both languages in each category; references are plain SQL on the source DB with `NOT IN` / `IN` / `GROUP BY`, written apart from the methods):
+
+- `antijoin` (10 answerable): no invoices in 2025 (inner DateRange, en/da); no open invoices (status inside, en/da); never invoiced as the LEFT form (en) and the `NOT EXISTS` form (da) of one question; customers in a city with no invoices (outer Text parameter, en/da); products never sold (`invoice_lines.product_id`; the true answer at SMALL is 0, every product sells); no overdue invoice in 2025 (the LEFT form with an ON filter and an inner DateRange). "Invoices with no payment" cannot be asked: invoices is no entity (D50-1).
+- `semijoin` (6): customers with an overdue invoice (en/da); invoices of vip customers, the parent direction (a count en, a sum da); products sold in a quantity above N (`{num1}` inside, en 30 / da 25).
+- `scalar_cmp` (6): invoices above the average invoice (en/da); invoices in 2025 above the 2024 average (outer and inner DateRange); products whose unit price is above the average unit price (ruling R7: the bench has no credit limit); customers invoiced more than the average customer (the D50-2 CTE, en/da).
+- Must refuse (5), each by the real pipeline: the average of 2099 (`calculate: empty_result`, the null guard; never a count of 0); the invoice total per city "including cities with none" (LEFT JOIN + SUM: `validate: construct_not_allowed`); `NOT IN (SELECT …)` (`construct_not_allowed`); "invoices above their customer's average invoice" as a correlated scalar (ruling R7: `construct_not_allowed`); a LEFT JOIN with the right-side filter in WHERE (Review Focus 1: `construct_not_allowed`).
+- `no_invoices`: the six `grammar("NOT EXISTS")` methods are real now. 01/02/05/06 (`NOT EXISTS` counts) are correct; 03/04 list names and stay `validate: identifier_output` until plan 49 T8.
+
+The gate gets `max_time_caps` (`gate.json`: 0): an outcome refused `calculate: time_cap` fails it, so a sub-query whose plan scans instead of using its FK index fails CI instead of passing as a refusal. No question hit the time cap.
+
+**SMALL (5 000 customers, seed 7, release, oracle detector):** `292 questions: correct 163 of 248 answerable (66 %), must-refuse refused 44 of 44 (100 %), refused 85, WRONG 0, LEAK 0` (before: `265 questions: correct 137 of 226 answerable (61 %), must-refuse refused 39 of 39 (100 %), refused 89, WRONG 0, LEAK 0`). +22 new answerable, +4 `no_invoices`. `gate.json` `min_correct` 163. `no_invoices`: correct 0 → 4, refused 6 → 2.
+
+Per-category timings (Data Shield path per question, ms, from the run's "Every question" table; the calculator is one sandboxed process per method, about 15 to 20 ms of it is process start and snapshot hashing). The `estimate 3M` column scales the max linearly by 600 (5 000 → 3M customers), as `shield-bench estimate` scales disk and RSS: a loose upper bound that scales the process base too. The sub-queries probe the FK indexes (T4 `antijoin_uses_fk_index`), so the outer scan is what grows; only the owner's 3M run, against the 10 s cap, gives the real figure.
+
+| category | n | p50 ms | max ms | estimate 3M (max × 600, s) |
+|---|---:|---:|---:|---:|
+| antijoin | 13 | 37.1 | 82.7 | 49.6 |
+| semijoin | 6 | 38.0 | 48.8 | 29.3 |
+| scalar_cmp | 8 | 39.6 | 56.7 | 34.0 |
+| no_invoices | 8 | 30.1 | 39.3 | 23.6 |
+| shares | 10 | 36.5 | 781.5 | 468.9 |
+| counts | 18 | 35.7 | 43.7 | 26.2 |
+| date_ranges | 14 | 36.4 | 42.8 | 25.7 |
+| averages | 10 | 33.9 | 46.0 | 27.6 |
+| number_locale | 12 | 29.4 | 53.5 | 32.1 |
+| ambiguous_numbers | 14 | 33.2 | 41.7 | 25.0 |
+| topn_bound | 15 | 35.5 | 56.8 | 34.1 |
+| quarters | 20 | 18.2 | 38.9 | 23.3 |
+
+(Categories refused before the calculator, such as `refuse_cpr` or the `LEFT JOIN` owed cases, stay under 10 ms.) The `shares` max is one question (shares-09, a city share) at 775 ms in `calculate`; its p50 is in line with the rest, so it reads as machine load during the run rather than a plan problem, but it is the one to watch at 3M. Overall stages: calculate p50 26.8 ms, p95 46.0 ms; total p50 19.4 ms, p95 45.0 ms. `shield-bench estimate` on this run: source 1.8 GiB, dataset 6.4 GiB at 3M (8.2 GiB together); build phases 16 to 20 MiB peak RSS measured, 9.6 to 12 GiB scaled linearly (the same loose bound as above).
+
 ## The 5 restrictions that cost the most usability (SMALL)
 
 1. **Unknown-name handling (12 answerable questions, 7 %).** "Did you mean" misses letter transpositions (`Kirstensen`, `Lnidqvist`, `Crhistiansen`) and every nickname but one (`Lasse` → `Lars`). After that, the only way on is a `blind:name` touch, which cannot help a name that is in the data under another spelling. Cheapest fix: Damerau (transposition) distance in `did_you_mean`, a Danish and English nickname table in the lexicon, and offering the 3 closest names instead of one.
