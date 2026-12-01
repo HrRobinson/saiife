@@ -7,7 +7,8 @@
 use unicode_normalization::UnicodeNormalization as _;
 
 const MAX_NAME: usize = 64;
-const MAX_TEXT: usize = 512;
+/// The most characters a showable text has.
+pub const MAX_TEXT: usize = 512;
 
 /// `^[a-z0-9_.:-]{1,64}$`: an action class or a field key.
 pub fn showable_name(s: &str) -> bool {
@@ -26,6 +27,33 @@ pub fn showable_text(s: &str) -> bool {
         return false;
     }
     s.nfc().eq(s.chars()) && s.chars().all(|c| c == ' ' || shown(c))
+}
+
+/// A showable stand-in for `s`, at most `max` characters (`max` >= 4,
+/// clamped to [`MAX_TEXT`]): whitespace runs become one space, any other
+/// char outside the set becomes `?`, and a cut ends in ASCII `...`. It
+/// only summarises: whether it is faithful is the caller's to say.
+pub fn showable_summary(s: &str, max: usize) -> String {
+    let max = max.clamp(4, MAX_TEXT);
+    let mut out = String::new();
+    let mut space = false;
+    for c in s.nfc() {
+        if c.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(if shown(c) { c } else { '?' });
+    }
+    if out.chars().count() > max {
+        out = out.chars().take(max - 3).collect();
+        out.truncate(out.trim_end().len());
+        out.push_str("...");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -71,6 +99,28 @@ mod tests {
         ] {
             assert!(!showable_text(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn showable_summary_is_showable() {
+        for (s, want) in [
+            ("{\"a\": 1}", "{\"a\": 1}"),
+            ("  a\n\tb  ", "a b"),
+            ("main \u{2190} x", "main ? x"),
+            ("e\u{0301}", "\u{e9}"),
+            ("a\u{202E}b", "a?b"),
+        ] {
+            let got = showable_summary(s, 100);
+            assert_eq!(got, want, "{s:?}");
+            assert!(showable_text(&got), "{got:?}");
+        }
+        let long = "ab ".repeat(400);
+        let cut = showable_summary(&long, 200);
+        assert_eq!(cut.chars().count(), 200, "{cut:?}");
+        assert!(cut.ends_with("b...") && showable_text(&cut), "{cut:?}");
+        let cut = showable_summary(&"x".repeat(2000), 9999);
+        assert_eq!(cut.chars().count(), MAX_TEXT);
+        assert!(showable_text(&cut));
     }
 
     #[test]

@@ -1798,7 +1798,11 @@ fn new_connector(touch_class: Option<&str>) -> saiife_daemon::approvals::NewRequ
         scope: None,
         ask_rule: None,
         touch_class: touch_class.map(String::from),
-        send: Default::default(),
+        // As the daemon stores a request whose display masking left alone.
+        send: saiife_daemon::approvals::SendDisplay {
+            faithful: true,
+            ..Default::default()
+        },
     }
 }
 
@@ -4301,6 +4305,179 @@ async fn app_signable_false_for_arrow_summary() {
     assert_eq!(
         approval_state(&w, r.id),
         saiife_daemon::approvals::State::Approved
+    );
+}
+
+/// A connector request that sends `body` (shown as it is) to a target.
+fn request_with_body(w: &World, body: &str) -> saiife_daemon::approvals::Request {
+    use sha2::Digest as _;
+    let mut n = new_connector(Some("deploy"));
+    n.send.body_display = Some(body.into());
+    n.send.body_sha256 = Some(saiife_wire::b64::hex(&sha2::Sha256::digest(
+        body.as_bytes(),
+    )));
+    n.send.target = Some("POST https://api.stripe.com/v1/refunds".into());
+    w.ctx
+        .approvals
+        .as_ref()
+        .unwrap()
+        .create(
+            n,
+            |_| Ok(None),
+            Duration::from_secs(600),
+            std::time::SystemTime::now(),
+        )
+        .unwrap()
+}
+
+/// WYSIWYS: the action the app signs for a guard approval shows the
+/// connector, its target and its body, and binds the body's hash.
+#[tokio::test]
+async fn app_approval_signs_the_body() {
+    let (w, mut link, ph) = app_world().await;
+    let body = r#"{"amount":1250,"charge":"ch_1"}"#;
+    let r = request_with_body(&w, body);
+    let a = send(
+        &w,
+        &mut link,
+        &ph.d,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": r.id})),
+    )
+    .await;
+    assert_eq!(a["result"]["app_signable"], true, "{a}");
+    let sa: saiife_touch::SignedAction =
+        serde_json::from_value(a["result"]["action"].clone()).unwrap();
+    let c: Value = serde_json::from_str(&sa.canonical).unwrap();
+    let f = &c["fields"];
+    assert_eq!(f["service"], "stripe", "{c}");
+    assert_eq!(f["operation"], "refund", "{c}");
+    assert_eq!(f["target"], "POST https://api.stripe.com/v1/refunds", "{c}");
+    assert_eq!(f["body"], body, "{c}");
+    assert_eq!(
+        f["body_sha256"],
+        r.body_sha256.clone().unwrap().as_str(),
+        "{c}"
+    );
+    assert_eq!(f["shown"], "all", "{c}");
+    let (rid, ch) = (
+        a["result"]["request_id"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap(),
+        touch_request(&a).challenge,
+    );
+    let t = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        ph.proof(rid, &ch),
+    )
+    .await;
+    assert_eq!(t["ok"], true, "{t}");
+}
+
+/// A body changed after the touch (the request now sends other bytes):
+/// the daemon rebuilds the action from what it would execute, the
+/// signature does not verify, and the request stays pending.
+#[tokio::test]
+async fn app_approval_body_changed_after_touch_refused() {
+    use sha2::Digest as _;
+    let (w, mut link, ph) = app_world().await;
+    let r = request_with_body(&w, r#"{"amount":1250}"#);
+    let (rid, ch) = begin_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+    )
+    .await;
+    // The stored request now sends another body.
+    let path = saiife_daemon::approvals::dir_in(&w.state).join(format!("{}.json", r.id));
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let other = r#"{"amount":999999}"#;
+    v["body_display"] = json!(other);
+    v["body_sha256"] = json!(saiife_wire::b64::hex(&sha2::Sha256::digest(
+        other.as_bytes()
+    )));
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    let t = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        ph.proof(rid, &ch),
+    )
+    .await;
+    assert_eq!(t["ok"], false, "{t}");
+    assert_eq!(t["error"], "forbidden", "{t}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Pending
+    );
+    assert_eq!(
+        approval_records(&w)
+            .iter()
+            .filter(|v| field(v, "action") == "approved")
+            .count(),
+        0
+    );
+}
+
+/// A body the app cannot show whole (too long for one field): the signed
+/// action carries its hash and a cut summary, `shown = part`, so the begin
+/// says `app_signable: false` and the app's proof is refused; the request
+/// stays pending for the web or the machine.
+#[tokio::test]
+async fn app_approval_unsignable_body_refused() {
+    let (w, mut link, ph) = app_world().await;
+    let body = format!(r#"{{"memo":"{}"}}"#, "x".repeat(600));
+    let r = request_with_body(&w, &body);
+    let a = send(
+        &w,
+        &mut link,
+        &ph.d,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": r.id})),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["result"]["app_signable"], false, "{a}");
+    let sa: saiife_touch::SignedAction =
+        serde_json::from_value(a["result"]["action"].clone()).unwrap();
+    let c: Value = serde_json::from_str(&sa.canonical).unwrap();
+    assert_eq!(c["fields"]["shown"], "part", "{c}");
+    assert!(c["fields"].get("body").is_none(), "{c}");
+    assert!(
+        c["fields"]["body_summary"]
+            .as_str()
+            .unwrap()
+            .ends_with("..."),
+        "{c}"
+    );
+    assert_eq!(
+        c["fields"]["body_sha256"],
+        r.body_sha256.clone().unwrap().as_str()
+    );
+    let rid: u64 = a["result"]["request_id"].as_str().unwrap().parse().unwrap();
+    let t = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        ph.proof(rid, &touch_request(&a).challenge),
+    )
+    .await;
+    assert_eq!(t["rule"], "touch_not_signable", "{t}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Pending
     );
 }
 

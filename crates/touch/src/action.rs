@@ -117,7 +117,9 @@ impl<'de> Deserialize<'de> for TouchClass {
 ///
 /// `fields` carry the policy-relevant detail. Box plans use `repo`,
 /// `base_commit`, `target_ref`, `diff_sha256` and `remote` (reserved names).
-/// `expires_at` is in Unix seconds.
+/// [`SHOWN`] (`shown`) is reserved too: `part` says the fields show only
+/// part of what the action sends (a cut body summary), so the app may not
+/// sign it. `expires_at` is in Unix seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionRecord {
     pub instance_id: [u8; 16],
@@ -128,6 +130,14 @@ pub struct ActionRecord {
     pub nonce: [u8; 32],
     pub expires_at: u64,
 }
+
+/// The reserved field that says whether the fields show the whole action:
+/// [`SHOWN_PART`] makes the action not app-signable.
+pub const SHOWN: &str = "shown";
+/// [`SHOWN`]'s value when the fields show the whole action.
+pub const SHOWN_ALL: &str = "all";
+/// [`SHOWN`]'s value when they show only part of it (fail closed).
+pub const SHOWN_PART: &str = "part";
 
 #[derive(Serialize)]
 struct Canon<'a> {
@@ -191,10 +201,12 @@ impl ActionRecord {
     }
 
     /// Whether the app may show and sign this action: the class and the field
-    /// keys are showable names, the summary and the values showable texts.
+    /// keys are showable names, the summary and the values showable texts,
+    /// and no [`SHOWN`] field says the fields show only part of it.
     pub fn signable(&self) -> bool {
         use crate::showable::{showable_name, showable_text};
-        showable_name(self.class.name())
+        self.fields.get(SHOWN).map(String::as_str) != Some(SHOWN_PART)
+            && showable_name(self.class.name())
             && showable_text(&self.summary)
             && self
                 .fields
@@ -305,6 +317,12 @@ mod tests {
         assert!(!a.signable());
         let mut a = fixture();
         a.class = TouchClass::Land;
+        assert!(a.signable());
+        // `shown = part`: the fields show only part of the action.
+        let mut a = fixture();
+        a.fields.insert(SHOWN.into(), SHOWN_PART.into());
+        assert!(!a.signable());
+        a.fields.insert(SHOWN.into(), SHOWN_ALL.into());
         assert!(a.signable());
     }
 

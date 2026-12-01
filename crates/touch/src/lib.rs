@@ -17,12 +17,14 @@ pub mod soft;
 pub mod store;
 pub mod verify;
 
-pub use action::{challenge, short_code, ActionRecord, SignedAction, TouchClass};
+pub use action::{
+    challenge, short_code, ActionRecord, SignedAction, TouchClass, SHOWN, SHOWN_ALL, SHOWN_PART,
+};
 pub use app::{app_credential, app_credential_id, app_origin, APP_ORIGIN_PREFIX, APP_RP_ID};
 pub use client::{EnrolRequest, Touch, TouchRequest};
 pub use cose::CoseKey;
 pub use error::TouchError;
-pub use showable::{showable_name, showable_text};
+pub use showable::{showable_name, showable_summary, showable_text, MAX_TEXT};
 pub use store::{check_label, credential_from_attestation, CoseAlg, Credential, CredentialFile};
 pub use verify::{reverify, verify, verify_parts, Assertion, TouchEvidence};
 

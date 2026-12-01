@@ -203,6 +203,10 @@ pub struct PendingCall {
     pub amount: Option<(u64, String)>,
     /// The agent's headers (forwarded as the manifest allows), masked.
     pub headers: Vec<(String, String)>,
+    /// Where it goes, masked: `{METHOD} {base_url}{path}` with the
+    /// manifest's templates (the params fill them). `None` for a mail
+    /// operation (its params name the recipients).
+    pub target: Option<String>,
     /// The touch class (`saiife_policy::touch::class_for`) of the call's
     /// real, unmasked capability, or `None`. The daemon stores the stronger
     /// of this and its own class of the masked capability, so a masked
@@ -1011,6 +1015,8 @@ async fn steps(
                 .iter()
                 .map(|(k, v)| (masker.mask_text(k), masker.mask_text(v)))
                 .collect(),
+            target: (!op.method.is_empty())
+                .then(|| masker.mask_text(&format!("{} {}{}", op.method, m.base_url, op.path))),
             touch_class,
         };
         return match env.create_approval(&pending).await {
