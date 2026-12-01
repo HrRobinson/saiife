@@ -1,0 +1,437 @@
+//! The app touch vectors (CLI-V8): enrolment key bindings, one signed action
+//! and the signable charset table. saiife-mobile checks itself against the same
+//! file. ECDSA signatures are randomized, so the frozen ones are verified,
+//! never regenerated and compared; every deterministic value is recomputed.
+
+use ring::rand::SystemRandom;
+use ring::signature::{
+    EcdsaKeyPair, KeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_ASN1,
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING,
+};
+use saiife_touch::{
+    app_credential, app_credential_id, app_origin, challenge, short_code, showable_name,
+    showable_text, verify, Assertion, SignedAction, APP_RP_ID,
+};
+use saiife_wire::b64;
+use saiife_wire::frame::TouchProof;
+use saiife_wire::pair::{
+    key_binding_msg, verify_app_key, verify_read_key, AppKey, ReadKey, APP_KEY_POP_DOMAIN,
+    APP_KEY_SIG_DOMAIN, READ_KEY_POP_DOMAIN, READ_KEY_SIG_DOMAIN,
+};
+use saiife_wire::sig::device_id_of;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+const VECTOR: &str = include_str!("vectors/app-touch-v1.json");
+const PAIR_ID: &str = "AQIDBAUGBwg";
+
+fn sha(b: &[u8]) -> [u8; 32] {
+    Sha256::digest(b).into()
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v[k].as_str().unwrap_or_else(|| panic!("{k}")).to_string()
+}
+
+fn hx(b: &[u8]) -> String {
+    b64::hex(b)
+}
+
+fn unhex(h: &str) -> Vec<u8> {
+    (0..h.len() / 2)
+        .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
+        .collect()
+}
+
+fn pt(v: &Value, k: &str) -> [u8; 65] {
+    b64::dec_n::<65>(&s(v, k)).unwrap()
+}
+
+/// The record, rebuilt from the vector's action fields.
+fn record(a: &Value) -> saiife_touch::ActionRecord {
+    saiife_touch::ActionRecord {
+        instance_id: unhex(&s(a, "instance_id")).try_into().unwrap(),
+        request_id: s(a, "request_id").parse().unwrap(),
+        class: saiife_touch::TouchClass::from_name(&s(a, "class")).unwrap(),
+        summary: s(a, "summary"),
+        fields: a["fields"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+            .collect(),
+        nonce: unhex(&s(a, "nonce")).try_into().unwrap(),
+        expires_at: a["expires_at"].as_u64().unwrap(),
+    }
+}
+
+fn auth_data() -> Vec<u8> {
+    let mut a = sha(APP_RP_ID.as_bytes()).to_vec();
+    a.push(0x05);
+    a.extend_from_slice(&0u32.to_be_bytes());
+    a
+}
+
+fn client_data_json(challenge: &[u8; 32], device_id: &str) -> String {
+    format!(
+        "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"{}\"}}",
+        b64::enc(challenge),
+        app_origin(device_id)
+    )
+}
+
+fn signed_bytes(cdj: &str) -> Vec<u8> {
+    let mut m = auth_data();
+    m.extend_from_slice(&sha(cdj.as_bytes()));
+    m
+}
+
+#[test]
+fn app_touch_enrol_vector() {
+    let v: Value = serde_json::from_str(VECTOR).unwrap();
+    let e = &v["enrol"];
+    let (device_pub, touch_pub, read_pub) =
+        (pt(e, "device_pub"), pt(e, "touch_pub"), pt(e, "read_pub"));
+    assert_eq!(s(e, "pair_id"), PAIR_ID);
+    assert_eq!(s(e, "device_id"), device_id_of(&device_pub));
+    assert_eq!(
+        s(e, "key_binding_msg_touch_hex"),
+        hx(&key_binding_msg(PAIR_ID, &device_pub, &touch_pub))
+    );
+    assert_eq!(
+        s(e, "key_binding_msg_read_hex"),
+        hx(&key_binding_msg(PAIR_ID, &device_pub, &read_pub))
+    );
+    assert_eq!(APP_KEY_POP_DOMAIN, b"saiife-pair-app-key-v1 pop\n");
+    assert_eq!(APP_KEY_SIG_DOMAIN, b"saiife-pair-app-key-v1 sig\n");
+    assert_eq!(READ_KEY_POP_DOMAIN, b"saiife-pair-read-key-v1 pop\n");
+    assert_eq!(READ_KEY_SIG_DOMAIN, b"saiife-pair-read-key-v1 sig\n");
+    // The private scalars are the keys the publics belong to.
+    for (sk, pk) in [
+        ("device_priv_hex", &device_pub),
+        ("touch_priv_hex", &touch_pub),
+        ("read_priv_hex", &read_pub),
+    ] {
+        EcdsaKeyPair::from_private_key_and_public_key(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            &unhex(&s(e, sk)),
+            pk,
+            &SystemRandom::new(),
+        )
+        .unwrap_or_else(|_| panic!("{sk} does not match its public key"));
+    }
+    let app_key: AppKey = serde_json::from_value(e["app_key"].clone()).unwrap();
+    assert_eq!(b64::dec(&app_key.public_key).unwrap(), touch_pub);
+    assert_eq!(
+        b64::dec(&app_key.credential_id).unwrap(),
+        app_credential_id(&touch_pub)
+    );
+    assert_eq!(
+        verify_app_key(PAIR_ID, &device_pub, &app_key).unwrap(),
+        touch_pub
+    );
+    let read_key: ReadKey = serde_json::from_value(e["read_key"].clone()).unwrap();
+    assert_eq!(b64::dec(&read_key.public_key).unwrap(), read_pub);
+    assert_eq!(
+        verify_read_key(PAIR_ID, &device_pub, &read_key).unwrap(),
+        read_pub
+    );
+    // Wrong pair id: both bindings fail.
+    assert!(verify_app_key("AQIDBAUGBwk", &device_pub, &app_key).is_err());
+    assert!(verify_read_key("AQIDBAUGBwk", &device_pub, &read_key).is_err());
+}
+
+#[test]
+fn app_touch_action_vector() {
+    let v: Value = serde_json::from_str(VECTOR).unwrap();
+    let e = &v["enrol"];
+    let t = &v["touch"];
+    let (device_pub, touch_pub) = (pt(e, "device_pub"), pt(e, "touch_pub"));
+    let device_id = device_id_of(&device_pub);
+    assert_eq!(s(t, "device_id"), device_id);
+    let rec = record(&t["action"]);
+    assert_eq!(s(t, "canonical"), rec.canonical_action());
+    assert_eq!(s(t, "preimage_hex"), hx(&rec.preimage()));
+    let ch = challenge(&rec);
+    assert_eq!(s(t, "challenge_hex"), hx(&ch));
+    assert_eq!(s(t, "short_code"), short_code(&ch));
+    assert_eq!(
+        serde_json::from_value::<SignedAction>(t["signed_action"].clone()).unwrap(),
+        rec.signed_action()
+    );
+    assert!(rec.signable());
+    assert_eq!(s(t, "origin"), app_origin(&device_id));
+    assert_eq!(s(t, "rp_id"), APP_RP_ID);
+    assert_eq!(s(t, "auth_data_hex"), hx(&auth_data()));
+    assert_eq!(auth_data().len(), 37);
+    let cdj = client_data_json(&ch, &device_id);
+    assert_eq!(s(t, "client_data_json"), cdj);
+    let sb = signed_bytes(&cdj);
+    assert_eq!(s(t, "signed_bytes_hex"), hx(&sb));
+    assert_eq!(
+        s(t, "credential_id"),
+        b64::enc(&app_credential_id(&touch_pub))
+    );
+    let sig = b64::dec(&s(t, "signature")).unwrap();
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &touch_pub)
+        .verify(&sb, &sig)
+        .expect("the frozen assertion signature (DER) verifies");
+
+    let proof: TouchProof = serde_json::from_value(t["touch_proof"].clone()).unwrap();
+    assert_eq!(proof.request_id, rec.request_id.to_string());
+    assert_eq!(proof.credential_id, s(t, "credential_id"));
+    assert_eq!(b64::dec(&proof.authenticator_data).unwrap(), auth_data());
+    assert_eq!(b64::dec(&proof.client_data_json).unwrap(), cdj.as_bytes());
+    assert_eq!(proof.signature, s(t, "signature"));
+
+    // saiife_touch::verify, twice: counter 0 is accepted both times; replay
+    // protection is the daemon's single-use challenge spend, never the counter.
+    let cred = app_credential(
+        &touch_pub,
+        &device_id,
+        "vector",
+        1000,
+        "2026-12-01T00:00:00Z",
+    )
+    .unwrap();
+    let asr = Assertion::WebAuthn {
+        credential_id: b64::dec(&proof.credential_id).unwrap(),
+        auth_data: b64::dec(&proof.authenticator_data).unwrap(),
+        signature: sig,
+        client_data_json: cdj.clone().into_bytes(),
+        origin: app_origin(&device_id),
+    };
+    let now = rec.expires_at - 1000;
+    for _ in 0..2 {
+        verify(std::slice::from_ref(&cred), &rec, &asr, APP_RP_ID, now).expect("verifies");
+    }
+    assert!(verify(
+        std::slice::from_ref(&cred),
+        &rec,
+        &asr,
+        APP_RP_ID,
+        rec.expires_at + 1
+    )
+    .is_err());
+}
+
+#[test]
+fn app_signable_table_vector() {
+    let v: Value = serde_json::from_str(VECTOR).unwrap();
+    let texts = v["signable_text"].as_array().unwrap();
+    assert!(texts.len() >= 30);
+    for e in texts {
+        let t = e["text"].as_str().unwrap();
+        assert_eq!(
+            showable_text(t),
+            e["ok"].as_bool().unwrap(),
+            "{t:?}: {}",
+            e["note"]
+        );
+        assert!(e["note"].as_str().is_some());
+    }
+    let names = v["signable_name"].as_array().unwrap();
+    assert!(names.len() >= 10);
+    for e in names {
+        let n = e["name"].as_str().unwrap();
+        assert_eq!(
+            showable_name(n),
+            e["ok"].as_bool().unwrap(),
+            "{n:?}: {}",
+            e["note"]
+        );
+    }
+}
+
+// ---- the generator (kept so the file can be regenerated) ----
+
+fn scalar_of(pkcs8: &[u8]) -> Vec<u8> {
+    // ring's P-256 PKCS#8 template: the 32-byte private scalar sits at 36..68.
+    pkcs8[36..68].to_vec()
+}
+
+/// Regenerates `vectors/app-touch-v1.json` (new random keys and signatures):
+/// `cargo test -p saiife-wire --test app_touch_vectors -- --ignored generate --nocapture`
+/// prints the JSON; paste it over the file. The checks above then pin it.
+#[test]
+#[ignore = "prints a fresh vector file; the frozen file is not regenerated by a normal run"]
+fn generate() {
+    let rng = SystemRandom::new();
+    let mk = |alg| {
+        let doc = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        let p8 = doc.as_ref().to_vec();
+        (EcdsaKeyPair::from_pkcs8(alg, &p8, &rng).unwrap(), p8)
+    };
+    let (device, device_p8) = mk(&ECDSA_P256_SHA256_FIXED_SIGNING);
+    let (touch, touch_p8) = mk(&ECDSA_P256_SHA256_ASN1_SIGNING);
+    let (read, read_p8) = mk(&ECDSA_P256_SHA256_FIXED_SIGNING);
+    let pub65 = |k: &EcdsaKeyPair| -> [u8; 65] { k.public_key().as_ref().try_into().unwrap() };
+    let (dp, tp, rp) = (pub65(&device), pub65(&touch), pub65(&read));
+    let sign_raw = |k: &EcdsaKeyPair, d: &[u8], m: &[u8]| {
+        b64::enc(k.sign(&rng, &[d, m].concat()).unwrap().as_ref())
+    };
+    let mt = key_binding_msg(PAIR_ID, &dp, &tp);
+    let mr = key_binding_msg(PAIR_ID, &dp, &rp);
+    let app_key = AppKey {
+        public_key: b64::enc(&tp),
+        credential_id: b64::enc(&app_credential_id(&tp)),
+        pop_sig: sign_raw(&touch, APP_KEY_POP_DOMAIN, &mt),
+        device_sig: sign_raw(&device, APP_KEY_SIG_DOMAIN, &mt),
+    };
+    let read_key = ReadKey {
+        public_key: b64::enc(&rp),
+        pop_sig: sign_raw(&read, READ_KEY_POP_DOMAIN, &mr),
+        device_sig: sign_raw(&device, READ_KEY_SIG_DOMAIN, &mr),
+    };
+    let device_id = device_id_of(&dp);
+    let action = json!({
+        "instance_id": "000102030405060708090a0b0c0d0e0f",
+        "request_id": "42",
+        "class": "land",
+        "summary": "Land 12 files into main",
+        "fields": {
+            "repo": "saiife-cli",
+            "base_commit": "0123456789abcdef0123456789abcdef01234567",
+            "target_ref": "main",
+            "diff_sha256": hx(&sha(b"diff")),
+        },
+        "nonce": hx(&std::array::from_fn::<u8, 32, _>(|i| 0xa0 + i as u8)),
+        "expires_at": 1_800_000_000u64,
+    });
+    let rec = record(&action);
+    let ch = challenge(&rec);
+    let cdj = client_data_json(&ch, &device_id);
+    let sb = signed_bytes(&cdj);
+    let sig = b64::enc(touch.sign(&rng, &sb).unwrap().as_ref());
+    let cid = b64::enc(&app_credential_id(&tp));
+
+    let texts: Vec<(String, bool, &str)> = vec![
+        (
+            "Land 12 files into main".into(),
+            true,
+            "printable ASCII with single inner spaces",
+        ),
+        ("caf\u{e9}".into(), true, "Latin-1 letter, NFC"),
+        (
+            "\u{141}\u{f3}d\u{17a}".into(),
+            true,
+            "Latin Extended-A and Latin-1 mix",
+        ),
+        (
+            "\u{c0}\u{ff}\u{100}\u{17f}".into(),
+            true,
+            "range ends: U+00C0, U+00FF, U+0100, U+017F",
+        ),
+        ("a-b_c/d:e".into(), true, "ASCII punctuation"),
+        (String::new(), true, "the empty text is allowed"),
+        ("a".repeat(512), true, "exactly 512 chars"),
+        ("a".repeat(513), false, "513 chars: too long"),
+        (" a".into(), false, "leading space"),
+        ("a ".into(), false, "trailing space"),
+        ("a  b".into(), false, "double space"),
+        (" ".into(), false, "a lone space is leading and trailing"),
+        (
+            "a\u{d7}b".into(),
+            false,
+            "multiplication sign U+00D7 is excluded",
+        ),
+        ("a\u{f7}b".into(), false, "division sign U+00F7 is excluded"),
+        ("main \u{2190} feature".into(), false, "arrow"),
+        ("\u{20ac}5".into(), false, "euro sign"),
+        (
+            "\u{180}".into(),
+            false,
+            "U+0180 is outside Latin Extended-A",
+        ),
+        ("a\u{202e}b".into(), false, "bidi override"),
+        ("a\u{200d}b".into(), false, "zero width joiner"),
+        ("e\u{301}".into(), false, "combining mark (not NFC)"),
+        ("a\u{a0}b".into(), false, "no-break space"),
+        ("a\tb".into(), false, "tab"),
+        ("a\nb".into(), false, "newline"),
+        ("\u{7f}".into(), false, "DEL"),
+        ("\u{ff21}".into(), false, "fullwidth A"),
+        ("\u{1d400}".into(), false, "mathematical bold A (astral)"),
+        ("\u{5d0}".into(), false, "Hebrew letter (RTL)"),
+        ("\u{416}".into(), false, "Cyrillic letter"),
+        ("\u{fe0f}".into(), false, "variation selector"),
+        ("\u{1f600}".into(), false, "emoji (astral)"),
+        ("a\u{0}b".into(), false, "NUL"),
+        ("\u{9f}".into(), false, "C1 control U+009F"),
+        ("\u{a0}".into(), false, "no-break space alone"),
+        (
+            "A\u{300}".into(),
+            false,
+            "A + combining grave: decomposed, not NFC",
+        ),
+    ];
+    let names: Vec<(String, bool, &str)> = vec![
+        ("secret:sensitive".into(), true, "class name"),
+        ("body_sha256".into(), true, "field key"),
+        ("a.b-c".into(), true, "dot and dash"),
+        ("a".repeat(64), true, "64 chars"),
+        ("a".repeat(65), false, "65 chars"),
+        ("Land".into(), false, "uppercase"),
+        (String::new(), false, "empty"),
+        ("\u{e9}".into(), false, "non-ASCII"),
+        ("a b".into(), false, "space"),
+        ("a/b".into(), false, "slash"),
+        ("a\n".into(), false, "newline"),
+    ];
+    let v = json!({
+        "comment": "app touch vectors v1 (CLI-V8). P-256 keys are given as private scalars (hex) and uncompressed publics (b64u). Signatures are frozen (ECDSA is randomized): verify them, never compare. touch pop_sig and the assertion signature are DER; device_sig and read-key sigs are raw r||s 64.",
+        "enrol": {
+            "pair_id": PAIR_ID,
+            "device_priv_hex": hx(&scalar_of(&device_p8)),
+            "touch_priv_hex": hx(&scalar_of(&touch_p8)),
+            "read_priv_hex": hx(&scalar_of(&read_p8)),
+            "device_pub": b64::enc(&dp),
+            "touch_pub": b64::enc(&tp),
+            "read_pub": b64::enc(&rp),
+            "device_id": device_id,
+            "key_binding_msg_touch_hex": hx(&mt),
+            "key_binding_msg_read_hex": hx(&mr),
+            "app_key": app_key,
+            "read_key": read_key,
+        },
+        "touch": {
+            "device_id": device_id,
+            "rp_id": APP_RP_ID,
+            "origin": app_origin(&device_id),
+            "action": action,
+            "canonical": rec.canonical_action(),
+            "preimage_hex": hx(&rec.preimage()),
+            "challenge_hex": hx(&ch),
+            "short_code": short_code(&ch),
+            "signed_action": rec.signed_action(),
+            "auth_data_hex": hx(&auth_data()),
+            "client_data_json": cdj,
+            "signed_bytes_hex": hx(&sb),
+            "signature": sig,
+            "credential_id": cid,
+            "touch_proof": TouchProof {
+                request_id: "42".into(),
+                credential_id: cid.clone(),
+                authenticator_data: b64::enc(&auth_data()),
+                client_data_json: b64::enc(cdj.as_bytes()),
+                signature: sig.clone(),
+            },
+            "note": "authData counter is always 0 (StrongBox/TEE keys do not count). The daemon accepts this assertion every time it is verified; replay protection is the daemon's single-use challenge (nonce spend), expiry and epoch, never the counter. Verify with now < expires_at.",
+        },
+        "signable_text": texts.iter().map(|(t, ok, n)| json!({"text": t, "ok": ok, "note": n})).collect::<Vec<_>>(),
+        "signable_name": names.iter().map(|(t, ok, n)| json!({"name": t, "ok": ok, "note": n})).collect::<Vec<_>>(),
+    });
+    let _ = ECDSA_P256_SHA256_FIXED;
+    let mut out = String::new();
+    for c in serde_json::to_string_pretty(&v).unwrap().chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut b = [0u16; 2];
+            for u in c.encode_utf16(&mut b) {
+                out.push_str(&format!("\\u{u:04x}"));
+            }
+        }
+    }
+    println!("{out}");
+}

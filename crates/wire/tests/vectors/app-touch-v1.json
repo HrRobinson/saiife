@@ -1,0 +1,298 @@
+{
+  "comment": "app touch vectors v1 (CLI-V8). P-256 keys are given as private scalars (hex) and uncompressed publics (b64u). Signatures are frozen (ECDSA is randomized): verify them, never compare. touch pop_sig and the assertion signature are DER; device_sig and read-key sigs are raw r||s 64.",
+  "enrol": {
+    "app_key": {
+      "credential_id": "DwEMOJ3xJAO-EamPU7D84A",
+      "device_sig": "YIs9GoUDkZTQXTXWNELZeskF_ZIDQRJtQMikPNdfAnXgDM2rP7kzEaKDankupz6YasnG253-gTTz1A903qGTGw",
+      "pop_sig": "MEQCIBzhU4ph1OWVi1XRO2Xhcx2hlIn5ZPD1vxpVHG9EjStDAiAbE_eRZYFKqq7-WtSJM6u4Akggnh3bP4yTxa7ZAl3siQ",
+      "public_key": "BIMaFX8oP1qz7erVaDbSLGUx2BkRYckom5M0kEqbiA-X_STUZSZmkX1utfjrrIcOUmbe-TPK3nraCl8s10NH81g"
+    },
+    "device_id": "d-178a4959a32daa3b",
+    "device_priv_hex": "eb9351925d84d08a52b1270dcbb340dcf1e3cd84a11e776cedec48965e7e6993",
+    "device_pub": "BEPdxHfC_o5-2ZGRWyv7qKBhbp6vSJoIYY-0gj6M4FQBkSDJ3xkykD6Ah4gSs4gx95j3ogluhjtgbSJuvQCUhrI",
+    "key_binding_msg_read_hex": "41514944424155474277670443ddc477c2fe8e7ed991915b2bfba8a0616e9eaf489a08618fb4823e8ce054019120c9df1932903e80878812b38831f798f7a2096e863b606d226ebd009486b20422ad14c31ff37cf17a02bccd07d4c10fe7c70d1120624a9187a72316013fd84dc48941720d898e346d05af84a6bc2ee7fffdef07b9865168e03cdcbf527ffce2",
+    "key_binding_msg_touch_hex": "41514944424155474277670443ddc477c2fe8e7ed991915b2bfba8a0616e9eaf489a08618fb4823e8ce054019120c9df1932903e80878812b38831f798f7a2096e863b606d226ebd009486b204831a157f283f5ab3edead56836d22c6531d8191161c9289b9334904a9b880f97fd24d4652666917d6eb5f8ebac870e5266def933cade7ada0a5f2cd74347f358",
+    "pair_id": "AQIDBAUGBwg",
+    "read_key": {
+      "device_sig": "yaipO9AXMYP0M7Y6Z-VjdXj4r2GaccrS7bKHea37vJb5qfuESiE5IpjxuseeEYon86WSIgQW80UnCLKe-pHxUw",
+      "pop_sig": "3rJwDa30c8V7ynzyFzbTmErM6rPNScUPaQ0a8BRvwtwEfWHdcNjuG65jKaES34jbLsZWzcjBVbV8BXgW1YRTBQ",
+      "public_key": "BCKtFMMf83zxegK8zQfUwQ_nxw0RIGJKkYenIxYBP9hNxIlBcg2JjjRtBa-Eprwu5__97we5hlFo4Dzcv1J__OI"
+    },
+    "read_priv_hex": "00bdab634e270807a1008fcab6f87ec3b127b5db891a4e00e143426657091197",
+    "read_pub": "BCKtFMMf83zxegK8zQfUwQ_nxw0RIGJKkYenIxYBP9hNxIlBcg2JjjRtBa-Eprwu5__97we5hlFo4Dzcv1J__OI",
+    "touch_priv_hex": "9f5932fc26eefd5869aa350a1ca946e661334ea1dd443ddeb5d67df972d9923d",
+    "touch_pub": "BIMaFX8oP1qz7erVaDbSLGUx2BkRYckom5M0kEqbiA-X_STUZSZmkX1utfjrrIcOUmbe-TPK3nraCl8s10NH81g"
+  },
+  "signable_name": [
+    {
+      "name": "secret:sensitive",
+      "note": "class name",
+      "ok": true
+    },
+    {
+      "name": "body_sha256",
+      "note": "field key",
+      "ok": true
+    },
+    {
+      "name": "a.b-c",
+      "note": "dot and dash",
+      "ok": true
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "note": "64 chars",
+      "ok": true
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "note": "65 chars",
+      "ok": false
+    },
+    {
+      "name": "Land",
+      "note": "uppercase",
+      "ok": false
+    },
+    {
+      "name": "",
+      "note": "empty",
+      "ok": false
+    },
+    {
+      "name": "\u00e9",
+      "note": "non-ASCII",
+      "ok": false
+    },
+    {
+      "name": "a b",
+      "note": "space",
+      "ok": false
+    },
+    {
+      "name": "a/b",
+      "note": "slash",
+      "ok": false
+    },
+    {
+      "name": "a\n",
+      "note": "newline",
+      "ok": false
+    }
+  ],
+  "signable_text": [
+    {
+      "note": "printable ASCII with single inner spaces",
+      "ok": true,
+      "text": "Land 12 files into main"
+    },
+    {
+      "note": "Latin-1 letter, NFC",
+      "ok": true,
+      "text": "caf\u00e9"
+    },
+    {
+      "note": "Latin Extended-A and Latin-1 mix",
+      "ok": true,
+      "text": "\u0141\u00f3d\u017a"
+    },
+    {
+      "note": "range ends: U+00C0, U+00FF, U+0100, U+017F",
+      "ok": true,
+      "text": "\u00c0\u00ff\u0100\u017f"
+    },
+    {
+      "note": "ASCII punctuation",
+      "ok": true,
+      "text": "a-b_c/d:e"
+    },
+    {
+      "note": "the empty text is allowed",
+      "ok": true,
+      "text": ""
+    },
+    {
+      "note": "exactly 512 chars",
+      "ok": true,
+      "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "note": "513 chars: too long",
+      "ok": false,
+      "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "note": "leading space",
+      "ok": false,
+      "text": " a"
+    },
+    {
+      "note": "trailing space",
+      "ok": false,
+      "text": "a "
+    },
+    {
+      "note": "double space",
+      "ok": false,
+      "text": "a  b"
+    },
+    {
+      "note": "a lone space is leading and trailing",
+      "ok": false,
+      "text": " "
+    },
+    {
+      "note": "multiplication sign U+00D7 is excluded",
+      "ok": false,
+      "text": "a\u00d7b"
+    },
+    {
+      "note": "division sign U+00F7 is excluded",
+      "ok": false,
+      "text": "a\u00f7b"
+    },
+    {
+      "note": "arrow",
+      "ok": false,
+      "text": "main \u2190 feature"
+    },
+    {
+      "note": "euro sign",
+      "ok": false,
+      "text": "\u20ac5"
+    },
+    {
+      "note": "U+0180 is outside Latin Extended-A",
+      "ok": false,
+      "text": "\u0180"
+    },
+    {
+      "note": "bidi override",
+      "ok": false,
+      "text": "a\u202eb"
+    },
+    {
+      "note": "zero width joiner",
+      "ok": false,
+      "text": "a\u200db"
+    },
+    {
+      "note": "combining mark (not NFC)",
+      "ok": false,
+      "text": "e\u0301"
+    },
+    {
+      "note": "no-break space",
+      "ok": false,
+      "text": "a\u00a0b"
+    },
+    {
+      "note": "tab",
+      "ok": false,
+      "text": "a\tb"
+    },
+    {
+      "note": "newline",
+      "ok": false,
+      "text": "a\nb"
+    },
+    {
+      "note": "DEL",
+      "ok": false,
+      "text": ""
+    },
+    {
+      "note": "fullwidth A",
+      "ok": false,
+      "text": "\uff21"
+    },
+    {
+      "note": "mathematical bold A (astral)",
+      "ok": false,
+      "text": "\ud835\udc00"
+    },
+    {
+      "note": "Hebrew letter (RTL)",
+      "ok": false,
+      "text": "\u05d0"
+    },
+    {
+      "note": "Cyrillic letter",
+      "ok": false,
+      "text": "\u0416"
+    },
+    {
+      "note": "variation selector",
+      "ok": false,
+      "text": "\ufe0f"
+    },
+    {
+      "note": "emoji (astral)",
+      "ok": false,
+      "text": "\ud83d\ude00"
+    },
+    {
+      "note": "NUL",
+      "ok": false,
+      "text": "a\u0000b"
+    },
+    {
+      "note": "C1 control U+009F",
+      "ok": false,
+      "text": "\u009f"
+    },
+    {
+      "note": "no-break space alone",
+      "ok": false,
+      "text": "\u00a0"
+    },
+    {
+      "note": "A + combining grave: decomposed, not NFC",
+      "ok": false,
+      "text": "A\u0300"
+    }
+  ],
+  "touch": {
+    "action": {
+      "class": "land",
+      "expires_at": 1800000000,
+      "fields": {
+        "base_commit": "0123456789abcdef0123456789abcdef01234567",
+        "diff_sha256": "df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad",
+        "repo": "saiife-cli",
+        "target_ref": "main"
+      },
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "request_id": "42",
+      "summary": "Land 12 files into main"
+    },
+    "auth_data_hex": "0c191cd28b460fd392e179ea0bd2120a15ad0d54de98c28c16556bc2f4928e320500000000",
+    "canonical": "{\"class\":\"land\",\"fields\":{\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"diff_sha256\":\"df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad\",\"repo\":\"saiife-cli\",\"target_ref\":\"main\"},\"summary\":\"Land 12 files into main\"}",
+    "challenge_hex": "1469aa0f7883afefe35b1d5770f1487ff0ae5a24fb1f14b89990de43694be2d9",
+    "client_data_json": "{\"type\":\"webauthn.get\",\"challenge\":\"FGmqD3iDr-_jWx1XcPFIf_CuWiT7HxS4mZDeQ2lL4tk\",\"origin\":\"saiife-app:d-178a4959a32daa3b\"}",
+    "credential_id": "DwEMOJ3xJAO-EamPU7D84A",
+    "device_id": "d-178a4959a32daa3b",
+    "note": "authData counter is always 0 (StrongBox/TEE keys do not count). The daemon accepts this assertion every time it is verified; replay protection is the daemon's single-use challenge (nonce spend), expiry and epoch, never the counter. Verify with now < expires_at.",
+    "origin": "saiife-app:d-178a4959a32daa3b",
+    "preimage_hex": "7361696966652d746f7563682d7631000102030405060708090a0b0c0d0e0f000000000000002aa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf000000006b49d200d77240c8866552069fecaadb0b3ec4b49b46a20da9305ffa88a4cce5ea090402",
+    "rp_id": "app.saiife.local",
+    "short_code": "337770",
+    "signature": "MEUCIHu540OJ86x8tqnO7Qq-odRu-D7zs-2H1sk3ffBF_6U5AiEAybqV8Plco5UYWzXpNsQ-AcvvRPZIS_cd_D7KtBzRyuc",
+    "signed_action": {
+      "canonical": "{\"class\":\"land\",\"fields\":{\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"diff_sha256\":\"df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad\",\"repo\":\"saiife-cli\",\"target_ref\":\"main\"},\"summary\":\"Land 12 files into main\"}",
+      "expires_at": 1800000000,
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "request_id": "42"
+    },
+    "signed_bytes_hex": "0c191cd28b460fd392e179ea0bd2120a15ad0d54de98c28c16556bc2f4928e3205000000007ddbf25e2b7b957a55ae0ec2203065b5f00ad467d61619208cd3a62b666e8e43",
+    "touch_proof": {
+      "authenticator_data": "DBkc0otGD9OS4XnqC9ISChWtDVTemMKMFlVrwvSSjjIFAAAAAA",
+      "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiRkdtcUQzaURyLV9qV3gxWGNQRklmX0N1V2lUN0h4UzRtWkRlUTJsTDR0ayIsIm9yaWdpbiI6InNhaWlmZS1hcHA6ZC0xNzhhNDk1OWEzMmRhYTNiIn0",
+      "credential_id": "DwEMOJ3xJAO-EamPU7D84A",
+      "request_id": "42",
+      "signature": "MEUCIHu540OJ86x8tqnO7Qq-odRu-D7zs-2H1sk3ffBF_6U5AiEAybqV8Plco5UYWzXpNsQ-AcvvRPZIS_cd_D7KtBzRyuc"
+    }
+  }
+}

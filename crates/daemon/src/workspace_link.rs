@@ -996,10 +996,31 @@ async fn act(
             to_value(&blocking(&src, |b| Ok(b.templates())).await?)
         }
         a::BOX_DIFF => {
-            only(args, &["id"])?;
+            only(args, &["id", "max_bytes"])?;
             let id = id_arg(args)?;
+            // CLI-H4: the app asks for a smaller `unified` (1..=MAX_DIFF_BYTES).
+            let max = match args.get("max_bytes") {
+                None => None,
+                Some(x) => Some(
+                    x.as_u64()
+                        .filter(|n| (1..=saiife_wire::source::MAX_DIFF_BYTES as u64).contains(n))
+                        .ok_or_else(|| invalid("max_bytes is an integer from 1 to 2097152"))?
+                        as usize,
+                ),
+            };
             let gid = id.clone();
-            let mut d = to_value(&blocking(&src, move |b| b.diff(&id)).await?)?;
+            let mut diff = blocking(&src, move |b| b.diff(&id)).await?;
+            if let Some(max) = max.filter(|m| diff.unified.len() > *m) {
+                // Cut at the last line end (kept) that fits; none fits: empty.
+                // '\n' is ASCII, so the cut is a char boundary.
+                let cut = diff.unified.as_bytes()[..max]
+                    .iter()
+                    .rposition(|b| *b == b'\n')
+                    .map_or(0, |i| i + 1);
+                diff.unified.truncate(cut);
+                diff.truncated = true;
+            }
+            let mut d = to_value(&diff)?;
             // FU1: the box's guard signal; the source answered, so the
             // frame's owner may see this box.
             add_guard(ctx, &gid, &mut d);

@@ -826,6 +826,84 @@ async fn hostile_diff_passes_through_as_data() {
 }
 
 #[tokio::test]
+async fn box_diff_max_bytes_cuts_at_line_end() {
+    let (w, mut link, d) = paired().await;
+    let full = send(&w, &mut link, &d, "box.diff", json!({"id": "b-done"})).await;
+    let full_text = full["result"]["unified"].as_str().unwrap().to_string();
+    assert!(full_text.len() > 1000);
+    for max in [100usize, 101, 1000] {
+        let a = send(
+            &w,
+            &mut link,
+            &d,
+            "box.diff",
+            json!({"id": "b-done", "max_bytes": max}),
+        )
+        .await;
+        assert_eq!(a["ok"], true, "{a}");
+        let u = a["result"]["unified"].as_str().unwrap();
+        assert!(
+            u.len() <= max && u.ends_with('\n'),
+            "{max}: {} bytes",
+            u.len()
+        );
+        assert!(full_text.starts_with(u));
+        // Nothing more fits: the next line would pass `max`.
+        let next = full_text[u.len()..].find('\n').unwrap() + 1;
+        assert!(u.len() + next > max, "{max}");
+        assert_eq!(a["result"]["truncated"], true);
+        assert_eq!(a["result"]["diff_sha256"], full["result"]["diff_sha256"]);
+    }
+    // No line end fits: empty, still truncated.
+    let a = send(
+        &w,
+        &mut link,
+        &d,
+        "box.diff",
+        json!({"id": "b-done", "max_bytes": 10}),
+    )
+    .await;
+    assert_eq!(a["result"]["unified"], "", "{a}");
+    assert_eq!(a["result"]["truncated"], true);
+    // Bigger than the diff: untouched.
+    let a = send(
+        &w,
+        &mut link,
+        &d,
+        "box.diff",
+        json!({"id": "b-done", "max_bytes": saiife_wire::source::MAX_DIFF_BYTES}),
+    )
+    .await;
+    assert_eq!(a["result"]["unified"].as_str().unwrap(), full_text);
+}
+
+#[tokio::test]
+async fn box_diff_max_bytes_out_of_range() {
+    let (w, mut link, d) = paired().await;
+    for bad in [
+        json!(0),
+        json!(saiife_wire::source::MAX_DIFF_BYTES + 1),
+        json!(-1),
+        json!(1.5),
+        json!("100"),
+        json!(null),
+        json!(true),
+    ] {
+        let a = send(
+            &w,
+            &mut link,
+            &d,
+            "box.diff",
+            json!({"id": "b-done", "max_bytes": bad}),
+        )
+        .await;
+        assert_eq!(a["ok"], false, "{bad}: {a}");
+        assert_eq!(a["error"], "bad_request", "{bad}: {a}");
+        assert_eq!(a["rule"], "invalid", "{bad}: {a}");
+    }
+}
+
+#[tokio::test]
 async fn frame_envelope_is_strict() {
     let (w, mut link, d) = paired().await;
     let sf = frame_for(&w.ctx.workspace, &d, "box.list", json!({}));
