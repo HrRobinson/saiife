@@ -297,7 +297,10 @@ your machine over the hub, so it works away from your desk.
 - If the hub holds the machine for the wrong account (for example a claim
   made by an earlier saiife version, or an account you no longer use), run
   `saiife workspace hub release` on the machine while `saiife workspace serve
-  --hub` is connected. The machine key signs the release, so only the
+  --hub` is connected, as the same user that runs `serve --hub`: only that
+  user's link gets the release to send, and only its report of the hub's
+  answer (carrying that release's id) counts. The machine key signs the
+  release, so only the
   machine can do it, whichever account holds the claim. The hub then drops
   the claim and closes that account's sessions, and you pair again to claim
   the machine for your own account. Only root and `[admin] groups` may run

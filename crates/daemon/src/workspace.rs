@@ -84,6 +84,18 @@ pub struct HubClaim {
     pub until: u64,
 }
 
+/// A release of the hub claim waiting for the hub link.
+#[derive(Debug, Clone)]
+struct HubRelease {
+    /// Dropped from then on.
+    until: u64,
+    /// The admin who asked for it: only that uid's link gets it and may
+    /// report its confirmation.
+    requester: u32,
+    /// Fresh per release; the confirmation must carry it.
+    id: String,
+}
+
 impl SignPurpose {
     fn domain(self) -> &'static [u8] {
         match self {
@@ -114,11 +126,8 @@ struct Inner {
     hub_sessions: std::collections::HashMap<String, String>,
     /// Accepted hub pairings whose claim the link sends.
     hub_claims: Vec<HubClaim>,
-    /// A release of the hub claim, waiting for the hub link until then.
-    hub_release: Option<u64>,
-    /// The uid of the link that fetched the signed release (only its
-    /// `workspace.hub.released` counts).
-    hub_release_fetcher: Option<u32>,
+    /// A release of the hub claim, waiting for the hub link.
+    hub_release: Option<HubRelease>,
     /// Releases the hub confirmed, since this opened.
     hub_releases: u64,
 }
@@ -203,7 +212,6 @@ impl Workspace {
                 hub_sessions: Default::default(),
                 hub_claims: Vec::new(),
                 hub_release: None,
-                hub_release_fetcher: None,
                 hub_releases: 0,
             }),
             dir,
@@ -468,44 +476,59 @@ impl Workspace {
 
     /// The owner gives up the machine's hub claim: claims not sent yet and
     /// hub pairings not decided yet are dropped (they would claim again),
-    /// and the link sends the hub a release until the hub confirms it or
-    /// [`HUB_RELEASE_TTL_SECS`] pass. Returns [`Workspace::hub_releases`]
-    /// as it was, so the caller can wait for it to grow.
-    pub fn request_hub_release(&self, now: u64) -> u64 {
+    /// and the link of `requester` (the admin's uid) sends the hub a release
+    /// until the hub confirms it or [`HUB_RELEASE_TTL_SECS`] pass. Each
+    /// release gets a fresh random id that its confirmation must carry.
+    /// Returns [`Workspace::hub_releases`] as it was, so the caller can wait
+    /// for it to grow.
+    pub fn request_hub_release(&self, now: u64, requester: u32) -> u64 {
+        let mut id = [0u8; 16];
+        // SystemRandom only fails when the OS has no randomness at all.
+        ring::rand::SecureRandom::fill(&self.rng, &mut id).expect("system randomness");
         let mut g = self.inner();
         g.hub_claims.clear();
         g.hub_sessions.clear();
-        g.hub_release = Some(now + HUB_RELEASE_TTL_SECS);
-        g.hub_release_fetcher = None;
+        g.hub_release = Some(HubRelease {
+            until: now + HUB_RELEASE_TTL_SECS,
+            requester,
+            id: b64::enc(&id),
+        });
         g.hub_releases
     }
 
     /// Whether a release waits for the hub link.
     pub fn hub_release_pending(&self, now: u64) -> bool {
         let mut g = self.inner();
-        if g.hub_release.is_some_and(|until| now >= until) {
+        if g.hub_release.as_ref().is_some_and(|r| now >= r.until) {
             g.hub_release = None;
-            g.hub_release_fetcher = None;
         }
         g.hub_release.is_some()
     }
 
-    /// The link running as `uid` fetched the signed release to send it.
-    pub fn hub_release_fetched_by(&self, uid: u32) {
-        let mut g = self.inner();
-        if g.hub_release.is_some() {
-            g.hub_release_fetcher = Some(uid);
+    /// The id of the release waiting for the link running as `uid`: only
+    /// the link of the admin who asked for it gets it to send.
+    pub fn hub_release_for(&self, uid: u32, now: u64) -> Option<String> {
+        if !self.hub_release_pending(now) {
+            return None;
         }
+        let g = self.inner();
+        g.hub_release
+            .as_ref()
+            .filter(|r| r.requester == uid)
+            .map(|r| r.id.clone())
     }
 
     /// The hub confirmed a release (the link's `workspace.hub.released`).
-    /// Counts only from the uid that fetched the signed release, so another
-    /// local user cannot cancel a waiting release or fake its confirmation.
-    pub fn note_hub_released(&self, uid: u32) {
+    /// Counts only from the requesting admin's uid and with the id of the
+    /// waiting release, so another local user cannot cancel a waiting
+    /// release or fake its confirmation, and a stale one does not count.
+    pub fn note_hub_released(&self, uid: u32, id: &str) {
         let mut g = self.inner();
-        if g.hub_release.is_some() && g.hub_release_fetcher == Some(uid) {
+        if g.hub_release
+            .as_ref()
+            .is_some_and(|r| r.requester == uid && r.id == id)
+        {
             g.hub_release = None;
-            g.hub_release_fetcher = None;
             g.hub_releases += 1;
         }
     }
@@ -1135,23 +1158,33 @@ mod tests {
         let o = finish_via(&ws, &TestDevice::generate(), Some("S1"));
         ws.confirm_pair(&o.pair_id, true, NOW).unwrap().unwrap();
         assert!(!ws.hub_release_pending(NOW));
-        let before = ws.request_hub_release(NOW);
+        let before = ws.request_hub_release(NOW, 1000);
         assert!(ws.hub_claims(NOW).is_empty());
         assert!(ws.hub_release_pending(NOW));
         assert_eq!(ws.hub_releases(), before);
-        // Only the uid that fetched the signed release may report it.
-        ws.note_hub_released(1000);
-        assert_eq!(ws.hub_releases(), before);
-        ws.hub_release_fetched_by(1000);
-        ws.note_hub_released(1001);
+        // Only the requesting admin's uid gets the release for its link.
+        assert!(ws.hub_release_for(1001, NOW).is_none());
+        let id = ws.hub_release_for(1000, NOW).unwrap();
+        assert_eq!(ws.hub_release_for(1000, NOW).as_deref(), Some(id.as_str()));
+        // Another uid, or a confirmation of another release: ignored.
+        ws.note_hub_released(1001, &id);
+        ws.note_hub_released(1000, "not-this-release");
         assert_eq!(ws.hub_releases(), before);
         assert!(ws.hub_release_pending(NOW));
-        ws.note_hub_released(1000);
+        ws.note_hub_released(1000, &id);
         assert!(!ws.hub_release_pending(NOW));
         assert_eq!(ws.hub_releases(), before + 1);
+        // A new release has a new id: the old confirmation does not count.
+        ws.request_hub_release(NOW, 1000);
+        let id2 = ws.hub_release_for(1000, NOW).unwrap();
+        assert_ne!(id, id2);
+        ws.note_hub_released(1000, &id);
+        assert!(ws.hub_release_pending(NOW));
         // A release nobody sends lapses.
-        ws.request_hub_release(NOW);
         assert!(!ws.hub_release_pending(NOW + HUB_RELEASE_TTL_SECS));
+        assert!(ws
+            .hub_release_for(1000, NOW + HUB_RELEASE_TTL_SECS)
+            .is_none());
     }
 
     #[test]

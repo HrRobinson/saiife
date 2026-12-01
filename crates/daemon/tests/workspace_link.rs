@@ -1273,31 +1273,48 @@ async fn no_seal_for_an_offer_that_holds_a_request() {
     assert_eq!(a["rule"], "pair_requested", "{a}");
 }
 
-/// `workspace.hub.released` counts only from the user whose link fetched
-/// the release (review of the M1 fix): another local user cannot cancel a
-/// waiting release or fake the hub's confirmation.
+/// A pending hub release goes only to the link of the admin who asked for
+/// it, and `workspace.hub.released` counts only from that uid and only
+/// with the id of that release (coordinator review of the M1 fix): another
+/// local user can neither fetch the signed release nor fake or cancel its
+/// confirmation, and a stale confirmation does not count.
 #[tokio::test]
-async fn hub_released_only_from_the_link_that_sent_the_release() {
+async fn hub_release_is_bound_to_the_requester_and_its_id() {
     let w = world().await;
     let mut link = Link::open(&w).await;
     let nonce = b64::enc(&[1u8; 32]);
-    // Nothing waits: a report is ignored.
-    let a = link.call(OP_WORKSPACE_HUB_RELEASED, json!({})).await;
-    assert_eq!(a["ok"], true, "{a}");
-    let before = w.ctx.workspace.request_hub_release(w.ctx.workspace.now());
-    // Waiting, but not fetched yet: a report changes nothing.
-    let a = link.call(OP_WORKSPACE_HUB_RELEASED, json!({})).await;
-    assert_eq!(a["ok"], true, "{a}");
-    assert_eq!(w.ctx.workspace.hub_releases(), before);
-    assert!(w.ctx.workspace.hub_release_pending(w.ctx.workspace.now()));
-    // Fetched by this uid: its report counts.
+    let ws = &w.ctx.workspace;
+    // Asked for by another uid: this link gets nothing to send.
+    ws.request_hub_release(ws.now(), me().wrapping_add(5));
+    let a = link
+        .call(OP_WORKSPACE_HUB_OUTBOX, json!({"nonce": nonce}))
+        .await;
+    assert_eq!(a["release"], Value::Null, "{a}");
+    assert_eq!(a["release_id"], Value::Null, "{a}");
+    // Asked for by this uid: the release and its id.
+    let before = ws.request_hub_release(ws.now(), me());
     let a = link
         .call(OP_WORKSPACE_HUB_OUTBOX, json!({"nonce": nonce}))
         .await;
     assert!(a["release"].is_string(), "{a}");
+    let id = a["release_id"].as_str().unwrap().to_string();
+    // A confirmation without the id, or with another one: refused or ignored.
     let a = link.call(OP_WORKSPACE_HUB_RELEASED, json!({})).await;
+    assert_eq!(a["error"], "bad_request", "{a}");
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_RELEASED,
+            json!({"release": "AAAAAAAAAAAAAAAAAAAAAA"}),
+        )
+        .await;
     assert_eq!(a["ok"], true, "{a}");
-    assert_eq!(w.ctx.workspace.hub_releases(), before + 1);
+    assert_eq!(ws.hub_releases(), before);
+    assert!(ws.hub_release_pending(ws.now()));
+    let a = link
+        .call(OP_WORKSPACE_HUB_RELEASED, json!({"release": id}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(ws.hub_releases(), before + 1);
 }
 
 #[tokio::test]
@@ -3456,6 +3473,7 @@ async fn hub_outbox_is_strict_and_sign_makes_no_claims() {
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["claims"], json!([]), "{a}");
     assert_eq!(a["release"], Value::Null, "{a}");
+    assert_eq!(a["release_id"], Value::Null, "{a}");
     for bad in [
         json!({}),
         json!({"nonce": b64::enc(&[1u8; 15])}),
@@ -3474,7 +3492,9 @@ async fn hub_outbox_is_strict_and_sign_makes_no_claims() {
             .await;
         assert_eq!(a["error"], "bad_request", "{purpose} {a}");
     }
-    let a = link.call(OP_WORKSPACE_HUB_RELEASED, json!({"x": 1})).await;
+    let a = link
+        .call(OP_WORKSPACE_HUB_RELEASED, json!({"release": "x", "x": 1}))
+        .await;
     assert_eq!(a["error"], "bad_request", "{a}");
     assert_eq!(records(&w).len(), before);
 }
@@ -3497,6 +3517,8 @@ async fn hub_outbox_needs_a_device_or_pairing_right() {
         )
         .await;
     assert_eq!(a["error"], "forbidden", "{a}");
-    let a = link.call(OP_WORKSPACE_HUB_RELEASED, json!({})).await;
+    let a = link
+        .call(OP_WORKSPACE_HUB_RELEASED, json!({"release": "x"}))
+        .await;
     assert_eq!(a["error"], "forbidden", "{a}");
 }

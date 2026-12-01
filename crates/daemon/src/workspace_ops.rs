@@ -541,7 +541,9 @@ async fn hub_release(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         )
         .await;
     }
-    let before = ctx.workspace.request_hub_release(ctx.workspace.now());
+    let before = ctx
+        .workspace
+        .request_hub_release(ctx.workspace.now(), conn.peer.uid);
     let rec = record(ctx, conn, "hub_release").await;
     if let Err(e) = ctx.writer.append(rec).await {
         return unrecorded(id, "the release is queued for the hub link", &e);

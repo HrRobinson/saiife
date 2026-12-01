@@ -241,14 +241,15 @@ fn hub_release_end_to_end() {
             .call(OP_WORKSPACE_HUB_OUTBOX, map(json!({"nonce": nonce})), dl())
             .expect("hub.outbox");
         assert_eq!(ans["claims"], json!([]));
-        if let Some(sig) = ans["release"].as_str() {
-            seen = Some(sig.to_string());
+        if ans["release"].is_string() {
+            seen = ans["release_id"].as_str().map(str::to_string);
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(seen.is_some(), "no release in the outbox");
-    c.call(OP_WORKSPACE_HUB_RELEASED, Map::new(), dl())
+    let id = seen.expect("no release (with its id) in the outbox");
+    // The link reports the hub's `released` with the release's id.
+    c.call(OP_WORKSPACE_HUB_RELEASED, map(json!({"release": id})), dl())
         .expect("hub.released");
     let o = child.wait_with_output().unwrap();
     assert_eq!(

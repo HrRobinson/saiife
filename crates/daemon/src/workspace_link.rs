@@ -1289,37 +1289,44 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
             "sig": b64::enc(&sig),
         }));
     }
-    let release = if ctx.workspace.hub_release_pending(now) {
-        match ctx
+    // Only the link of the admin who asked for the release gets it.
+    let (release, release_id) = match ctx.workspace.hub_release_for(conn.peer.uid, now) {
+        Some(rid) => match ctx
             .workspace
             .sign(SignPurpose::HubRelease, &hub_release_msg(&nonce, &mid))
         {
-            Ok(sig) => {
-                ctx.workspace.hub_release_fetched_by(conn.peer.uid);
-                Value::String(b64::enc(&sig))
-            }
+            Ok(sig) => (Value::String(b64::enc(&sig)), Value::String(rid)),
             Err(_) => return locked().answer(id),
-        }
-    } else {
-        Value::Null
+        },
+        None => (Value::Null, Value::Null),
     };
     let mut m = Map::new();
     m.insert("claims".into(), Value::Array(claims));
     m.insert("release".into(), release);
+    m.insert("release_id".into(), release_id);
     ok(id, m)
 }
 
-/// `workspace.hub.released {}` -> `{}`: the hub confirmed the release.
-/// Counts only from the uid whose link fetched the signed release (else
+/// `workspace.hub.released {release}` -> `{}`: the hub confirmed the
+/// release whose `release_id` the outbox gave. Counts only from the uid of
+/// the admin who asked for it and only with that release's id (else
 /// ignored, still `{}`).
 async fn hub_released(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
-    if let Some(k) = req.args.keys().next() {
+    if let Some(k) = req.args.keys().find(|k| k.as_str() != "release") {
         return bad(format!("workspace.hub.released does not take {k:?}")).answer(req.id);
     }
+    let Some(rid) = req
+        .args
+        .get("release")
+        .and_then(Value::as_str)
+        .filter(|s| (1..=64).contains(&s.len()))
+    else {
+        return bad("release is the outbox's release_id").answer(req.id);
+    };
     if !may_hold_hub_link(ctx, conn).await {
         return forbidden("no_active_device", "only the hub link reports a release").answer(req.id);
     }
-    ctx.workspace.note_hub_released(conn.peer.uid);
+    ctx.workspace.note_hub_released(conn.peer.uid, rid);
     ok(req.id, Map::new())
 }
 

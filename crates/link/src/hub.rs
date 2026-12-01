@@ -125,9 +125,11 @@
 //! - link → hub `{"t":"release","sig":b64u}`: `sig` = the machine key
 //!   (domain `seal::HUB_RELEASE_DOMAIN`) over `seal::hub_release_msg(nonce,
 //!   machine_id)`. Sent while `saiife workspace hub release` waits (it drops
-//!   claims not sent yet); the hub unclaims the machine whoever holds it and
-//!   answers hub → link `{"t":"released"}`, which link reports to the
-//!   daemon (`workspace.hub.released`).
+//!   claims not sent yet), only by a link running as the admin who asked
+//!   for it, once per release id per connection; the hub unclaims the
+//!   machine whoever holds it and answers hub → link `{"t":"released"}`,
+//!   which link reports to the daemon with that release's id
+//!   (`workspace.hub.released {release}`; any other id is ignored).
 //!
 //! The link asks the daemon for both every [`OUTBOX_POLL`] while connected
 //! (`workspace.hub.outbox`, with this connection's nonce). Link never holds
@@ -673,11 +675,14 @@ async fn serve(
         opts.wake_poll,
         out_tx.clone(),
     )));
+    // The id of the release sent on this connection, for the hub's answer.
+    let release_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let _outbox = AbortOnDrop(tokio::spawn(poll_outbox(
         daemon.clone(),
         nonce,
         opts.outbox_poll,
         out_tx.clone(),
+        Arc::clone(&release_id),
     )));
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut gen: u64 = 0;
@@ -750,10 +755,15 @@ async fn serve(
                     Ok(())
                 }
                 Ok(HubMsg::Released) => {
-                    // Never blocks the connection on the daemon.
+                    // Only for a release sent on this connection; the daemon
+                    // checks its id. Never blocks the connection on the daemon.
+                    let rid = release_id.lock().ok().and_then(|g| g.clone());
                     let d = daemon.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = d.call(OP_WORKSPACE_HUB_RELEASED, Map::new()).await {
+                        let Some(rid) = rid else { return };
+                        let mut a = Map::new();
+                        a.insert("release".into(), rid.into());
+                        if let Err(e) = d.call(OP_WORKSPACE_HUB_RELEASED, a).await {
                             eprintln!(
                                 "saiife: warning: workspace hub: the release could not be \
                                  noted: {}",
@@ -848,14 +858,20 @@ async fn poll_wakes(
 
 /// Asks the daemon every `every` for claims and a release to send on this
 /// connection (`workspace.hub.outbox`, signed over its `nonce`), and queues
-/// each once per connection: a claim per (session, offer), a release while
-/// it waits (again only after the daemon stopped asking for it). A daemon
-/// that does not answer sends nothing.
-async fn poll_outbox(daemon: Daemon, nonce: Vec<u8>, every: Duration, out: mpsc::Sender<Out>) {
+/// each once per connection: a claim per (session, offer), a release per
+/// release id. The id of the release sent last goes to `release_id`, for
+/// the hub's `released`. A daemon that does not answer sends nothing.
+async fn poll_outbox(
+    daemon: Daemon,
+    nonce: Vec<u8>,
+    every: Duration,
+    out: mpsc::Sender<Out>,
+    release_id: Arc<Mutex<Option<String>>>,
+) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut sent: HashSet<(String, String)> = HashSet::new();
-    let mut release_sent = false;
+    let mut release_sent: Option<String> = None;
     loop {
         tick.tick().await;
         let mut a = Map::new();
@@ -863,7 +879,11 @@ async fn poll_outbox(daemon: Daemon, nonce: Vec<u8>, every: Duration, out: mpsc:
         let Ok(ans) = daemon.call(OP_WORKSPACE_HUB_OUTBOX, a).await else {
             continue;
         };
-        for msg in outbox_messages(&ans, &mut sent, &mut release_sent) {
+        let msgs = outbox_messages(&ans, &mut sent, &mut release_sent);
+        if let Ok(mut g) = release_id.lock() {
+            g.clone_from(&release_sent);
+        }
+        for msg in msgs {
             if out.send(Out::Text(msg)).await.is_err() {
                 return;
             }
@@ -876,18 +896,22 @@ async fn poll_outbox(daemon: Daemon, nonce: Vec<u8>, every: Duration, out: mpsc:
 fn outbox_messages(
     ans: &Map<String, Value>,
     sent: &mut HashSet<(String, String)>,
-    release_sent: &mut bool,
+    release_sent: &mut Option<String>,
 ) -> Vec<String> {
     let mut v = Vec::new();
     // The release first: a claim the daemon queued after it (a re-pairing
-    // while the link was down) must not be undone by it.
-    match ans.get("release").and_then(Value::as_str) {
-        Some(sig) if !*release_sent => {
-            *release_sent = true;
-            v.push(json!({"t": "release", "sig": sig}).to_string());
+    // while the link was down) must not be undone by it. Each release (its
+    // id) goes once per connection.
+    let release = ans.get("release").and_then(Value::as_str);
+    let release_id = ans.get("release_id").and_then(Value::as_str);
+    match (release, release_id) {
+        (Some(sig), Some(rid)) => {
+            if release_sent.as_deref() != Some(rid) {
+                *release_sent = Some(rid.to_string());
+                v.push(json!({"t": "release", "sig": sig}).to_string());
+            }
         }
-        Some(_) => {}
-        None => *release_sent = false,
+        _ => *release_sent = None,
     }
     let claims = ans.get("claims").and_then(Value::as_array);
     for c in claims.into_iter().flatten() {
@@ -1201,15 +1225,21 @@ mod tests {
     #[test]
     fn outbox_messages_go_once_per_connection() {
         let ans = |release: Value| {
+            let id = if release.is_null() {
+                Value::Null
+            } else {
+                json!(format!("id-{release}"))
+            };
             json!({
                 "claims": [{"pair_session": "S", "pair_id": "P", "device_id": "d-0123456789abcdef", "sig": "SIG"}],
                 "release": release,
+                "release_id": id,
             })
             .as_object()
             .unwrap()
             .clone()
         };
-        let (mut sent, mut rel) = (HashSet::new(), false);
+        let (mut sent, mut rel) = (HashSet::new(), None);
         // The release goes first: a claim made after it (a re-pairing while
         // the link was down) must not be undone by it.
         let first = outbox_messages(&ans(json!("RSIG")), &mut sent, &mut rel);
@@ -1220,13 +1250,19 @@ mod tests {
                 r#"{"t":"claim","pair_session":"S","pair_id":"P","device_id":"d-0123456789abcdef","sig":"SIG"}"#,
             ]
         );
+        assert_eq!(rel.as_deref(), Some(r#"id-"RSIG""#));
         assert!(outbox_messages(&ans(json!("RSIG")), &mut sent, &mut rel).is_empty());
-        // The daemon stopped asking for the release: a later one goes again.
-        assert!(outbox_messages(&ans(Value::Null), &mut sent, &mut rel).is_empty());
+        // A new release (a new id) goes too, on the same connection.
         assert_eq!(
             outbox_messages(&ans(json!("R2")), &mut sent, &mut rel),
             [r#"{"t":"release","sig":"R2"}"#]
         );
+        // The daemon stopped asking for it: nothing waits.
+        assert!(outbox_messages(&ans(Value::Null), &mut sent, &mut rel).is_empty());
+        assert_eq!(rel, None);
+        // A release without its id is not sent (it could never be confirmed).
+        let no_id = json!({"claims": [], "release": "R3", "release_id": null});
+        assert!(outbox_messages(no_id.as_object().unwrap(), &mut sent, &mut rel).is_empty());
         // A malformed claim is skipped.
         let bad = json!({"claims": [{"pair_session": "S2"}], "release": null});
         assert!(outbox_messages(bad.as_object().unwrap(), &mut sent, &mut rel).is_empty());
