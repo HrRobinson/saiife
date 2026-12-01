@@ -21,6 +21,22 @@
 //! - `WHERE`: an AND of `col op (:pN | literal)`, `col IN (items)` and
 //!   (ruling F-k) `t.c IS [NOT] NULL` over a plain non-key column, where
 //!   `col` is a plain column or a date expression over one.
+//! - Plan 50 R50-1 / R50-2 (`sql/subquery.rs`): in the WHERE of the
+//!   outermost block or of a CTE, a top-level AND conjunct `[NOT] EXISTS
+//!   (SELECT 1|* FROM R [a] WHERE <corr> [AND <conjuncts>])`: R a base
+//!   table, `<corr>` exactly one equality between a column of R and a column
+//!   of the enclosing block on a declared key pair (either direction; `NOT
+//!   EXISTS` with R the key side is refused in v1), the other conjuncts in
+//!   the WHERE grammar above against R alone (no entity or RowCount
+//!   parameter; a `DateRange` half needs its other half in the same
+//!   sub-query). R's reference name collides with no enclosing source, CTE
+//!   or cloud table name; a bare inner name never binds to the enclosing
+//!   block. Depth 1 (a sub-query inside one is `too_deep`); each sub-query
+//!   counts as one join toward [`MAX_JOINS`]; two sub-queries of one block
+//!   with one fingerprint (duplicates, `EXISTS(X) AND NOT EXISTS(X)`) are
+//!   refused. A sub-query's table is never linked to an entity
+//!   ([`EntityFilter::linked`]) nor part of the block's join graph. The
+//!   outermost block's predicates are listed in [`Validated::subqueries`].
 //! - Owner ruling 2026-11-18 (R45-13): no outermost output column yields an
 //!   Identifier-class value (judged by column origin through CTEs): a plain
 //!   Identifier column, `date`/`strftime`/`MIN`/`MAX`/`SUM`/`AVG` over one,
@@ -55,7 +71,8 @@
 //!
 //! Every `match` over the parser's AST ends in a refusal, never in an
 //! accept. Masking routes (CASE, COALESCE, IS NULL outside a WHERE
-//! conjunct, constants, subqueries, LEFT JOIN, …) are outside the grammar,
+//! conjunct, constants, subqueries other than the `[NOT] EXISTS` above,
+//! `IN (SELECT …)`, LEFT JOIN, …) are outside the grammar,
 //! so `null_masking` is no longer produced here; the primary control is the
 //! executor's existence check over [`Validated::entity_filters`] (R45-6,
 //! Task 3).
@@ -84,6 +101,8 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
+
+mod subquery;
 
 /// Caps (R45-1, ruling C-G).
 pub const MAX_JOINS: usize = 4;
@@ -143,7 +162,8 @@ pub enum ErrorClass {
     /// the validator no longer produces it.
     NullMasking,
     TooManyJoins,
-    /// R45-8; unreachable in stage 1 (no subqueries; CTEs are one level).
+    /// R45-8 / R50-1: a sub-query inside a sub-query (sub-queries are one
+    /// level deep; CTEs are one level).
     TooDeep,
     TooManyColumns,
     /// Owner ruling 2026-11-18 (R45-13): the method would output a value of
@@ -320,6 +340,31 @@ pub enum LimitSpec {
     Param(String),
 }
 
+/// Plan 50 R50-2: one `[NOT] EXISTS` predicate of the outermost block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubQuery {
+    /// `NOT EXISTS`.
+    pub negated: bool,
+    /// Snapshot name of the sub-query's table R.
+    pub table: String,
+    /// R is the key side of the correlated key pair (parent direction).
+    pub parent: bool,
+    /// The index in [`Validated::sources`] of the correlated outer source.
+    pub outer: usize,
+    /// The R50-2 fingerprint: `exists(<R>|<R column>=<outer origin>|<sorted
+    /// conjunct fingerprints>)`; the negation is not part of it.
+    pub fp: String,
+}
+
+/// Plan 50 R50-4: one scalar sub-query of the method (filled by Task 3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScalarSub {
+    /// Its standalone SQL (snapshot names).
+    pub sql: String,
+    /// The R50-4 fingerprint.
+    pub fp: String,
+}
+
 /// A validated method.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Validated {
@@ -356,6 +401,11 @@ pub struct Validated {
     /// R49-4: with a `LIMIT`, the output column index of each `ORDER BY`
     /// key, in order (the executor's tie check); empty without one.
     pub order_outputs: Vec<usize>,
+    /// R50-2: the outermost block's `[NOT] EXISTS` predicates, in WHERE
+    /// order (a CTE's are not listed).
+    pub subqueries: Vec<SubQuery>,
+    /// R50-4: every scalar sub-query of the method (Task 3).
+    pub scalars: Vec<ScalarSub>,
 }
 
 /// R49-4: the row count a validated method's `LIMIT` stands for. A
@@ -535,6 +585,11 @@ fn validate_cols(
         limited: false,
         limit: None,
         order_outputs: Vec::new(),
+        depth: 0,
+        subqueries: Vec::new(),
+        scalars: Vec::new(),
+        block_fps: Vec::new(),
+        sub_halves: Vec::new(),
     };
     let out = w.query(&mut q, true)?;
     // Plan 45 final review part 3 (ruling F-h): a date range applied by one
@@ -607,6 +662,8 @@ fn validate_cols(
             count_only,
             limit: w.limit,
             order_outputs: w.order_outputs,
+            subqueries: w.subqueries,
+            scalars: w.scalars,
         },
         out.len(),
     ))
@@ -1037,6 +1094,16 @@ struct Walk<'a> {
     limited: bool,
     limit: Option<LimitSpec>,
     order_outputs: Vec<usize>,
+    /// R50-1: the sub-query depth of the walk (0 outside any sub-query).
+    depth: u8,
+    /// R50-2: the outermost block's `[NOT] EXISTS` predicates.
+    subqueries: Vec<SubQuery>,
+    /// R50-4: every scalar sub-query (Task 3).
+    scalars: Vec<ScalarSub>,
+    /// R50-2: the sub-query fingerprints of the block being walked.
+    block_fps: Vec<String>,
+    /// R50-1: the `DateRange` halves used inside the sub-query being walked.
+    sub_halves: Vec<(String, Suffix)>,
 }
 
 impl<'a> Walk<'a> {
@@ -1180,6 +1247,7 @@ impl<'a> Walk<'a> {
         }
         let mut sc = Scope::default();
         let mut view_edges: Vec<JoinEdge> = Vec::new();
+        let saved_fps = std::mem::take(&mut self.block_fps);
 
         // FROM and JOIN: register every source, then check each ON.
         if let Some(twj) = from.first_mut() {
@@ -1326,6 +1394,14 @@ impl<'a> Walk<'a> {
             conjuncts(e, &mut cs);
             for c in cs {
                 self.condition(c, &sc, Clause::Having, &mut pinned)?;
+            }
+        }
+        // R50-2: two sub-query predicates of one block with one fingerprint
+        // (a duplicate, or `EXISTS(X) AND NOT EXISTS(X)`: always empty).
+        let fps = std::mem::replace(&mut self.block_fps, saved_fps);
+        for (i, a) in fps.iter().enumerate() {
+            if fps[..i].contains(a) {
+                return construct();
             }
         }
         if let Some(ob) = order_by {
@@ -2178,6 +2254,17 @@ impl<'a> Walk<'a> {
                 }
                 Ok(())
             }
+            // R50-1 / R50-2: `[NOT] EXISTS (…)` as a top-level WHERE
+            // conjunct of the outermost block or a CTE (inside a sub-query it
+            // is `too_deep`). Only the outermost block's are listed.
+            Expr::Exists { subquery, negated } if !having => {
+                let sq = self.exists(subquery, *negated, sc)?;
+                self.block_fps.push(sq.fp.clone());
+                if clause == (Clause::Where { outer: true }) {
+                    self.subqueries.push(sq);
+                }
+                Ok(())
+            }
             _ => construct(),
         }
     }
@@ -2359,6 +2446,10 @@ impl<'a> Walk<'a> {
                 }
                 if !self.range_halves.iter().any(|(b, x)| b == base && *x == s) {
                     self.range_halves.push((base.to_string(), s));
+                }
+                // R50-1: a half inside a sub-query pairs inside it.
+                if self.depth > 0 && !self.sub_halves.iter().any(|(b, x)| b == base && *x == s) {
+                    self.sub_halves.push((base.to_string(), s));
                 }
                 true
             }
