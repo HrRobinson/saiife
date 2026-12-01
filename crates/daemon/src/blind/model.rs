@@ -76,7 +76,16 @@ are the public values listed in the schema, numbers in LIMIT, and strftime/date 
 and modifiers.
 - One statement; SELECT only; at most two non-recursive WITH blocks; at most four INNER JOINs, \
 each ON an equality of a key pair the schema's joins declare (entity.key = table.column); no \
-subqueries, no CASE, no COALESCE, no CAST, no LEFT JOIN, no OFFSET.
+CASE, no COALESCE, no CAST, no OFFSET.
+- Subqueries only in these forms, never nested, and counted with the joins (at most four in all): \
+a WHERE condition [NOT] EXISTS (SELECT * FROM t WHERE t.a = o.b AND ...), where t.a = o.b is a \
+declared key pair between t and a table o of the enclosing query and the other conditions name \
+only t; for \"with no ...\", also LEFT JOIN t ON <declared key pair> [AND conditions on t] with \
+the WHERE condition t.<that column> IS NULL, and t used nowhere else; and a comparison col > \
+(SELECT AVG(t.c) FROM t WHERE ...) with <, <=, > or >=, one aggregate, no reference to the \
+enclosing query, in WHERE or HAVING. In that scalar subquery write the bare aggregate with no AS \
+alias. No other LEFT JOIN, no NOT EXISTS from a row to its parent table, no IN (SELECT ...), no \
+subquery in the SELECT list or in FROM.
 - Output aggregates or grouped columns. Never output an identifier-class column; you may count \
 it.
 - Name every output column with AS.
