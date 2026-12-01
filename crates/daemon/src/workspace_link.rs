@@ -281,10 +281,12 @@ async fn passkey_for(
     .map_err(|m| Refused::new(ErrorCode::BadRequest, "passkey_refused", m))
 }
 
-/// `workspace.pair.finish {pair_id, device_pub, label, proof, passkey?}` ->
-/// `{device_id, short_code}`. No peer check: the offer's proof is the
-/// authority. Records `pair_request`; a refused request is not recorded
-/// (it proves nothing about who sent it).
+/// `workspace.pair.finish {pair_id, device_pub, label, proof, passkey?,
+/// app_key?, read_key?}` -> `{device_id, short_code}`. A browser sends a
+/// `passkey`, the phone app an `app_key` (its touch key) and a `read_key`;
+/// a request with both a passkey and an app key is refused. No peer check:
+/// the offer's proof is the authority. Records `pair_request`; a refused
+/// request is not recorded (it proves nothing about who sent it).
 async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
     if ctx.workspace.locked() {
@@ -300,8 +302,10 @@ async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         }
     };
     let now = ctx.workspace.now();
-    // A passkey is checked in full before anything is held; one that fails
-    // refuses the whole request (nothing is held, the offer stays open).
+    // A passkey or an app key is checked in full before anything is held
+    // (the read key is checked when the offer takes the request); one that
+    // fails refuses the whole request (nothing is held, the offer stays
+    // open).
     let has_passkey = pr.passkey.is_some();
     let has_app_key = pr.app_key.is_some();
     if has_passkey && has_app_key {

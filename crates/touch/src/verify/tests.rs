@@ -795,8 +795,8 @@ fn reverify_checks_rp_origin_type_and_presence() {
 
 mod app {
     use super::*;
+    use crate::app::tests::point;
     use crate::app::{app_credential, app_origin, APP_RP_ID};
-    use crate::cose::CoseKey;
     use ring::rand::SystemRandom;
     use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
@@ -809,13 +809,7 @@ mod app {
             &SystemRandom::new(),
         )
         .unwrap();
-        let CoseKey::Es256 { x, y } = s.public_key() else {
-            panic!("an ES256 key")
-        };
-        let mut p = [0u8; 65];
-        p[0] = 4;
-        p[1..33].copy_from_slice(&x);
-        p[33..].copy_from_slice(&y);
+        let p = point(&s);
         let cred = app_credential(&p, "dev1", "Pixel", 1000, "2026-12-01T00:00:00Z").unwrap();
         let mut ad = sha256(APP_RP_ID.as_bytes()).to_vec();
         ad.push(0x05);
@@ -850,6 +844,9 @@ mod app {
             let ev = verify(std::slice::from_ref(&cred), &a, &asr, APP_RP_ID, NOW).unwrap();
             assert_eq!(ev.sign_count, 0);
             assert!(ev.user_verified);
+            // Audited as the app's touch, not a browser's.
+            assert_eq!(ev.via, "app");
+            assert_eq!(ev.to_audit()["via"], "app");
         }
     }
 

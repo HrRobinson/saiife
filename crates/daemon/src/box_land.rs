@@ -262,8 +262,9 @@ fn guest_text(s: &str) -> String {
 }
 
 /// `land <id>: <k> files (+a -r)[; flagged: <path> (<why>), …]`, every
-/// guest string escaped, cut at [`MAX_SUMMARY`] chars. ASCII `-`: the phone
-/// app signs only text in its showable set (CLI-T7), which has no U+2212.
+/// guest string escaped, cut at [`MAX_SUMMARY`] chars (ending in ASCII
+/// `...`). ASCII `-` and `...`: the phone app signs only text in its
+/// showable set (CLI-T7), which has no U+2212 or U+2026.
 pub fn summary(id: &BoxId, r: &Review) -> String {
     summary_with(id, r, &[])
 }
@@ -293,8 +294,10 @@ fn summary_with(id: &BoxId, r: &Review, git: &[String]) -> String {
         s.push_str(&flagged.join(", "));
     }
     if s.chars().count() > MAX_SUMMARY {
-        s = s.chars().take(MAX_SUMMARY - 1).collect();
-        s.push('\u{2026}');
+        // ASCII "...", not U+2026: the cut summary stays in the app's
+        // showable set (CLI-T7), so a long land is still app-signable.
+        s = s.chars().take(MAX_SUMMARY - 3).collect();
+        s.push_str("...");
     }
     s
 }

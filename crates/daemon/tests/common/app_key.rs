@@ -16,6 +16,14 @@ pub fn app_key_for(pair_id: &str, d: &TestDevice) -> (pair::AppKey, [u8; 65], Ec
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
     let kp =
         EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let (key, touch_pub) = app_key_with(pair_id, d, &kp);
+    (key, touch_pub, kp)
+}
+
+/// The `AppKey` of an existing touch key `kp` for this pairing, and its
+/// 65-byte public key.
+pub fn app_key_with(pair_id: &str, d: &TestDevice, kp: &EcdsaKeyPair) -> (pair::AppKey, [u8; 65]) {
+    let rng = ring::rand::SystemRandom::new();
     let mut touch_pub = [0u8; 65];
     touch_pub.copy_from_slice(kp.public_key().as_ref());
     let msg = pair::key_binding_msg(pair_id, &d.public_raw(), &touch_pub);
@@ -28,7 +36,7 @@ pub fn app_key_for(pair_id: &str, d: &TestDevice) -> (pair::AppKey, [u8; 65], Ec
         pop_sig: b64::enc(pop.as_ref()),
         device_sig: b64::enc(&d.sign_domain(pair::APP_KEY_SIG_DOMAIN, &msg)),
     };
-    (key, touch_pub, kp)
+    (key, touch_pub)
 }
 
 /// The `TouchProof` the app sends for challenge `ch` as touch request `rid`,

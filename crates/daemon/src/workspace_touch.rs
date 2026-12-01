@@ -381,7 +381,10 @@ pub(crate) async fn begin(ctx: &Arc<Ctx>, v: &Verified) -> Result<Value, Refused
     // CLI-T7: the preimage, for the app to rebuild the challenge and show
     // the action; and whether the app may sign it.
     m.insert("action".into(), json!(rec.signed_action()));
-    m.insert("app_signable".into(), rec.signable().into());
+    // Only for what the app key may touch at all (a request; a land's
+    // touch is not begun here): a steer, revise, resume or spawn is not.
+    let app_may = crate::workspace_app::check_app_action(&action).is_ok();
+    m.insert("app_signable".into(), (app_may && rec.signable()).into());
     // What the audit record of this begin carries: the inner action and box
     // as the daemon bound them.
     let mut tb = json!({
@@ -504,6 +507,13 @@ pub async fn verify_frame(
     .map_err(internal)?
     .ok_or_else(|| touch_refused(TouchError::Mismatch))?;
     let rp_id = cred.rp_id;
+    // The app-only limits bind to the key as well as to the origin: an app
+    // credential under a browser origin (which `verify` refuses anyway)
+    // still approves a land or a request only.
+    let app = app || rp_id == saiife_touch::APP_RP_ID;
+    if app {
+        crate::workspace_app::check_app_action(action)?;
+    }
     let now = ctx.workspace.now();
     let tk = |e| touch_refused(e);
     match action {

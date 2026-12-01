@@ -56,7 +56,8 @@ pub struct TouchEvidence {
     pub sign_count: u32,
     pub challenge_hex: String,
     pub label: String,
-    /// `"local"` (fido2) or `"web"` (webauthn).
+    /// `"local"` (fido2), `"web"` (a browser's webauthn) or `"app"` (the
+    /// phone app's touch key: a credential of rp id [`crate::APP_RP_ID`]).
     pub via: &'static str,
     pub flags: u8,
     pub auth_data: Vec<u8>,
@@ -314,7 +315,13 @@ pub fn verify(
         sign_count,
         challenge_hex: hex(&c),
         label: cred.label.clone(),
-        via: if web { "web" } else { "local" },
+        via: if cred.rp_id == crate::app::APP_RP_ID {
+            "app"
+        } else if web {
+            "web"
+        } else {
+            "local"
+        },
         flags,
         auth_data: asr.auth_data().to_vec(),
         client_data,

@@ -1116,7 +1116,10 @@ async fn app_land_touch_lands() {
         "{}",
         lands[0]
     );
+    // The land came through the Workspace ("web"); its touch evidence
+    // names the app key ("app"), where a browser passkey's says "web".
     assert_eq!(lands[0]["via"], "web", "{}", lands[0]);
+    assert_eq!(lands[0]["touch"]["via"], "app", "{}", lands[0]);
 }
 
 /// The same app proof (counter 0 both times) sent twice: the second is
@@ -1148,6 +1151,13 @@ async fn app_land_replay_refused() {
     .await;
     assert_eq!(again["error"], "forbidden", "{again}");
     assert_eq!(again["rule"], "touch_failed", "{again}");
+    // Refused because the land was decided (the pending action is gone);
+    // the spent-challenge guard is pinned by workspace_link's
+    // `app_land_resent_after_failed_complete_is_spent`.
+    assert_eq!(
+        again["message"], "no pending action: it expired or was decided",
+        "{again}"
+    );
     assert_eq!(w.mgr.get(&i).unwrap().lands, 1);
     let lands = w
         .records("box")

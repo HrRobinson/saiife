@@ -3468,7 +3468,7 @@ async fn later_list_matches_remote() {
 
 #[path = "common/app_key.rs"]
 mod app_key;
-use app_key::{app_key_for, app_proof};
+use app_key::{app_key_for, app_key_with, app_proof};
 
 /// A pair offer and the finish args for a fresh device, with `extra` merged in.
 async fn app_pair_args(
@@ -3625,13 +3625,63 @@ async fn pair_with_passkey_and_app_key_refused() {
 
 #[tokio::test]
 async fn revoke_removes_app_key() {
-    let (w, _link, d, tp) = paired_with_app_key().await;
+    let (w, _link, d, _tp) = paired_with_app_key().await;
     assert_eq!(w.ctx.touch.credentials_of(me()).len(), 1);
     let r = control(&w, OP_WORKSPACE_REVOKE, json!({"device_id": d.device_id()})).await;
     assert_eq!(r["ok"], true, "{r}");
     assert!(w.ctx.touch.credentials_of(me()).is_empty());
     assert!(w.ctx.touch.all().is_empty());
-    let _ = tp;
+}
+
+/// One credential id, one device: the same touch key enrolled for a second
+/// device pairs that device without a touch key (`passkey: "not_saved"`),
+/// and the first device keeps the credential.
+#[tokio::test]
+async fn same_app_key_second_device_not_saved() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let rng = ring::rand::SystemRandom::new();
+    let alg = &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING;
+    let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+    let kp = ring::signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap();
+    let mut firsts = Vec::new();
+    for _ in 0..2 {
+        let mut tp = [0u8; 65];
+        let (b, args, d) = app_pair_args(&w, |pid, d| {
+            let (k, p) = app_key_with(pid, d, &kp);
+            tp = p;
+            json!({"app_key": k})
+        })
+        .await;
+        let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+        assert_eq!(f["ok"], true, "{f}");
+        let c = control(
+            &w,
+            OP_WORKSPACE_PAIR_CONFIRM,
+            json!({"pair_id": b["pair_id"], "accept": true}),
+        )
+        .await;
+        assert_eq!(c["ok"], true, "{c}");
+        assert_eq!(c["state"], "active", "{c}");
+        firsts.push((c, d, tp));
+    }
+    let cid = b64::enc(&saiife_touch::app_credential_id(&firsts[0].2));
+    assert_eq!(firsts[0].2, firsts[1].2);
+    assert_eq!(firsts[0].0["passkey"], cid, "{}", firsts[0].0);
+    let c2 = &firsts[1].0;
+    assert_eq!(c2["passkey"], "not_saved", "{c2}");
+    assert!(c2["passkey_reason"].as_str().is_some(), "{c2}");
+    let d1 = w.ctx.workspace.device(&firsts[0].1.device_id()).unwrap();
+    let d2 = w.ctx.workspace.device(&firsts[1].1.device_id()).unwrap();
+    assert_eq!(d1.touch_credentials, vec![cid]);
+    assert!(d2.touch_credentials.is_empty());
+    // The one stored credential is the first device's (its origin).
+    let creds = w.ctx.touch.credentials_of(me());
+    assert_eq!(creds.len(), 1);
+    assert_eq!(
+        creds[0].origins,
+        vec![saiife_touch::app_origin(&firsts[0].1.device_id())]
+    );
 }
 
 #[tokio::test]
@@ -3777,7 +3827,8 @@ async fn app_approval_touch_approves() {
         .find(|v| field(v, "action") == "approved")
         .unwrap_or_else(|| panic!("{rs:?}"));
     assert_eq!(field(rec, "touch")["cred_id"], ph.cred_id(), "{rec}");
-    assert_eq!(field(rec, "touch")["via"], "web", "{rec}");
+    // The touch evidence names the app (a browser's says "web").
+    assert_eq!(field(rec, "touch")["via"], "app", "{rec}");
     assert_eq!(field(rec, "workspace")["device"], ph.d.device_id(), "{rec}");
 }
 
@@ -3919,6 +3970,172 @@ async fn app_proof_on_steer_refused() {
         "{:?}",
         w.boxes.calls()
     );
+}
+
+/// The counter-0 replay guard for lands: with the action still pending (its
+/// `complete` failed after the touch verified), the very same app proof is
+/// refused by the daemon's spent challenge, not by a missing action.
+#[tokio::test]
+async fn app_land_resent_after_failed_complete_is_spent() {
+    let (w, mut link, ph) = app_world().await;
+    let pa = pending_land(&w);
+    let ch = challenge(&pa.record);
+    let proof = ph.proof(pa.request_id, &ch);
+    w.boxes.fail_next_complete();
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "box.land",
+        land_args(&pa),
+        proof.clone(),
+    )
+    .await;
+    assert_eq!(a["ok"], false, "{a}");
+    assert_eq!(a["rule"], "unavailable", "{a}");
+    assert_eq!(completes(&w), 1);
+    // Still pending: the resend reaches `verify_counted` (counter 0 passes
+    // again) and stops at the spend.
+    assert_eq!(pending_land(&w).request_id, pa.request_id);
+    for p in [proof, ph.proof(pa.request_id, &ch)] {
+        let again = send_touch(&w, &mut link, &ph.d, "box.land", land_args(&pa), p).await;
+        assert_eq!(again["error"], "forbidden", "{again}");
+        assert_eq!(again["rule"], "touch_failed", "{again}");
+        assert_eq!(again["message"], "the touch was used before", "{again}");
+    }
+    assert_eq!(completes(&w), 1);
+    assert_eq!(w.boxes.pending_actions().len(), 1);
+}
+
+/// M1 cross case: the app key under a configured browser origin. On a
+/// steer it is refused by the key's own limit (the credential's rp id is
+/// the app's), on a land by the credential's origins; nothing is done or
+/// spent.
+#[tokio::test]
+async fn app_key_with_browser_origin_refused() {
+    let (w, mut link, ph) = app_world().await;
+    let (rid, ch) = begin_touch(&w, &mut link, &ph.d, "box.steer", json!({"id": "b-run"})).await;
+    let p = app_proof(&ph.kp, ORIGIN, &rid.to_string(), &ch);
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "box.steer",
+        json!({"id": "b-run", "msg": "hi"}),
+        p,
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_mismatch", "{a}");
+    assert_eq!(
+        a["message"], "the app key approves lands and requests only",
+        "{a}"
+    );
+    assert!(!w
+        .boxes
+        .calls()
+        .iter()
+        .any(|c| matches!(c, FakeCall::Steer(..))));
+    let pa = pending_land(&w);
+    let ch = challenge(&pa.record);
+    let p = app_proof(&ph.kp, ORIGIN, &pa.request_id.to_string(), &ch);
+    let a = send_touch(&w, &mut link, &ph.d, "box.land", land_args(&pa), p).await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_mismatch", "{a}");
+    assert_eq!(completes(&w), 0);
+    // Nothing was spent: the app's own proof lands.
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "box.land",
+        land_args(&pa),
+        ph.proof(pa.request_id, &ch),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(completes(&w), 1);
+}
+
+/// M1 cross case: a browser passkey under its own device's app origin
+/// `saiife-app:<device>`: refused on a steer (the app origin's limit) and on
+/// a land (the passkey's origins); nothing is done or spent.
+#[tokio::test]
+async fn browser_passkey_with_app_origin_refused() {
+    let (w, mut link, bd, soft) = paired_soft().await;
+    let origin = saiife_touch::app_origin(&bd.device_id());
+    let (rid, ch) = begin_touch(&w, &mut link, &bd, "box.steer", json!({"id": "b-run"})).await;
+    let p = proof_json(rid, &soft.assert_webauthn("localhost", &origin, &ch));
+    let a = send_touch(
+        &w,
+        &mut link,
+        &bd,
+        "box.steer",
+        json!({"id": "b-run", "msg": "hi"}),
+        p,
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_mismatch", "{a}");
+    assert!(!w
+        .boxes
+        .calls()
+        .iter()
+        .any(|c| matches!(c, FakeCall::Steer(..))));
+    let pa = pending_land(&w);
+    let ch = challenge(&pa.record);
+    let p = proof_json(
+        pa.request_id,
+        &soft.assert_webauthn("localhost", &origin, &ch),
+    );
+    let a = send_touch(&w, &mut link, &bd, "box.land", land_args(&pa), p).await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_mismatch", "{a}");
+    assert_eq!(completes(&w), 0);
+    // Nothing was spent: the browser's own proof lands.
+    let a = send_touch(
+        &w,
+        &mut link,
+        &bd,
+        "box.land",
+        land_args(&pa),
+        sign_for(&soft, pa.request_id, &ch),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(completes(&w), 1);
+}
+
+/// M5: `app_signable` is true only for what the app key may touch: a
+/// steer's begin answer says false, for the phone and for a browser.
+#[tokio::test]
+async fn begin_app_signable_only_for_app_actions() {
+    let (w, mut link, ph) = app_world().await;
+    let (bd, _soft) = pair_with_soft(&w, &mut link).await;
+    for d in [&ph.d, &bd] {
+        for action in ["box.steer", "box.resume"] {
+            let a = send(
+                &w,
+                &mut link,
+                d,
+                "workspace.touch.begin",
+                begin_args(action, json!({"id": "b-run"})),
+            )
+            .await;
+            assert_eq!(a["ok"], true, "{action}: {a}");
+            assert_eq!(a["result"]["app_signable"], false, "{action}: {a}");
+        }
+    }
+    let r = make_request(&w, Some("deploy"));
+    let a = send(
+        &w,
+        &mut link,
+        &bd,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": r.id})),
+    )
+    .await;
+    assert_eq!(a["result"]["app_signable"], true, "{a}");
 }
 
 #[tokio::test]

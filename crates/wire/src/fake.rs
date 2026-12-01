@@ -49,6 +49,8 @@ struct FakeState {
     calls: Vec<FakeCall>,
     /// Boxes that hold a prompt unsent: their next revise drops it.
     held: Vec<BoxId>,
+    /// The next `complete` fails `unavailable` and leaves the action pending.
+    fail_complete: bool,
 }
 
 pub struct FakeBoxSource {
@@ -301,6 +303,7 @@ impl FakeBoxSource {
                 load: None,
                 calls: Vec::new(),
                 held: Vec::new(),
+                fail_complete: false,
             }),
         }
     }
@@ -404,6 +407,13 @@ impl FakeBoxSource {
         if !s.held.contains(id) {
             s.held.push(id.clone());
         }
+    }
+
+    /// Fake-only: the next `complete` fails `unavailable` (as a book that
+    /// cannot write its record would) and leaves the action pending, so a
+    /// resent touch for it reaches the daemon's spent-challenge check.
+    pub fn fail_next_complete(&self) {
+        self.lock().fail_complete = true;
     }
 
     /// Every mutating call so far, in order (failed calls are recorded too).
@@ -663,6 +673,11 @@ impl BoxSource for FakeBoxSource {
         let mut s = self.lock();
         s.calls
             .push(FakeCall::Complete(request_id, decision, evidence.is_some()));
+        if std::mem::take(&mut s.fail_complete) {
+            return Err(BoxError::Unavailable(
+                "the fake failed this complete".into(),
+            ));
+        }
         let pos = s
             .pending
             .iter()

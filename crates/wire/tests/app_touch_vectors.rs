@@ -6,7 +6,7 @@
 use ring::rand::SystemRandom;
 use ring::signature::{
     EcdsaKeyPair, KeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_ASN1,
-    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING,
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING,
 };
 use saiife_touch::{
     app_credential, app_credential_id, app_origin, challenge, short_code, showable_name,
@@ -106,6 +106,18 @@ fn app_touch_enrol_vector() {
     assert_eq!(APP_KEY_SIG_DOMAIN, b"saiife-pair-app-key-v1 sig\n");
     assert_eq!(READ_KEY_POP_DOMAIN, b"saiife-pair-read-key-v1 pop\n");
     assert_eq!(READ_KEY_SIG_DOMAIN, b"saiife-pair-read-key-v1 sig\n");
+    // The file's domains are the Rust constants, and say what they sign.
+    let d = &v["domains"];
+    for (k, c) in [
+        ("app_key_pop", APP_KEY_POP_DOMAIN),
+        ("app_key_sig", APP_KEY_SIG_DOMAIN),
+        ("read_key_pop", READ_KEY_POP_DOMAIN),
+        ("read_key_sig", READ_KEY_SIG_DOMAIN),
+    ] {
+        assert_eq!(s(d, k).as_bytes(), c, "{k}");
+    }
+    assert!(s(d, "note").contains("domain || key_binding_msg"));
+    assert!(s(&v, "clock").contains("inject"));
     // The private scalars are the keys the publics belong to.
     for (sk, pk) in [
         ("device_priv_hex", &device_pub),
@@ -160,6 +172,10 @@ fn app_touch_action_vector() {
         rec.signed_action()
     );
     assert!(rec.signable());
+    assert_eq!(t["app_signable"], true);
+    // The clock note: every expires_at is this one, and the checks below
+    // inject `now` instead of reading the system time.
+    assert_eq!(rec.expires_at, 1_800_000_000);
     assert_eq!(s(t, "origin"), app_origin(&device_id));
     assert_eq!(s(t, "rp_id"), APP_RP_ID);
     assert_eq!(s(t, "auth_data_hex"), hx(&auth_data()));
@@ -213,6 +229,33 @@ fn app_touch_action_vector() {
         rec.expires_at + 1
     )
     .is_err());
+}
+
+/// An action outside the signable set: its canonical form is pinned, and
+/// it is not app-signable.
+#[test]
+fn app_unsignable_action_vector() {
+    let v: Value = serde_json::from_str(VECTOR).unwrap();
+    let u = &v["unsignable"];
+    let rec = record(&u["action"]);
+    assert_eq!(s(u, "canonical"), rec.canonical_action());
+    assert_eq!(
+        serde_json::from_value::<SignedAction>(u["signed_action"].clone()).unwrap(),
+        rec.signed_action()
+    );
+    assert!(!rec.signable());
+    assert_eq!(u["app_signable"], false);
+    assert!(!showable_text(&rec.summary));
+    assert!(u["note"].as_str().is_some());
+}
+
+/// The file is pure printable ASCII (plus layout newlines): DEL and every
+/// non-ASCII char are `\u` escapes.
+#[test]
+fn app_touch_vector_file_is_ascii() {
+    assert!(VECTOR
+        .chars()
+        .all(|c| c == '\n' || (' '..='~').contains(&c)));
 }
 
 #[test]
@@ -304,6 +347,20 @@ fn generate() {
     let sb = signed_bytes(&cdj);
     let sig = b64::enc(touch.sign(&rng, &sb).unwrap().as_ref());
     let cid = b64::enc(&app_credential_id(&tp));
+    let bad_action = json!({
+        "instance_id": "000102030405060708090a0b0c0d0e0f",
+        "request_id": "43",
+        "class": "land",
+        "summary": "land main \u{2190} feature",
+        "fields": {
+            "repo": "saiife-cli",
+            "target_ref": "main",
+        },
+        "nonce": hx(&[0xb0; 32]),
+        "expires_at": 1_800_000_000u64,
+    });
+    let bad = record(&bad_action);
+    let utf8 = |d: &[u8]| String::from_utf8(d.to_vec()).unwrap();
 
     let texts: Vec<(String, bool, &str)> = vec![
         (
@@ -380,6 +437,14 @@ fn generate() {
     ];
     let v = json!({
         "comment": "app touch vectors v1 (CLI-V8). P-256 keys are given as private scalars (hex) and uncompressed publics (b64u). Signatures are frozen (ECDSA is randomized): verify them, never compare. touch pop_sig and the assertion signature are DER; device_sig and read-key sigs are raw r||s 64.",
+        "clock": "Every expires_at here is 1800000000 (2027-01-15). A consumer must inject its clock (now < expires_at, e.g. now = expires_at - 1000) and never read the system time, so the vectors keep verifying after that date.",
+        "domains": {
+            "app_key_pop": utf8(APP_KEY_POP_DOMAIN),
+            "app_key_sig": utf8(APP_KEY_SIG_DOMAIN),
+            "read_key_pop": utf8(READ_KEY_POP_DOMAIN),
+            "read_key_sig": utf8(READ_KEY_SIG_DOMAIN),
+            "note": "Each pop_sig and device_sig signs the bytes domain || key_binding_msg (the domain string's UTF-8 bytes, newline included, then key_binding_msg_*_hex). app_key.pop_sig: the touch key, DER. app_key.device_sig: the device key, raw r||s. read_key.pop_sig: the read key, raw r||s. read_key.device_sig: the device key, raw r||s.",
+        },
         "enrol": {
             "pair_id": PAIR_ID,
             "device_priv_hex": hx(&scalar_of(&device_p8)),
@@ -416,15 +481,24 @@ fn generate() {
                 client_data_json: b64::enc(cdj.as_bytes()),
                 signature: sig.clone(),
             },
+            "app_signable": rec.signable(),
             "note": "authData counter is always 0 (StrongBox/TEE keys do not count). The daemon accepts this assertion every time it is verified; replay protection is the daemon's single-use challenge (nonce spend), expiry and epoch, never the counter. Verify with now < expires_at.",
+        },
+        "unsignable": {
+            "action": bad_action,
+            "canonical": bad.canonical_action(),
+            "signed_action": bad.signed_action(),
+            "app_signable": bad.signable(),
+            "note": "The summary holds U+2190 (an arrow), outside the signable text set: the daemon sends app_signable false, the app must not sign it, and the daemon refuses an app-key touch for it (touch_not_signable). The machine and the web Workspace still approve it.",
         },
         "signable_text": texts.iter().map(|(t, ok, n)| json!({"text": t, "ok": ok, "note": n})).collect::<Vec<_>>(),
         "signable_name": names.iter().map(|(t, ok, n)| json!({"name": t, "ok": ok, "note": n})).collect::<Vec<_>>(),
     });
-    let _ = ECDSA_P256_SHA256_FIXED;
+    // Pure printable ASCII: every char outside U+0020..U+007E (DEL and
+    // non-ASCII) is escaped; the only raw newlines are the layout's.
     let mut out = String::new();
     for c in serde_json::to_string_pretty(&v).unwrap().chars() {
-        if c.is_ascii() {
+        if c == '\n' || (' '..='~').contains(&c) {
             out.push(c);
         } else {
             let mut b = [0u16; 2];

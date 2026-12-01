@@ -379,6 +379,38 @@ mod tests {
         assert!(serde_json::from_str::<TouchClass>("\"bogus\"").is_err());
     }
 
+    /// Every class name is a showable name, so the app can sign any class's
+    /// action (CLI-T7). The match is exhaustive: a new class breaks the
+    /// build here until it is listed.
+    #[test]
+    fn every_class_name_is_showable() {
+        use TouchClass as C;
+        let every = ALL.iter().copied().chain([C::Steer]);
+        let mut seen = std::collections::BTreeSet::new();
+        for c in every {
+            let i = match c {
+                C::Land => 0,
+                C::PushProtected => 1,
+                C::Deploy => 2,
+                C::SecretSensitive => 3,
+                C::EgressExternal => 4,
+                C::Enrol => 5,
+                C::Remove => 6,
+                C::Test => 7,
+                C::Steer => 8,
+                C::BlindRelease => 9,
+                C::BlindReveal => 10,
+                C::BlindKeys => 11,
+                C::BlindLoosen => 12,
+                C::BlindApprove => 13,
+                C::BlindName => 14,
+            };
+            seen.insert(i);
+            assert!(crate::showable::showable_name(c.name()), "{}", c.name());
+        }
+        assert_eq!(seen.len(), 15, "a class is missing from the list");
+    }
+
     #[test]
     fn needs_uv_table() {
         let want = [
