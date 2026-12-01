@@ -156,8 +156,69 @@ fn app_touch_enrol_vector() {
 #[test]
 fn app_touch_action_vector() {
     let v: Value = serde_json::from_str(VECTOR).unwrap();
-    let e = &v["enrol"];
     let t = &v["touch"];
+    check_signed_entry(&v, t);
+    // A land binds the box's ref, as the daemon sends it.
+    let rec = record(&t["action"]);
+    assert_eq!(rec.fields["target_ref"], "saiife/box-b12");
+    assert_eq!(rec.summary, "land b12: 12 files (+30 -4)");
+}
+
+/// The guard approval vector (WYSIWYS): the signed action shows where the
+/// call goes and its body whole, and binds the body's hash.
+#[test]
+fn app_touch_approval_vector() {
+    let v: Value = serde_json::from_str(VECTOR).unwrap();
+    let t = &v["approval"];
+    check_signed_entry(&v, t);
+    let rec = record(&t["action"]);
+    let f = &rec.fields;
+    assert_eq!(f["body"], APPROVAL_BODY);
+    assert_eq!(f["body_sha256"], hx(&sha(f["body"].as_bytes())));
+    assert_eq!(f["shown"], "all");
+    assert!(f["target"].starts_with("POST https://"));
+    for k in ["body", "body_sha256", "target", "shown"] {
+        assert!(
+            s(t, "canonical").contains(&format!("\"{k}\":")),
+            "{k} is signed"
+        );
+    }
+    assert!(s(t, "note").contains("body_changed"));
+}
+
+/// A guard approval shown in part: every text is showable, but `shown =
+/// part` makes it not app-signable; the summary is the daemon's cut of the
+/// body, and the hash is the whole body's.
+#[test]
+fn app_approval_unsignable_vector() {
+    let v: Value = serde_json::from_str(VECTOR).unwrap();
+    let u = &v["approval_unsignable"];
+    let rec = record(&u["action"]);
+    assert_eq!(s(u, "canonical"), rec.canonical_action());
+    assert_eq!(
+        serde_json::from_value::<SignedAction>(u["signed_action"].clone()).unwrap(),
+        rec.signed_action()
+    );
+    let f = &rec.fields;
+    assert_eq!(f["shown"], "part");
+    assert!(f.iter().all(|(k, v)| showable_name(k) && showable_text(v)));
+    assert!(showable_text(&rec.summary));
+    assert!(!rec.signable());
+    assert_eq!(u["app_signable"], false);
+    let body = format!(r#"{{"memo":"{}"}}"#, "x".repeat(600));
+    assert_eq!(f["body_sha256"], hx(&sha(body.as_bytes())));
+    assert_eq!(
+        f["body_summary"],
+        saiife_touch::showable_summary(&body, 200)
+    );
+    assert!(!f.contains_key("body"));
+}
+
+/// The crypto of a signed action entry `t` of file `v`: the canonical
+/// form, preimage, challenge, short code, client data and the frozen
+/// signature, verified by the enrolled touch key.
+fn check_signed_entry(v: &Value, t: &Value) {
+    let e = &v["enrol"];
     let (device_pub, touch_pub) = (pt(e, "device_pub"), pt(e, "touch_pub"));
     let device_id = device_id_of(&device_pub);
     assert_eq!(s(t, "device_id"), device_id);
@@ -195,6 +256,7 @@ fn app_touch_action_vector() {
 
     let proof: TouchProof = serde_json::from_value(t["touch_proof"].clone()).unwrap();
     assert_eq!(proof.request_id, rec.request_id.to_string());
+    assert_eq!(proof.request_id, s(&t["action"], "request_id"));
     assert_eq!(proof.credential_id, s(t, "credential_id"));
     assert_eq!(b64::dec(&proof.authenticator_data).unwrap(), auth_data());
     assert_eq!(b64::dec(&proof.client_data_json).unwrap(), cdj.as_bytes());
@@ -327,39 +389,7 @@ fn generate() {
         device_sig: sign_raw(&device, READ_KEY_SIG_DOMAIN, &mr),
     };
     let device_id = device_id_of(&dp);
-    let action = json!({
-        "instance_id": "000102030405060708090a0b0c0d0e0f",
-        "request_id": "42",
-        "class": "land",
-        "summary": "Land 12 files into main",
-        "fields": {
-            "repo": "saiife-cli",
-            "base_commit": "0123456789abcdef0123456789abcdef01234567",
-            "target_ref": "main",
-            "diff_sha256": hx(&sha(b"diff")),
-        },
-        "nonce": hx(&std::array::from_fn::<u8, 32, _>(|i| 0xa0 + i as u8)),
-        "expires_at": 1_800_000_000u64,
-    });
-    let rec = record(&action);
-    let ch = challenge(&rec);
-    let cdj = client_data_json(&ch, &device_id);
-    let sb = signed_bytes(&cdj);
-    let sig = b64::enc(touch.sign(&rng, &sb).unwrap().as_ref());
-    let cid = b64::enc(&app_credential_id(&tp));
-    let bad_action = json!({
-        "instance_id": "000102030405060708090a0b0c0d0e0f",
-        "request_id": "43",
-        "class": "land",
-        "summary": "land main \u{2190} feature",
-        "fields": {
-            "repo": "saiife-cli",
-            "target_ref": "main",
-        },
-        "nonce": hx(&[0xb0; 32]),
-        "expires_at": 1_800_000_000u64,
-    });
-    let bad = record(&bad_action);
+    let acts = action_entries(&touch, &device_id);
     let utf8 = |d: &[u8]| String::from_utf8(d.to_vec()).unwrap();
 
     let texts: Vec<(String, bool, &str)> = vec![
@@ -459,38 +489,10 @@ fn generate() {
             "app_key": app_key,
             "read_key": read_key,
         },
-        "touch": {
-            "device_id": device_id,
-            "rp_id": APP_RP_ID,
-            "origin": app_origin(&device_id),
-            "action": action,
-            "canonical": rec.canonical_action(),
-            "preimage_hex": hx(&rec.preimage()),
-            "challenge_hex": hx(&ch),
-            "short_code": short_code(&ch),
-            "signed_action": rec.signed_action(),
-            "auth_data_hex": hx(&auth_data()),
-            "client_data_json": cdj,
-            "signed_bytes_hex": hx(&sb),
-            "signature": sig,
-            "credential_id": cid,
-            "touch_proof": TouchProof {
-                request_id: "42".into(),
-                credential_id: cid.clone(),
-                authenticator_data: b64::enc(&auth_data()),
-                client_data_json: b64::enc(cdj.as_bytes()),
-                signature: sig.clone(),
-            },
-            "app_signable": rec.signable(),
-            "note": "authData counter is always 0 (StrongBox/TEE keys do not count). The daemon accepts this assertion every time it is verified; replay protection is the daemon's single-use challenge (nonce spend), expiry and epoch, never the counter. Verify with now < expires_at.",
-        },
-        "unsignable": {
-            "action": bad_action,
-            "canonical": bad.canonical_action(),
-            "signed_action": bad.signed_action(),
-            "app_signable": bad.signable(),
-            "note": "The summary holds U+2190 (an arrow), outside the signable text set: the daemon sends app_signable false, the app must not sign it, and the daemon refuses an app-key touch for it (touch_not_signable). The machine and the web Workspace still approve it.",
-        },
+        "touch": acts["touch"],
+        "unsignable": acts["unsignable"],
+        "approval": acts["approval"],
+        "approval_unsignable": acts["approval_unsignable"],
         "signable_text": texts.iter().map(|(t, ok, n)| json!({"text": t, "ok": ok, "note": n})).collect::<Vec<_>>(),
         "signable_name": names.iter().map(|(t, ok, n)| json!({"name": t, "ok": ok, "note": n})).collect::<Vec<_>>(),
     });
@@ -507,5 +509,199 @@ fn generate() {
             }
         }
     }
-    println!("{out}");
+    println!("{}", ascii_json(&v));
+}
+
+/// Pure printable ASCII: every char outside U+0020..U+007E (DEL and
+/// non-ASCII) is escaped; the only raw newlines are the layout's.
+fn ascii_json(v: &Value) -> String {
+    let mut out = String::new();
+    for c in serde_json::to_string_pretty(v).unwrap().chars() {
+        if c == '\n' || (' '..='~').contains(&c) {
+            out.push(c);
+        } else {
+            let mut b = [0u16; 2];
+            for u in c.encode_utf16(&mut b) {
+                out.push_str(&format!("\\u{u:04x}"));
+            }
+        }
+    }
+    out
+}
+
+/// A land as the daemon binds it (`box_land::fields`): the box's ref
+/// `saiife/box-<id>` is the target, never the base branch.
+fn land_action() -> Value {
+    json!({
+        "instance_id": "000102030405060708090a0b0c0d0e0f",
+        "request_id": "42",
+        "class": "land",
+        "summary": "land b12: 12 files (+30 -4)",
+        "fields": {
+            "repo": "saiife-cli",
+            "base_commit": "0123456789abcdef0123456789abcdef01234567",
+            "target_ref": "saiife/box-b12",
+            "diff_sha256": hx(&sha(b"diff")),
+        },
+        "nonce": hx(&std::array::from_fn::<u8, 32, _>(|i| 0xa0 + i as u8)),
+        "expires_at": 1_800_000_000u64,
+    })
+}
+
+/// A land whose summary has a char outside the signable set.
+fn unsignable_land_action() -> Value {
+    json!({
+        "instance_id": "000102030405060708090a0b0c0d0e0f",
+        "request_id": "43",
+        "class": "land",
+        "summary": "land main \u{2190} feature",
+        "fields": {
+            "repo": "saiife-cli",
+            "target_ref": "saiife/box-b13",
+        },
+        "nonce": hx(&[0xb0; 32]),
+        "expires_at": 1_800_000_000u64,
+    })
+}
+
+/// The body of the approval vector, and the SHA-256 of its bytes.
+const APPROVAL_BODY: &str = r#"{"amount":1250,"charge":"ch_1"}"#;
+
+/// A guard approval (a connector call) as the daemon binds it
+/// (`approvals::action_record`): what it sends is shown (`target`, the
+/// `body` whole, the params) and the exact body's hash is bound.
+fn approval_action() -> Value {
+    json!({
+        "instance_id": "000102030405060708090a0b0c0d0e0f",
+        "request_id": "7",
+        "class": "deploy",
+        "summary": "#7 stripe refunds.create",
+        "fields": {
+            "type": "connector",
+            "project": "/home/dev/shop",
+            "service": "stripe",
+            "operation": "refunds.create",
+            "capability": "refunds:write",
+            "env": "prod",
+            "amount": "1250 EUR",
+            "param.charge": "ch_1",
+            "target": "POST https://api.stripe.com/v1/refunds",
+            "header.idempotency-key": "k-7",
+            "body": APPROVAL_BODY,
+            "body_sha256": hx(&sha(APPROVAL_BODY.as_bytes())),
+            "body_truncated": "false",
+            "shown": "all",
+        },
+        "nonce": hx(&[0xc0; 32]),
+        "expires_at": 1_800_000_000u64,
+    })
+}
+
+/// A guard approval whose body is too long for one field: a cut summary
+/// and the whole body's hash, `shown = part`, not app-signable.
+fn approval_part_action() -> Value {
+    let body = format!(r#"{{"memo":"{}"}}"#, "x".repeat(600));
+    let summary = format!(r#"{{"memo":"{}..."#, "x".repeat(200 - 3 - 9));
+    json!({
+        "instance_id": "000102030405060708090a0b0c0d0e0f",
+        "request_id": "8",
+        "class": "deploy",
+        "summary": "#8 stripe refunds.create",
+        "fields": {
+            "type": "connector",
+            "project": "/home/dev/shop",
+            "service": "stripe",
+            "operation": "refunds.create",
+            "target": "POST https://api.stripe.com/v1/refunds",
+            "body_summary": summary,
+            "body_sha256": hx(&sha(body.as_bytes())),
+            "body_truncated": "false",
+            "shown": "part",
+        },
+        "nonce": hx(&[0xd0; 32]),
+        "expires_at": 1_800_000_000u64,
+    })
+}
+
+/// The signed entry of `action` (a touch by `touch` from `device_id`).
+fn signed_entry(touch: &EcdsaKeyPair, device_id: &str, action: Value, note: &str) -> Value {
+    let rng = SystemRandom::new();
+    let rec = record(&action);
+    let ch = challenge(&rec);
+    let cdj = client_data_json(&ch, device_id);
+    let sb = signed_bytes(&cdj);
+    let sig = b64::enc(touch.sign(&rng, &sb).unwrap().as_ref());
+    let mut tp = [0u8; 65];
+    tp.copy_from_slice(touch.public_key().as_ref());
+    let cid = b64::enc(&app_credential_id(&tp));
+    json!({
+        "device_id": device_id,
+        "rp_id": APP_RP_ID,
+        "origin": app_origin(device_id),
+        "action": action,
+        "canonical": rec.canonical_action(),
+        "preimage_hex": hx(&rec.preimage()),
+        "challenge_hex": hx(&ch),
+        "short_code": short_code(&ch),
+        "signed_action": rec.signed_action(),
+        "auth_data_hex": hx(&auth_data()),
+        "client_data_json": cdj,
+        "signed_bytes_hex": hx(&sb),
+        "signature": sig,
+        "credential_id": cid,
+        "touch_proof": TouchProof {
+            request_id: rec.request_id.to_string(),
+            credential_id: cid.clone(),
+            authenticator_data: b64::enc(&auth_data()),
+            client_data_json: b64::enc(cdj.as_bytes()),
+            signature: sig.clone(),
+        },
+        "app_signable": rec.signable(),
+        "note": note,
+    })
+}
+
+/// The unsigned entry of an action the app must not sign.
+fn unsigned_entry(action: Value, note: &str) -> Value {
+    let rec = record(&action);
+    json!({
+        "action": action,
+        "canonical": rec.canonical_action(),
+        "signed_action": rec.signed_action(),
+        "app_signable": rec.signable(),
+        "note": note,
+    })
+}
+
+/// Every action entry of the file, signed by `touch`.
+fn action_entries(touch: &EcdsaKeyPair, device_id: &str) -> Value {
+    json!({
+        "touch": signed_entry(touch, device_id, land_action(), "authData counter is always 0 (StrongBox/TEE keys do not count). The daemon accepts this assertion every time it is verified; replay protection is the daemon's single-use challenge (nonce spend), expiry and epoch, never the counter. Verify with now < expires_at."),
+        "unsignable": unsigned_entry(unsignable_land_action(), "The summary holds U+2190 (an arrow), outside the signable text set: the daemon sends app_signable false, the app must not sign it, and the daemon refuses an app-key touch for it (touch_not_signable). The machine and the web Workspace still approve it."),
+        "approval": signed_entry(touch, device_id, approval_action(), "A guard approval (approval.approve of a connector call). The app shows every field: target is where it goes, body the exact body (masked as the approver sees it) whole, body_sha256 the SHA-256 of the bytes that will be sent; header.* and param.* what goes with it. shown = all: the fields show the whole call. The daemon sends only bytes that hash to body_sha256 (else body_changed)."),
+        "approval_unsignable": unsigned_entry(approval_part_action(), "A guard approval whose body cannot be shown whole (over 512 chars, or chars outside the signable set): body_summary is a showable cut of it, body_sha256 the whole body's hash, and shown = part. An action with shown = part is never app-signable even though every text is showable: the daemon sends app_signable false and refuses an app-key touch (touch_not_signable); the app sends the approver to the web Workspace or the machine."),
+    })
+}
+
+/// Regenerates the action entries only (`touch`, `unsignable`, `approval`,
+/// `approval_unsignable`), signed with the file's frozen touch key, so the
+/// enrolment entries stay byte-stable:
+/// `cargo test -p saiife-wire --test app_touch_vectors -- --ignored regenerate_actions --nocapture`
+/// prints them; put each over the file's entry of the same name.
+#[test]
+#[ignore = "prints fresh action entries; the frozen file is not regenerated by a normal run"]
+fn regenerate_actions() {
+    let v: Value = serde_json::from_str(VECTOR).unwrap();
+    let e = &v["enrol"];
+    let touch = EcdsaKeyPair::from_private_key_and_public_key(
+        &ECDSA_P256_SHA256_ASN1_SIGNING,
+        &unhex(&s(e, "touch_priv_hex")),
+        &pt(e, "touch_pub"),
+        &SystemRandom::new(),
+    )
+    .unwrap();
+    println!(
+        "{}",
+        ascii_json(&action_entries(&touch, &s(e, "device_id")))
+    );
 }

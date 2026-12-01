@@ -1,4 +1,89 @@
 {
+  "approval": {
+    "action": {
+      "class": "deploy",
+      "expires_at": 1800000000,
+      "fields": {
+        "amount": "1250 EUR",
+        "body": "{\"amount\":1250,\"charge\":\"ch_1\"}",
+        "body_sha256": "107acfb6b26b8e8488ea9bb055c59befa5074f71fdfacf18a6c39e971066a28e",
+        "body_truncated": "false",
+        "capability": "refunds:write",
+        "env": "prod",
+        "header.idempotency-key": "k-7",
+        "operation": "refunds.create",
+        "param.charge": "ch_1",
+        "project": "/home/dev/shop",
+        "service": "stripe",
+        "shown": "all",
+        "target": "POST https://api.stripe.com/v1/refunds",
+        "type": "connector"
+      },
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+      "request_id": "7",
+      "summary": "#7 stripe refunds.create"
+    },
+    "app_signable": true,
+    "auth_data_hex": "0c191cd28b460fd392e179ea0bd2120a15ad0d54de98c28c16556bc2f4928e320500000000",
+    "canonical": "{\"class\":\"deploy\",\"fields\":{\"amount\":\"1250 EUR\",\"body\":\"{\\\"amount\\\":1250,\\\"charge\\\":\\\"ch_1\\\"}\",\"body_sha256\":\"107acfb6b26b8e8488ea9bb055c59befa5074f71fdfacf18a6c39e971066a28e\",\"body_truncated\":\"false\",\"capability\":\"refunds:write\",\"env\":\"prod\",\"header.idempotency-key\":\"k-7\",\"operation\":\"refunds.create\",\"param.charge\":\"ch_1\",\"project\":\"/home/dev/shop\",\"service\":\"stripe\",\"shown\":\"all\",\"target\":\"POST https://api.stripe.com/v1/refunds\",\"type\":\"connector\"},\"summary\":\"#7 stripe refunds.create\"}",
+    "challenge_hex": "97403df0d576e07824b2d35a97b1f2938991395a8c8979d909a50dc4b8a18f23",
+    "client_data_json": "{\"type\":\"webauthn.get\",\"challenge\":\"l0A98NV24HgkstNal7Hyk4mROVqMiXnZCaUNxLihjyM\",\"origin\":\"saiife-app:d-7ff891a49bf7e68b\"}",
+    "credential_id": "dG2cqswCTBfjrEDpmXSsMQ",
+    "device_id": "d-7ff891a49bf7e68b",
+    "note": "A guard approval (approval.approve of a connector call). The app shows every field: target is where it goes, body the exact body (masked as the approver sees it) whole, body_sha256 the SHA-256 of the bytes that will be sent; header.* and param.* what goes with it. shown = all: the fields show the whole call. The daemon sends only bytes that hash to body_sha256 (else body_changed).",
+    "origin": "saiife-app:d-7ff891a49bf7e68b",
+    "preimage_hex": "7361696966652d746f7563682d7631000102030405060708090a0b0c0d0e0f0000000000000007c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0000000006b49d20065f47fd643aba38b4e800275b73884253f8521e2d49245b2319f57d98ed21264",
+    "rp_id": "app.saiife.local",
+    "short_code": "912381",
+    "signature": "MEYCIQDLlj7eGm24vfQOSaYWSwfLTbhZ9MEYpWu3s4ZQA_cUTwIhAL4xglVtfcN68TC9a_C-_2rfTfRcGpTosVVTOWizM9SQ",
+    "signed_action": {
+      "canonical": "{\"class\":\"deploy\",\"fields\":{\"amount\":\"1250 EUR\",\"body\":\"{\\\"amount\\\":1250,\\\"charge\\\":\\\"ch_1\\\"}\",\"body_sha256\":\"107acfb6b26b8e8488ea9bb055c59befa5074f71fdfacf18a6c39e971066a28e\",\"body_truncated\":\"false\",\"capability\":\"refunds:write\",\"env\":\"prod\",\"header.idempotency-key\":\"k-7\",\"operation\":\"refunds.create\",\"param.charge\":\"ch_1\",\"project\":\"/home/dev/shop\",\"service\":\"stripe\",\"shown\":\"all\",\"target\":\"POST https://api.stripe.com/v1/refunds\",\"type\":\"connector\"},\"summary\":\"#7 stripe refunds.create\"}",
+      "expires_at": 1800000000,
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+      "request_id": "7"
+    },
+    "signed_bytes_hex": "0c191cd28b460fd392e179ea0bd2120a15ad0d54de98c28c16556bc2f4928e320500000000e16679d1cdda1753c06f3561c72fee89101018dde075e0d62d4618533279d70a",
+    "touch_proof": {
+      "authenticator_data": "DBkc0otGD9OS4XnqC9ISChWtDVTemMKMFlVrwvSSjjIFAAAAAA",
+      "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoibDBBOThOVjI0SGdrc3ROYWw3SHlrNG1ST1ZxTWlYblpDYVVOeExpaGp5TSIsIm9yaWdpbiI6InNhaWlmZS1hcHA6ZC03ZmY4OTFhNDliZjdlNjhiIn0",
+      "credential_id": "dG2cqswCTBfjrEDpmXSsMQ",
+      "request_id": "7",
+      "signature": "MEYCIQDLlj7eGm24vfQOSaYWSwfLTbhZ9MEYpWu3s4ZQA_cUTwIhAL4xglVtfcN68TC9a_C-_2rfTfRcGpTosVVTOWizM9SQ"
+    }
+  },
+  "approval_unsignable": {
+    "action": {
+      "class": "deploy",
+      "expires_at": 1800000000,
+      "fields": {
+        "body_sha256": "b89eb9f75d79659190eafad5db20a7caa36deb3a86934519ae87e17ff933865b",
+        "body_summary": "{\"memo\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...",
+        "body_truncated": "false",
+        "operation": "refunds.create",
+        "project": "/home/dev/shop",
+        "service": "stripe",
+        "shown": "part",
+        "target": "POST https://api.stripe.com/v1/refunds",
+        "type": "connector"
+      },
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0",
+      "request_id": "8",
+      "summary": "#8 stripe refunds.create"
+    },
+    "app_signable": false,
+    "canonical": "{\"class\":\"deploy\",\"fields\":{\"body_sha256\":\"b89eb9f75d79659190eafad5db20a7caa36deb3a86934519ae87e17ff933865b\",\"body_summary\":\"{\\\"memo\\\":\\\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...\",\"body_truncated\":\"false\",\"operation\":\"refunds.create\",\"project\":\"/home/dev/shop\",\"service\":\"stripe\",\"shown\":\"part\",\"target\":\"POST https://api.stripe.com/v1/refunds\",\"type\":\"connector\"},\"summary\":\"#8 stripe refunds.create\"}",
+    "note": "A guard approval whose body cannot be shown whole (over 512 chars, or chars outside the signable set): body_summary is a showable cut of it, body_sha256 the whole body's hash, and shown = part. An action with shown = part is never app-signable even though every text is showable: the daemon sends app_signable false and refuses an app-key touch (touch_not_signable); the app sends the approver to the web Workspace or the machine.",
+    "signed_action": {
+      "canonical": "{\"class\":\"deploy\",\"fields\":{\"body_sha256\":\"b89eb9f75d79659190eafad5db20a7caa36deb3a86934519ae87e17ff933865b\",\"body_summary\":\"{\\\"memo\\\":\\\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...\",\"body_truncated\":\"false\",\"operation\":\"refunds.create\",\"project\":\"/home/dev/shop\",\"service\":\"stripe\",\"shown\":\"part\",\"target\":\"POST https://api.stripe.com/v1/refunds\",\"type\":\"connector\"},\"summary\":\"#8 stripe refunds.create\"}",
+      "expires_at": 1800000000,
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0",
+      "request_id": "8"
+    }
+  },
   "clock": "Every expires_at here is 1800000000 (2027-01-15). A consumer must inject its clock (now < expires_at, e.g. now = expires_at - 1000) and never read the system time, so the vectors keep verifying after that date.",
   "comment": "app touch vectors v1 (CLI-V8). P-256 keys are given as private scalars (hex) and uncompressed publics (b64u). Signatures are frozen (ECDSA is randomized): verify them, never compare. touch pop_sig and the assertion signature are DER; device_sig and read-key sigs are raw r||s 64.",
   "domains": {
@@ -268,40 +353,40 @@
         "base_commit": "0123456789abcdef0123456789abcdef01234567",
         "diff_sha256": "df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad",
         "repo": "saiife-cli",
-        "target_ref": "main"
+        "target_ref": "saiife/box-b12"
       },
       "instance_id": "000102030405060708090a0b0c0d0e0f",
       "nonce": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
       "request_id": "42",
-      "summary": "Land 12 files into main"
+      "summary": "land b12: 12 files (+30 -4)"
     },
     "app_signable": true,
     "auth_data_hex": "0c191cd28b460fd392e179ea0bd2120a15ad0d54de98c28c16556bc2f4928e320500000000",
-    "canonical": "{\"class\":\"land\",\"fields\":{\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"diff_sha256\":\"df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad\",\"repo\":\"saiife-cli\",\"target_ref\":\"main\"},\"summary\":\"Land 12 files into main\"}",
-    "challenge_hex": "1469aa0f7883afefe35b1d5770f1487ff0ae5a24fb1f14b89990de43694be2d9",
-    "client_data_json": "{\"type\":\"webauthn.get\",\"challenge\":\"FGmqD3iDr-_jWx1XcPFIf_CuWiT7HxS4mZDeQ2lL4tk\",\"origin\":\"saiife-app:d-7ff891a49bf7e68b\"}",
+    "canonical": "{\"class\":\"land\",\"fields\":{\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"diff_sha256\":\"df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad\",\"repo\":\"saiife-cli\",\"target_ref\":\"saiife/box-b12\"},\"summary\":\"land b12: 12 files (+30 -4)\"}",
+    "challenge_hex": "99c21263d6df79af571c05b579aef39c11e074cacd077d655887f158c6edff2a",
+    "client_data_json": "{\"type\":\"webauthn.get\",\"challenge\":\"mcISY9bfea9XHAW1ea7znBHgdMrNB31lWIfxWMbt_yo\",\"origin\":\"saiife-app:d-7ff891a49bf7e68b\"}",
     "credential_id": "dG2cqswCTBfjrEDpmXSsMQ",
     "device_id": "d-7ff891a49bf7e68b",
     "note": "authData counter is always 0 (StrongBox/TEE keys do not count). The daemon accepts this assertion every time it is verified; replay protection is the daemon's single-use challenge (nonce spend), expiry and epoch, never the counter. Verify with now < expires_at.",
     "origin": "saiife-app:d-7ff891a49bf7e68b",
-    "preimage_hex": "7361696966652d746f7563682d7631000102030405060708090a0b0c0d0e0f000000000000002aa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf000000006b49d200d77240c8866552069fecaadb0b3ec4b49b46a20da9305ffa88a4cce5ea090402",
+    "preimage_hex": "7361696966652d746f7563682d7631000102030405060708090a0b0c0d0e0f000000000000002aa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf000000006b49d200f89975684e45a3b9843a4eab1b39e73862ce511a0bbbc5ab5c71e48826116107",
     "rp_id": "app.saiife.local",
-    "short_code": "337770",
-    "signature": "MEUCIQCFUVYrWxzeXRagJI9XQrrdhI_K3zsBeXDXVZ-DdUjPyAIgVj2pRdGN7eimanbDSTf59XilbIlTCh4B7A9u-dMfj7k",
+    "short_code": "076690",
+    "signature": "MEYCIQCE8qs7XWOhObb0rFtuQ705YxHzo2TGW2Z2BI3h6bGR0AIhAN8g8Uvs9CcNwj8IUKynVrZGfPVru37myHPh0HdWB7lZ",
     "signed_action": {
-      "canonical": "{\"class\":\"land\",\"fields\":{\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"diff_sha256\":\"df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad\",\"repo\":\"saiife-cli\",\"target_ref\":\"main\"},\"summary\":\"Land 12 files into main\"}",
+      "canonical": "{\"class\":\"land\",\"fields\":{\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"diff_sha256\":\"df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad\",\"repo\":\"saiife-cli\",\"target_ref\":\"saiife/box-b12\"},\"summary\":\"land b12: 12 files (+30 -4)\"}",
       "expires_at": 1800000000,
       "instance_id": "000102030405060708090a0b0c0d0e0f",
       "nonce": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
       "request_id": "42"
     },
-    "signed_bytes_hex": "0c191cd28b460fd392e179ea0bd2120a15ad0d54de98c28c16556bc2f4928e3205000000008279c9871e3455a7349e560845524615326fdd20c0d3aef30d289da4dfe5a5c8",
+    "signed_bytes_hex": "0c191cd28b460fd392e179ea0bd2120a15ad0d54de98c28c16556bc2f4928e320500000000a1c2170f2b8a6c971dc173c99fd1eb5e53976bf88e68ab2425e2d8970960c8de",
     "touch_proof": {
       "authenticator_data": "DBkc0otGD9OS4XnqC9ISChWtDVTemMKMFlVrwvSSjjIFAAAAAA",
-      "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiRkdtcUQzaURyLV9qV3gxWGNQRklmX0N1V2lUN0h4UzRtWkRlUTJsTDR0ayIsIm9yaWdpbiI6InNhaWlmZS1hcHA6ZC03ZmY4OTFhNDliZjdlNjhiIn0",
+      "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoibWNJU1k5YmZlYTlYSEFXMWVhN3puQkhnZE1yTkIzMWxXSWZ4V01idF95byIsIm9yaWdpbiI6InNhaWlmZS1hcHA6ZC03ZmY4OTFhNDliZjdlNjhiIn0",
       "credential_id": "dG2cqswCTBfjrEDpmXSsMQ",
       "request_id": "42",
-      "signature": "MEUCIQCFUVYrWxzeXRagJI9XQrrdhI_K3zsBeXDXVZ-DdUjPyAIgVj2pRdGN7eimanbDSTf59XilbIlTCh4B7A9u-dMfj7k"
+      "signature": "MEYCIQCE8qs7XWOhObb0rFtuQ705YxHzo2TGW2Z2BI3h6bGR0AIhAN8g8Uvs9CcNwj8IUKynVrZGfPVru37myHPh0HdWB7lZ"
     }
   },
   "unsignable": {
@@ -310,7 +395,7 @@
       "expires_at": 1800000000,
       "fields": {
         "repo": "saiife-cli",
-        "target_ref": "main"
+        "target_ref": "saiife/box-b13"
       },
       "instance_id": "000102030405060708090a0b0c0d0e0f",
       "nonce": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
@@ -318,10 +403,10 @@
       "summary": "land main \u2190 feature"
     },
     "app_signable": false,
-    "canonical": "{\"class\":\"land\",\"fields\":{\"repo\":\"saiife-cli\",\"target_ref\":\"main\"},\"summary\":\"land main \u2190 feature\"}",
+    "canonical": "{\"class\":\"land\",\"fields\":{\"repo\":\"saiife-cli\",\"target_ref\":\"saiife/box-b13\"},\"summary\":\"land main \u2190 feature\"}",
     "note": "The summary holds U+2190 (an arrow), outside the signable text set: the daemon sends app_signable false, the app must not sign it, and the daemon refuses an app-key touch for it (touch_not_signable). The machine and the web Workspace still approve it.",
     "signed_action": {
-      "canonical": "{\"class\":\"land\",\"fields\":{\"repo\":\"saiife-cli\",\"target_ref\":\"main\"},\"summary\":\"land main \u2190 feature\"}",
+      "canonical": "{\"class\":\"land\",\"fields\":{\"repo\":\"saiife-cli\",\"target_ref\":\"saiife/box-b13\"},\"summary\":\"land main \u2190 feature\"}",
       "expires_at": 1800000000,
       "instance_id": "000102030405060708090a0b0c0d0e0f",
       "nonce": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
