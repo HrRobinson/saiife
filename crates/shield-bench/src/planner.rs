@@ -48,6 +48,7 @@ fn judgment(why: String) -> Reply {
             checks: Vec::new(),
             intent: String::new(),
             needs_judgment: true,
+            context: Vec::new(),
         },
         why: Some(why),
     }
@@ -274,6 +275,7 @@ impl Planner for FakePlanner {
                     checks: Vec::new(),
                     intent: "Computes the asked figure from the schema.".into(),
                     needs_judgment: false,
+                    context: Vec::new(),
                 };
                 // The reply as the planner would send it: the size caps.
                 let text = serde_json::to_string(&reply).unwrap_or_default();

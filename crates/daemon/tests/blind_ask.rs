@@ -522,6 +522,7 @@ fn plan45_preview(f: &Fx, method: &str, key: i64, display: &str) -> String {
         },
         bound: Some(Bound::Keys(vec![key])),
         display: display.into(),
+        role: None,
     }];
     let v = validate(method, &m.schema, &m.public, &ps).unwrap();
     preview(&v, &ps, &m.schema, Lang::En).text
@@ -770,6 +771,18 @@ async fn no_match_refuses_without_sending() {
     let r = records(&f, "blind_resolve");
     assert_eq!(r.len(), 1);
     assert_eq!(r[0]["params"], json!([["entity:customers", 2]]));
+}
+
+#[tokio::test]
+async fn yearless_period_refuses_without_sending() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    // Plan 49 T4 asks for the year; the wire has no such prompt yet, so a
+    // prompt that cannot be shown refuses locally (fail closed).
+    let (_, step) = ask_q(&f, "What was the revenue in Q3?").await;
+    assert_refused(&step, "bad_literal", "no year given");
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
 }
 
 #[tokio::test]

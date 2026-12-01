@@ -1317,14 +1317,16 @@ async fn advance(
                 }
                 (
                     Some(Pending::DidYouMean {
-                        param, suggestion, ..
+                        param, suggestions, ..
                     }),
                     AskAnswer::DidYouMean(yes),
                 ) => {
-                    if yes {
-                        st.chosen.push((param.clone(), suggestion.clone()));
+                    // The wire still offers one suggestion (the first); the
+                    // several-suggestion step is plan 49 T6.
+                    if let (true, Some(s)) = (yes, suggestions.first()) {
+                        st.chosen.push((param.clone(), s.clone()));
                     }
-                    Some(question::Answer::DidYouMean(yes))
+                    Some(question::Answer::DidYouMean(usize::from(yes)))
                 }
                 (Some(Pending::KeepName { .. }), AskAnswer::KeepNameNo) => {
                     Some(question::Answer::KeepName(false))
@@ -1451,13 +1453,25 @@ fn pending_step(counts: &mut Counts, d: &Draft, schema: &Schema) -> Option<Step>
         Pending::DidYouMean {
             word,
             written,
-            suggestion,
+            suggestions,
             ..
         } => {
             counts.did_you_mean += 1;
-            Some(did_you_mean_step(word, written, suggestion, schema))
+            Some(did_you_mean_step(
+                word,
+                written,
+                suggestions.first()?,
+                schema,
+            ))
         }
         Pending::KeepName { name, .. } => Some(Step::KeepName { name: name.clone() }),
+        // The wire has no step for a year-less period yet (plan 49 T6): it
+        // stops with the same refusal as "no year given".
+        Pending::PeriodYear { .. } => Some(Step::refused(
+            code::BAD_LITERAL,
+            head_nothing_sent(d.lang),
+            question::NO_YEAR.to_string(),
+        )),
     }
 }
 

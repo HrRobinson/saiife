@@ -451,6 +451,7 @@ pub fn bind_context(
             },
             bound: Some(Bound::Keys(vec![e.key])),
             display: spec.word.clone(),
+            role: None,
         });
     }
     Ok(out)
@@ -681,6 +682,7 @@ mod tests {
             },
             bound: Some(Bound::Keys(keys)),
             display: "Anna Berg".into(),
+            role: None,
         };
         let d = Draft {
             lang: Lang::En,
@@ -694,6 +696,7 @@ mod tests {
                     ty: ParamType::Amount,
                     bound: None,
                     display: "500".into(),
+                    role: None,
                 },
             ],
             pending: vec![],
