@@ -3385,3 +3385,204 @@ async fn later_list_matches_remote() {
         assert!(HANDLED.contains(&n), "{n}");
     }
 }
+
+// ---- the app touch key at pairing (CLI-T1, CLI-T4, CLI-T6) ----
+
+/// The phone app's touch key for this pairing: a fresh P-256 key, its
+/// `AppKey` (device key signs raw, touch key signs DER over the pop domain),
+/// its 65-byte public key, and the key pair itself (to sign assertions).
+fn app_key_for(
+    pair_id: &str,
+    d: &TestDevice,
+) -> (pair::AppKey, [u8; 65], ring::signature::EcdsaKeyPair) {
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let mut touch_pub = [0u8; 65];
+    touch_pub.copy_from_slice(kp.public_key().as_ref());
+    let msg = pair::key_binding_msg(pair_id, &d.public_raw(), &touch_pub);
+    let pop = kp
+        .sign(&rng, &[pair::APP_KEY_POP_DOMAIN, msg.as_slice()].concat())
+        .unwrap();
+    let key = pair::AppKey {
+        public_key: b64::enc(&touch_pub),
+        credential_id: b64::enc(&saiife_touch::app_credential_id(&touch_pub)),
+        pop_sig: b64::enc(pop.as_ref()),
+        device_sig: b64::enc(&d.sign_domain(pair::APP_KEY_SIG_DOMAIN, &msg)),
+    };
+    (key, touch_pub, kp)
+}
+
+/// A pair offer and the finish args for a fresh device, with `extra` merged in.
+async fn app_pair_args(
+    w: &World,
+    extra: impl FnOnce(&str, &TestDevice) -> Value,
+) -> (Value, Value, TestDevice) {
+    let b = control(w, OP_WORKSPACE_PAIR_BEGIN, json!({"label": "laptop"})).await;
+    assert_eq!(b["ok"], true, "{b}");
+    let (pair_id, secret, _, _) = pair::parse_fragment(b["fragment"].as_str().unwrap()).unwrap();
+    let d = TestDevice::generate();
+    let pubkey = d.public_raw();
+    let mut args = json!({
+        "pair_id": pair_id,
+        "device_pub": b64::enc(&pubkey),
+        "label": "phone",
+        "proof": b64::enc(&pair::proof(&secret, &pair_id, &pubkey)),
+    });
+    for (k, v) in extra(&pair_id, &d).as_object().unwrap() {
+        args[k] = v.clone();
+    }
+    (b, args, d)
+}
+
+/// Pairs a device with an app key and confirms; returns what a test needs.
+async fn paired_with_app_key() -> (World, Link, TestDevice, [u8; 65]) {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let mut tp = [0u8; 65];
+    let (b, args, d) = app_pair_args(&w, |pid, d| {
+        let (k, p, _) = app_key_for(pid, d);
+        tp = p;
+        json!({"app_key": k})
+    })
+    .await;
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+    assert_eq!(f["ok"], true, "{f}");
+    let c = control(
+        &w,
+        OP_WORKSPACE_PAIR_CONFIRM,
+        json!({"pair_id": b["pair_id"], "accept": true}),
+    )
+    .await;
+    assert_eq!(c["ok"], true, "{c}");
+    (w, link, d, tp)
+}
+
+async fn pair_status(w: &World, b: &Value) -> Value {
+    control(
+        w,
+        saiife_ipc::msg::OP_WORKSPACE_PAIR_STATUS,
+        json!({"pair_id": b["pair_id"]}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pair_with_app_key_then_confirm_stores_credential() {
+    let (w, _link, d, tp) = paired_with_app_key().await;
+    let cid = saiife_touch::app_credential_id(&tp);
+    let devs = w.ctx.workspace.devices();
+    assert_eq!(devs[0].touch_credentials, vec![b64::enc(&cid)]);
+    // The id is the first 16 bytes of SHA-256 of the key.
+    use sha2::{Digest, Sha256};
+    assert_eq!(cid, Sha256::digest(tp)[..16].to_vec());
+    let creds = w.ctx.touch.credentials_of(me());
+    assert_eq!(creds.len(), 1);
+    assert_eq!(creds[0].id, cid);
+    assert_eq!(creds[0].rp_id, "app.saiife.local");
+    assert_eq!(
+        creds[0].origins,
+        vec![format!("saiife-app:{}", d.device_id())]
+    );
+    assert_eq!(creds[0].kind, "webauthn");
+    let recs = records(&w);
+    let r = recs
+        .iter()
+        .find(|r| field(r, "action") == "pair_request")
+        .unwrap();
+    assert_eq!(field(r, "app_key"), &json!(true), "{r}");
+}
+
+#[tokio::test]
+async fn pair_with_app_key_reject_stores_nothing() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let (b, args, _d) = app_pair_args(&w, |pid, d| json!({"app_key": app_key_for(pid, d).0})).await;
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+    assert_eq!(f["ok"], true, "{f}");
+    let c = control(
+        &w,
+        OP_WORKSPACE_PAIR_CONFIRM,
+        json!({"pair_id": b["pair_id"], "accept": false}),
+    )
+    .await;
+    assert_eq!(c["ok"], true, "{c}");
+    assert!(w.ctx.touch.credentials_of(me()).is_empty());
+    assert!(w.ctx.touch.all().is_empty());
+}
+
+#[tokio::test]
+async fn pair_with_bad_app_key_holds_nothing() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    // device_sig by another key; pop_sig over another pair id; touch key == device key.
+    type Bad = fn(&str, &TestDevice) -> pair::AppKey;
+    let cases: [(&str, Bad); 3] = [
+        ("device_sig", |pid, d| {
+            let mut k = app_key_for(pid, d).0;
+            k.device_sig = app_key_for(pid, &TestDevice::generate()).0.device_sig;
+            k
+        }),
+        ("pop_sig", |pid, d| {
+            let mut k = app_key_for(pid, d).0;
+            k.pop_sig = app_key_for("AAAAAAAAAAA", d).0.pop_sig;
+            k
+        }),
+        ("device_key", |pid, d| {
+            let mut k = app_key_for(pid, d).0;
+            k.public_key = b64::enc(&d.public_raw());
+            k.credential_id = b64::enc(&saiife_touch::app_credential_id(&d.public_raw()));
+            k
+        }),
+    ];
+    for (name, bad) in cases {
+        let (b, args, _d) = app_pair_args(&w, |pid, d| json!({"app_key": bad(pid, d)})).await;
+        let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+        assert_eq!(f["ok"], false, "{name}: {f}");
+        assert_eq!(f["rule"], "app_key_refused", "{name}: {f}");
+        let s = pair_status(&w, &b).await;
+        assert_eq!(s["state"], "waiting", "{name}: {s}");
+        assert!(w.ctx.workspace.devices().is_empty(), "{name}");
+        assert!(w.ctx.touch.credentials_of(me()).is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn pair_with_passkey_and_app_key_refused() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let (b, args, _d) = app_pair_args(&w, |pid, d| {
+        json!({
+            "app_key": app_key_for(pid, d).0,
+            "passkey": {"credential_id": "AA", "authenticator_data": "AA",
+                        "client_data_json": "AA", "device_sig": "AA"},
+        })
+    })
+    .await;
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+    assert_eq!(f["ok"], false, "{f}");
+    assert_eq!(f["rule"], "bad_request", "{f}");
+    assert_eq!(pair_status(&w, &b).await["state"], "waiting");
+    assert!(w.ctx.touch.credentials_of(me()).is_empty());
+}
+
+#[tokio::test]
+async fn revoke_removes_app_key() {
+    let (w, _link, d, tp) = paired_with_app_key().await;
+    assert_eq!(w.ctx.touch.credentials_of(me()).len(), 1);
+    let r = control(&w, OP_WORKSPACE_REVOKE, json!({"device_id": d.device_id()})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(w.ctx.touch.credentials_of(me()).is_empty());
+    assert!(w.ctx.touch.all().is_empty());
+    let _ = tp;
+}
+
+#[tokio::test]
+async fn whoami_lists_app_credential() {
+    let (w, mut link, d, tp) = paired_with_app_key().await;
+    let cid = saiife_touch::app_credential_id(&tp);
+    let who = send(&w, &mut link, &d, "workspace.whoami", json!({})).await;
+    assert_eq!(who["result"]["passkeys"], json!([b64::enc(&cid)]), "{who}");
+}

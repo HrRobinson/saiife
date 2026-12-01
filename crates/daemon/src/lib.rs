@@ -82,6 +82,7 @@ pub mod touch_ops;
 pub mod vault;
 pub mod workspace;
 // Workspace (plan 29): link.sock and frame execution.
+pub mod workspace_app;
 pub mod workspace_link;
 pub mod workspace_ops;
 pub mod workspace_touch;

@@ -294,7 +294,7 @@ async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         Ok(p) => p,
         Err(e) => {
             return bad(format!(
-                "workspace.pair.finish takes {{pair_id, device_pub, label, proof}}: {e}"
+                "workspace.pair.finish takes {{pair_id, device_pub, label, proof, passkey?, app_key?, read_key?}}: {e}"
             ))
             .answer(id)
         }
@@ -303,12 +303,20 @@ async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     // A passkey is checked in full before anything is held; one that fails
     // refuses the whole request (nothing is held, the offer stays open).
     let has_passkey = pr.passkey.is_some();
-    let passkey = match &pr.passkey {
-        None => None,
-        Some(p) => match passkey_for(ctx, &pr, p, now).await {
+    let has_app_key = pr.app_key.is_some();
+    if has_passkey && has_app_key {
+        return bad("a pairing takes a passkey or an app key, not both").answer(id);
+    }
+    let passkey = match (&pr.passkey, &pr.app_key) {
+        (Some(p), _) => match passkey_for(ctx, &pr, p, now).await {
             Ok(c) => Some(c),
             Err(r) => return r.answer(id),
         },
+        (None, Some(k)) => match crate::workspace_app::app_key_credential(ctx, &pr, k, now).await {
+            Ok(c) => Some(c),
+            Err(r) => return r.answer(id),
+        },
+        (None, None) => None,
     };
     let (device, short_code) = match ctx.workspace.finish_pair_with(&pr, passkey, now) {
         Ok(x) => x,
@@ -329,6 +337,9 @@ async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     rec.extra.insert("pair_id".into(), pr.pair_id.into());
     if has_passkey {
         rec.extra.insert("passkey".into(), true.into());
+    }
+    if has_app_key {
+        rec.extra.insert("app_key".into(), true.into());
     }
     if let Err(e) = append(ctx, rec).await {
         return err(
