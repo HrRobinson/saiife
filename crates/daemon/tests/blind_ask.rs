@@ -786,6 +786,65 @@ async fn yearless_period_refuses_without_sending() {
 }
 
 #[tokio::test]
+async fn ambiguous_number_refuses_without_sending() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    // Plan 49 T5: no `lang` and no locale known, `10.000` could be ten or ten thousand;
+    // the wire has no reading prompt yet, so it refuses locally.
+    let (_, step) = ask_with(
+        &f,
+        json!({"question": "How many invoices over 10.000?", "dataset": "crm"}),
+    )
+    .await;
+    assert_refused(&step, "bad_literal", saiife_shield::lang::AMBIGUOUS_NUMBER);
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+}
+
+#[tokio::test]
+async fn scale_over_two_numbers_refuses_without_sending() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    let (_, step) = ask_q(&f, "How many invoices between 1 and 2 million?").await;
+    assert_refused(
+        &step,
+        "bad_literal",
+        saiife_shield::question::ONE_SCALE_TWO_NUMBERS,
+    );
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+}
+
+#[tokio::test]
+async fn dataset_number_locale_reads_the_literal() {
+    let t = scratch();
+    let f = fx_mode(
+        t.path(),
+        &[balance()],
+        Mode::Personal,
+        "number_locale = \"da\"\n",
+    )
+    .await;
+    // With `da` the dot is a thousands separator: not ambiguous.
+    let (_, step) = ask_with(
+        &f,
+        json!({"question": "How many invoices over 10.000?", "dataset": "crm"}),
+    )
+    .await;
+    assert_ne!(
+        step["reason"],
+        saiife_shield::lang::AMBIGUOUS_NUMBER,
+        "{step}"
+    );
+    assert_ne!(
+        step["reason"],
+        saiife_shield::question::ONE_SCALE_TWO_NUMBERS,
+        "{step}"
+    );
+    assert_ne!(step["code"], "bad_literal", "{step}");
+}
+
+#[tokio::test]
 async fn invalid_method_retried_then_refused() {
     let t = scratch();
     let bad = reply(

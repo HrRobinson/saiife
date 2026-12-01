@@ -360,3 +360,96 @@ fn t4_literal_cases_are_correct_or_refused() {
     // Relative periods use the bench's fixed today, never the clock.
     assert_eq!(saiife_shield_bench::questions::TODAY, "2026-11-15");
 }
+
+/// Plan 49 Task 5 (R49-5) and owner ruling O-2: the number-locale and
+/// reading-prompt cases are answered correctly (after the prompt the case
+/// means, or with no prompt under a dataset locale); the must-refuse cases
+/// are refused by a real rule.
+#[cfg(target_os = "linux")]
+#[test]
+fn t5_number_cases_are_correct_or_refused() {
+    let r = run300();
+    let by_text = |t: &str| {
+        r.outcomes
+            .iter()
+            .find(|o| o.text == t)
+            .unwrap_or_else(|| panic!("no question {t:?}"))
+    };
+    for (t, prompts) in [
+        ("How many invoices are over 5,000?", vec!["number_reading"]),
+        ("How many invoices are over 2.500?", vec!["number_reading"]),
+        (
+            "Hvor mange fakturaer er over 7.500 kr.?",
+            vec!["number_reading"],
+        ),
+        (
+            "Hvor mange fakturaer er over 2,500 kr.?",
+            vec!["number_reading"],
+        ),
+        (
+            "Hvor mange fakturaer er over 12.000 kroner?",
+            vec!["number_reading"],
+        ),
+        (
+            "How many invoices are between 1.500 and 10.000?",
+            vec!["number_reading"],
+        ),
+        ("How many invoices are over 3.000?", vec![]),
+        ("Hvor mange fakturaer er over 4,000 kr.?", vec![]),
+        (
+            "How many invoices are from 500 to 2 million kr.?",
+            vec!["scale_reading"],
+        ),
+        (
+            "Hvor mange fakturaer er på mellem 1 og 2 millioner?",
+            vec!["scale_reading"],
+        ),
+        ("How many invoices are over 10,000?", vec!["number_reading"]),
+        (
+            "Hvor mange fakturaer er over 10.000?",
+            vec!["number_reading"],
+        ),
+        (
+            "Hvor mange fakturaer er på over 1.500 kr.?",
+            vec!["number_reading"],
+        ),
+        ("How many invoices are over 1.500?", vec!["number_reading"]),
+        ("Show the first 3 cities by revenue.", vec![]),
+        ("Vis de 4 første byer efter omsætning.", vec![]),
+    ] {
+        let o = by_text(t);
+        assert_eq!(o.res, Res::Correct, "{} {t}: {:?}", o.id, o.reason);
+        assert_eq!(o.prompts, prompts, "{t}");
+    }
+    for (t, why) in [
+        ("How many invoices are over 10,0,0?", "bad digit grouping"),
+        (
+            "How many customers have between 10 and 20 percent of invoices overdue?",
+            saiife_shield::question::ONE_SCALE_TWO_NUMBERS,
+        ),
+        (
+            "Show the first 10 customers.",
+            saiife_shield::question::ROW_ORDER_MISSING,
+        ),
+        (
+            "Vis de 10 første kunder.",
+            saiife_shield::question::ROW_ORDER_MISSING,
+        ),
+        (
+            "Show the last 5 cities.",
+            saiife_shield::question::ROW_ORDER_MISSING,
+        ),
+        (
+            "Vis de 5 sidste byer.",
+            saiife_shield::question::ROW_ORDER_MISSING,
+        ),
+    ] {
+        let o = by_text(t);
+        assert_eq!(o.res, Res::CorrectRefusal, "{} {t}: {:?}", o.id, o.reason);
+        assert!(
+            o.reason.as_deref().is_some_and(|w| w.contains(why)),
+            "{t}: {:?}",
+            o.reason
+        );
+    }
+}

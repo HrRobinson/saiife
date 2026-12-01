@@ -13,6 +13,12 @@
 //!   <year> (the last finished one)?" (plan 49): the question's
 //!   [`Question::year_reply`], by default accepting the offered year
 //!   (`Pending::PeriodYear`, plan 49 T4).
+//! - [`reading`]: which reading of an ambiguous number (`10.000`: 1 the
+//!   grouping, 2 the decimal) or of a range with one scale word (`1 and 2
+//!   million`: 1 the scale on both, 2 on the second only) they mean: the
+//!   question's [`Question::reading_reply`], by default neither (0, which
+//!   refuses) (`Pending::NumberReading`, `Pending::ScaleReading`, plan 49
+//!   T5).
 
 use crate::questions::{Question, YearReply};
 use saiife_shield::lexicon::Candidate;
@@ -48,6 +54,11 @@ pub fn did_you_mean(q: &Question, written: &str, suggestions: &[&Candidate]) -> 
 /// Keeping an unknown name as text: never (no `blind:name` touch).
 pub fn keep_name(_q: &Question) -> bool {
     false
+}
+
+/// The answer to a reading prompt: 1, 2, or 0 for neither.
+pub fn reading(q: &Question) -> usize {
+    q.reading_reply
 }
 
 /// The answer to the "no year given" prompt.

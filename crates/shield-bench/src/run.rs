@@ -289,6 +289,7 @@ impl Runner<'_> {
         let opts = ParamOptions {
             lang: None,
             today: TODAY.into(),
+            number_locale: q.number_locale,
         };
         let step = parameterize_with(&q.text, &opts, schema, &op.lex, det);
         o.times[0] = t.elapsed();
@@ -352,6 +353,14 @@ impl Runner<'_> {
                                 YearReply::Year(y) => u32::try_from(y).ok(),
                                 YearReply::Decline => None,
                             })
+                        }
+                        Pending::NumberReading { .. } => {
+                            o.prompts.push("number_reading");
+                            Answer::NumberReading(coworker::reading(q))
+                        }
+                        Pending::ScaleReading { .. } => {
+                            o.prompts.push("scale_reading");
+                            Answer::ScaleReading(coworker::reading(q))
                         }
                     };
                     answered = true;

@@ -512,21 +512,36 @@ fn bad_detector_spans_refuse() {
 
 #[test]
 fn case_folding_never_shifts_offsets() {
-    // İ, the Kelvin sign and ß change length when folded; the spans must
+    // The Kelvin sign and ß change length when folded; the spans must
     // still point into the original.
     let f = fx();
-    let q = "İİİ \u{212A}\u{212A} straße søren ærø, SØREN ÆRØ? ẞ";
+    let q = "\u{212A}\u{212A} straße søren ærø, SØREN ÆRØ? ß";
     let d = ready(run(&f, q, &none()));
     // Plan 49 review round 4: the draft text is NFC (the Kelvin sign is K).
-    assert_eq!(d.text, "İİİ KK straße :p1, :p2? ẞ");
+    assert_eq!(d.text, "KK straße :p1, :p2? ß");
     assert_eq!(d.original, q);
-    let q = "Ze\u{301}lie İstanbul Anna Berg";
-    let det = ListDetector::new(&[("Ze\u{301}lie İstanbul", SpanLabel::Person)]);
+    let q = "Ze\u{301}lie Østby Anna Berg";
+    let det = ListDetector::new(&[("Ze\u{301}lie Østby", SpanLabel::Person)]);
     let d = ask(run(&f, q, &det));
-    assert_eq!(d.text, "Zélie İstanbul :p1");
+    assert_eq!(d.text, "Zélie Østby :p1");
     assert!(
-        matches!(&d.pending[0], Pending::KeepName { name, .. } if name == "Ze\u{301}lie İstanbul")
+        matches!(&d.pending[0], Pending::KeepName { name, .. } if name == "Ze\u{301}lie Østby")
     );
+    // Owner ruling O-1: İ and ẞ are outside the outgoing letter set.
+    for (q, bad) in [
+        ("İİİ søren ærø", "İ"),
+        ("straße søren ærø? ẞ", "ẞ"),
+        ("Zélie İstanbul Anna Berg", "İ"),
+    ] {
+        match refusal(run(&f, q, &none())) {
+            Refusal::BadLiteral { span, why } => {
+                assert_eq!(why, TEXT_FORM_LOCAL, "{q}");
+                let at = q.find(bad).unwrap();
+                assert_eq!(span, (at, at + bad.len()), "{q}");
+            }
+            other => panic!("{q}: {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -773,6 +788,14 @@ fn check(step: Result<Step, saiife_shield::ShieldError>, f: &Fx, r: &mut Rng, t:
                 let y = [None, Some(2025), Some(999)][r.below(3) as usize];
                 (Answer::PeriodYear(y), false)
             }
+            Pending::NumberReading { .. } => {
+                let n = r.below(4) as usize;
+                (Answer::NumberReading(n), n > 2)
+            }
+            Pending::ScaleReading { .. } => {
+                let n = r.below(4) as usize;
+                (Answer::ScaleReading(n), n > 2)
+            }
         };
         answered = true;
         match answer(d, a, &f.lex) {
@@ -831,8 +854,9 @@ fn never_panics_on_arbitrary_text() {
     // Review round 4: the Hebrew, Arabic, lone combining mark and
     // fullwidth digit pieces now refuse locally by design (text form), so
     // the floors are lower and those refusals have a floor of their own.
+    // Owner ruling O-1 (plan 49 T5): the `İ` and `ẞ` pieces refuse too.
     assert!(
-        t.parsed >= 150 && t.asked >= 40 && t.answered_ready >= 12 && t.form_refused >= 50,
+        t.parsed >= 130 && t.asked >= 40 && t.answered_ready >= 12 && t.form_refused >= 50,
         "{t:?}"
     );
 }
@@ -923,6 +947,7 @@ fn hand_made_draft_answers() {
                 role: None,
             },
         ],
+        param_spans: vec![],
         pending: vec![Pending::Pick {
             param: "p1".into(),
             word: "customer".into(),
@@ -1021,6 +1046,7 @@ fn hand_made_draft_answers() {
                 role: None,
             },
         ],
+        param_spans: vec![],
         pending: vec![Pending::DidYouMean {
             param: "p2".into(),
             word: "customer".into(),
@@ -1052,16 +1078,24 @@ fn hand_made_draft_answers() {
 #[test]
 fn danish_name_in_english_question_never_binds_ten() {
     // Ruling P-27: function words decide (English), and `10,000` with an
-    // auto-detected language is ambiguous: refused, never Amount 10.
+    // auto-detected language is ambiguous: never Amount 10 by a guess. Plan
+    // 49 T5 (R49-5): the user is asked which reading they mean.
     let f = fx();
     let q = "What does Søren Ærø owe, and is it over 10,000?";
-    match refusal(run(&f, q, &none())) {
-        Refusal::BadLiteral { span, why } => {
-            assert_eq!(&q[span.0..span.1], "10,000");
-            assert_eq!(why, saiife_shield::lang::AMBIGUOUS_NUMBER);
+    let d = ask(run(&f, q, &none()));
+    match &d.pending[0] {
+        Pending::NumberReading {
+            param,
+            written,
+            readings,
+        } => {
+            assert_eq!(param, "p2");
+            assert_eq!(written, "10,000");
+            assert_eq!(*readings, [dec("10000"), dec("10")]);
         }
         other => panic!("{other:?}"),
     }
+    assert_eq!(d.params[1].bound, None);
     // An explicit language keeps today's reading.
     let d = ready(parameterize(q, Some(Lang::Da), &f.schema, &f.lex, &none()).unwrap());
     assert_eq!(d.lang, Lang::Da);
@@ -1307,10 +1341,11 @@ fn numbers_side_by_side_refuse() {
     ] {
         assert_eq!(bad_literal_why(run(&f, q, &none())), SIDE_BY_SIDE, "{q}");
     }
+    // Plan 49 T5: a scale word for two numbers is a ScaleReading prompt
+    // (`scale_reading_prompts`); a shared unit or period still refuses.
     for q in [
-        "Which customers owe between 1 and 2 million?",
-        "Hvilke kunder skylder mellem 1 og 2 millioner kr.?",
-        "Which customers owe 1 to 2 thousand?",
+        "Which customers owe between 10 and 20 percent?",
+        "What was the revenue in the 1st and 2nd quarter 2025?",
     ] {
         assert_eq!(
             bad_literal_why(run(&f, q, &none())),
@@ -1504,6 +1539,7 @@ fn run_on(f: &Fx, q: &str, today: &str) -> Step {
     let o = ParamOptions {
         lang: None,
         today: today.into(),
+        number_locale: None,
     };
     parameterize_with(q, &o, &f.schema, &f.lex, &none()).unwrap()
 }
@@ -1726,6 +1762,7 @@ fn relative_periods_bind() {
     let o = ParamOptions {
         lang: None,
         today: "2026-13-01".into(),
+        number_locale: None,
     };
     assert!(parameterize_with("in Q3", &o, &f.schema, &f.lex, &none()).is_err());
 }
@@ -2046,13 +2083,39 @@ fn odd_characters_refuse_locally() {
             other => panic!("{q}: {other:?}"),
         }
     }
-    // Composed Danish and Latin letters pass.
+    // Composed Danish and Latin-1 letters pass.
     for q in [
         "what does Søren Ærø owe in Århus",
-        "what does Søren Ærø owe in café Müller, Straße Œuvre",
+        "what does Søren Ærø owe in café Müller, Straße Øst",
     ] {
         let d = ready(run(&f, q, &none()));
         assert_eq!(text_form_bad(&d.text), None, "{q}");
+    }
+    // Owner ruling O-1 (R13): Latin Extended-A/-B and Additional letters
+    // are refused locally, like the firewall would.
+    for (q, bad) in [
+        ("what does Søren Ærø owe in café Müller, Straße Œuvre", "Œ"),
+        ("what does Søren Ærø owe in œuvre", "œ"),
+        ("what does Søren Ærø owe in Łódź", "Ł"),
+        ("what does Søren Ærø owe in łódź", "ł"),
+        ("what does the fırst customer owe", "ı"),
+        ("what does the fıve customer owe", "ı"),
+        ("what does Søren Ærø owe in \u{1c0}x", "\u{1c0}"),
+        ("what does Søren Ærø owe in \u{1bc}x", "\u{1bc}"),
+        ("what does Søren Ærø owe in \u{1bd}x", "\u{1bd}"),
+        ("what does Søren Ærø owe in \u{1b7}x", "\u{1b7}"),
+        ("what does Søren Ærø owe in \u{222}x", "\u{222}"),
+        ("what does Søren Ærø owe in Ÿ", "Ÿ"),
+        ("what does Søren Ærø owe in ẞ", "ẞ"),
+    ] {
+        match run_on(&f, q, "2026-11-18") {
+            Step::Refuse(Refusal::BadLiteral { span, why }) => {
+                assert_eq!(why, TEXT_FORM_LOCAL, "{q}");
+                let at = q.find(bad).unwrap();
+                assert_eq!(span, (at, at + bad.len()), "{q}");
+            }
+            other => panic!("{q}: {other:?}"),
+        }
     }
 }
 
@@ -2074,6 +2137,7 @@ fn did_you_mean_no_folds_the_written_name() {
             display: written.into(),
             role: None,
         }],
+        param_spans: vec![],
         pending: vec![Pending::DidYouMean {
             param: "p1".into(),
             word: "customer".into(),
@@ -2438,7 +2502,7 @@ fn row_count_phrases_bind() {
     assert_eq!(d.params[1].role, None);
     // Any other number beside the phrase still refuses.
     for q in [
-        "Show the first 10 2025 customers",
+        "Show the first 10 2025 customers by revenue",
         "Show the top 5 10 cities",
         "Show the second 10 customers",
     ] {
@@ -2508,4 +2572,395 @@ fn row_count_out_of_range_refuses() {
         "Show the top :p1 cities",
         1_000_000,
     );
+}
+
+// ------------------------- plan 49 T5: number locale and reading prompts ----
+
+use saiife_shield::lang::{NumberLocale, AMBIGUOUS_NUMBER};
+use saiife_shield::question::ROW_ORDER_MISSING;
+
+fn run_opts(f: &Fx, q: &str, lang: Option<Lang>, locale: Option<NumberLocale>) -> Step {
+    let o = ParamOptions {
+        lang,
+        today: "2026-11-18".into(),
+        number_locale: locale,
+    };
+    parameterize_with(q, &o, &f.schema, &f.lex, &none()).unwrap()
+}
+
+fn amount_of(d: &Draft, i: usize) -> Decimal {
+    match &d.params[i].bound {
+        Some(Bound::Amount(v)) => *v,
+        other => panic!("p{}: {other:?}", i + 1),
+    }
+}
+
+/// The NumberReading step of a draft: (param, written, readings).
+fn number_reading(d: &Draft) -> (String, String, [Decimal; 2]) {
+    match &d.pending[0] {
+        Pending::NumberReading {
+            param,
+            written,
+            readings,
+        } => (param.clone(), written.clone(), *readings),
+        other => panic!("expected NumberReading, got {other:?}"),
+    }
+}
+
+/// The ScaleReading step of a draft: (params, written, readings).
+fn scale_reading(d: &Draft) -> ([String; 2], String, [[Decimal; 2]; 2]) {
+    match &d.pending[0] {
+        Pending::ScaleReading {
+            params,
+            written,
+            readings,
+        } => (params.clone(), written.clone(), *readings),
+        other => panic!("expected ScaleReading, got {other:?}"),
+    }
+}
+
+#[test]
+fn locale_reads_grouping_in_questions() {
+    let f = fx();
+    use NumberLocale::{Da, En};
+    for (q, loc, v) in [
+        ("Which customers owe over 10.000?", Da, "10000"),
+        ("Which customers owe over 1.500 kr.?", Da, "1500"),
+        ("Which customers owe over 10,000?", En, "10000"),
+        ("Which customers owe over 1.500?", En, "1.5"),
+    ] {
+        let d = ready(run_opts(&f, q, None, Some(loc)));
+        assert_eq!(amount_of(&d, 0), dec(v), "{q}");
+    }
+}
+
+#[test]
+fn no_locale_prompts() {
+    let f = fx();
+    let q = "Which customers owe over 10.000?";
+    let d = ask(run_opts(&f, q, None, None));
+    let (param, written, readings) = number_reading(&d);
+    assert_eq!(param, "p1");
+    assert_eq!(written, "10.000");
+    assert_eq!(readings, [dec("10000"), dec("10")]);
+    assert_eq!(d.text, "Which customers owe over :p1?");
+    assert_eq!(d.params[0].ty, ParamType::Amount);
+    assert_eq!(d.params[0].bound, None);
+    // Nothing about the readings shows in Debug.
+    let dbg = format!("{d:?}");
+    assert!(!dbg.contains("10000") && !dbg.contains("10.000"), "{dbg}");
+    let r = ready(answer(d, Answer::NumberReading(1), &f.lex).unwrap());
+    assert_eq!(amount_of(&r, 0), dec("10000"));
+    // A percent keeps its type.
+    let d = ask(run_opts(&f, "Who has over 1,500 percent?", None, None));
+    assert_eq!(d.params[0].ty, ParamType::Percent);
+    let r = ready(answer(d, Answer::NumberReading(2), &f.lex).unwrap());
+    assert_eq!(r.params[0].bound, Some(Bound::Percent(dec("1.5"))));
+    // A scaled number: the readings are scaled too.
+    let d = ask(run_opts(&f, "Who owes over 1.500 thousand?", None, None));
+    let (_, written, readings) = number_reading(&d);
+    assert_eq!(written, "1.500 thousand");
+    assert_eq!(readings, [dec("1500000"), dec("1500")]);
+}
+
+#[test]
+fn unambiguous_beats_locale_in_questions() {
+    let f = fx();
+    let d = ready(run_opts(
+        &f,
+        "Which customers owe over 10.000,50?",
+        None,
+        Some(NumberLocale::En),
+    ));
+    assert_eq!(amount_of(&d, 0), dec("10000.50"));
+    let d = ready(run_opts(
+        &f,
+        "Which customers owe over 12,345.67?",
+        None,
+        Some(NumberLocale::Da),
+    ));
+    assert_eq!(amount_of(&d, 0), dec("12345.67"));
+    // And with no locale at all: no prompt.
+    let d = ready(run_opts(
+        &f,
+        "Which customers owe over 12,345.67?",
+        None,
+        None,
+    ));
+    assert_eq!(amount_of(&d, 0), dec("12345.67"));
+}
+
+#[test]
+fn explicit_lang_still_decides() {
+    let f = fx();
+    let q = "Which customers owe over 10.000?";
+    let d = ready(run_opts(&f, q, Some(Lang::Da), None));
+    assert_eq!(amount_of(&d, 0), dec("10000"));
+    // An explicit language beats the locale (R49-5 precedence).
+    let d = ready(run_opts(&f, q, Some(Lang::Da), Some(NumberLocale::En)));
+    assert_eq!(amount_of(&d, 0), dec("10000"));
+    let d = ready(run_opts(&f, q, Some(Lang::En), Some(NumberLocale::Da)));
+    assert_eq!(amount_of(&d, 0), dec("10"));
+}
+
+#[test]
+fn reading_zero_refuses() {
+    let f = fx();
+    let q = "Which customers owe over 10.000?";
+    let d = ask(run_opts(&f, q, None, None));
+    match refusal(answer(d.clone(), Answer::NumberReading(0), &f.lex).unwrap()) {
+        Refusal::BadLiteral { span, why } => {
+            assert_eq!(why, AMBIGUOUS_NUMBER);
+            assert_eq!(&q[span.0..span.1], "10.000");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Past the list, or the wrong kind of answer, is an error.
+    assert!(answer(d.clone(), Answer::NumberReading(3), &f.lex).is_err());
+    assert!(answer(d, Answer::ScaleReading(1), &f.lex).is_err());
+}
+
+#[test]
+fn display_shows_reading() {
+    use saiife_shield::preview::preview;
+    use saiife_shield::sql::validate;
+    let f = fx();
+    let d = ask(run_opts(&f, "Which customers owe over 10.000?", None, None));
+    let two = ready(answer(d.clone(), Answer::NumberReading(2), &f.lex).unwrap());
+    assert_eq!(two.params[0].display, "10");
+    let one = ready(answer(d, Answer::NumberReading(1), &f.lex).unwrap());
+    assert_eq!(one.params[0].display, "10,000");
+    let d = ask(run_opts(
+        &f,
+        "Hvilke kunder skylder over 1.500 kr.?",
+        None,
+        None,
+    ));
+    let da = ready(answer(d.clone(), Answer::NumberReading(1), &f.lex).unwrap());
+    assert_eq!(da.params[0].display, "1 500 kr.");
+    let da2 = ready(answer(d, Answer::NumberReading(2), &f.lex).unwrap());
+    assert_eq!(da2.params[0].display, "1,5 kr.");
+    // A locale decides the display the same way.
+    let d = ready(run_opts(
+        &f,
+        "Which customers owe over 10.000?",
+        None,
+        Some(NumberLocale::Da),
+    ));
+    assert_eq!(d.params[0].display, "10,000");
+    // The preview prints the value as read, not as written.
+    let schema = Schema {
+        dataset: "crm".parse().unwrap(),
+        tables: vec![TableInfo {
+            name: "invoices".into(),
+            alias: None,
+            rows: 5000,
+            columns: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    ty: ColType::Integer,
+                    class: ColumnClass::Identifier,
+                    alias: None,
+                },
+                ColumnInfo {
+                    name: "total".into(),
+                    ty: ColType::Real,
+                    class: ColumnClass::Sensitive,
+                    alias: None,
+                },
+            ],
+        }],
+        entities: vec![],
+        joins: vec![],
+    };
+    let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE i.total > :p1";
+    let v = validate(sql, &schema, &[], &two.params).unwrap();
+    let p = preview(&v, &two.params, &schema, Lang::En);
+    assert!(p.text.contains("10"), "{}", p.text);
+    assert!(!p.text.contains("10.000"), "{}", p.text);
+}
+
+#[test]
+fn two_ambiguous_one_remember() {
+    let f = fx();
+    // The same separator: the first answer decides the second.
+    let d = ask(run_opts(
+        &f,
+        "Which customers owe between 1.500 and 10.000?",
+        None,
+        None,
+    ));
+    assert_eq!(d.pending.len(), 2);
+    let (param, _, readings) = number_reading(&d);
+    assert_eq!(param, "p1");
+    assert_eq!(readings, [dec("1500"), dec("1.5")]);
+    let r = ready(answer(d, Answer::NumberReading(1), &f.lex).unwrap());
+    assert_eq!(amount_of(&r, 0), dec("1500"));
+    assert_eq!(amount_of(&r, 1), dec("10000"));
+    assert_eq!(r.params[1].display, "10,000");
+    // The decimal reading carries over the same way.
+    let d = ask(run_opts(
+        &f,
+        "Which customers owe between 1.500 and 10.000?",
+        None,
+        None,
+    ));
+    let r = ready(answer(d, Answer::NumberReading(2), &f.lex).unwrap());
+    assert_eq!(amount_of(&r, 1), dec("10"));
+    // Another separator gets its own prompt (R12).
+    let d = ask(run_opts(
+        &f,
+        "Which customers owe between 1.500 and 10,000?",
+        None,
+        None,
+    ));
+    let d = ask(answer(d, Answer::NumberReading(1), &f.lex).unwrap());
+    let (param, written, _) = number_reading(&d);
+    assert_eq!((param.as_str(), written.as_str()), ("p2", "10,000"));
+    let r = ready(answer(d, Answer::NumberReading(2), &f.lex).unwrap());
+    assert_eq!(amount_of(&r, 0), dec("1500"));
+    assert_eq!(amount_of(&r, 1), dec("10"));
+}
+
+#[test]
+fn scale_reading_prompts() {
+    let f = fx();
+    let d = ask(run(
+        &f,
+        "Which customers owe between 1 and 2 million?",
+        &none(),
+    ));
+    let (params, written, readings) = scale_reading(&d);
+    assert_eq!(params, ["p1".to_string(), "p2".to_string()]);
+    assert_eq!(written, "1 and 2 million");
+    assert_eq!(
+        readings,
+        [[dec("1000000"), dec("2000000")], [dec("1"), dec("2000000")]]
+    );
+    assert_eq!(d.text, "Which customers owe between :p1 and :p2?");
+    assert!(d.params.iter().all(|p| p.ty == ParamType::Amount));
+    let dbg = format!("{d:?}");
+    assert!(
+        !dbg.contains("2000000") && !dbg.contains("million"),
+        "{dbg}"
+    );
+    let r = ready(answer(d.clone(), Answer::ScaleReading(1), &f.lex).unwrap());
+    assert_eq!(amount_of(&r, 0), dec("1000000"));
+    assert_eq!(amount_of(&r, 1), dec("2000000"));
+    assert_eq!(r.params[0].display, "1,000,000");
+    assert_eq!(r.params[1].display, "2,000,000");
+    match refusal(answer(d, Answer::ScaleReading(0), &f.lex).unwrap()) {
+        Refusal::BadLiteral { span, why } => {
+            assert_eq!(why, ONE_SCALE_TWO_NUMBERS);
+            let q = "Which customers owe between 1 and 2 million?";
+            assert_eq!(&q[span.0..span.1], "1 and 2 million");
+        }
+        other => panic!("{other:?}"),
+    }
+    let d = ask(run(
+        &f,
+        "Which customers owe from 500 to 2 million?",
+        &none(),
+    ));
+    let r = ready(answer(d, Answer::ScaleReading(2), &f.lex).unwrap());
+    assert_eq!(amount_of(&r, 0), dec("500"));
+    assert_eq!(amount_of(&r, 1), dec("2000000"));
+    let d = ask(run(
+        &f,
+        "Hvilke kunder skylder mellem 1 og 2 millioner kr.?",
+        &none(),
+    ));
+    let (_, written, readings) = scale_reading(&d);
+    assert_eq!(written, "1 og 2 millioner kr.");
+    assert_eq!(readings[0], [dec("1000000"), dec("2000000")]);
+    let r = ready(answer(d, Answer::ScaleReading(1), &f.lex).unwrap());
+    assert_eq!(amount_of(&r, 0), dec("1000000"));
+    assert_eq!(r.params[0].display, "1 000 000");
+    let d = ask(run(&f, "Which customers owe 1,5 to 2 thousand?", &none()));
+    let (_, _, readings) = scale_reading(&d);
+    assert_eq!(readings[0], [dec("1500"), dec("2000")]);
+    for q in [
+        "Which customers owe between 10 and 20 percent?",
+        "What was the revenue in the 1st and 2nd quarter 2025?",
+    ] {
+        assert_eq!(
+            bad_literal_why(run(&f, q, &none())),
+            ONE_SCALE_TWO_NUMBERS,
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn param_spans_point_into_the_question() {
+    let f = fx();
+    let q = "What does Søren Ærø owe over 10 000 kr.?";
+    let d = ready(run(&f, q, &none()));
+    assert_eq!(d.param_spans.len(), 2);
+    for (name, a, b) in &d.param_spans {
+        let p = d.params.iter().find(|p| &p.name == name).unwrap();
+        match p.ty {
+            ParamType::Amount => assert_eq!(&q[*a..*b], "10 000 kr."),
+            _ => assert_eq!(&q[*a..*b], "Søren Ærø"),
+        }
+    }
+}
+
+// ------------------------- owner ruling O-2: first/last N needs an order ----
+
+#[test]
+fn first_or_last_n_needs_an_order() {
+    let f = fx();
+    for (q, lang) in [
+        ("Show the first 10 customers", Lang::En),
+        ("Show the last 5 customers", Lang::En),
+        ("Show the first 10 customers. Sort by city", Lang::En),
+        ("Vis de første 10 kunder", Lang::Da),
+        ("Vis de 10 første kunder", Lang::Da),
+        ("Vis de 5 sidste kunder", Lang::Da),
+        ("Vis de 5 sidste kunder? efter omsætning", Lang::Da),
+    ] {
+        assert_eq!(
+            bad_literal_why(run_lang(&f, q, lang)),
+            ROW_ORDER_MISSING,
+            "{q}"
+        );
+    }
+    for (q, lang, text) in [
+        (
+            "Show the first 10 customers by revenue",
+            Lang::En,
+            "Show the :p1 customers by revenue",
+        ),
+        (
+            "Show the last 5 customers by city",
+            Lang::En,
+            "Show the last :p1 customers by city",
+        ),
+        (
+            "Vis de første 10 kunder efter omsætning",
+            Lang::Da,
+            "Vis de :p1 kunder efter omsætning",
+        ),
+        (
+            "Vis de 5 sidste kunder efter omsætning",
+            Lang::Da,
+            "Vis de :p1 sidste kunder efter omsætning",
+        ),
+    ] {
+        let d = ready(run_lang(&f, q, lang));
+        assert_eq!(d.text, text, "{q}");
+        assert_eq!(d.params[0].role, Some(ParamRole::RowCount), "{q}");
+    }
+    // top/bottom and `the N largest` need no order word.
+    for (q, lang) in [
+        ("Show the top 5 cities", Lang::En),
+        ("Show the bottom 5 cities", Lang::En),
+        ("Which are the 3 largest segments?", Lang::En),
+        ("Vis de 4 bedste byer", Lang::Da),
+        ("Vis de 3 største byer", Lang::Da),
+    ] {
+        let d = ready(run_lang(&f, q, lang));
+        assert_eq!(d.params[0].role, Some(ParamRole::RowCount), "{q}");
+    }
 }

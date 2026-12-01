@@ -601,6 +601,7 @@ fn anna_draft(original: &str, text: &str, lang: Lang) -> saiife_shield::question
             display: "Anna Berg, anna.berg@example.dk (customer #4411)".into(),
             role: None,
         }],
+        param_spans: vec![],
         pending: vec![],
     }
 }
@@ -834,6 +835,7 @@ fn preview_params_use_the_users_words() {
         original: "What does anna berg owe?".into(),
         text: "What does :p1 owe?".into(),
         params: vec![p1],
+        param_spans: vec![],
         pending: vec![],
     };
     let none = |_: &str, _: &str| Vec::new();

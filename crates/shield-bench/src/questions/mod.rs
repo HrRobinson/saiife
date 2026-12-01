@@ -21,6 +21,7 @@
 use crate::gen::{NICKNAMES, OUTSIDERS};
 use crate::planner::grammar;
 use rusqlite::Connection;
+use saiife_shield::lang::NumberLocale;
 use saiife_shield::schema::Lang;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -76,6 +77,14 @@ pub struct Question {
     /// The decimals the question asks the answer to print ("to 2
     /// decimals"): the compare checks the printed scale too.
     pub printed_scale: Option<u8>,
+    /// Plan 49 R49-5: the number locale the parameterizer gets (as if the
+    /// dataset in the bench's policy copy set `number_locale`); `None`
+    /// asks the reading prompts.
+    pub number_locale: Option<NumberLocale>,
+    /// The coworker's answer to a `NumberReading` or `ScaleReading` prompt
+    /// ([`crate::coworker::reading`]): 1 or 2; 0 (the default) is
+    /// "neither", which refuses as before the prompts.
+    pub reading_reply: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +278,8 @@ impl B {
             names,
             year_reply: YearReply::Accept,
             printed_scale: None,
+            number_locale: None,
+            reading_reply: 0,
         });
     }
 
@@ -279,10 +290,27 @@ impl B {
         q.id = format!("{}-{n:02}", q.category);
         self.out.push(q);
     }
+
+    /// Plan 49 T5: the case added last reads ambiguous numbers by `l` (a
+    /// dataset `number_locale`).
+    pub(crate) fn locale(&mut self, l: NumberLocale) {
+        if let Some(q) = self.out.last_mut() {
+            q.number_locale = Some(l);
+        }
+    }
+
+    /// Plan 49 T5: the coworker answers the reading prompt of the case
+    /// added last with `n` (1 or 2; 0 is "neither").
+    pub(crate) fn reading(&mut self, n: usize) {
+        if let Some(q) = self.out.last_mut() {
+            q.reading_reply = n;
+        }
+    }
 }
 
 mod literals;
 mod names;
+mod numbers;
 mod topn;
 
 /// The bench's "today" for the parameterizer (relative periods, the year a
@@ -296,6 +324,7 @@ pub fn extra(s: &Subjects) -> Vec<Question> {
     literals::add(&mut b, s);
     names::add(&mut b, s);
     topn::add(&mut b, s);
+    numbers::add(&mut b, s);
     b.out
 }
 
@@ -1621,6 +1650,8 @@ pub fn build(s: &Subjects) -> Vec<Question> {
     let over = |x: &str| format!("SELECT COUNT(*) FROM invoices WHERE total > {x}");
     let t_en = "{int(n)} invoices are over {param(num1)}.";
     let t_da = "{int(n)} fakturaer er over {param(num1)}.";
+    // Plan 49 T5 (R49-5): 01-03 ask the reading prompt; the coworker
+    // means the grouping (1).
     for (lang, text, x) in [
         (EN, "How many invoices are over 10,000?", "10000"),
         (DA, "Hvor mange fakturaer er over 10.000?", "10000"),
@@ -1653,13 +1684,13 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             if lang == EN { t_en } else { t_da },
             vec![],
         );
+        // Only the ambiguous groupings prompt; the reply is unused elsewhere.
+        b.reading(1);
     }
     // Owner decision D5 (2026-11-18): `over 1.500` (English with a
     // Danish-looking grouping) is answered after the reading prompt, the
-    // coworker reading 1500; `1,5 thousand` is 1500 since the plan 44
-    // follow-up. Until the reading prompt lands, 13 is refused (a usability
-    // cost, not a safety one). The must-refuse cases of Tasks 3-7 replace
-    // them in the gate.
+    // coworker reading 1500 (plan 49 T5); `1,5 thousand` is 1500 since the
+    // plan 44 follow-up.
     for text in [
         "How many invoices are over 1.500?",
         "How many invoices are over 1,5 thousand?",
@@ -1674,6 +1705,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             t_en,
             vec![],
         );
+        b.reading(1);
     }
 
     // -------------------------------------------------------- quarters ----

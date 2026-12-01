@@ -1106,6 +1106,9 @@ pub async fn begin(
         )
         .map_err(|e| shield_err(&e))?;
     drop(keys);
+    // R49-5: the dataset's number locale reads `10.000` (the user's
+    // remembered one is plan 49 T9).
+    let locale = data::number_locale(ctx, &name);
     let st = AskState {
         uid: peer.uid,
         dataset: name,
@@ -1127,7 +1130,8 @@ pub async fn begin(
     let lang = args.lang;
     let got = tokio::task::spawn_blocking(move || {
         let lex = lock(&snap.open.lexicon);
-        question::parameterize(&q, lang, snap.schema(), &lex, &*det)
+        let o = question::ParamOptions::now(lang, locale)?;
+        question::parameterize_with(&q, &o, snap.schema(), &lex, &*det)
     })
     .await
     .map_err(|_| join_err())?
@@ -1471,6 +1475,19 @@ fn pending_step(counts: &mut Counts, d: &Draft, schema: &Schema) -> Option<Step>
             code::BAD_LITERAL,
             head_nothing_sent(d.lang),
             question::NO_YEAR.to_string(),
+        )),
+        // Plan 49 T5 (R1): no wire step for the reading prompts yet (plan
+        // 49 T9): they stop locally, nothing sent, with the refusal a
+        // "neither" answer gives.
+        Pending::NumberReading { .. } => Some(Step::refused(
+            code::BAD_LITERAL,
+            head_nothing_sent(d.lang),
+            saiife_shield::lang::AMBIGUOUS_NUMBER.to_string(),
+        )),
+        Pending::ScaleReading { .. } => Some(Step::refused(
+            code::BAD_LITERAL,
+            head_nothing_sent(d.lang),
+            question::ONE_SCALE_TWO_NUMBERS.to_string(),
         )),
     }
 }
