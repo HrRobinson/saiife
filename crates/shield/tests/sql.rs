@@ -3472,3 +3472,256 @@ fn correlation_case_folded_outer_alias_refused() {
     let sql = cust_where("EXISTS (SELECT 1 FROM invoices i WHERE C.id = c.id)");
     assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed);
 }
+
+// ---- plan 50 Task 2: the `LEFT JOIN … IS NULL` anti-join (R50-3) ----
+
+const LEFT_INV: &str = "SELECT COUNT(*) AS n FROM customers c \
+    LEFT JOIN invoices i ON i.customer_id = c.id";
+
+/// The LEFT form must validate exactly as the `NOT EXISTS` form, except
+/// that `cloud_sql` keeps the planner's own text.
+fn same_as(left: &str, not_exists: &str, s: &Schema) -> saiife_shield::sql::Validated {
+    let ps = ps_for(left);
+    let a = match validate(left, s, &public(), &ps) {
+        Ok(v) => v,
+        Err(e) => panic!("{left}: refused {e:?}"),
+    };
+    let b = match validate(not_exists, s, &public(), &ps) {
+        Ok(v) => v,
+        Err(e) => panic!("{not_exists}: refused {e:?}"),
+    };
+    assert_eq!(a.cloud_sql, left);
+    assert_eq!(a.sql, b.sql, "{left}");
+    assert_eq!(a.subqueries, b.subqueries, "{left}");
+    assert_eq!(a.joins, b.joins, "{left}");
+    assert_eq!(a.sources, b.sources, "{left}");
+    let mut a2 = a.clone();
+    a2.cloud_sql = b.cloud_sql.clone();
+    assert_eq!(a2, b, "{left}");
+    a
+}
+
+#[test]
+fn left_antijoin_is_not_exists() {
+    let s = schema();
+    let ne = cust_where("NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)");
+    let left = format!("{LEFT_INV} WHERE i.customer_id IS NULL");
+    let v = same_as(&left, &ne, &s);
+    assert!(v.joins.is_empty(), "{:?}", v.joins);
+    assert_eq!(v.sources, vec!["customers".to_string()]);
+    assert_eq!(v.subqueries.len(), 1);
+    assert_eq!(
+        v.subqueries[0].fp,
+        "exists(invoices|invoices.customer_id=customers.id|)"
+    );
+    prepares(&v.sql);
+    // LEFT OUTER JOIN, the pair written the other way round, and the
+    // conjunct among others.
+    same_as(
+        "SELECT COUNT(*) AS n FROM customers c LEFT OUTER JOIN invoices i \
+         ON i.customer_id = c.id WHERE i.customer_id IS NULL",
+        &ne,
+        &s,
+    );
+    same_as(
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+         ON c.id = i.customer_id WHERE i.customer_id IS NULL",
+        &cust_where("NOT EXISTS (SELECT 1 FROM invoices i WHERE c.id = i.customer_id)"),
+        &s,
+    );
+    same_as(
+        &format!("{LEFT_INV} WHERE c.segment = 'a' AND i.customer_id IS NULL AND c.id = :p1"),
+        &cust_where(
+            "c.segment = 'a' AND NOT EXISTS (SELECT 1 FROM invoices i \
+             WHERE i.customer_id = c.id) AND c.id = :p1",
+        ),
+        &s,
+    );
+    // R-only ON conjuncts move into the sub-query.
+    let v = same_as(
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+         ON i.customer_id = c.id AND i.status = 'open' WHERE i.customer_id IS NULL",
+        &cust_where(
+            "NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id \
+             AND i.status = 'open')",
+        ),
+        &s,
+    );
+    prepares(&v.sql);
+    // Grouped by an outer column.
+    same_as(
+        "SELECT c.city, COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+         ON i.customer_id = c.id WHERE i.customer_id IS NULL GROUP BY c.city",
+        "SELECT c.city, COUNT(*) AS n FROM customers c WHERE NOT EXISTS \
+         (SELECT 1 FROM invoices i WHERE i.customer_id = c.id) GROUP BY c.city",
+        &s,
+    );
+    // Under the aliased schema (cloud names `clients`, `town`).
+    let al = aliased_schema();
+    let v = same_as(
+        "SELECT k.town, COUNT(*) AS n FROM clients k LEFT JOIN invoices i \
+         ON i.customer_id = k.id WHERE i.customer_id IS NULL GROUP BY k.town",
+        "SELECT k.town, COUNT(*) AS n FROM clients k WHERE NOT EXISTS \
+         (SELECT 1 FROM invoices i WHERE i.customer_id = k.id) GROUP BY k.town",
+        &al,
+    );
+    assert_eq!(v.sources, vec!["customers".to_string()]);
+    prepares(&v.sql);
+}
+
+#[test]
+fn left_join_right_side_used_elsewhere_refused() {
+    let w = "WHERE i.customer_id IS NULL";
+    for sql in [
+        format!(
+            "SELECT COUNT(i.id) AS n FROM customers c LEFT JOIN invoices i \
+             ON i.customer_id = c.id {w}"
+        ),
+        format!(
+            "SELECT SUM(i.amount) AS s FROM customers c LEFT JOIN invoices i \
+             ON i.customer_id = c.id {w}"
+        ),
+        format!("{LEFT_INV} {w} AND i.status = 'open'"),
+        format!("{LEFT_INV} WHERE i.status = 'open' AND i.customer_id IS NULL"),
+        format!(
+            "SELECT i.status, COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+             ON i.customer_id = c.id {w} GROUP BY i.status"
+        ),
+        format!(
+            "SELECT c.city, COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+             ON i.customer_id = c.id {w} GROUP BY c.city ORDER BY i.amount"
+        ),
+        format!(
+            "SELECT c.city, COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+             ON i.customer_id = c.id {w} GROUP BY c.city HAVING MAX(i.amount) > 5"
+        ),
+        format!("{LEFT_INV} JOIN payments p ON p.invoice_id = i.id {w}"),
+        format!("{LEFT_INV} {w} AND status = 'open'"),
+        format!("{LEFT_INV} {w} AND (I.status = 'open')"),
+        format!(
+            "{LEFT_INV} {w} AND EXISTS (SELECT 1 FROM payments p \
+             WHERE p.customer_id = c.id AND p.amount > i.amount)"
+        ),
+    ] {
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+}
+
+#[test]
+fn left_join_without_anti_shape_refused() {
+    let wq = "WITH t AS (SELECT k.customer_id AS cid FROM invoices k) ";
+    for sql in [
+        LEFT_INV.to_string(),
+        "SELECT c.id FROM customers c LEFT JOIN invoices i ON i.customer_id = c.id".into(),
+        format!("{LEFT_INV} WHERE c.segment = 'a'"),
+        format!("{LEFT_INV} WHERE i.customer_id IS NOT NULL"),
+        format!("{LEFT_INV} WHERE i.amount IS NULL"),
+        format!("{LEFT_INV} WHERE i.customer_id IS NULL OR c.segment = 'a'"),
+        format!("{LEFT_INV} WHERE i.customer_id IS NULL AND i.customer_id IS NULL"),
+        format!("{LEFT_INV} WHERE i.customer_id IS NULL AND i.id IS NULL"),
+        format!(
+            "{wq}SELECT COUNT(*) AS n FROM customers c LEFT JOIN t ON t.cid = c.id \
+             WHERE t.cid IS NULL"
+        ),
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+         ON i.amount = c.credit_limit WHERE i.amount IS NULL"
+            .into(),
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+         ON i.amount = c.credit_limit WHERE i.customer_id IS NULL"
+            .into(),
+        "SELECT COUNT(*) AS n FROM customers c RIGHT JOIN invoices i \
+         ON i.customer_id = c.id WHERE i.customer_id IS NULL"
+            .into(),
+        "SELECT COUNT(*) AS n FROM customers c FULL JOIN invoices i \
+         ON i.customer_id = c.id WHERE i.customer_id IS NULL"
+            .into(),
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+         ON i.customer_id = id WHERE i.customer_id IS NULL"
+            .into(),
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+         ON customer_id = c.id WHERE i.customer_id IS NULL"
+            .into(),
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+         ON i.customer_id = c.id WHERE customer_id IS NULL"
+            .into(),
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+         USING (id) WHERE i.customer_id IS NULL"
+            .into(),
+        "SELECT COUNT(*) AS n FROM customers c NATURAL LEFT JOIN invoices i \
+         WHERE i.customer_id IS NULL"
+            .into(),
+        // Two correlations, an ON to no earlier source, a name collision.
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+         ON i.customer_id = c.id AND i.id = c.id WHERE i.customer_id IS NULL"
+            .into(),
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+         ON i.customer_id = x.id WHERE i.customer_id IS NULL"
+            .into(),
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices C \
+         ON C.customer_id = c.id WHERE C.customer_id IS NULL"
+            .into(),
+        // The parent direction (`NOT EXISTS` with R the key side).
+        "SELECT COUNT(*) AS n FROM invoices i LEFT JOIN customers c \
+         ON c.id = i.customer_id WHERE c.id IS NULL"
+            .into(),
+    ] {
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+}
+
+#[test]
+fn left_antijoin_masking_routes_stay_closed() {
+    for sql in [
+        "SELECT SUM(COALESCE(i.amount, 0)) AS owed FROM customers c LEFT JOIN invoices i \
+         ON i.customer_id = c.id WHERE c.id = :p1",
+        "SELECT SUM(COALESCE(i.amount, 0)) AS owed FROM customers c LEFT JOIN invoices i \
+         ON i.customer_id = c.id WHERE i.customer_id IS NULL",
+        "SELECT c.city, COUNT(i.id) AS n FROM customers c LEFT JOIN invoices i \
+         ON i.customer_id = c.id GROUP BY c.city",
+        // Identifier output is still judged, but the LEFT shape is refused
+        // first, before the projection walk (T1->T2 note).
+        "SELECT c.first_name FROM customers c LEFT JOIN invoices i \
+         ON i.customer_id = c.id",
+    ] {
+        assert_eq!(refused(sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+}
+
+#[test]
+fn left_antijoin_after_inner_join() {
+    let sql = "SELECT COUNT(*) AS n FROM customers c JOIN invoices i ON i.customer_id = c.id \
+        LEFT JOIN payments p ON p.invoice_id = i.id WHERE p.invoice_id IS NULL";
+    let v = same_as(
+        sql,
+        "SELECT COUNT(*) AS n FROM customers c JOIN invoices i ON i.customer_id = c.id \
+         WHERE NOT EXISTS (SELECT 1 FROM payments p WHERE p.invoice_id = i.id)",
+        &schema(),
+    );
+    assert_eq!(v.joins.len(), 1);
+    assert_eq!(v.subqueries.len(), 1);
+    assert_eq!(v.subqueries[0].outer, 1);
+    assert!(!v.subqueries[0].parent);
+    assert_eq!(v.subqueries[0].table, "payments");
+    prepares(&v.sql);
+    // A LEFT anti-join before an inner join, and two of them.
+    let v = same_as(
+        "SELECT COUNT(*) AS n FROM invoices i LEFT JOIN payments p ON p.invoice_id = i.id \
+         JOIN customers c ON c.id = i.customer_id WHERE p.invoice_id IS NULL",
+        "SELECT COUNT(*) AS n FROM invoices i JOIN customers c ON c.id = i.customer_id \
+         WHERE NOT EXISTS (SELECT 1 FROM payments p WHERE p.invoice_id = i.id)",
+        &schema(),
+    );
+    assert_eq!(v.joins.len(), 1);
+    let v = same_as(
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i ON i.customer_id = c.id \
+         LEFT JOIN payments p ON p.customer_id = c.id \
+         WHERE i.customer_id IS NULL AND p.customer_id IS NULL",
+        &cust_where(
+            "NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id) \
+             AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.customer_id = c.id)",
+        ),
+        &schema(),
+    );
+    assert_eq!(v.subqueries.len(), 2);
+    prepares(&v.sql);
+}

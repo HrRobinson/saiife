@@ -37,6 +37,22 @@
 //!   refused. A sub-query's table is never linked to an entity
 //!   ([`EntityFilter::linked`]) nor part of the block's join graph. The
 //!   outermost block's predicates are listed in [`Validated::subqueries`].
+//! - Plan 50 R50-3 (`sql/subquery.rs`): `… LEFT [OUTER] JOIN R [a] ON <key
+//!   pair with an earlier source> [AND <R-only conjuncts>] … WHERE … AND
+//!   a.<R's key-pair column> IS NULL …` is rewritten, before its block is
+//!   walked, to `NOT EXISTS (SELECT 1 FROM R [a] WHERE <the ON>)` in the
+//!   place of the `IS NULL` conjunct, and the join is removed; R50-2 then
+//!   validates it, so the rendered SQL, fingerprint and
+//!   [`Validated::subqueries`] equal the written `NOT EXISTS` form
+//!   (`cloud_sql` keeps the planner's text). R is a base table, the ON and
+//!   the `IS NULL` use qualified names only, there is exactly one such `IS
+//!   NULL`, and R's reference name (or a bare column name of R) appears
+//!   nowhere else in the block: not in the `SELECT` list, the other WHERE
+//!   conjuncts, `GROUP BY`, `HAVING`, `ORDER BY` or another `ON`. Every
+//!   other `LEFT JOIN` (no such `IS NULL`, `IS NOT NULL`, `IS NULL` on a
+//!   non-key column, a CTE as R, a condition on R in WHERE) is refused
+//!   before the projection is walked; `RIGHT`, `FULL`, `CROSS`, `USING` and
+//!   `NATURAL` stay refused.
 //! - Plan 50 R50-4 (`sql/subquery.rs`): in the WHERE or HAVING of any block,
 //!   one side of a `< <= > >=` conjunct may be an uncorrelated scalar
 //!   `(SELECT <agg> FROM S [a] [WHERE <conjuncts>])` (either side; `=` and
@@ -88,7 +104,8 @@
 //! Every `match` over the parser's AST ends in a refusal, never in an
 //! accept. Masking routes (CASE, COALESCE, IS NULL outside a WHERE
 //! conjunct, constants, subqueries other than the `[NOT] EXISTS` and scalar
-//! comparisons above, `IN (SELECT …)`, LEFT JOIN, …) are outside the grammar,
+//! comparisons above, `IN (SELECT …)`, a LEFT JOIN other than the R50-3
+//! anti-join, …) are outside the grammar,
 //! so `null_masking` is no longer produced here; the primary control is the
 //! executor's existence check over [`Validated::entity_filters`] (R45-6,
 //! Task 3).
@@ -1224,6 +1241,10 @@ impl<'a> Walk<'a> {
         order_by: Option<&mut OrderBy>,
         outer: bool,
     ) -> R<Vec<OutCol>> {
+        // R50-3: the `LEFT JOIN … IS NULL` anti-join becomes `NOT EXISTS`
+        // before anything of the block is walked; any other LEFT JOIN is
+        // refused here, before the projection.
+        self.left_anti(sel, order_by.as_deref())?;
         // Every field is named: a field a newer parser adds is a compile
         // error here, not silently accepted (review F6).
         let Select {

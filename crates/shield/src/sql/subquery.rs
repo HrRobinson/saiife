@@ -1,5 +1,6 @@
-//! Plan 50 R50-1 / R50-2 / R50-4: the sub-query block, `[NOT] EXISTS` and
-//! uncorrelated scalar sub-queries.
+//! Plan 50 R50-1 / R50-2 / R50-3 / R50-4: the sub-query block, `[NOT]
+//! EXISTS`, the `LEFT JOIN … IS NULL` anti-join (rewritten to `NOT EXISTS`
+//! before its block is walked) and uncorrelated scalar sub-queries.
 //!
 //! A sub-query is one narrow block, `SELECT <one item> FROM <one source>
 //! [[AS] a] [WHERE <AND of conjuncts>]`, walked in a fresh scope of its own
@@ -12,13 +13,17 @@
 //! match on the parser's AST ends in a refusal.
 
 use super::{
-    conjuncts, construct, fail, is_num, is_value, Clause, Cmp, ColType, Cols, ErrorClass, Item,
-    Kind, MethodError, Scope, SubQuery, Suffix, Walk, MAX_JOINS, R,
+    conjuncts, construct, fail, is_num, is_value, tcloud, Clause, Cmp, ColType, Cols, ErrorClass,
+    Item, Kind, MethodError, Scope, SubQuery, Suffix, Walk, MAX_JOINS, R,
 };
 use sqlparser::ast::{
-    BinaryOperator, Expr, GroupByExpr, Query, Select, SelectFlavor, SelectItem, SetExpr, Value,
+    BinaryOperator, Expr, GroupByExpr, JoinConstraint, JoinOperator, ObjectNamePart, OrderBy,
+    Query, Select, SelectFlavor, SelectItem, SetExpr, Statement, TableFactor, Value,
     WildcardAdditionalOptions, With,
 };
+use sqlparser::dialect::SQLiteDialect;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 /// What the sub-query's one `SELECT` item must be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +123,319 @@ fn outer_ref(e: MethodError, outer: &Scope) -> MethodError {
     }
 }
 
+/// R50-3: the names a piece of rendered SQL uses, read from its tokens (so
+/// nothing nested is missed): every word, the words used as a qualifier
+/// (`q.`), and the bare words (neither side of a `.`, not a function name).
+/// A text the tokenizer refuses is `construct_not_allowed`.
+struct Names {
+    words: Vec<String>,
+    quals: Vec<String>,
+    bare: Vec<String>,
+}
+
+fn names(text: &str) -> R<Names> {
+    let Ok(ts) = Tokenizer::new(&SQLiteDialect {}, text).tokenize() else {
+        return construct();
+    };
+    let ts: Vec<Token> = ts
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    let mut n = Names {
+        words: Vec::new(),
+        quals: Vec::new(),
+        bare: Vec::new(),
+    };
+    for (i, t) in ts.iter().enumerate() {
+        let Token::Word(w) = t else { continue };
+        n.words.push(w.value.clone());
+        let prev_dot = i > 0 && ts[i - 1] == Token::Period;
+        let next = ts.get(i + 1);
+        if next == Some(&Token::Period) {
+            n.quals.push(w.value.clone());
+        } else if !prev_dot && next != Some(&Token::LParen) {
+            n.bare.push(w.value.clone());
+        }
+    }
+    Ok(n)
+}
+
+/// The reference name of a `FROM` / `JOIN` table factor (its alias, or the
+/// table's own one-part name); `None` for anything else.
+fn ref_name(tf: &TableFactor) -> Option<String> {
+    let TableFactor::Table { name, alias, .. } = tf else {
+        return None;
+    };
+    if let Some(a) = alias {
+        return Some(a.name.value.clone());
+    }
+    match name.0.as_slice() {
+        [ObjectNamePart::Identifier(i)] => Some(i.value.clone()),
+        _ => None,
+    }
+}
+
+/// The `ON` of a join the block may keep (inner) or rewrite (LEFT).
+fn on_of(op: &JoinOperator) -> Option<&Expr> {
+    match op {
+        JoinOperator::Join(JoinConstraint::On(e))
+        | JoinOperator::Inner(JoinConstraint::On(e))
+        | JoinOperator::Left(JoinConstraint::On(e))
+        | JoinOperator::LeftOuter(JoinConstraint::On(e)) => Some(e),
+        _ => None,
+    }
+}
+
+fn eq_ci(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// R50-3: R's reference name `r` appears nowhere in `text`, and no bare
+/// word of it names a column of R (`r_cols`, cloud names), compared
+/// ignoring case as SQLite binds names.
+fn no_ref(text: &str, r: &str, r_cols: &[String]) -> R<()> {
+    let n = names(text)?;
+    let named = n.words.iter().any(|w| eq_ci(w, r));
+    let bare = n.bare.iter().any(|b| r_cols.iter().any(|c| eq_ci(b, c)));
+    if named || bare {
+        return construct();
+    }
+    Ok(())
+}
+
 impl Walk<'_> {
+    /// R50-3: before a block is walked, rewrite each `LEFT [OUTER] JOIN R
+    /// [a] ON <key pair> [AND <R-only conjuncts>]` whose block's WHERE holds
+    /// exactly one top-level `a.<R's key-pair column> IS NULL` into `NOT
+    /// EXISTS (SELECT 1 FROM R [a] WHERE <the ON>)`, put where the `IS NULL`
+    /// stood, and remove the join; R50-2 then validates it like the written
+    /// `NOT EXISTS`. The conditions are checked on the unwalked AST, so any
+    /// other `LEFT JOIN` is `construct_not_allowed` before the projection is
+    /// walked: R a base table, qualified names only in the ON, its key-pair
+    /// side an earlier source, and R's reference name (or a bare column name
+    /// of R) nowhere else in the block. Other non-inner joins are left for
+    /// the JOIN loop of [`Walk::select`] to refuse.
+    pub(super) fn left_anti(&self, sel: &mut Select, order_by: Option<&OrderBy>) -> R<()> {
+        loop {
+            let [twj] = sel.from.as_slice() else {
+                // No FROM, or a comma join (refused by `select`).
+                return Ok(());
+            };
+            let Some(k) = twj.joins.iter().position(|j| {
+                matches!(
+                    j.join_operator,
+                    JoinOperator::Left(_) | JoinOperator::LeftOuter(_)
+                )
+            }) else {
+                return Ok(());
+            };
+            let at = self.left_check(sel, k, order_by)?;
+            let j = sel.from[0].joins.remove(k);
+            let (JoinOperator::Left(JoinConstraint::On(on))
+            | JoinOperator::LeftOuter(JoinConstraint::On(on))) = j.join_operator
+            else {
+                return construct();
+            };
+            let Ok(mut stmts) = Parser::parse_sql(&SQLiteDialect {}, "SELECT 1 FROM r WHERE 1 = 1")
+            else {
+                return construct();
+            };
+            let Some(Statement::Query(mut q)) = stmts.pop() else {
+                return construct();
+            };
+            let SetExpr::Select(s) = q.body.as_mut() else {
+                return construct();
+            };
+            let Some(f) = s.from.first_mut() else {
+                return construct();
+            };
+            f.relation = j.relation;
+            s.selection = Some(on);
+            let Some(w) = sel.selection.as_mut() else {
+                return construct();
+            };
+            let mut cs = Vec::new();
+            conjuncts(w, &mut cs);
+            let Some(slot) = cs.into_iter().nth(at) else {
+                return construct();
+            };
+            *slot = Expr::Exists {
+                subquery: q,
+                negated: true,
+            };
+        }
+    }
+
+    /// R50-3: the conditions for rewriting join `k` of the block; returns
+    /// the index of its `IS NULL` conjunct among the WHERE conjuncts.
+    fn left_check(&self, sel: &Select, k: usize, order_by: Option<&OrderBy>) -> R<usize> {
+        let twj = &sel.from[0];
+        let j = &twj.joins[k];
+        if j.global {
+            return construct();
+        }
+        let Some(on) = on_of(&j.join_operator) else {
+            return construct();
+        };
+        // R is a base table, never a CTE.
+        let TableFactor::Table { name, .. } = &j.relation else {
+            return construct();
+        };
+        let [ObjectNamePart::Identifier(tn)] = name.0.as_slice() else {
+            return construct();
+        };
+        if self.ctes.iter().any(|c| eq_ci(&c.name, &tn.value)) {
+            return construct();
+        }
+        let Some(t) = self.schema.tables.iter().find(|t| tcloud(t) == tn.value) else {
+            return Err(MethodError::named(ErrorClass::UnknownTable, &tn.value));
+        };
+        let Some(r) = ref_name(&j.relation) else {
+            return construct();
+        };
+        let r_cols: Vec<String> = t
+            .columns
+            .iter()
+            .map(|c| c.alias.clone().unwrap_or_else(|| c.name.clone()))
+            .collect();
+        // Every cloud column name the block could bind a bare word to.
+        let mut all_cols: Vec<String> = self
+            .schema
+            .tables
+            .iter()
+            .flat_map(|t| {
+                t.columns
+                    .iter()
+                    .map(|c| c.alias.clone().unwrap_or_else(|| c.name.clone()))
+            })
+            .collect();
+        all_cols.extend(
+            self.ctes
+                .iter()
+                .flat_map(|c| c.cols.iter().filter_map(|o| o.name.clone())),
+        );
+
+        // The other sources: none shares R's name; the earlier ones may be
+        // the outer side of the key pair.
+        let others: Vec<(usize, &TableFactor)> = std::iter::once((0, &twj.relation))
+            .chain(
+                twj.joins
+                    .iter()
+                    .enumerate()
+                    .filter(|(x, _)| *x != k)
+                    .map(|(x, o)| (x + 1, &o.relation)),
+            )
+            .collect();
+        let mut earlier = Vec::new();
+        for (pos, tf) in &others {
+            let Some(n) = ref_name(tf) else {
+                return construct();
+            };
+            if eq_ci(&n, &r) {
+                return construct();
+            }
+            if *pos <= k {
+                earlier.push(n);
+            }
+        }
+
+        // The ON: qualified names only; exactly one conjunct reaches past R,
+        // and it is `R.x = E.y` with E an earlier source.
+        let mut on_c = on.clone();
+        let mut cs = Vec::new();
+        conjuncts(&mut on_c, &mut cs);
+        let mut key_col = None;
+        for c in cs {
+            let n = names(&c.to_string())?;
+            if n.bare.iter().any(|b| all_cols.iter().any(|x| eq_ci(b, x))) {
+                return construct();
+            }
+            if n.quals.iter().all(|q| eq_ci(q, &r)) {
+                continue;
+            }
+            if key_col.is_some() {
+                return construct();
+            }
+            let Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } = bare_expr(c)
+            else {
+                return construct();
+            };
+            let (Expr::CompoundIdentifier(a), Expr::CompoundIdentifier(b)) =
+                (bare_expr(left), bare_expr(right))
+            else {
+                return construct();
+            };
+            let ([aq, ac], [bq, bc]) = (a.as_slice(), b.as_slice()) else {
+                return construct();
+            };
+            let (rc, eq) = match (eq_ci(&aq.value, &r), eq_ci(&bq.value, &r)) {
+                (true, false) => (ac, bq),
+                (false, true) => (bc, aq),
+                _ => return construct(),
+            };
+            if !earlier.contains(&eq.value) {
+                return construct();
+            }
+            key_col = Some(rc.value.clone());
+        }
+        let Some(key_col) = key_col else {
+            return construct();
+        };
+
+        // The WHERE: exactly one `R.<key col> IS NULL`, R nowhere else.
+        let Some(w) = &sel.selection else {
+            return construct();
+        };
+        let mut w = w.clone();
+        let mut cs = Vec::new();
+        conjuncts(&mut w, &mut cs);
+        let mut at = None;
+        for (i, c) in cs.iter().enumerate() {
+            if let Expr::IsNull(x) = &**c {
+                if let Expr::CompoundIdentifier(p) = bare_expr(x) {
+                    if let [q, col] = p.as_slice() {
+                        if eq_ci(&q.value, &r) {
+                            if !eq_ci(&col.value, &key_col) || at.is_some() {
+                                return construct();
+                            }
+                            at = Some(i);
+                            continue;
+                        }
+                    }
+                }
+            }
+            no_ref(&c.to_string(), &r, &r_cols)?;
+        }
+        let Some(at) = at else {
+            return construct();
+        };
+
+        // Nowhere else in the block either.
+        for p in &sel.projection {
+            no_ref(&p.to_string(), &r, &r_cols)?;
+        }
+        no_ref(&sel.group_by.to_string(), &r, &r_cols)?;
+        if let Some(h) = &sel.having {
+            no_ref(&h.to_string(), &r, &r_cols)?;
+        }
+        if let Some(o) = order_by {
+            no_ref(&o.to_string(), &r, &r_cols)?;
+        }
+        for (x, o) in twj.joins.iter().enumerate() {
+            if x == k {
+                continue;
+            }
+            if let Some(e) = on_of(&o.join_operator) {
+                no_ref(&e.to_string(), &r, &r_cols)?;
+            }
+        }
+        Ok(at)
+    }
+
     /// R50-2: `[NOT] EXISTS (SELECT 1|* FROM R [a] WHERE <corr> [AND …])`
     /// in a block whose scope is `outer`. `NOT EXISTS` with R the key side
     /// (parent direction) is refused in v1: it also counts rows with a NULL
