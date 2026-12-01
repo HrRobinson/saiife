@@ -18,9 +18,16 @@ use std::path::{Path, PathBuf};
 pub const BOX_USER: &str = "saiife-box";
 pub const BOX_GROUP: &str = "saiife-box";
 pub const KVM_GROUP: &str = "kvm";
+/// The calculator VMM's own user and group (plan 52 R52-8, owner decision
+/// D52-2): never `saiife-box`, so an escaped agent VMM shares no uid with a
+/// calculator VMM.
+pub const CALC_USER: &str = "saiife-calc";
+pub const CALC_GROUP: &str = "saiife-calc";
 
 pub const BOX_STATE_DIR: &str = "/var/lib/saiife-box";
 pub const BOXES_DIR: &str = "/var/lib/saiife-box/boxes";
+/// The calculator boxes' runtime dirs, one `c<digits>` dir each.
+pub const CALC_DIR: &str = "/var/lib/saiife-box/calc";
 pub const IMAGES_DIR: &str = "/var/lib/saiife-box/images";
 pub const VAULT_DIR: &str = "/var/lib/saiife-box/vault";
 pub const VMM_DIR: &str = "/opt/saiife/vmm";
@@ -33,6 +40,8 @@ pub const LEGACY_BOX_UNIT_PATH: &str = "/etc/systemd/system/saiife-box@.service"
 pub fn box_unit_path(t: &Tier) -> String {
     format!("/etc/systemd/system/saiife-box-{}@.service", t.name)
 }
+/// The calculator template unit, one for every calculator box.
+pub const CALC_UNIT_PATH: &str = "/etc/systemd/system/saiife-calc@.service";
 pub const POLKIT_RULE_NAME: &str = "50-saiife-box.rules";
 
 /// `/var/lib/saiife-box`: root:saiife-box. The VMM user cannot rename
@@ -43,6 +52,10 @@ pub const MODE_STATE: u32 = 0o750;
 pub const MODE_BOXES: u32 = 0o3770;
 /// `images/` and `vault/`: saiife:saiife-box; the VMM reads, never writes.
 pub const MODE_RO: u32 = 0o2750;
+/// `calc/`: daemon:saiife-calc, sticky and setgid like `boxes/`, so the
+/// daemon makes the box dirs in it (each saiife:saiife-calc 2770) and the
+/// calculator VMM user can neither rename nor unlink them.
+pub const MODE_CALC: u32 = 0o3770;
 
 /// The template unit of size tier `t`
 /// (`/etc/systemd/system/saiife-box-<tier>@.service`), generated from
@@ -68,16 +81,61 @@ pub const MODE_RO: u32 = 0o2750;
 /// held by the daemon's rebuilt spec and the snapshot checks. The daemon
 /// cannot set unit properties.
 pub fn box_unit(t: &Tier) -> String {
+    vmm_unit(&UnitKind {
+        description: format!("saiife box %i, size tier {} (Cloud Hypervisor)", t.name),
+        user: BOX_USER,
+        groups: "kvm",
+        dir: "boxes",
+        proc_line: "",
+        vault: "BindReadOnlyPaths=-/var/lib/saiife-box/vault/%i.snap\n",
+        tier: t,
+    })
+}
+
+/// The calculator template unit `saiife-calc@.service` (plan 52 R52-8): the
+/// same builder as [`box_unit`] with the tier `m` limits (the daemon sizes
+/// the VM inside them), run as [`CALC_USER`]. Its mount namespace holds
+/// only its own calc dir (writable) and the images (read-only): no agent
+/// box, no vault, no snapshot (a calculator box is never snapshotted).
+/// `SupplementaryGroups=saiife-box kvm`: the group read on the images dir,
+/// and KVM. `ProtectProc=invisible` hides other users' processes, so an
+/// agent box's VMM is not even listed in `/proc` here, and the reverse.
+pub fn calc_unit() -> String {
+    let m = saiife_boxes::template::tier_named("m").unwrap_or(&TIERS[0]);
+    vmm_unit(&UnitKind {
+        description: "saiife calculator box %i (Cloud Hypervisor)".to_string(),
+        user: CALC_USER,
+        groups: "saiife-box kvm",
+        dir: "calc",
+        proc_line: "ProtectProc=invisible\n",
+        vault: "",
+        tier: m,
+    })
+}
+
+struct UnitKind<'a> {
+    description: String,
+    user: &'static str,
+    groups: &'static str,
+    /// The dir under `/var/lib/saiife-box` the unit's own box dir is in.
+    dir: &'static str,
+    proc_line: &'static str,
+    vault: &'static str,
+    tier: &'a Tier,
+}
+
+fn vmm_unit(k: &UnitKind<'_>) -> String {
+    let calc = if k.dir == "calc" { " --calc" } else { "" };
     format!(
         "\
 [Unit]
-Description=saiife box %i, size tier {name} (Cloud Hypervisor)
+Description={desc}
 [Service]
 Type=exec
-User=saiife-box
-Group=saiife-box
-SupplementaryGroups=kvm
-ExecStart=/opt/saiife/bin/saiife __box-vmm /var/lib/saiife-box/boxes/%i --locked
+User={user}
+Group={user}
+SupplementaryGroups={groups}
+ExecStart=/opt/saiife/bin/saiife __box-vmm /var/lib/saiife-box/{dir}/%i --locked{calc}
 UMask=0007
 NoNewPrivileges=yes
 DevicePolicy=closed
@@ -86,11 +144,10 @@ PrivateNetwork=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-TemporaryFileSystem=/var/lib/saiife-box:ro
-BindPaths=/var/lib/saiife-box/boxes/%i
+{proc}TemporaryFileSystem=/var/lib/saiife-box:ro
+BindPaths=/var/lib/saiife-box/{dir}/%i
 BindReadOnlyPaths=/var/lib/saiife-box/images
-BindReadOnlyPaths=-/var/lib/saiife-box/vault/%i.snap
-ReadOnlyPaths=/opt/saiife/vmm
+{vault}ReadOnlyPaths=/opt/saiife/vmm
 MemoryMax={mem}M
 MemorySwapMax=0
 CPUQuota={cpu}%
@@ -100,15 +157,22 @@ TimeoutStopSec=30
 KillMode=control-group
 Restart=no
 ",
-        name = t.name,
-        mem = saiife_boxhost::launch::unit_memory_max_mib(t),
-        cpu = saiife_boxhost::launch::unit_cpu_quota_pct(t),
+        desc = k.description,
+        user = k.user,
+        groups = k.groups,
+        dir = k.dir,
+        calc = calc,
+        proc = k.proc_line,
+        vault = k.vault,
+        mem = saiife_boxhost::launch::unit_memory_max_mib(k.tier),
+        cpu = saiife_boxhost::launch::unit_cpu_quota_pct(k.tier),
     )
 }
 
 /// The polkit rule: the daemon user may start and stop
 /// `saiife-box-<tier>@b<N>` units (the tiers of
-/// `saiife_boxes::template::TIERS`, pinned by a test), nothing else. Never `set-property`: polkit cannot limit which
+/// `saiife_boxes::template::TIERS`, pinned by a test) and
+/// `saiife-calc@c<N>` units, nothing else. Never `set-property`: polkit cannot limit which
 /// properties, and a runtime `DeviceAllow=` or path change would loosen
 /// the sandbox below. It names the Linux daemon user
 /// ([`crate::layout::DAEMON_USER`]); `install_boxes` refuses any other.
@@ -116,6 +180,9 @@ pub const POLKIT_RULE: &str = r#"polkit.addRule(function(action, subject) {
   if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "saiife") {
     var unit = action.lookup("unit"), verb = action.lookup("verb");
     if (/^saiife-box-(s|m|l|xl|xxl)@b[0-9]{1,9}\.service$/.test(unit) && (verb == "start" || verb == "stop")) {
+      return polkit.Result.YES;
+    }
+    if (/^saiife-calc@c[0-9]{1,9}\.service$/.test(unit) && (verb == "start" || verb == "stop")) {
       return polkit.Result.YES;
     }
   }
@@ -359,6 +426,50 @@ pub(crate) fn install_boxes_with(
         }
     }
 
+    // The calculator VMM's own group and user (R52-8): a system user with
+    // its own group and no login, like `saiife-box`.
+    if host.group_id(CALC_GROUP).is_none() {
+        host.create_system_group(CALC_GROUP)
+            .map_err(step("users"))?;
+        created.groups.push(CALC_GROUP.into());
+        created.changed.push(format!("group {CALC_GROUP}"));
+    }
+    let calc_gid = host
+        .group_id(CALC_GROUP)
+        .ok_or_else(|| refused(&layout.at("/etc/group"), "group saiife-calc did not appear"))?;
+    match host.user(CALC_USER) {
+        None => {
+            host.create_system_user(CALC_USER, CALC_GROUP)
+                .map_err(step("users"))?;
+            created.users.push(CALC_USER.into());
+            created.changed.push(format!("user {CALC_USER}"));
+        }
+        Some(u) if u.gid != calc_gid => {
+            return Err(refused(
+                &layout.at("/etc/passwd"),
+                format!(
+                    "a user {CALC_USER} exists with another primary group; saiife does not adopt it"
+                ),
+            ))
+        }
+        Some(_) => {}
+    }
+    // The daemon hands each calc box dir to the group (a chgrp needs
+    // membership).
+    let member = host
+        .group_members(CALC_GROUP)
+        .is_some_and(|m| m.iter().any(|u| u == daemon_user));
+    if !member {
+        created
+            .memberships
+            .push((daemon_user.into(), CALC_GROUP.into()));
+        host.add_to_group(daemon_user, CALC_GROUP)
+            .map_err(step("users"))?;
+        created
+            .changed
+            .push(format!("{daemon_user} in group {CALC_GROUP}"));
+    }
+
     // 3. The state dirs (R26 modes).
     ensure_dir(
         layout,
@@ -384,6 +495,16 @@ pub(crate) fn install_boxes_with(
             created,
         )?;
     }
+
+    ensure_dir(
+        layout,
+        host,
+        CALC_DIR,
+        MODE_CALC,
+        (daemon_uid, calc_gid),
+        true,
+        created,
+    )?;
 
     // 4. The VMM.
     ensure_dir(
@@ -446,6 +567,12 @@ pub(crate) fn install_boxes_with(
         .iter()
         .map(|t| (box_unit_path(t), box_unit(t), FileKind::Unit, "unit"))
         .collect();
+    files.push((
+        CALC_UNIT_PATH.to_string(),
+        calc_unit(),
+        FileKind::Unit,
+        "unit",
+    ));
     files.push((
         polkit_rule_path(),
         POLKIT_RULE.to_string(),
@@ -594,7 +721,11 @@ fn ensure_dir(
 /// [`PURGE_TREES`]).
 pub fn uninstall_boxes(layout: &Layout, host: &dyn Host) -> Result<Vec<String>, InstallError> {
     let mut out = Vec::new();
-    for glob in ["saiife-box-*@*.service", "saiife-box@*.service"] {
+    for glob in [
+        "saiife-box-*@*.service",
+        "saiife-box@*.service",
+        "saiife-calc@*.service",
+    ] {
         match host.systemctl(&["stop", glob]) {
             Ok(o) if o.status == 0 => {}
             Ok(o) => out.push(format!(
@@ -608,7 +739,7 @@ pub fn uninstall_boxes(layout: &Layout, host: &dyn Host) -> Result<Vec<String>, 
     let units = TIERS
         .iter()
         .map(box_unit_path)
-        .chain([LEGACY_BOX_UNIT_PATH.to_string()]);
+        .chain([LEGACY_BOX_UNIT_PATH.to_string(), CALC_UNIT_PATH.to_string()]);
     for logical in units.chain([
         polkit_rule_path(),
         VMM_CH.to_string(),
@@ -628,7 +759,7 @@ pub fn uninstall_boxes(layout: &Layout, host: &dyn Host) -> Result<Vec<String>, 
 
 /// What `--purge` removes of the box state, innermost first; the images and
 /// the boxes only behind `--purge`, like the daemon's state.
-pub const PURGE_TREES: &[&str] = &[BOXES_DIR, IMAGES_DIR, VAULT_DIR, BOX_STATE_DIR];
+pub const PURGE_TREES: &[&str] = &[BOXES_DIR, CALC_DIR, IMAGES_DIR, VAULT_DIR, BOX_STATE_DIR];
 
 #[cfg(test)]
 mod tests {
@@ -792,14 +923,210 @@ TimeoutStopSec=30\nKillMode=control-group\nRestart=no\n";
             assert!(!re.is_match(bad), "{bad}");
         }
         assert!(POLKIT_RULE.contains(r#"(verb == "start" || verb == "stop")) {"#));
-        assert_eq!(POLKIT_RULE.matches("verb ==").count(), 2);
+        // one test per unit kind: the box tiers' and the calculator's
+        assert_eq!(POLKIT_RULE.matches("verb ==").count(), 4);
         assert!(!POLKIT_RULE.contains("set-property"));
         assert!(POLKIT_RULE.contains(r#"subject.user == "saiife""#));
         assert!(POLKIT_RULE.contains(r#"action.id == "org.freedesktop.systemd1.manage-units""#));
-        assert_eq!(POLKIT_RULE.matches("return polkit.Result").count(), 1);
+        assert_eq!(POLKIT_RULE.matches("return polkit.Result").count(), 2);
         assert!(POLKIT_RULE.contains("return polkit.Result.YES;"));
         assert!(!POLKIT_RULE.contains("Result.AUTH"));
         assert!(!POLKIT_RULE.contains("restart"));
+    }
+
+    /// The calculator unit (plan 52 R52-8): its own user and unit template,
+    /// tier m limits, only its own calc dir and the images in its mount
+    /// namespace, never the agent boxes, the vault or a snapshot.
+    #[test]
+    fn calc_unit_text() {
+        let u = calc_unit();
+        let line = |l: &str| assert!(u.lines().any(|x| x == l), "{l}\n{u}");
+        for l in [
+            "ExecStart=/opt/saiife/bin/saiife __box-vmm /var/lib/saiife-box/calc/%i --locked --calc",
+            "User=saiife-calc",
+            "Group=saiife-calc",
+            "SupplementaryGroups=saiife-box kvm",
+            "ProtectProc=invisible",
+            "TemporaryFileSystem=/var/lib/saiife-box:ro",
+            "BindPaths=/var/lib/saiife-box/calc/%i",
+            "BindReadOnlyPaths=/var/lib/saiife-box/images",
+            "ReadOnlyPaths=/opt/saiife/vmm",
+            "MemorySwapMax=0",
+            "NoNewPrivileges=yes",
+            "DevicePolicy=closed",
+            "DeviceAllow=/dev/kvm rw",
+            "PrivateNetwork=yes",
+            "ProtectSystem=strict",
+            "TasksMax=512",
+            "Restart=no",
+        ] {
+            line(l);
+        }
+        let m = saiife_boxes::template::tier_named("m").unwrap();
+        assert!(
+            u.contains(&format!(
+                "MemoryMax={}M\nMemorySwapMax=0\nCPUQuota={}%\n",
+                saiife_boxhost::launch::unit_memory_max_mib(m),
+                saiife_boxhost::launch::unit_cpu_quota_pct(m)
+            )),
+            "{u}"
+        );
+        assert_eq!(u.matches("MemoryMax=").count(), 1);
+        for never in [
+            "/var/lib/saiife-box/boxes",
+            "vault",
+            "snap",
+            "User=saiife-box",
+        ] {
+            assert!(!u.contains(never), "{never}\n{u}");
+        }
+        assert_eq!(CALC_UNIT_PATH, "/etc/systemd/system/saiife-calc@.service");
+        assert_eq!(CALC_DIR, "/var/lib/saiife-box/calc");
+    }
+
+    /// The calc unit's `%i` dir is the dir the boxhost calc layout names.
+    #[test]
+    fn calc_paths_match_the_boxhost_layout() {
+        let l = saiife_boxhost::layout::Layout::calc_locked();
+        assert_eq!(l.boxes, Path::new(CALC_DIR));
+        assert_eq!(l.images, Path::new(IMAGES_DIR));
+        assert_eq!(Path::new(BOX_STATE_DIR), l.boxes.parent().unwrap());
+    }
+
+    /// R52-8 (controller ruling): a system user and group `saiife-calc` of
+    /// its own (never `saiife-box`), and `calc/` owned by the daemon with
+    /// group `saiife-calc`, 3770, as `boxes/` is for `saiife-box`: the
+    /// daemon makes the box dirs in it. The daemon joins the group to hand
+    /// box dirs to it.
+    #[test]
+    fn install_makes_calc_user_and_dir() {
+        let w = world();
+        let mut c = Created::default();
+        run(&w, &mut c).unwrap();
+        let h = &w.host;
+        let calc_gid = h.group_id(CALC_GROUP).unwrap();
+        // (the fake gives every account its one gid; a real host does not)
+        assert_ne!(CALC_GROUP, BOX_GROUP);
+        assert_ne!(CALC_USER, BOX_USER);
+        let u = h.user(CALC_USER).unwrap();
+        assert_eq!(u.gid, calc_gid);
+        assert_eq!(CALC_USER, "saiife-calc");
+        assert!(c.users.contains(&CALC_USER.to_string()));
+        assert!(c.groups.contains(&CALC_GROUP.to_string()));
+        // not in kvm or saiife-box: the unit names those as supplementary groups
+        for g in [KVM_GROUP, BOX_GROUP] {
+            assert!(!h.group_members(g).unwrap().contains(&CALC_USER.to_string()));
+        }
+        assert!(h
+            .group_members(CALC_GROUP)
+            .unwrap()
+            .contains(&"saiife".to_string()));
+        let dir = w.layout.at(CALC_DIR);
+        assert_eq!(mode(&dir), 0o3770);
+        let daemon_uid = h.user("saiife").unwrap().uid;
+        assert_eq!(
+            chowns(&w, &dir).last().copied(),
+            Some((daemon_uid, calc_gid))
+        );
+        // the unit is written, 0644, recorded as a unit
+        let p = w.layout.at(CALC_UNIT_PATH);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), calc_unit());
+        assert_eq!(mode(&p), 0o644);
+        assert!(c
+            .files
+            .iter()
+            .any(|f| f.path == Path::new(CALC_UNIT_PATH) && f.kind == FileKind::Unit));
+        // a second run changes nothing
+        let mut again = Created::default();
+        run(&w, &mut again).unwrap();
+        assert!(again.changed.is_empty(), "{:?}", again.changed);
+        assert!(again.users.is_empty() && again.groups.is_empty());
+    }
+
+    /// A user `saiife-calc` with another primary group is not adopted.
+    #[test]
+    fn install_refuses_a_foreign_calc_user() {
+        let w = world();
+        w.host.set(|s| {
+            s.groups.insert(CALC_GROUP.into(), 4001);
+            s.users.insert(
+                CALC_USER.into(),
+                crate::host::UserInfo {
+                    uid: 4002,
+                    gid: 4242,
+                    home: "/nonexistent".into(),
+                    shell: "/usr/sbin/nologin".into(),
+                },
+            );
+        });
+        let e = run(&w, &mut Created::default()).unwrap_err();
+        assert!(e.to_string().contains(CALC_USER), "{e}");
+    }
+
+    #[test]
+    fn polkit_allows_calc_units_only() {
+        let re = r"^saiife-calc@c[0-9]{1,9}\.service$";
+        assert!(
+            POLKIT_RULE.contains(&format!("/{re}/.test(unit)")),
+            "{POLKIT_RULE}"
+        );
+        let re = regex::Regex::new(re).unwrap();
+        for ok in ["saiife-calc@c12.service", "saiife-calc@c123456789.service"] {
+            assert!(re.is_match(ok), "{ok}");
+        }
+        for bad in [
+            "saiife-calc@b12.service",
+            "saiife-calc@c12x.service",
+            "saiife-calc@c.service",
+            "saiife-calc@c1234567890.service",
+            "saiife-calc@c1.service.d",
+            "saiife-calc@c1.socket",
+            "xsaiife-calc@c1.service",
+            "saiife-box-m@c1.service",
+            "saiife-calc-m@c1.service",
+        ] {
+            assert!(!re.is_match(bad), "{bad}");
+        }
+        // start and stop only, YES only, still no set-property or restart
+        assert_eq!(POLKIT_RULE.matches("verb ==").count(), 4);
+        assert_eq!(
+            POLKIT_RULE
+                .matches(r#"(verb == "start" || verb == "stop")) {"#)
+                .count(),
+            2
+        );
+        assert_eq!(POLKIT_RULE.matches("return polkit.Result.YES;").count(), 2);
+        assert!(!POLKIT_RULE.contains("set-property") && !POLKIT_RULE.contains("restart"));
+        assert!(!POLKIT_RULE.contains("Result.AUTH"));
+        assert_eq!(
+            POLKIT_RULE.matches(r#"subject.user == "saiife""#).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn uninstall_removes_calc_unit() {
+        let w = world();
+        run(&w, &mut Created::default()).unwrap();
+        assert!(w.layout.at(CALC_UNIT_PATH).exists());
+        let out = uninstall_boxes(&w.layout, &w.host).unwrap();
+        assert!(!w.layout.at(CALC_UNIT_PATH).exists());
+        assert!(
+            out.iter()
+                .any(|l| l == &format!("removed {CALC_UNIT_PATH}")),
+            "{out:?}"
+        );
+        assert!(w
+            .host
+            .state()
+            .calls
+            .iter()
+            .any(|l| l == "systemctl stop saiife-calc@*.service"));
+        // the data stays without --purge
+        assert!(w.layout.at(CALC_DIR).is_dir());
+        // and it is on the purge list, innermost first
+        let at = |p: &str| PURGE_TREES.iter().position(|t| *t == p).unwrap();
+        assert!(at(CALC_DIR) < at(BOX_STATE_DIR));
     }
 
     #[test]
@@ -829,13 +1156,14 @@ TimeoutStopSec=30\nKillMode=control-group\nRestart=no\n";
             .group_members(BOX_GROUP)
             .unwrap()
             .contains(&"saiife".to_string()));
-        assert_eq!(c.groups, [BOX_GROUP]);
-        assert_eq!(c.users, [BOX_USER]);
+        assert_eq!(c.groups, [BOX_GROUP, CALC_GROUP]);
+        assert_eq!(c.users, [BOX_USER, CALC_USER]);
         assert_eq!(
             c.memberships,
             [
                 (BOX_USER.to_string(), KVM_GROUP.to_string()),
-                ("saiife".to_string(), BOX_GROUP.to_string())
+                ("saiife".to_string(), BOX_GROUP.to_string()),
+                ("saiife".to_string(), CALC_GROUP.to_string())
             ]
         );
         // Dirs: modes (R26) and owner.
@@ -888,7 +1216,7 @@ TimeoutStopSec=30\nKillMode=control-group\nRestart=no\n";
             .iter()
             .any(|l| l == "systemctl daemon-reload"));
         let kinds: Vec<FileKind> = c.files.iter().map(|f| f.kind).collect();
-        let mut want = vec![FileKind::Unit; TIERS.len()];
+        let mut want = vec![FileKind::Unit; TIERS.len() + 1];
         want.push(FileKind::Polkit);
         assert_eq!(kinds, want);
         assert!(c.files.iter().all(|f| f.sha256.is_some() && f.created));
@@ -1070,6 +1398,8 @@ TimeoutStopSec=30\nKillMode=control-group\nRestart=no\n";
             assert!(!e.at(&box_unit_path(&TIERS[0])).exists());
             assert!(e.host.user(BOX_USER).is_none());
             assert!(e.host.group_id(BOX_GROUP).is_none());
+            assert!(e.host.user(CALC_USER).is_none());
+            assert!(e.host.group_id(CALC_GROUP).is_none());
             let rec = e.installed();
             assert!(!recorded(&rec));
             assert!(!rec.users.iter().any(|u| u == BOX_USER));
@@ -1131,6 +1461,8 @@ TimeoutStopSec=30\nKillMode=control-group\nRestart=no\n";
             e.host.set(|s| {
                 s.groups.insert(BOX_GROUP.into(), 4242);
                 s.users.get_mut(BOX_USER).unwrap().gid = 4242;
+                s.groups.insert(CALC_GROUP.into(), 4243);
+                s.users.get_mut(CALC_USER).unwrap().gid = 4243;
             });
             // A reinstall without --boxes keeps the box lines.
             e.install();

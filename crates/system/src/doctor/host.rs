@@ -1086,6 +1086,11 @@ fn boxes_checks(ctx: &Ctx, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> 
         found
     };
     let failed = if locked { Status::Fail } else { Status::Info };
+    let calc = if locked {
+        calc_checks(ctx, !hidden)
+    } else {
+        Vec::new()
+    };
     let head = (hidden || records_hidden).then(|| {
         Check::new(
             "boxes.access",
@@ -1103,7 +1108,86 @@ fn boxes_checks(ctx: &Ctx, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> 
                 sanitize(&c.detail),
             )
         }))
+        .chain(calc)
         .collect()
+}
+
+/// Locked boxes (plan 52 R52-8): the calculator template unit is there,
+/// and `calc/` is the daemon's, group `saiife-calc`, 3770: the dir the
+/// daemon makes calculator box dirs in. Any other owner, group or mode is
+/// a failure; `dir_readable` is false when `/var/lib/saiife-box` is not
+/// ours to read (the dir is then not checked).
+#[cfg(target_os = "linux")]
+fn calc_checks(ctx: &Ctx, dir_readable: bool) -> Vec<Check> {
+    use crate::boxes_install::{CALC_DIR, CALC_GROUP, CALC_UNIT_PATH, MODE_CALC};
+    const TITLE: &str = "boxes: calculator";
+    let mut out = Vec::new();
+    let unit = ctx.layout.at(CALC_UNIT_PATH);
+    out.push(if fs::symlink_metadata(&unit).is_ok() {
+        Check::new(
+            "boxes.calc-unit",
+            Status::Pass,
+            TITLE,
+            format!("{CALC_UNIT_PATH} is installed"),
+        )
+    } else {
+        Check::new(
+            "boxes.calc-unit",
+            Status::Fail,
+            TITLE,
+            format!(
+                "{CALC_UNIT_PATH} is missing: {}",
+                saiife_boxhost::preflight::INSTALL_HINT
+            ),
+        )
+    });
+    if !dir_readable {
+        return out;
+    }
+    let dir = ctx.layout.at(CALC_DIR);
+    let want_uid = ctx.host.user(ctx.layout.daemon_user()).map(|u| u.uid);
+    let want_gid = ctx.host.group_id(CALC_GROUP);
+    let (status, detail) = match fs::symlink_metadata(&dir) {
+        Err(e) => (Status::Fail, format!("{CALC_DIR}: {e}")),
+        Ok(m) if !m.is_dir() => (Status::Fail, format!("{CALC_DIR} is not a directory")),
+        Ok(m) => {
+            let mode = m.mode() & 0o7777;
+            let mut bad = Vec::new();
+            if Some(m.uid()) != want_uid {
+                bad.push(format!(
+                    "owner uid {} is not the daemon's ({})",
+                    m.uid(),
+                    ctx.layout.daemon_user()
+                ));
+            }
+            if Some(m.gid()) != want_gid {
+                bad.push(format!("group gid {} is not {CALC_GROUP}", m.gid()));
+            }
+            if mode != MODE_CALC {
+                bad.push(format!("mode {mode:o} is not {MODE_CALC:o}"));
+            }
+            if bad.is_empty() {
+                (
+                    Status::Pass,
+                    format!(
+                        "{CALC_DIR} is {}:{CALC_GROUP} {MODE_CALC:o}",
+                        ctx.layout.daemon_user()
+                    ),
+                )
+            } else {
+                (
+                    Status::Fail,
+                    format!(
+                        "{CALC_DIR}: {}: {}",
+                        bad.join(", "),
+                        saiife_boxhost::preflight::INSTALL_HINT
+                    ),
+                )
+            }
+        }
+    };
+    out.push(Check::new("boxes.calc-dir", status, TITLE, detail));
+    out
 }
 
 // The fixtures are a Linux machine's (`/etc/passwd`, `/proc`, nft).
@@ -2040,6 +2124,94 @@ mod tests {
         );
         assert_eq!(status(&r, "boxes.mke2fs"), Status::Fail, "{}", r.to_text());
         assert_eq!(r.exit_code(), 2);
+    }
+
+    /// Plan 52 R52-8: with boxes installed, the calculator unit must be
+    /// there and `calc/` must be the daemon's, group saiife-calc, 3770.
+    #[test]
+    fn doctor_flags_bad_calc_dir_mode() {
+        use crate::boxes_install::{
+            box_unit_path, BOXES_DIR, CALC_DIR, CALC_GROUP, CALC_UNIT_PATH, IMAGES_DIR, VAULT_DIR,
+            VMM_DIR,
+        };
+        let t = T::new(true);
+        fs::create_dir_all(t.at("/etc/systemd/system")).unwrap();
+        for tier in saiife_boxes::template::TIERS {
+            fs::write(t.at(&box_unit_path(tier)), "[Unit]\n").unwrap();
+        }
+        for d in [BOXES_DIR, IMAGES_DIR, VAULT_DIR, VMM_DIR, CALC_DIR] {
+            fs::create_dir_all(t.at(d)).unwrap();
+        }
+        // the group saiife-calc is the one the test dirs are made in
+        let gid = rustix::process::getgid().as_raw();
+        t.host.set(|s| {
+            s.groups.insert(CALC_GROUP.into(), gid);
+        });
+        let mode = |m: u32| fs::set_permissions(t.at(CALC_DIR), fs::Permissions::from_mode(m));
+        // no calc unit: an install from before the calculator
+        mode(0o3770).unwrap();
+        let r = t.doctor();
+        let u = get(&r, "boxes.calc-unit");
+        assert_eq!(u.status, Status::Fail, "{}", r.to_text());
+        assert!(
+            u.detail.contains("sudo saiife system install --boxes"),
+            "{}",
+            u.detail
+        );
+        fs::write(t.at(CALC_UNIT_PATH), "[Unit]\n").unwrap();
+        let r = t.doctor();
+        assert_eq!(
+            status(&r, "boxes.calc-unit"),
+            Status::Pass,
+            "{}",
+            r.to_text()
+        );
+        assert_eq!(
+            status(&r, "boxes.calc-dir"),
+            Status::Pass,
+            "{}",
+            r.to_text()
+        );
+        // any other mode
+        for m in [0o750, 0o770, 0o2770, 0o1770, 0o3777, 0o3771] {
+            mode(m).unwrap();
+            let r = t.doctor();
+            let d = get(&r, "boxes.calc-dir");
+            assert_eq!(d.status, Status::Fail, "{m:o}: {}", r.to_text());
+            assert!(d.detail.contains("3770"), "{}", d.detail);
+        }
+        // any other group
+        mode(0o3770).unwrap();
+        t.host.set(|s| {
+            s.groups.insert(CALC_GROUP.into(), 4243);
+        });
+        let r = t.doctor();
+        assert_eq!(
+            status(&r, "boxes.calc-dir"),
+            Status::Fail,
+            "{}",
+            r.to_text()
+        );
+        // a missing dir
+        t.host.set(|s| {
+            s.groups.remove(CALC_GROUP);
+        });
+        fs::remove_dir(t.at(CALC_DIR)).unwrap();
+        let r = t.doctor();
+        assert_eq!(
+            status(&r, "boxes.calc-dir"),
+            Status::Fail,
+            "{}",
+            r.to_text()
+        );
+        // boxes not installed at all: no calc lines
+        let t = T::new(true);
+        let r = t.doctor();
+        assert!(
+            r.checks.iter().all(|c| !c.id.starts_with("boxes.calc")),
+            "{}",
+            r.to_text()
+        );
     }
 
     /// I-B: locked, as a user outside saiife-box, `/var/lib/saiife-box`

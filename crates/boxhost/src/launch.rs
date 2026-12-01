@@ -564,6 +564,8 @@ pub fn ensure_snapshot_dir(paths: &BoxPaths) -> Result<(), String> {
 enum Mode {
     /// `<saiife> __box-vmm <dir>`: the helper checks `vm.json`, then execs.
     Helper,
+    /// `<saiife> __box-vmm <dir> --calc` (a calculator box, plan 52 R52-8).
+    HelperCalc,
     /// `<program> <argv(read_spec)>` (tests).
     Direct,
 }
@@ -605,6 +607,12 @@ pub struct ChildLauncher {
 impl ChildLauncher {
     pub fn helper(saiife_bin: PathBuf, vault: PathBuf) -> ChildLauncher {
         ChildLauncher::with_mode(saiife_bin, Mode::Helper, vault)
+    }
+
+    /// [`ChildLauncher::helper`] for calculator boxes: the helper gets
+    /// `--calc` and so checks the box dir against the calc layout.
+    pub fn helper_calc(saiife_bin: PathBuf, vault: PathBuf) -> ChildLauncher {
+        ChildLauncher::with_mode(saiife_bin, Mode::HelperCalc, vault)
     }
 
     pub fn direct(program: PathBuf, vault: PathBuf) -> ChildLauncher {
@@ -683,6 +691,9 @@ impl ChildLauncher {
         match self.mode {
             Mode::Helper => {
                 c.arg("__box-vmm").arg(&paths.dir);
+            }
+            Mode::HelperCalc => {
+                c.arg("__box-vmm").arg(&paths.dir).arg("--calc");
             }
             Mode::Direct => {
                 let spec = read_spec(paths)?;
@@ -863,6 +874,21 @@ pub fn unit_name(id: &BoxId, tier: &str) -> Result<String, String> {
     Ok(format!("saiife-box-{tier}@{s}.service"))
 }
 
+/// `saiife-calc@<id>.service`: a calculator box's unit (plan 52 R52-8), one
+/// template for every box. The id is `c` and 1 to 9 digits, the shape the
+/// polkit rule allows; nothing else is ever asked.
+pub fn calc_unit_name(id: &BoxId) -> Result<String, String> {
+    let s = id.as_str();
+    let b = s.as_bytes();
+    let ok = (2..=10).contains(&b.len()) && b[0] == b'c' && b[1..].iter().all(u8::is_ascii_digit);
+    if !ok {
+        return Err(format!(
+            "box id {s:?} cannot name a calculator unit (c<digits>)"
+        ));
+    }
+    Ok(format!("saiife-calc@{s}.service"))
+}
+
 /// The untiered unit of earlier builds, `saiife-box@<id>.service` (asked
 /// about only, read only: the polkit rule no longer lets anyone start it).
 fn legacy_unit_name(id: &BoxId) -> Result<String, String> {
@@ -876,6 +902,8 @@ fn legacy_unit_name(id: &BoxId) -> Result<String, String> {
 pub struct UnitLauncher {
     bus: std::sync::Arc<dyn UnitBus>,
     tiers: Mutex<BTreeMap<BoxId, String>>,
+    /// Calculator boxes: units named by [`calc_unit_name`], no tiers.
+    calc: bool,
 }
 
 impl UnitLauncher {
@@ -883,12 +911,25 @@ impl UnitLauncher {
         UnitLauncher {
             bus,
             tiers: Mutex::new(BTreeMap::new()),
+            calc: false,
+        }
+    }
+
+    /// The launcher of calculator boxes: `saiife-calc@c<digits>.service`,
+    /// one size, so no tier is bound or needed.
+    pub fn calc(bus: std::sync::Arc<dyn UnitBus>) -> UnitLauncher {
+        UnitLauncher {
+            calc: true,
+            ..UnitLauncher::new(bus)
         }
     }
 
     /// The box's unit; Err when no tier was bound (a record made before
     /// tiers, or a bad one).
     fn unit(&self, id: &BoxId) -> Result<String, String> {
+        if self.calc {
+            return calc_unit_name(id);
+        }
         let tier = self
             .tiers
             .lock()
@@ -943,6 +984,13 @@ impl Launcher for UnitLauncher {
     /// polkit): gone only when all of them are, so such a box can still be
     /// discarded once nothing of it runs.
     fn exited(&self, id: &BoxId) -> Option<bool> {
+        if self.calc {
+            // A name that cannot be a unit is never one that runs.
+            return Some(match calc_unit_name(id) {
+                Ok(u) => matches!(self.bus.active(&u), Ok(false)),
+                Err(_) => false,
+            });
+        }
         let Ok(unit) = self.unit(id) else {
             let units = TIERS
                 .iter()
@@ -1050,6 +1098,84 @@ mod tests {
         }
         // Not even a box id: never reaches a unit name.
         assert!(BoxId::parse("b1/../x").is_err());
+    }
+
+    #[test]
+    fn calc_unit_name_shape() {
+        let id = |s: &str| BoxId::parse(s).unwrap();
+        assert_eq!(
+            calc_unit_name(&id("c12")).unwrap(),
+            "saiife-calc@c12.service"
+        );
+        assert_eq!(
+            calc_unit_name(&id("c123456789")).unwrap(),
+            "saiife-calc@c123456789.service"
+        );
+        for bad in ["c", "b12", "c12x", "c1234567890", "c1-2", "1c", "cc1"] {
+            assert!(calc_unit_name(&id(bad)).is_err(), "{bad}");
+        }
+        // an agent box id never names a calculator unit, nor the reverse
+        assert!(unit_name(&id("c12"), "m").is_err());
+    }
+
+    /// The calculator launcher names `saiife-calc@<id>` whatever the tier,
+    /// needs no tier and refuses an agent box id before asking the bus.
+    #[test]
+    fn unit_launcher_calc_uses_the_calc_unit() {
+        let bus = std::sync::Arc::new(FakeUnitBus::new());
+        let l = UnitLauncher::calc(bus.clone());
+        let id = BoxId::parse("c7").unwrap();
+        let paths = BoxPaths::new(PathBuf::from("/x/calc/c7"));
+        l.start(&id, &paths).unwrap();
+        l.force_stop(&id).unwrap();
+        assert_eq!(
+            *bus.calls.lock().unwrap(),
+            [
+                "start saiife-calc@c7.service",
+                "stop saiife-calc@c7.service"
+            ]
+        );
+        bus.calls.lock().unwrap().clear();
+        assert_eq!(l.exited(&id), Some(true));
+        *bus.active.lock().unwrap() = Ok(true);
+        assert_eq!(l.exited(&id), Some(false));
+        *bus.active.lock().unwrap() = Err("no bus".into());
+        assert_eq!(l.exited(&id), Some(false));
+        bus.calls.lock().unwrap().clear();
+        let agent = BoxId::parse("b7").unwrap();
+        assert!(l.start(&agent, &paths).is_err());
+        assert!(l.force_stop(&agent).is_err());
+        assert_eq!(l.exited(&agent), Some(false));
+        assert!(bus.calls.lock().unwrap().is_empty());
+        assert_eq!(l.kind(), "unit");
+    }
+
+    /// `helper_calc` passes `--calc` after the dir; `helper` does not.
+    #[test]
+    fn helper_calc_passes_the_flag() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = BoxPaths::new(t.path().to_path_buf());
+        let get = |l: ChildLauncher| {
+            let c = l.command(&paths).unwrap();
+            c.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let dir = t.path().to_string_lossy().into_owned();
+        assert_eq!(
+            get(ChildLauncher::helper_calc(
+                PathBuf::from("/usr/bin/true"),
+                t.path().join("v")
+            )),
+            ["__box-vmm", dir.as_str(), "--calc"]
+        );
+        assert_eq!(
+            get(ChildLauncher::helper(
+                PathBuf::from("/usr/bin/true"),
+                t.path().join("v")
+            )),
+            ["__box-vmm", dir.as_str()]
+        );
     }
 
     /// The launcher starts the unit of the tier bound from the record; no

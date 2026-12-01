@@ -308,6 +308,10 @@ enum Cmd {
         /// The locked layout (system install) instead of the user's own.
         #[arg(long)]
         locked: bool,
+        /// A calculator box (plan 52): its dir is in the calc layout, not
+        /// the agent boxes'.
+        #[arg(long)]
+        calc: bool,
     },
     /// The box guest init and its helpers (inside the box VM only).
     #[command(name = "__guest", hide = true)]
@@ -642,8 +646,8 @@ fn main() -> ExitCode {
             false => eval::worker_main(),
         };
     }
-    if let Cmd::BoxVmm { dir, locked } = cli.command {
-        return box_vmm_helper::run(dir, locked);
+    if let Cmd::BoxVmm { dir, locked, calc } = cli.command {
+        return box_vmm_helper::run(dir, locked, calc);
     }
     if let Cmd::Guest { cmd } = cli.command {
         return guest_cmd(cmd);

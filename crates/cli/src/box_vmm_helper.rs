@@ -1,4 +1,4 @@
-//! `saiife __box-vmm <dir> [--locked]` (plan 35, Task 4): reads the box's
+//! `saiife __box-vmm <dir> [--locked] [--calc]` (plan 35, Task 4): reads the box's
 //! `vm.json` (written by the daemon at each boot, in the VMM-writable
 //! runtime dir; locked, one its own user owns is refused), refuses Landlock
 //! off and sizes above the template ceilings, checks every path in it,
@@ -9,14 +9,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[cfg(not(unix))]
-pub fn run(_dir: PathBuf, _locked: bool) -> ExitCode {
+pub fn run(_dir: PathBuf, _locked: bool, _calc: bool) -> ExitCode {
     eprintln!("saiife __box-vmm: {}", saiife_system::NOT_SUPPORTED_OS);
     ExitCode::from(3)
 }
 
 #[cfg(unix)]
-pub fn run(dir: PathBuf, locked: bool) -> ExitCode {
-    match imp::prepare(dir, locked) {
+pub fn run(dir: PathBuf, locked: bool, calc: bool) -> ExitCode {
+    match imp::prepare(dir, locked, calc) {
         Ok(mut cmd) => {
             use std::os::unix::process::CommandExt;
             let e = cmd.exec();
@@ -48,7 +48,7 @@ mod imp {
 
     /// The personal layout of the running user: the daemon's state dir
     /// (`personal_paths`, as `saiife daemon --user`) and the XDG data home.
-    fn personal() -> Result<Layout, String> {
+    fn personal(calc: bool) -> Result<Layout, String> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let paths = saiife_system::personal::personal_paths(&env, home.as_deref())?;
         let abs = |k: &str| env(k).map(PathBuf::from).filter(|p| p.is_absolute());
@@ -59,14 +59,21 @@ mod imp {
                     .map(|h| h.join(".local/share"))
             })
             .ok_or("cannot find your data dir (HOME is not set)")?;
-        Ok(Layout::personal(&paths.state_dir, &data_home))
+        Ok(if calc {
+            Layout::calc_personal(&paths.state_dir, &data_home)
+        } else {
+            Layout::personal(&paths.state_dir, &data_home)
+        })
     }
 
-    pub(super) fn prepare(dir: PathBuf, locked: bool) -> Result<Command, String> {
-        let layout = if locked {
-            Layout::locked()
-        } else {
-            personal()?
+    pub(super) fn prepare(dir: PathBuf, locked: bool, calc: bool) -> Result<Command, String> {
+        // A calculator box is checked against the calc layout only, an
+        // agent box against its own: a dir of one kind is refused by the
+        // other's flag (plan 52 R52-8).
+        let layout = match (locked, calc) {
+            (true, false) => Layout::locked(),
+            (true, true) => Layout::calc_locked(),
+            (false, c) => personal(c)?,
         };
         let allowed = Allowed::for_layout(&layout);
         let paths = BoxPaths::new(dir);

@@ -316,3 +316,55 @@ fn helper_refuses_a_spec_its_own_user_wrote_when_locked() {
     assert!(stderr(&o).contains("owned by"), "{}", stderr(&o));
     assert!(!f.out.exists(), "the VMM was not started");
 }
+
+/// A calculator box dir `<state>/calc-run/c1` beside the fixture's agent
+/// box dir, with a spec of its own.
+fn calc_fx(f: &Fx) -> (BoxPaths, LaunchSpec) {
+    let dir = f.root.join("s/saiife/broker/calc-run/c1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = BoxPaths::new(dir);
+    let spec = LaunchSpec {
+        id: BoxId::parse("c1").unwrap(),
+        ..f.spec.clone()
+    };
+    launch::write_spec(&spec, &paths).unwrap();
+    (paths, spec)
+}
+
+/// `--calc` checks the dir against the calculator layout, and only it: a
+/// calc dir without the flag, and a box dir with it, are refused (plan 52
+/// R52-8: the two kinds of box never share a unit or a layout).
+#[test]
+#[cfg(debug_assertions)]
+fn helper_calc_flag() {
+    let f = fx();
+    let (cp, _) = calc_fx(&f);
+    let run_at = |dir: &Path, flag: bool| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_saiife"));
+        c.args(["__box-vmm"]).arg(dir);
+        if flag {
+            c.arg("--calc");
+        }
+        c.env_clear()
+            .env("HOME", f.root.join("home"))
+            .env("XDG_STATE_HOME", f.root.join("s"))
+            .env("XDG_DATA_HOME", f.root.join("d"))
+            .env("XDG_RUNTIME_DIR", f.root.join("r"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("SAIIFE_TOOL_CH", &f.ch)
+            .env("SAIIFE_TEST_NO_PIN", "1")
+            .stdin(Stdio::null());
+        c.output().unwrap()
+    };
+    let o = run_at(&cp.dir, false);
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert!(stderr(&o).contains("dir"), "{}", stderr(&o));
+    assert!(!f.out.exists(), "the VMM was not started");
+    let o = run_at(&f.paths.dir, true);
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert!(stderr(&o).contains("dir"), "{}", stderr(&o));
+    assert!(!f.out.exists(), "the VMM was not started");
+    let o = run_at(&cp.dir, true);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(f.out.exists());
+}
