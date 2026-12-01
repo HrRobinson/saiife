@@ -15,6 +15,9 @@ jobs:
     env:
       # Beats rust-toolchain.toml (stable).
       RUSTUP_TOOLCHAIN: nightly-2026-10-01
+      # curve25519-dalek's AVX-512 backend is nightly-only (RUSTSEC-2026-0620):
+      # force the serial backend. Append here if RUSTFLAGS ever gains others.
+      RUSTFLAGS: --cfg curve25519_dalek_backend="serial"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
