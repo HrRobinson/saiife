@@ -13,15 +13,24 @@
 //! snapshot names (`invoices.amount`), and an alias resolves to the table it
 //! stands for. Nothing here slices a string by byte offsets: text is walked
 //! by characters, dates are parsed from ASCII bytes with `get`.
+//!
+//! Plan 50 (`preview/subquery.rs`): a `[NOT] EXISTS` (and so the rewritten
+//! `LEFT JOIN … IS NULL` anti-join) reads `that have [no] <R>` / `[not]
+//! linked to [any] <R>` from the validator's `Validated::subqueries`, a
+//! comparison with a scalar sub-query reads `where <c> is above <noun>`, and
+//! a `HAVING` holding one is phrased per conjunct (any other `HAVING` stays
+//! one fragment).
 
 use crate::schema::{Bound, Lang, Param, ParamType, Schema};
-use crate::sql::Validated;
+use crate::sql::{ScalarSub, SubQuery, Validated};
 use ring::digest;
 use sqlparser::ast::{
     BinaryOperator, DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
     GroupByExpr, LimitClause, ObjectNamePart, OrderByKind, OrderBySort, Query, Select, SelectItem,
-    SetExpr, TableFactor, TableWithJoins, UnaryOperator, Value,
+    SetExpr, TableFactor, TableWithJoins, UnaryOperator, Value, With,
 };
+
+mod subquery;
 
 /// The reserved prefix of planner-chosen reference names (see `sql.rs`).
 const RESERVED: &str = "_p_";
@@ -46,6 +55,11 @@ pub fn preview(v: &Validated, params: &[Param], schema: &Schema, lang: Lang) -> 
         aliases: Vec::new(),
         tables: Vec::new(),
         fragments: 0,
+        sources: &v.sources,
+        subqueries: &v.subqueries,
+        scalars: &v.scalars,
+        exists_at: 0,
+        with: v.ast.with.as_ref(),
     };
     let body = describe(&mut cx, v);
     let text = match lang {
@@ -79,6 +93,15 @@ struct Cx<'a> {
     /// The tables of the block's `FROM` and joins, in order, no duplicates.
     tables: Vec<String>,
     fragments: usize,
+    /// Plan 50 (R4): the validator's outermost sources, `[NOT] EXISTS`
+    /// predicates (the n-th `Expr::Exists` of the outer WHERE is
+    /// `subqueries[n]`, `exists_at` counts them) and scalar sub-queries, and
+    /// the method's `WITH` (a scalar over a CTE is listed behind it).
+    sources: &'a [String],
+    subqueries: &'a [SubQuery],
+    scalars: &'a [ScalarSub],
+    exists_at: usize,
+    with: Option<&'a With>,
 }
 
 impl Cx<'_> {
@@ -718,6 +741,12 @@ fn range_phrase(cx: &Cx, base: &str) -> Option<String> {
 fn where_phrases(cx: &mut Cx, e: &Expr) -> Vec<String> {
     let mut cs = Vec::new();
     conjuncts(e, &mut cs);
+    conjunct_phrases(cx, &cs)
+}
+
+/// The phrases of a block's `WHERE` conjuncts, in order. A `[NOT] EXISTS`
+/// or a comparison with a scalar sub-query goes to [`subquery`] (R4).
+fn conjunct_phrases(cx: &mut Cx, cs: &[&Expr]) -> Vec<String> {
     let bounds: Vec<Option<(String, String, bool)>> =
         cs.iter().map(|c| range_bound(cx, c)).collect();
     let mut used = vec![false; cs.len()];
@@ -744,6 +773,10 @@ fn where_phrases(cx: &mut Cx, e: &Expr) -> Vec<String> {
             }
         }
         used[i] = true;
+        if let Some(p) = subquery::where_conjunct(cx, cs[i]) {
+            out.push(p);
+            continue;
+        }
         match pred_phrase(cx, cs[i]) {
             Some(p) => out.push(p),
             None => {
@@ -1032,11 +1065,19 @@ fn describe(cx: &mut Cx, v: &Validated) -> String {
     }
     let mut tails: Vec<String> = Vec::new();
     if let Some(h) = &sel.having {
-        let f = cx.frag(&h.to_string());
-        tails.push(cx.t(
-            &format!("keeping only groups where {f}"),
-            &format!("beholder kun grupper hvor {f}"),
-        ));
+        // R5: phrased per conjunct only when it holds a scalar comparison;
+        // otherwise the whole clause is one fragment, as before plan 50.
+        let p = match subquery::having_phrase(cx, h) {
+            Some(p) => p,
+            None => {
+                let f = cx.frag(&h.to_string());
+                cx.t(
+                    &format!("keeping only groups where {f}"),
+                    &format!("beholder kun grupper hvor {f}"),
+                )
+            }
+        };
+        tails.push(p);
     }
     if let Some(o) = order_phrase(cx, q) {
         tails.push(o);
