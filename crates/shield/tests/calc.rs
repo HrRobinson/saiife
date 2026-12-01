@@ -898,3 +898,79 @@ fn pinned_entity_without_children_answers() {
         }
     );
 }
+
+// ---- plan 50 Task 8: a ratio of two scalar sub-queries ----
+
+const PAID_SHARE: &str = "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.status = 'paid') / \
+    (SELECT COUNT(*) FROM invoices k) AS share";
+
+/// The one REAL cell of a one-row result.
+fn real_of(rs: &saiife_shield::calc::ResultSet) -> f64 {
+    match rs.rows.as_slice() {
+        [row] => match row.as_slice() {
+            [CellValue::Real(x)] => *x,
+            other => panic!("not one real: {other:?}"),
+        },
+        other => panic!("not one row: {other:?}"),
+    }
+}
+
+#[test]
+fn scalar_ratio_guarded() {
+    let mut db = fixture();
+    // A real division (F-b), equal to the plain-SQL reference.
+    let val = v(PAID_SHARE, &[]);
+    assert_eq!(val.scalars.len(), 2);
+    let got = real_of(&run(&mut db, &val, &[], &[], &caps()).unwrap());
+    let want: f64 = db
+        .query_row(
+            "SELECT 1.0 * (SELECT COUNT(*) FROM invoices WHERE status = 'paid') / \
+             (SELECT COUNT(*) FROM invoices)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(got > 0.0 && got < 1.0, "{got}");
+    assert_eq!(got, want);
+
+    // A SUM divisor over no rows is NULL: the guard refuses before the
+    // method runs (R9), never a NULL or 0 answer.
+    let sql = "SELECT (SELECT SUM(k.amount) FROM invoices k WHERE k.status = 'paid') / \
+        (SELECT SUM(k.amount) FROM invoices k WHERE k.issued >= :p2_from \
+        AND k.issued < :p2_to) AS share";
+    let ps = vec![date_range("p2", "2099-01-01", "2100-01-01")];
+    let val = v(sql, &ps);
+    assert_eq!(val.scalars.len(), 2);
+    let f = fail(run(&mut db, &val, &[], &ps, &caps()));
+    assert_eq!((f.class, f.empty_for), (ErrorClass::EmptyResult, None));
+    // A NULL dividend refuses the same way.
+    let sql = "SELECT (SELECT SUM(k.amount) FROM invoices k WHERE k.issued >= :p2_from \
+        AND k.issued < :p2_to) / (SELECT SUM(k.amount) FROM invoices k) AS share";
+    let val = v(sql, &ps);
+    let f = fail(run(&mut db, &val, &[], &ps, &caps()));
+    assert_eq!((f.class, f.empty_for), (ErrorClass::EmptyResult, None));
+    // The same range over rows that exist runs.
+    let ps = vec![date_range("p2", "2026-01-01", "2026-03-01")];
+    let val = v(sql, &ps);
+    let got = real_of(&run(&mut db, &val, &[], &ps, &caps()).unwrap());
+    assert!(got > 0.0 && got < 1.0, "{got}");
+
+    // A COUNT divisor over no rows is 0, not NULL: the guard passes, SQLite
+    // divides by 0 to NULL, and the filler refuses the NULL cell.
+    let sql = "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.status = 'paid') / \
+        (SELECT COUNT(*) FROM invoices k WHERE k.issued >= :p2_from \
+        AND k.issued < :p2_to) AS share";
+    let ps = vec![date_range("p2", "2099-01-01", "2100-01-01")];
+    let val = v(sql, &ps);
+    let rs = run(&mut db, &val, &[], &ps, &caps()).unwrap();
+    assert_eq!(rs.rows, vec![vec![CellValue::Null]]);
+    let t = saiife_shield::template::parse_template(
+        "{ratio_percent(share)} are paid.",
+        &rs.columns,
+        &ps,
+        100,
+    )
+    .unwrap();
+    let e = saiife_shield::template::fill(&t, &rs, &ps, Lang::En).unwrap_err();
+    assert_eq!(e.class, ErrorClass::CheckFailed);
+}

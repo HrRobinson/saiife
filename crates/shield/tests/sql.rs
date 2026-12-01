@@ -3725,3 +3725,135 @@ fn left_antijoin_after_inner_join() {
     assert_eq!(v.subqueries.len(), 2);
     prepares(&v.sql);
 }
+
+// ---- plan 50 Task 8: a ratio of two scalar sub-queries in the outermost SELECT ----
+
+const PAID_K: &str = "(SELECT COUNT(*) FROM invoices k WHERE k.status = 'paid')";
+const ALL_K: &str = "(SELECT COUNT(*) FROM invoices k)";
+
+#[test]
+fn scalar_ratio_output() {
+    let v = ok(&format!("SELECT {PAID_K} / {ALL_K} AS share"));
+    prepares(&v.sql);
+    // F-b: the left operand renders cast to REAL (never integer division).
+    assert!(
+        v.sql.starts_with("SELECT CAST((SELECT COUNT(*) FROM "),
+        "{}",
+        v.sql
+    );
+    assert!(
+        v.sql.contains(" AS REAL) / (SELECT COUNT(*) FROM "),
+        "{}",
+        v.sql
+    );
+    // R9: both operands are listed for the calculator's null guard.
+    assert_eq!(v.scalars.len(), 2, "{:?}", v.scalars);
+    for s in &v.scalars {
+        prepares(&s.sql);
+    }
+    assert_eq!(v.output_columns(), vec!["share".to_string()]);
+    assert_eq!(v.aggregates_nullable, vec![0]);
+    assert!(!v.count_only);
+    assert!(v.sources.is_empty() && v.joins.is_empty());
+    assert!(v.entity_filters.is_empty() && v.subqueries.is_empty());
+    // Sums with filters and a range, two outputs.
+    let v = ok(
+        "SELECT (SELECT SUM(k.amount) FROM invoices k WHERE k.status = 'paid' \
+         AND k.issued >= :p3_from AND k.issued < :p3_to) / (SELECT SUM(k.amount) \
+         FROM invoices k WHERE k.issued >= :p3_from AND k.issued < :p3_to) AS share, \
+         (SELECT COUNT(*) FROM customers c WHERE c.city = :p4) / \
+         (SELECT COUNT(*) FROM customers c) AS city_share",
+    );
+    prepares(&v.sql);
+    assert_eq!(v.scalars.len(), 4);
+    // `S / S` has the same leaves on both sides.
+    for sql in [
+        format!("SELECT {ALL_K} / {ALL_K} AS share"),
+        format!("SELECT {PAID_K} / {PAID_K} AS share"),
+        format!("SELECT {PAID_K} - {PAID_K} AS d"),
+    ] {
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+    // Two outputs with one fingerprint.
+    assert_eq!(
+        refused(&format!(
+            "SELECT {PAID_K} / {ALL_K} AS a, {PAID_K} / {ALL_K} AS b"
+        )),
+        ErrorClass::ConstructNotAllowed
+    );
+    for sql in [
+        // A scalar output alone.
+        format!("SELECT {ALL_K} AS n"),
+        format!("SELECT ({ALL_K}) AS n"),
+        // Beside a plain aggregate or a constant, or with no FROM-less block.
+        format!("SELECT {PAID_K} / {ALL_K} AS share, COUNT(*) AS n"),
+        format!("SELECT {PAID_K} / {ALL_K} AS share FROM invoices i"),
+        format!("SELECT COUNT(*) AS n, {PAID_K} / {ALL_K} AS share FROM invoices i"),
+        format!("SELECT COUNT(*) / {ALL_K} AS share FROM invoices i"),
+        // Two operators, or a nested operand.
+        format!("SELECT ({PAID_K} - {ALL_K}) / {ALL_K} AS g"),
+        format!("SELECT {PAID_K} / {ALL_K} - {PAID_K} AS g"),
+        // The block adds nothing around the ratio.
+        format!("SELECT DISTINCT {PAID_K} / {ALL_K} AS share"),
+        format!("SELECT {PAID_K} / {ALL_K} AS share ORDER BY share"),
+        format!("SELECT {PAID_K} / {ALL_K} AS share LIMIT 1"),
+        format!("SELECT {PAID_K} / {ALL_K} AS share GROUP BY share"),
+        format!("SELECT {PAID_K} / {ALL_K} AS share HAVING share > 1"),
+        // A scalar operand in a CTE.
+        format!("WITH t AS (SELECT {PAID_K} / {ALL_K} AS share) SELECT t.share FROM t"),
+        format!(
+            "WITH t AS (SELECT i.status AS s, COUNT(*) / {ALL_K} AS share FROM invoices i \
+             GROUP BY i.status) SELECT t.s, t.share FROM t"
+        ),
+        // A scalar inside an aggregate or a WHERE equality is no operand.
+        format!("SELECT COUNT(*) AS n FROM invoices i WHERE i.amount = {PAID_K} / {ALL_K}"),
+        // A correlated operand.
+        "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.customer_id = c.id) / \
+         (SELECT COUNT(*) FROM invoices k) AS share"
+            .to_string(),
+    ] {
+        let class = refused(&sql);
+        assert!(
+            matches!(
+                class,
+                ErrorClass::ConstructNotAllowed | ErrorClass::UnknownColumn
+            ),
+            "{sql}: {class:?}"
+        );
+    }
+    // These name no column outside a scalar: construct_not_allowed exactly.
+    for sql in [
+        format!("SELECT {ALL_K} AS n"),
+        format!("SELECT {PAID_K} / {ALL_K} AS share FROM invoices i"),
+        format!("SELECT ({PAID_K} - {ALL_K}) / {ALL_K} AS g"),
+        format!("WITH t AS (SELECT {PAID_K} / {ALL_K} AS share) SELECT t.share FROM t"),
+        format!("SELECT {PAID_K} / {ALL_K} AS share ORDER BY share"),
+    ] {
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+    // An unnamed ratio needs its alias; a scalar over DATE is no operand;
+    // the scalars keep R50-4's rules (no alias inside, no JOIN, depth 1).
+    for sql in [
+        format!("SELECT {PAID_K} / {ALL_K}"),
+        "SELECT (SELECT MAX(k.issued) FROM invoices k) / (SELECT COUNT(*) FROM invoices k) AS x"
+            .to_string(),
+        "SELECT (SELECT COUNT(*) AS n FROM invoices k) / (SELECT SUM(k.amount) FROM invoices k) \
+         AS x"
+            .to_string(),
+        "SELECT (SELECT SUM(k.amount) FROM invoices k JOIN customers c ON c.id = k.customer_id) \
+         / (SELECT SUM(k.amount) FROM invoices k) AS x"
+            .to_string(),
+        "SELECT (SELECT COUNT(DISTINCT k.customer_id) FROM invoices k) / \
+         (SELECT COUNT(*) FROM customers c) AS x"
+            .to_string(),
+    ] {
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+    // An entity parameter inside a scalar stays refused (R50-1).
+    class_of(
+        "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.customer_id = :p1) / \
+         (SELECT COUNT(*) FROM invoices k) AS x",
+        &schema(),
+        &params(),
+    );
+}

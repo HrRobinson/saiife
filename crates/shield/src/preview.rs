@@ -999,7 +999,13 @@ fn describe(cx: &mut Cx, v: &Validated) -> String {
             }
         };
         let target = |phrases: &Vec<String>| phrases.is_empty();
-        if let Some(a) = agg_of(cx, e) {
+        if let Some(p) = subquery::ratio_output(cx, e) {
+            if target(&phrases) {
+                phrases.push(p);
+            } else {
+                extras.push(p);
+            }
+        } else if let Some(a) = agg_of(cx, e) {
             let p = match agg_phrase(cx, &a) {
                 Some(p) => p,
                 None => {

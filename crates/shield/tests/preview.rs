@@ -1062,3 +1062,64 @@ fn never_model_text_subqueries() {
         assert!(!pa.text.contains("paid") && !pa.text.contains("ignore"));
     }
 }
+
+// ---- plan 50 Task 8: a ratio of two scalar sub-queries ----
+
+#[test]
+fn scalar_ratio_preview_en_da() {
+    let sql = "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.status = 'paid') / \
+               (SELECT COUNT(*) FROM invoices k) AS share";
+    let p = en(sql);
+    assert_eq!(
+        p.text,
+        "I'm computing the ratio of the number of invoices with status 'paid' \
+         to the number of invoices."
+    );
+    assert_eq!(p.fragments, 0);
+    let p = da(sql);
+    assert_eq!(
+        p.text,
+        "Jeg beregner forholdet mellem antallet af invoices med status 'paid' \
+         og antallet af invoices."
+    );
+    assert_eq!(p.fragments, 0);
+    // With a range in both scalars, and a second ratio.
+    let sql = "SELECT (SELECT SUM(k.amount) FROM invoices k WHERE k.status = 'paid' \
+               AND k.issued >= :p2_from AND k.issued < :p2_to) / (SELECT SUM(k.amount) \
+               FROM invoices k WHERE k.issued >= :p2_from AND k.issued < :p2_to) AS share, \
+               (SELECT COUNT(*) FROM customers c WHERE c.segment = 'a') / \
+               (SELECT COUNT(*) FROM customers c) AS city_share";
+    let ps = drop_unused(
+        sql,
+        params_with(range("p2", "2025-01-01", "2026-01-01", "2025")),
+    );
+    let v = validated(sql, &ps);
+    let p = preview(&v, &ps, &schema(), Lang::En);
+    assert_eq!(
+        p.text,
+        "I'm computing the ratio of the total amount of invoices with status 'paid' in 2025 \
+         to the total amount of invoices in 2025, and computing the ratio of the number of \
+         customers with segment 'a' to the number of customers."
+    );
+    assert_eq!(p.fragments, 0);
+    let p = preview(&v, &ps, &schema(), Lang::Da);
+    assert_eq!(
+        p.text,
+        "Jeg beregner forholdet mellem summen af amount for invoices med status 'paid' i 2025 \
+         og summen af amount for invoices i 2025, og beregner forholdet mellem antallet af \
+         customers med segment 'a' og antallet af customers."
+    );
+    // Another operator between scalars, or a scalar the validator did not
+    // list, is a counted fragment.
+    let sql = "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.status = 'paid') - \
+               (SELECT COUNT(*) FROM invoices k) AS d";
+    let p = en(sql);
+    assert_eq!(p.fragments, 1, "{}", p.text);
+    assert!(p.text.starts_with("I'm computing "), "{}", p.text);
+    let sql = "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.status = 'paid') / \
+               (SELECT COUNT(*) FROM invoices k) AS share";
+    let mut v = validated(sql, &drop_unused(sql, params()));
+    v.scalars.truncate(1);
+    let p = preview(&v, &[], &schema(), Lang::En);
+    assert_eq!(p.fragments, 1, "{}", p.text);
+}

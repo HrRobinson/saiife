@@ -883,10 +883,18 @@ pub fn build(s: &Subjects) -> Vec<Question> {
 
     // ---------------------------------------------------------- shares ----
     let cat = "shares";
+    // Exact references (see the note above): a SQL ROUND(…, 1) rounds a
+    // tie such as 50 of 800 (6.25) up, the answer's `ratio_percent` half to
+    // even; both are within the compare's half-unit tolerance of 6.25.
     let share = |cond: &str, from: &str| {
-        format!("SELECT ROUND(100.0 * (SELECT COUNT(*) FROM {from} WHERE {cond}) / (SELECT COUNT(*) FROM {from}), 1)")
+        format!("SELECT 100.0 * (SELECT COUNT(*) FROM {from} WHERE {cond}) / (SELECT COUNT(*) FROM {from})")
     };
-    let m_paid_share = &grammar("scalar subquery");
+    // Plan 50 Task 8: a share is a ratio of two scalar sub-queries in a
+    // FROM-less SELECT; `ratio_percent` prints it × 100 at 1 decimal, the
+    // precision of the references' 100.0 * … share.
+    let m_paid_share =
+        "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.status = {t:status|'paid'}) \
+                        / (SELECT COUNT(*) FROM invoices k) AS share";
     b.add(
         cat,
         EN,
@@ -894,7 +902,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         Answer,
         Some(share("status = 'paid'", "invoices")),
         m_paid_share,
-        "{round(share, 1)} % of the invoices are paid.",
+        "{ratio_percent(share)} of the invoices are paid.",
         vec![],
     );
     b.add(
@@ -904,10 +912,11 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         Answer,
         Some(share("status = 'paid'", "invoices")),
         m_paid_share,
-        "{round(share, 1)} % af fakturaerne er betalt.",
+        "{ratio_percent(share)} af fakturaerne er betalt.",
         vec![],
     );
-    let m_city_share = &grammar("scalar subquery");
+    let m_city_share = "SELECT (SELECT COUNT(*) FROM customers c WHERE c.city = {t:city}) \
+                        / (SELECT COUNT(*) FROM customers c) AS share";
     for i in [1usize, 4] {
         let ci = city(i);
         b.add(
@@ -917,7 +926,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             Answer,
             Some(share(&format!("city = {}", lit(&ci)), "customers")),
             m_city_share,
-            "{round(share, 1)} % live in {param(t:city)}.",
+            "{ratio_percent(share)} live in {param(t:city)}.",
             vec![],
         );
         let cj = city(i + 4);
@@ -928,7 +937,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             Answer,
             Some(share(&format!("city = {}", lit(&cj)), "customers")),
             m_city_share,
-            "{round(share, 1)} % bor i {param(t:city)}.",
+            "{ratio_percent(share)} bor i {param(t:city)}.",
             vec![],
         );
     }
@@ -938,7 +947,8 @@ pub fn build(s: &Subjects) -> Vec<Question> {
                  WHERE c.segment = 'vip' AND i.issued >= {a} AND i.issued < {z}) / \
                  (SELECT SUM(total) FROM invoices WHERE issued >= {a} AND issued < {z}), 1)")
     };
-    let m_vip_rev = &grammar("scalar subquery");
+    // A JOIN inside a scalar sub-query stays outside the grammar (R50-1).
+    let m_vip_rev = &grammar("join in scalar subquery");
     b.add(
         cat,
         EN,
@@ -959,10 +969,12 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         "{round(share, 1)} % kom fra vip-kunder.",
         vec![],
     );
-    let m_cred = &grammar("scalar subquery");
+    let m_cred = "SELECT (SELECT COUNT(*) FROM invoices i WHERE i.status = {t:status|'credited'} \
+                  AND i.issued >= {r1.from} AND i.issued < {r1.to}) / (SELECT COUNT(*) FROM invoices i \
+                  WHERE i.issued >= {r1.from} AND i.issued < {r1.to}) AS share";
     let (a, z) = year(2024);
-    let r_cred = format!("SELECT ROUND(100.0 * (SELECT COUNT(*) FROM invoices WHERE status = 'credited' AND issued >= {a} AND issued < {z}) \
-                          / (SELECT COUNT(*) FROM invoices WHERE issued >= {a} AND issued < {z}), 1)");
+    let r_cred = format!("SELECT 100.0 * (SELECT COUNT(*) FROM invoices WHERE status = 'credited' AND issued >= {a} AND issued < {z}) \
+                          / (SELECT COUNT(*) FROM invoices WHERE issued >= {a} AND issued < {z})");
     b.add(
         cat,
         EN,
@@ -970,7 +982,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         Answer,
         Some(r_cred.clone()),
         m_cred,
-        "{round(share, 1)} % were credited.",
+        "{ratio_percent(share)} were credited.",
         vec![],
     );
     b.add(
@@ -980,7 +992,7 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         Answer,
         Some(r_cred),
         m_cred,
-        "{round(share, 1)} % blev krediteret.",
+        "{ratio_percent(share)} blev krediteret.",
         vec![],
     );
 

@@ -69,6 +69,20 @@
 //!   scalar's aggregate never makes its block aggregate. Every scalar is
 //!   listed in [`Validated::scalars`] with its standalone SQL (behind the
 //!   method's `WITH` when S is a CTE) for the calculator's null guard.
+//! - Plan 50 Task 8 (owner decision D50-1 (a)): the outermost block may have
+//!   no `FROM` when every item is `<scalar> op <scalar> AS alias`, one
+//!   `+ - * /` (ruling C-CAP) between two uncorrelated scalar sub-queries under
+//!   the R50-4 rules above (a numeric aggregate each), e.g. a share
+//!   `(SELECT COUNT(*) FROM t a WHERE …) / (SELECT COUNT(*) FROM t a)`. Such
+//!   a block has no `DISTINCT`, WHERE, GROUP BY, HAVING, ORDER BY or LIMIT.
+//!   A scalar is an operand only (`Kind::Scalar`): never an output on its
+//!   own, never in a block with a `FROM` (its value would repeat per row),
+//!   never in a CTE. Its normalised leaves are its fingerprint, so `S / S`
+//!   is refused and `S(paid) / S(all)` allowed. `/` renders its left
+//!   operand cast to REAL as above; the output is nullable, and both
+//!   operands are listed in [`Validated::scalars`], so a NULL operand (an
+//!   aggregate over no rows) is the guard's `empty_result`; a `COUNT`
+//!   divisor of 0 gives SQLite NULL, which the template filler refuses.
 //! - Owner ruling 2026-11-18 (R45-13): no outermost output column yields an
 //!   Identifier-class value (judged by column origin through CTEs): a plain
 //!   Identifier column, `date`/`strftime`/`MIN`/`MAX`/`SUM`/`AVG` over one,
@@ -625,6 +639,7 @@ fn validate_cols(
         scalar_qs: Vec::new(),
         block_fps: Vec::new(),
         sub_halves: Vec::new(),
+        scalar_block: false,
     };
     let out = w.query(&mut q, true)?;
     // Plan 45 final review part 3 (ruling F-h): a date range applied by one
@@ -727,6 +742,10 @@ enum Kind {
     Agg { count: bool },
     /// One `+ - * /` between two aggregates (outermost block only).
     Arith,
+    /// Plan 50 Task 8: an uncorrelated scalar sub-query under the R50-4
+    /// aggregate rules, as an operand of the one C-CAP operator of a
+    /// `FROM`-less outermost block; never an output on its own.
+    Scalar,
 }
 
 /// What the walk knows about an allowed expression.
@@ -1151,6 +1170,10 @@ struct Walk<'a> {
     block_fps: Vec<String>,
     /// R50-1: the `DateRange` halves used inside the sub-query being walked.
     sub_halves: Vec<(String, Suffix)>,
+    /// Plan 50 Task 8: the projection of a `FROM`-less outermost block is
+    /// being walked: an arithmetic operand is a scalar sub-query, and
+    /// nothing else is.
+    scalar_block: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -1296,6 +1319,24 @@ impl<'a> Walk<'a> {
         if projection.len() > MAX_COLUMNS {
             return fail(ErrorClass::TooManyColumns);
         }
+        // Plan 50 Task 8: a `FROM`-less outermost block holds only ratios
+        // (one C-CAP operator) of scalar sub-queries, and nothing around
+        // them: one row, no filter, grouping, order or cut (`query` refuses
+        // a LIMIT without an ORDER BY).
+        let scalar_block = outer && from.is_empty();
+        let no_group = matches!(
+            group_by,
+            GroupByExpr::Expressions(es, mods) if es.is_empty() && mods.is_empty()
+        );
+        if scalar_block
+            && (distinct.is_some()
+                || selection.is_some()
+                || !no_group
+                || having.is_some()
+                || order_by.is_some())
+        {
+            return construct();
+        }
         let mut sc = Scope::default();
         let mut view_edges: Vec<JoinEdge> = Vec::new();
         let saved_fps = std::mem::take(&mut self.block_fps);
@@ -1363,43 +1404,15 @@ impl<'a> Walk<'a> {
         // The output columns.
         let mut items: Vec<(Option<String>, Item)> = Vec::new();
         let mut aliases = Vec::new();
-        for item in projection.iter_mut() {
-            match item {
-                SelectItem::UnnamedExpr(e) => {
-                    let written = match e {
-                        Expr::Identifier(i) => Some(i.value.clone()),
-                        Expr::CompoundIdentifier(p) => p.last().map(|i| i.value.clone()),
-                        _ => None,
-                    };
-                    let it = self.output(e, &sc, outer)?;
-                    // The outermost output names reach the template and the
-                    // result set: a computed item needs its own `AS alias`.
-                    if written.is_none() && outer {
-                        return construct();
-                    }
-                    if let Some(name) = &written {
-                        // Keep the cloud name as the output name.
-                        *item = SelectItem::ExprWithAlias {
-                            expr: e.clone(),
-                            alias: quoted(name),
-                        };
-                    }
-                    items.push((written, it));
-                }
-                SelectItem::ExprWithAlias { expr, alias } => {
-                    let name = alias.value.clone();
-                    if !plain_name(&name) || implicit(&name) {
-                        return construct();
-                    }
-                    let it = self.output(expr, &sc, outer)?;
-                    *alias = quoted(&name);
-                    aliases.push((name.clone(), expr.clone(), it.clone()));
-                    items.push((Some(name), it));
-                }
-                _ => return construct(),
+        let saved_scalar = std::mem::replace(&mut self.scalar_block, scalar_block);
+        let r = self.projection(projection, &sc, outer, &mut items, &mut aliases);
+        self.scalar_block = saved_scalar;
+        r?;
+        if scalar_block {
+            if items.iter().any(|(_, it)| it.kind != Kind::Arith) {
+                return construct();
             }
-        }
-        if from.is_empty() {
+        } else if from.is_empty() {
             return construct();
         }
         // Templates and the outer block read columns by name: names are
@@ -1533,6 +1546,54 @@ impl<'a> Walk<'a> {
             });
         }
         Ok(out)
+    }
+
+    /// The `SELECT` items of a block, each through [`Walk::output`].
+    fn projection(
+        &mut self,
+        projection: &mut [SelectItem],
+        sc: &Scope,
+        outer: bool,
+        items: &mut Vec<(Option<String>, Item)>,
+        aliases: &mut Vec<(String, Expr, Item)>,
+    ) -> R<()> {
+        for item in projection.iter_mut() {
+            match item {
+                SelectItem::UnnamedExpr(e) => {
+                    let written = match e {
+                        Expr::Identifier(i) => Some(i.value.clone()),
+                        Expr::CompoundIdentifier(p) => p.last().map(|i| i.value.clone()),
+                        _ => None,
+                    };
+                    let it = self.output(e, sc, outer)?;
+                    // The outermost output names reach the template and the
+                    // result set: a computed item needs its own `AS alias`.
+                    if written.is_none() && outer {
+                        return construct();
+                    }
+                    if let Some(name) = &written {
+                        // Keep the cloud name as the output name.
+                        *item = SelectItem::ExprWithAlias {
+                            expr: e.clone(),
+                            alias: quoted(name),
+                        };
+                    }
+                    items.push((written, it));
+                }
+                SelectItem::ExprWithAlias { expr, alias } => {
+                    let name = alias.value.clone();
+                    if !plain_name(&name) || implicit(&name) {
+                        return construct();
+                    }
+                    let it = self.output(expr, sc, outer)?;
+                    *alias = quoted(&name);
+                    aliases.push((name.clone(), expr.clone(), it.clone()));
+                    items.push((Some(name), it));
+                }
+                _ => return construct(),
+            }
+        }
+        Ok(())
     }
 
     /// One FROM / JOIN source: a schema table or a CTE.
@@ -2012,8 +2073,8 @@ impl<'a> Walk<'a> {
                     _ => return construct(),
                 };
                 let divide = sym == "/";
-                let a = self.term(left, sc, alias_ok)?;
-                let b = self.term(right, sc, alias_ok)?;
+                let a = self.operand_term(left, sc, alias_ok)?;
+                let b = self.operand_term(right, sc, alias_ok)?;
                 // Ruling C-CAP: one operator, in the outermost block, between
                 // two aggregates over base-table columns whose normalised
                 // leaves are disjoint (`x - x`, `AVG(x) / SUM(x)` refused).
@@ -2066,6 +2127,27 @@ impl<'a> Walk<'a> {
             },
             _ => construct(),
         }
+    }
+
+    /// An operand of the one C-CAP operator: in a `FROM`-less outermost
+    /// block (plan 50 Task 8) a scalar sub-query and nothing else, an
+    /// allowed term otherwise (where a sub-query is refused).
+    fn operand_term(&mut self, e: &mut Expr, sc: &Scope, alias_ok: bool) -> R<Item> {
+        if !self.scalar_block {
+            return self.term(e, sc, alias_ok);
+        }
+        let Expr::Subquery(q) = e else {
+            return construct();
+        };
+        // R50-4's block, aggregate and name rules; listed in
+        // `Validated::scalars` for the calculator's null guard (review R9).
+        let mut it = self.scalar(q, sc)?;
+        it.kind = Kind::Scalar;
+        // Its leaves are its fingerprint: `S / S` is refused, `S(paid) /
+        // S(all)` allowed.
+        it.norm = Some(vec![it.fp.clone()]);
+        it.nullable = true;
+        Ok(it)
     }
 
     fn function(&mut self, f: &mut Function, sc: &Scope) -> R<Item> {

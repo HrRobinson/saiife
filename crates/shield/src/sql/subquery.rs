@@ -500,7 +500,9 @@ impl Walk<'_> {
         let saved_outer = std::mem::replace(&mut self.outer, false);
         let saved_limited = std::mem::replace(&mut self.limited, false);
         let saved_halves = std::mem::take(&mut self.sub_halves);
+        let saved_scalar = std::mem::replace(&mut self.scalar_block, false);
         let r = self.sub_walk(q, outer, item);
+        self.scalar_block = saved_scalar;
         let halves = std::mem::replace(&mut self.sub_halves, saved_halves);
         self.agg_seen = saved_agg;
         self.outer = saved_outer;

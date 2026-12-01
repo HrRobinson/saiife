@@ -12,6 +12,12 @@
 //!   is above <noun>`); the scalar must be listed in
 //!   `Validated::scalars`.
 //!
+//! - Plan 50 Task 8: an output `<scalar> / <scalar>` of a `FROM`-less
+//!   outermost block (the left operand rendered cast to REAL) reads
+//!   `computing the ratio of <noun> to <noun>` (da `beregner forholdet
+//!   mellem <noun> og <noun>`); both scalars must be listed in
+//!   `Validated::scalars`. Another operator between scalars is a fragment.
+//!
 //! Every mismatch or form without a phrase is a counted fragment, never
 //! dropped. Nothing is phrased before every check has passed, so a part
 //! that falls back to a fragment never leaves inner fragments behind.
@@ -352,5 +358,32 @@ fn having_scalar(cx: &mut Cx, subject: &Expr, op: &BinaryOperator, q: &Query) ->
     Some(cx.t(
         &format!("whose {agg} is {en} {noun}"),
         &format!("hvor {agg} er {da} {noun}"),
+    ))
+}
+
+/// Plan 50 Task 8: an output `<scalar> / <scalar>` (the left one cast to
+/// REAL by the validator): `computing the ratio of <noun> to <noun>`.
+/// `None` for any other output, which keeps its fragment.
+pub(super) fn ratio_output(cx: &mut Cx, e: &Expr) -> Option<String> {
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Divide,
+        right,
+    } = unnest(e)
+    else {
+        return None;
+    };
+    let left = match unnest(left) {
+        Expr::Cast { expr, .. } => unnest(expr),
+        other => other,
+    };
+    let (Expr::Subquery(a), Expr::Subquery(b)) = (left, unnest(right)) else {
+        return None;
+    };
+    let a = scalar_noun(cx, a)?;
+    let b = scalar_noun(cx, b)?;
+    Some(cx.t(
+        &format!("computing the ratio of {a} to {b}"),
+        &format!("beregner forholdet mellem {a} og {b}"),
     ))
 }
