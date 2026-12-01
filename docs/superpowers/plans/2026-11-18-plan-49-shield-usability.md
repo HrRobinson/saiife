@@ -351,6 +351,8 @@ T2 and T4 need only shield-dev a136ebe8, so they can start before plan 45 merges
 
 ## Owner decisions
 
+**Status (owner, 2026-11-18): D1–D12 are all approved as recommended below.** D1 and D2 unblock Tasks 8 and 10 (`blind:show` is the new touch class), D3 fixes Task 4's prompt-with-default, D10 unblocks Task 6 (the spec §2.1.2 row is amended as recommended), D12 approves R49-1 and R49-5's checker change.
+
 - **D1 Hidden identifier outputs.** Allow a method to output a plain Identifier column when the answer shows each value as `[hidden A]` and reveals it only per value with a touch (R49-6)? Without it, every top-N or list of customers or products stays refused under R45-13 and the reveal has nothing to reveal. Recommendation: yes.
 - **D2 Touch class for a local reveal.** Spec §2.1.4 defines `blind:reveal` as "a real value would leave". A local display is not leaving. Recommendation: a new class `blind:show` (spec §2.1.4 gets one row), and keep `blind:reveal` for values that would leave.
 - **D3 Year-less periods.** Should saiife ask with a default (the latest finished period) or resolve silently? Recommendation: ask with the default, and resolve `this`/`last quarter` with no prompt. The preview always names the period.

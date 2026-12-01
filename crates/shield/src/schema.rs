@@ -473,6 +473,23 @@ pub struct Param {
     pub bound: Option<Bound>,
     /// Local only: never sent to the cloud.
     pub display: String,
+    /// Plan 49 R49-4: what the parameter is for, when the parameterizer
+    /// knows it. Local only: the envelope lists the type tag alone
+    /// (`integer` for a row count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<ParamRole>,
+}
+
+/// Plan 49 R49-4: the largest row count (`top N`) a parameter may hold.
+pub const MAX_ROW_COUNT: i64 = 1_000_000;
+
+/// Plan 49 R49-4: a parameter's role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamRole {
+    /// The N of a row-count phrase (`top 5`, `the first 10`): an Integer
+    /// that may stand only in the outermost `LIMIT`.
+    RowCount,
 }
 
 /// I8: a bound holds real values (keys, amounts, dates, text): `Debug`
@@ -499,6 +516,7 @@ impl fmt::Debug for Param {
             .field("ty", &self.ty)
             .field("bound", &self.bound)
             .field("display", &"..")
+            .field("role", &self.role)
             .finish()
     }
 }
@@ -611,6 +629,7 @@ mod tests {
             },
             bound: Some(Bound::Keys(vec![4411, 4412])),
             display: "Anna Berg (customer #4411)".into(),
+            role: None,
         };
         let d = format!("{p:?}");
         assert!(!d.contains("Anna") && !d.contains("4411"), "{d}");

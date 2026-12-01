@@ -137,6 +137,7 @@ fn entity(name: &str) -> Param {
         },
         bound: Some(Bound::Keys(vec![4411])),
         display: "Anna Berg (customer #4411)".into(),
+        role: None,
     }
 }
 
@@ -146,6 +147,7 @@ fn plain(name: &str, ty: ParamType) -> Param {
         ty,
         bound: None,
         display: String::new(),
+        role: None,
     }
 }
 
@@ -348,7 +350,7 @@ fn legitimate_methods_pass() {
             .to_string(),
         "SELECT DISTINCT c.city FROM customers c WHERE c.city IN (:p4) ORDER BY c.city".to_string(),
         "SELECT i.id, i.amount FROM invoices i WHERE i.amount >= 90 AND i.amount < -1.5 \
-         AND i.status IN ('open', 'paid') AND i.issued <> :p5 LIMIT 5"
+         AND i.status IN ('open', 'paid') AND i.issued <> :p5 ORDER BY i.amount LIMIT 5"
             .to_string(),
         format!("SELECT SUM(i.amount) / COUNT(*) AS mean, AVG(DISTINCT i.amount) AS a {J}"),
     ] {
@@ -1248,6 +1250,7 @@ fn identifier_output_owner_ruling() {
         },
         bound: None,
         display: String::new(),
+        role: None,
     });
     let sql = "SELECT COUNT(*) AS n FROM customers c WHERE c.email = :p9";
     prepares(&validate(sql, &schema(), &public(), &ps).unwrap().sql);
@@ -2002,7 +2005,8 @@ fn no_offset_and_limit_at_least_one() {
         let sql = format!("SELECT COUNT(*) AS n {J} {tail}");
         assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
     }
-    for tail in ["LIMIT 1", "LIMIT 10"] {
+    // T7 (R49-4): every LIMIT needs an ORDER BY on an output column.
+    for tail in ["ORDER BY n LIMIT 1", "ORDER BY n LIMIT 10"] {
         prepares(&ok(&format!("SELECT COUNT(*) AS n {J} {tail}")).sql);
     }
 }
@@ -2506,5 +2510,172 @@ fn empty_joins_keep_convention() {
     assert_eq!(
         refused("SELECT MAX(p.customer_id) AS m FROM payments p"),
         ErrorClass::ConstructNotAllowed
+    );
+}
+
+// ------------------------------------------- plan 49 T7: row counts (R49-4) ----
+
+use saiife_shield::schema::ParamRole;
+use saiife_shield::sql::{limit_value, LimitSpec};
+
+fn int_param(name: &str, n: i64, role: Option<ParamRole>) -> Param {
+    Param {
+        name: name.into(),
+        ty: ParamType::Integer,
+        bound: Some(Bound::Integer(n)),
+        display: n.to_string(),
+        role,
+    }
+}
+
+fn rc(name: &str, n: i64) -> Param {
+    int_param(name, n, Some(ParamRole::RowCount))
+}
+
+const TOP: &str = "SELECT c.city, SUM(i.amount) AS revenue FROM invoices i \
+     JOIN customers c ON c.id = i.customer_id GROUP BY c.city ORDER BY revenue DESC";
+
+#[test]
+fn limit_param_accepted() {
+    let ps = vec![rc("p1", 5)];
+    let sql = format!("{TOP} LIMIT :p1");
+    let v = validate(&sql, &schema(), &public(), &ps).unwrap();
+    assert_eq!(v.params_used, vec!["p1".to_string()]);
+    assert_eq!(v.limit, Some(LimitSpec::Param("p1".into())));
+    assert_eq!(v.order_outputs, vec![1]);
+    assert_eq!(limit_value(&v, &ps).unwrap(), Some(5));
+    prepares(&v.sql);
+    // The expression form and several keys map to their outputs.
+    let v = validate(
+        "SELECT c.city, SUM(i.amount) AS revenue FROM invoices i \
+         JOIN customers c ON c.id = i.customer_id GROUP BY c.city \
+         ORDER BY SUM(i.amount) DESC, c.city LIMIT :p1",
+        &schema(),
+        &public(),
+        &ps,
+    )
+    .unwrap();
+    assert_eq!(v.order_outputs, vec![1, 0]);
+    // A literal LIMIT.
+    let v = validate(&format!("{TOP} LIMIT 7"), &schema(), &public(), &[]).unwrap();
+    assert_eq!(v.limit, Some(LimitSpec::Literal(7)));
+    assert_eq!(limit_value(&v, &[]).unwrap(), Some(7));
+    // No LIMIT.
+    let v = validate(TOP, &schema(), &public(), &[]).unwrap();
+    assert_eq!(v.limit, None);
+    assert_eq!(limit_value(&v, &[]).unwrap(), None);
+}
+
+#[test]
+fn limit_param_type() {
+    let mut amount = plain("p1", ParamType::Amount);
+    amount.bound = Some(Bound::Amount(
+        saiife_shield::schema::Decimal::parse_plain("5").unwrap(),
+    ));
+    assert_eq!(
+        class_of(&format!("{TOP} LIMIT :p1"), &schema(), &[amount]),
+        ErrorClass::ParamType
+    );
+    // A CTE's LIMIT: never.
+    let sql = "WITH t AS (SELECT c.city AS city FROM customers c ORDER BY c.city LIMIT :p1) \
+               SELECT t.city FROM t ORDER BY t.city";
+    assert_eq!(
+        class_of(sql, &schema(), &[rc("p1", 5)]),
+        ErrorClass::ConstructNotAllowed
+    );
+    // A suffix or an unknown parameter.
+    assert_eq!(
+        class_of(&format!("{TOP} LIMIT :p1_from"), &schema(), &[rc("p1", 5)]),
+        ErrorClass::ParamMisuse
+    );
+    assert_eq!(
+        class_of(&format!("{TOP} LIMIT :p2"), &schema(), &[rc("p1", 5)]),
+        ErrorClass::ParamMisuse
+    );
+}
+
+#[test]
+fn limit_needs_output_order() {
+    let ps = vec![rc("p1", 5)];
+    for sql in [
+        "SELECT c.city FROM invoices i JOIN customers c ON c.id = i.customer_id \
+         GROUP BY c.city ORDER BY SUM(i.amount) DESC LIMIT :p1",
+        "SELECT c.city FROM invoices i JOIN customers c ON c.id = i.customer_id \
+         GROUP BY c.city ORDER BY SUM(i.amount) DESC LIMIT 5",
+        "SELECT c.city, SUM(i.amount) AS revenue FROM invoices i \
+         JOIN customers c ON c.id = i.customer_id GROUP BY c.city \
+         ORDER BY revenue DESC, COUNT(*) LIMIT :p1",
+    ] {
+        assert_eq!(
+            class_of(sql, &schema(), &ps),
+            ErrorClass::ConstructNotAllowed,
+            "{sql}"
+        );
+    }
+    // Without a LIMIT, an ORDER BY outside the output stays allowed.
+    validate(
+        "SELECT c.city FROM invoices i JOIN customers c ON c.id = i.customer_id \
+         GROUP BY c.city ORDER BY SUM(i.amount) DESC",
+        &schema(),
+        &public(),
+        &[],
+    )
+    .unwrap();
+}
+
+#[test]
+fn limit_needs_row_count_role() {
+    // A plain Integer in LIMIT.
+    assert_eq!(
+        class_of(
+            &format!("{TOP} LIMIT :p1"),
+            &schema(),
+            &[int_param("p1", 5, None)]
+        ),
+        ErrorClass::ParamMisuse
+    );
+    // A RowCount anywhere but the outermost LIMIT.
+    for sql in [
+        "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > :p1".to_string(),
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city HAVING COUNT(*) > :p1"
+            .to_string(),
+        "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > :p1 ORDER BY n LIMIT :p1"
+            .to_string(),
+    ] {
+        assert_eq!(
+            class_of(&sql, &schema(), &[rc("p1", 5)]),
+            ErrorClass::ParamMisuse,
+            "{sql}"
+        );
+    }
+    // A LIMIT with no ORDER BY, literal or parameter.
+    for sql in [
+        "SELECT c.city FROM customers c LIMIT 5",
+        "SELECT c.city FROM customers c LIMIT :p1",
+    ] {
+        assert_eq!(
+            class_of(sql, &schema(), &[rc("p1", 5)]),
+            ErrorClass::ConstructNotAllowed,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn limit_value_checks_the_bound() {
+    let sql = format!("{TOP} LIMIT :p1");
+    let v = validate(&sql, &schema(), &public(), &[rc("p1", 5)]).unwrap();
+    for bad in [
+        vec![rc("p1", 0)],
+        vec![rc("p1", 1_000_001)],
+        vec![int_param("p1", 5, None)],
+        vec![],
+    ] {
+        let e = limit_value(&v, &bad).unwrap_err();
+        assert_eq!(e.class, ErrorClass::ParamType);
+    }
+    assert_eq!(
+        limit_value(&v, &[rc("p1", 1_000_000)]).unwrap(),
+        Some(1_000_000)
     );
 }

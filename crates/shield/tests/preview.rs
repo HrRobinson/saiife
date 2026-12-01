@@ -106,6 +106,7 @@ fn entity(name: &str) -> Param {
         },
         bound: Some(Bound::Keys(vec![4411])),
         display: "Anna Berg (customer #4411)".into(),
+        role: None,
     }
 }
 
@@ -115,6 +116,7 @@ fn range(name: &str, from: &str, to: &str, display: &str) -> Param {
         ty: ParamType::DateRange,
         bound: Some(Bound::DateRange(from.into(), to.into())),
         display: display.into(),
+        role: None,
     }
 }
 
@@ -127,6 +129,7 @@ fn params_with(p2: Param) -> Vec<Param> {
             ty: ParamType::Amount,
             bound: None,
             display: "500.00".into(),
+            role: None,
         },
         Param {
             name: "p4".into(),
@@ -136,6 +139,7 @@ fn params_with(p2: Param) -> Vec<Param> {
             },
             bound: Some(Bound::Text("Aarhus".into())),
             display: "Aarhus".into(),
+            role: None,
         },
     ]
 }
@@ -305,9 +309,14 @@ fn clause_phrases() {
     );
     let p = en("SELECT i.status, COUNT(*) AS n FROM invoices i WHERE i.status = 'open' GROUP BY i.status ORDER BY i.status");
     assert!(p.text.contains("ordered by status"), "{}", p.text);
-    let p = en("SELECT i.amount FROM invoices i LIMIT 3");
-    assert!(p.text.contains("3"), "{}", p.text);
-    assert!(p.fragments >= 1, "{}", p.text);
+    // T7 (R49-4): a LIMIT with no ORDER BY is refused, so it has no preview.
+    assert!(validate(
+        "SELECT i.amount FROM invoices i LIMIT 3",
+        &schema(),
+        &public(),
+        &[]
+    )
+    .is_err());
 }
 
 #[test]
@@ -569,6 +578,7 @@ fn every_filter_is_rendered() {
         ty: ParamType::Date,
         bound: Some(Bound::Date("2026-05-01".into())),
         display: "1 May 2026".into(),
+        role: None,
     };
     let show = |sql: &str| {
         let mut ps = drop_unused(sql, params());
@@ -647,4 +657,45 @@ fn declared_join_is_an_edge() {
         "I'm summing all invoices (amount) matched with their customers."
     );
     assert_eq!(p.fragments, 0);
+}
+
+// ------------------------------------------- plan 49 T7: row counts (R49-4) ----
+
+fn row_count(n: i64) -> Param {
+    Param {
+        name: "p1".into(),
+        ty: ParamType::Integer,
+        bound: Some(Bound::Integer(n)),
+        display: n.to_string(),
+        role: Some(saiife_shield::schema::ParamRole::RowCount),
+    }
+}
+
+fn top_n(dir: &str, lang: Lang) -> String {
+    let sql = format!(
+        "SELECT c.city, SUM(i.amount) AS revenue FROM invoices i \
+         JOIN customers c ON c.id = i.customer_id GROUP BY c.city ORDER BY revenue {dir} LIMIT :p1"
+    );
+    let ps = vec![row_count(5)];
+    preview(&validated(&sql, &ps), &ps, &schema(), lang).text
+}
+
+#[test]
+fn preview_top_n() {
+    let t = top_n("DESC", Lang::En);
+    // The alias reads as its expression (`SUM(amount)`: total amount).
+    assert!(t.contains("the top 5 by total amount"), "{t}");
+    assert!(!t.contains(":p1") && !t.contains('`'), "{t}");
+    let t = top_n("DESC", Lang::Da);
+    assert!(t.contains("de 5 største efter samlet amount"), "{t}");
+}
+
+#[test]
+fn preview_bottom_n() {
+    let t = top_n("ASC", Lang::En);
+    assert!(t.contains("the bottom 5 by total amount"), "{t}");
+    let t = top_n("ASC", Lang::Da);
+    assert!(t.contains("de 5 mindste efter samlet amount"), "{t}");
+    let t = top_n("", Lang::En);
+    assert!(t.contains("the bottom 5 by total amount"), "{t}");
 }

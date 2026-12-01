@@ -234,6 +234,7 @@ fn main() {
                 },
                 bound: Some(Bound::Keys(vec![key])),
                 display: String::new(),
+                role: None,
             });
         }
         let (e, hash, issued) = envelope(&d, &mut session);

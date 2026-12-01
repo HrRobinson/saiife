@@ -27,6 +27,7 @@ fn rs(c: &[&str], rows: Vec<Vec<CellValue>>) -> ResultSet {
         total_rows: None,
         ms: 0,
         row_band: "1-9".into(),
+        tie_at_cut: None,
     }
 }
 
@@ -39,6 +40,7 @@ fn p1() -> Param {
         },
         bound: Some(Bound::Keys(vec![4411])),
         display: "Anna Berg (customer #4411)".into(),
+        role: None,
     }
 }
 
@@ -428,6 +430,7 @@ fn every_bound_question_param_is_used_or_shown() {
         ty: ParamType::DateRange,
         bound: Some(Bound::DateRange("2026-07-01".into(), "2026-10-01".into())),
         display: "Q3 2026".into(),
+        role: None,
     };
     let ps = vec![common::entity(1), q3];
     let all_time = "SELECT SUM(i.amount) AS total FROM invoices i \
@@ -501,6 +504,7 @@ fn every_bound_param_is_used_even_a_shown_threshold() {
             ty: ty.clone(),
             bound: Some(bound.clone()),
             display: "x".into(),
+            role: None,
         });
         // Echo only.
         let echo = parse_template(
@@ -533,6 +537,7 @@ fn every_bound_param_is_used_even_a_shown_threshold() {
             ty: ty.clone(),
             bound: Some(bound.clone()),
             display: "x".into(),
+            role: None,
         });
         let used = common::v(
             "SELECT SUM(i.amount) AS total, c.credit_limit FROM invoices i \
@@ -594,6 +599,7 @@ fn anna_draft(original: &str, text: &str, lang: Lang) -> saiife_shield::question
             },
             bound: Some(Bound::Keys(vec![4411])),
             display: "Anna Berg, anna.berg@example.dk (customer #4411)".into(),
+            role: None,
         }],
         pending: vec![],
     }
@@ -678,6 +684,7 @@ fn entity_param_falls_back_to_the_plain_word() {
         ty: ParamType::Amount,
         bound: Some(Bound::Amount(dec("5000"))),
         display: "5,000.00".into(),
+        role: None,
     });
     let ps = answer_params(&d, &common::schema());
     assert_eq!(ps[0].display, "anna");
@@ -696,6 +703,7 @@ fn no_limit_covers_a_param() {
         ty: ParamType::Integer,
         bound: Some(Bound::Integer(n)),
         display: n.to_string(),
+        role: None,
     };
     let c = cols(&["city", "total"]);
     let method = |n: u32, ps: &[Param]| {
@@ -720,7 +728,8 @@ fn no_limit_covers_a_param() {
     // The same threshold applied as a comparison: used.
     let used = common::v(
         "SELECT c.city, COUNT(*) AS total FROM invoices i JOIN customers c \
-         ON c.id = i.customer_id GROUP BY c.city HAVING COUNT(*) > :p2 LIMIT 10",
+         ON c.id = i.customer_id GROUP BY c.city HAVING COUNT(*) > :p2 \
+         ORDER BY total DESC LIMIT 10",
         &ps,
     );
     check_params_covered(&used, &t, &ps).unwrap();
@@ -736,16 +745,28 @@ fn no_limit_covers_a_param() {
         let e = check_params_covered(&m, &t, one).unwrap_err();
         assert_eq!(e.class, ErrorClass::ParamMisuse);
     }
-    // LIMIT :pN stays refused by the validator.
-    let e = saiife_shield::sql::validate(
-        "SELECT c.city, SUM(i.amount) AS total FROM invoices i JOIN customers c \
-         ON c.id = i.customer_id GROUP BY c.city ORDER BY total DESC LIMIT :p2",
-        &common::schema(),
-        &common::public(),
-        &ps,
-    )
-    .unwrap_err();
-    assert_eq!(e.class, ErrorClass::ConstructNotAllowed);
+    // Plan 49 R49-4: `LIMIT :pN` with a plain Integer is `param_misuse`
+    // (the parameterizer did not read a row-count phrase).
+    let top = "SELECT c.city, SUM(i.amount) AS total FROM invoices i JOIN customers c \
+               ON c.id = i.customer_id GROUP BY c.city ORDER BY total DESC LIMIT :p2";
+    let e =
+        saiife_shield::sql::validate(top, &common::schema(), &common::public(), &ps).unwrap_err();
+    assert_eq!(e.class, ErrorClass::ParamMisuse);
+    // A RowCount parameter in the outermost LIMIT is used (R45-6), and
+    // covers itself only.
+    let rc = vec![Param {
+        role: Some(saiife_shield::schema::ParamRole::RowCount),
+        ..int("p2", 5)
+    }];
+    let m = common::v(top, &rc);
+    let t = parse_template("{list(city, total)}", &c, &rc, 100).unwrap();
+    check_params_covered(&m, &t, &rc).unwrap();
+    let mut two = rc.clone();
+    two.push(int("p3", 5));
+    let t = parse_template("{list(city, total)}", &c, &two, 100).unwrap();
+    let m = common::v(top, &two);
+    let e = check_params_covered(&m, &t, &two).unwrap_err();
+    assert_eq!(e.class, ErrorClass::ParamMisuse);
 }
 
 // ---- plan 48 T1: entities in pick lists and the preview (R-C2) ----
