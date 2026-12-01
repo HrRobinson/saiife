@@ -10,6 +10,8 @@
 //! ever started.
 #![cfg(all(unix, feature = "fake-vmm"))]
 
+#[path = "common/app_key.rs"]
+mod app_key;
 mod common;
 
 use common::land_guest::{self, *};
@@ -401,6 +403,17 @@ struct Browser {
     soft: SoftAuthenticator,
 }
 
+/// What sends frames: a browser or a phone, by its device key.
+trait Dev {
+    fn dev(&self) -> &TestDevice;
+}
+
+impl Dev for Browser {
+    fn dev(&self) -> &TestDevice {
+        &self.d
+    }
+}
+
 /// Pairs a device of `user` with a soft passkey for `localhost`: the offer
 /// is `user`'s (as `workspace.pair.begin` from that user makes it), the
 /// browser finishes it over the link, root confirms it on the machine.
@@ -482,8 +495,8 @@ fn frame_for(ws: &Workspace, d: &TestDevice, action: &str, args: Value) -> Signe
     })
 }
 
-async fn send(w: &World, link: &mut Link, b: &Browser, action: &str, args: Value) -> Value {
-    let sf = frame_for(&w.ctx.workspace, &b.d, action, args);
+async fn send(w: &World, link: &mut Link, b: &impl Dev, action: &str, args: Value) -> Value {
+    let sf = frame_for(&w.ctx.workspace, b.dev(), action, args);
     link.call(
         OP_WORKSPACE_FRAME,
         json!({"body": sf.body, "sig": sf.sig, "via": "local"}),
@@ -494,12 +507,12 @@ async fn send(w: &World, link: &mut Link, b: &Browser, action: &str, args: Value
 async fn send_touch(
     w: &World,
     link: &mut Link,
-    b: &Browser,
+    b: &impl Dev,
     action: &str,
     args: Value,
     proof: Value,
 ) -> Value {
-    let sf = frame_for(&w.ctx.workspace, &b.d, action, args);
+    let sf = frame_for(&w.ctx.workspace, b.dev(), action, args);
     link.call(
         OP_WORKSPACE_FRAME,
         json!({"body": sf.body, "sig": sf.sig, "via": "local", "touch": proof}),
@@ -549,7 +562,7 @@ struct Seen {
     listed_skipped: Value,
 }
 
-async fn browse_land(w: &World, link: &mut Link, b: &Browser, id: &BoxId) -> Seen {
+async fn browse_land(w: &World, link: &mut Link, b: &impl Dev, id: &BoxId) -> Seen {
     let o = send(w, link, b, "box.overview", json!({})).await;
     assert_eq!(o["ok"], true, "{o}");
     let boxes = o["result"]["boxes"].as_array().unwrap();
@@ -977,4 +990,169 @@ async fn push_from_the_browser_stays_refused() {
     assert_eq!(p["error"], "unavailable", "{p}");
     assert_eq!(p["rule"], "unavailable", "{p}");
     assert!(w.records("box").iter().all(|r| r["action"] != "push"));
+}
+
+// ---- the phone app's touch key (CLI-T2, CLI-T3, CLI-T7) ----
+
+/// A phone of a user, paired with the app touch key (no passkey).
+struct Phone {
+    d: TestDevice,
+    kp: ring::signature::EcdsaKeyPair,
+}
+
+impl Dev for Phone {
+    fn dev(&self) -> &TestDevice {
+        &self.d
+    }
+}
+
+impl Phone {
+    /// The app's assertion over `ch` as touch request `rid`, for its own
+    /// origin `saiife-app:<device id>`.
+    fn proof(&self, rid: &str, ch: &[u8; 32]) -> Value {
+        let origin = saiife_touch::app_origin(&self.d.device_id());
+        app_key::app_proof(&self.kp, &origin, rid, ch)
+    }
+}
+
+/// Pairs a phone of `user` with an app key: the offer is `user`'s, the
+/// phone finishes it over the link, root confirms it on the machine.
+async fn pair_app_as(w: &World, link: &mut Link, user: &str) -> Phone {
+    let offer = w
+        .ctx
+        .workspace
+        .begin_pair(user, Some("phone".into()), w.ctx.workspace.now())
+        .unwrap();
+    let (pair_id, secret) = (offer.pair_id.clone(), offer.secret);
+    let d = TestDevice::generate();
+    let pubkey = d.public_raw();
+    let (k, touch_pub, kp) = app_key::app_key_for(&pair_id, &d);
+    let f = link
+        .call(
+            OP_WORKSPACE_PAIR_FINISH,
+            json!({
+                "pair_id": pair_id,
+                "device_pub": b64::enc(&pubkey),
+                "label": "phone",
+                "proof": b64::enc(&pair::proof(&secret, &pair_id, &pubkey)),
+                "app_key": k,
+            }),
+        )
+        .await;
+    assert_eq!(f["ok"], true, "{f}");
+    let c = control(
+        w,
+        OP_WORKSPACE_PAIR_CONFIRM,
+        json!({"pair_id": pair_id, "accept": true}),
+    )
+    .await;
+    assert_eq!(c["ok"], true, "{c}");
+    let cid = b64::enc(&saiife_touch::app_credential_id(&touch_pub));
+    let dev = w.ctx.workspace.device(&d.device_id()).unwrap();
+    assert_eq!(dev.touch_credentials, vec![cid]);
+    Phone { d, kp }
+}
+
+/// A world with alice's phone paired with the app key.
+async fn with_phone() -> (World, Link, Phone) {
+    let w = world().await;
+    let mut link = Link::open(&w, ALICE).await;
+    let phone = pair_app_as(&w, &mut link, "alice").await;
+    (w, link, phone)
+}
+
+/// The phone lands a Done box of the real book with the app key: the inbox
+/// item carries the signed action (signable), the land goes through, and
+/// the records carry the app credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_land_touch_lands() {
+    let (w, mut link, phone) = with_phone().await;
+    let i = w.done(ALICE, &changed());
+    let p = w.pending_of(&i);
+    let n = w.lands.latest(&i).unwrap().n;
+    let seen = browse_land(&w, &mut link, &phone, &i).await;
+    assert_eq!(seen.challenge, challenge(&p.record));
+    // What the app is sent to rebuild the challenge and show the action.
+    let inbox = send(&w, &mut link, &phone, "box.inbox", json!({})).await;
+    let item = inbox["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["box_id"] == i.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        item["action"],
+        serde_json::to_value(p.record.signed_action()).unwrap(),
+        "{item}"
+    );
+    assert_eq!(item["app_signable"], true, "{item}");
+    assert!(p.record.signable(), "{}", p.record.summary);
+    let a = send_touch(
+        &w,
+        &mut link,
+        &phone,
+        "box.land",
+        land_args(&i, &seen.diff_sha256),
+        phone.proof(&seen.rid, &seen.challenge),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    let r = w.mgr.get(&i).unwrap();
+    assert_eq!((r.state, r.lands), (BoxState::Landed, 1));
+    assert!(RecordPaths::of(&w.root, &i).land_approved(n).exists());
+    assert!(w.lands.pending().is_empty());
+    let lands: Vec<Value> = w
+        .records("box")
+        .into_iter()
+        .filter(|r| r["action"] == "land")
+        .collect();
+    assert_eq!(lands.len(), 1, "{lands:?}");
+    let mut tp = [0u8; 65];
+    tp.copy_from_slice(ring::signature::KeyPair::public_key(&phone.kp).as_ref());
+    assert_eq!(
+        lands[0]["touch"]["cred_id"],
+        b64::enc(&saiife_touch::app_credential_id(&tp)),
+        "{}",
+        lands[0]
+    );
+    assert_eq!(lands[0]["via"], "web", "{}", lands[0]);
+}
+
+/// The same app proof (counter 0 both times) sent twice: the second is
+/// refused and nothing lands twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_land_replay_refused() {
+    let (w, mut link, phone) = with_phone().await;
+    let i = w.done(ALICE, &changed());
+    let seen = browse_land(&w, &mut link, &phone, &i).await;
+    let proof = phone.proof(&seen.rid, &seen.challenge);
+    let a = send_touch(
+        &w,
+        &mut link,
+        &phone,
+        "box.land",
+        land_args(&i, &seen.diff_sha256),
+        proof.clone(),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    let again = send_touch(
+        &w,
+        &mut link,
+        &phone,
+        "box.land",
+        land_args(&i, &seen.diff_sha256),
+        proof,
+    )
+    .await;
+    assert_eq!(again["error"], "forbidden", "{again}");
+    assert_eq!(again["rule"], "touch_failed", "{again}");
+    assert_eq!(w.mgr.get(&i).unwrap().lands, 1);
+    let lands = w
+        .records("box")
+        .into_iter()
+        .filter(|r| r["action"] == "land")
+        .count();
+    assert_eq!(lands, 1);
 }

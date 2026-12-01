@@ -449,6 +449,21 @@ impl FakeBoxSource {
         Ok(())
     }
 
+    /// Fake-only: the pending action `request_id` gets `summary` (its record
+    /// and its copy), as a source that renders hostile guest text would.
+    /// False when there is no such pending action.
+    pub fn set_pending_summary(&self, request_id: u64, summary: &str) -> bool {
+        let mut s = self.lock();
+        match s.pending.iter_mut().find(|p| p.request_id == request_id) {
+            Some(p) => {
+                p.summary = summary.to_string();
+                p.record.summary = summary.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Time used for `updated_at` and new boxes from now on.
     pub fn set_now(&self, now: u64) {
         self.lock().now = now;

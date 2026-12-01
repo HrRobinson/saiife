@@ -1,6 +1,6 @@
 //! The box source seam: what the Workspace can see and do with boxes.
 
-use saiife_touch::{ActionRecord, TouchClass, TouchEvidence};
+use saiife_touch::{ActionRecord, SignedAction, TouchClass, TouchEvidence};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -198,6 +198,14 @@ pub struct PendingView {
     pub short_code: String,
     pub created_at: u64,
     pub expires_at: u64,
+    /// CLI-T7: the challenge's preimage, for the app to rebuild the
+    /// challenge and show the action it signs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<SignedAction>,
+    /// Whether the app may show and sign this action (`ActionRecord::signable`);
+    /// the daemon refuses an app-key touch when false.
+    #[serde(default)]
+    pub app_signable: bool,
 }
 
 impl PendingAction {
@@ -216,6 +224,8 @@ impl PendingAction {
             short_code: saiife_touch::short_code(&ch),
             created_at: self.created_at,
             expires_at: self.record.expires_at,
+            action: Some(self.record.signed_action()),
+            app_signable: self.record.signable(),
         }
     }
 }

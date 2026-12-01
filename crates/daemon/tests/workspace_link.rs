@@ -3388,32 +3388,9 @@ async fn later_list_matches_remote() {
 
 // ---- the app touch key at pairing (CLI-T1, CLI-T4, CLI-T6) ----
 
-/// The phone app's touch key for this pairing: a fresh P-256 key, its
-/// `AppKey` (device key signs raw, touch key signs DER over the pop domain),
-/// its 65-byte public key, and the key pair itself (to sign assertions).
-fn app_key_for(
-    pair_id: &str,
-    d: &TestDevice,
-) -> (pair::AppKey, [u8; 65], ring::signature::EcdsaKeyPair) {
-    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
-    let rng = ring::rand::SystemRandom::new();
-    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-    let kp =
-        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
-    let mut touch_pub = [0u8; 65];
-    touch_pub.copy_from_slice(kp.public_key().as_ref());
-    let msg = pair::key_binding_msg(pair_id, &d.public_raw(), &touch_pub);
-    let pop = kp
-        .sign(&rng, &[pair::APP_KEY_POP_DOMAIN, msg.as_slice()].concat())
-        .unwrap();
-    let key = pair::AppKey {
-        public_key: b64::enc(&touch_pub),
-        credential_id: b64::enc(&saiife_touch::app_credential_id(&touch_pub)),
-        pop_sig: b64::enc(pop.as_ref()),
-        device_sig: b64::enc(&d.sign_domain(pair::APP_KEY_SIG_DOMAIN, &msg)),
-    };
-    (key, touch_pub, kp)
-}
+#[path = "common/app_key.rs"]
+mod app_key;
+use app_key::{app_key_for, app_proof};
 
 /// A pair offer and the finish args for a fresh device, with `extra` merged in.
 async fn app_pair_args(
@@ -3585,4 +3562,482 @@ async fn whoami_lists_app_credential() {
     let cid = saiife_touch::app_credential_id(&tp);
     let who = send(&w, &mut link, &d, "workspace.whoami", json!({})).await;
     assert_eq!(who["result"]["passkeys"], json!([b64::enc(&cid)]), "{who}");
+}
+
+// ---- touches signed by the app key (CLI-T2, CLI-T3, CLI-T7) ----
+
+/// A phone paired with the app touch key: its device key and touch key.
+struct AppPhone {
+    d: TestDevice,
+    kp: ring::signature::EcdsaKeyPair,
+}
+
+impl AppPhone {
+    /// `saiife-app:<this phone's device id>`.
+    fn origin(&self) -> String {
+        saiife_touch::app_origin(&self.d.device_id())
+    }
+
+    /// The app's assertion over `ch` as touch request `rid`.
+    fn proof(&self, rid: u64, ch: &[u8; 32]) -> Value {
+        app_proof(&self.kp, &self.origin(), &rid.to_string(), ch)
+    }
+
+    fn cred_id(&self) -> String {
+        use ring::signature::KeyPair;
+        let mut tp = [0u8; 65];
+        tp.copy_from_slice(self.kp.public_key().as_ref());
+        b64::enc(&saiife_touch::app_credential_id(&tp))
+    }
+}
+
+/// Pairs one more phone with an app key on `w` and confirms it.
+async fn pair_app(w: &World, link: &mut Link) -> AppPhone {
+    let mut kp = None;
+    let (b, args, d) = app_pair_args(w, |pid, d| {
+        let (k, _, p) = app_key_for(pid, d);
+        kp = Some(p);
+        json!({"app_key": k})
+    })
+    .await;
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+    assert_eq!(f["ok"], true, "{f}");
+    let c = control(
+        w,
+        OP_WORKSPACE_PAIR_CONFIRM,
+        json!({"pair_id": b["pair_id"], "accept": true}),
+    )
+    .await;
+    assert_eq!(c["ok"], true, "{c}");
+    AppPhone { d, kp: kp.unwrap() }
+}
+
+/// A world with one app phone, whose personal broker decides approvals.
+async fn app_world() -> (World, Link, AppPhone) {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let ph = pair_app(&w, &mut link).await;
+    approvals_on(&w);
+    (w, link, ph)
+}
+
+fn approvals_on(w: &World) {
+    let cfg: saiife_policy::SystemConfig = toml::from_str("version = 2\n").unwrap();
+    w.ctx.policy.lock().unwrap().system = Some(Arc::new(cfg));
+}
+
+fn approval_state(w: &World, id: u64) -> saiife_daemon::approvals::State {
+    w.ctx.approvals.as_ref().unwrap().get(id).unwrap().state
+}
+
+/// A connector request whose operation (so its summary and a field) is `op`.
+fn request_with_op(w: &World, op: &str) -> saiife_daemon::approvals::Request {
+    let mut n = new_connector(Some("deploy"));
+    n.operation = Some(op.into());
+    w.ctx
+        .approvals
+        .as_ref()
+        .unwrap()
+        .create(
+            n,
+            |_| Ok(None),
+            Duration::from_secs(600),
+            std::time::SystemTime::now(),
+        )
+        .unwrap()
+}
+
+/// The 111-byte challenge preimage rebuilt from what the app is sent.
+fn preimage_of(sa: &saiife_touch::SignedAction) -> Vec<u8> {
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|k| u8::from_str_radix(&s[k..k + 2], 16).unwrap())
+            .collect()
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, sa.canonical.as_bytes());
+    let mut v = b"saiife-touch-v1".to_vec();
+    v.extend(unhex(&sa.instance_id));
+    v.extend(sa.request_id.parse::<u64>().unwrap().to_be_bytes());
+    v.extend(unhex(&sa.nonce));
+    v.extend(sa.expires_at.to_be_bytes());
+    v.extend_from_slice(digest.as_ref());
+    v
+}
+
+#[tokio::test]
+async fn app_approval_touch_approves() {
+    let (w, mut link, ph) = app_world().await;
+    let r = make_request(&w, Some("deploy"));
+    let (rid, ch) = begin_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+    )
+    .await;
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        ph.proof(rid, &ch),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["result"]["state"], "approved", "{a}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Approved
+    );
+    let rs = approval_records(&w);
+    let rec = rs
+        .iter()
+        .rev()
+        .find(|v| field(v, "action") == "approved")
+        .unwrap_or_else(|| panic!("{rs:?}"));
+    assert_eq!(field(rec, "touch")["cred_id"], ph.cred_id(), "{rec}");
+    assert_eq!(field(rec, "touch")["via"], "web", "{rec}");
+    assert_eq!(field(rec, "workspace")["device"], ph.d.device_id(), "{rec}");
+}
+
+#[tokio::test]
+async fn app_approval_replay_refused() {
+    let (w, mut link, ph) = app_world().await;
+    let r = make_request(&w, Some("deploy"));
+    let (rid, ch) = begin_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+    )
+    .await;
+    let proof = ph.proof(rid, &ch);
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        proof.clone(),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    // The same proof (its counter is 0 both times) again: refused.
+    let again = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        proof.clone(),
+    )
+    .await;
+    assert_eq!(again["ok"], false, "{again}");
+    assert_eq!(again["rule"], "invalid", "{again}");
+    // On a request still pending (a second one), the spent challenge of
+    // the first is not live: the replayed request id finds no entry.
+    let r2 = make_request(&w, Some("deploy"));
+    let mut p2 = proof;
+    p2["request_id"] = json!(rid.to_string());
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r2.id}),
+        p2,
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_failed", "{a}");
+    assert_eq!(
+        approval_state(&w, r2.id),
+        saiife_daemon::approvals::State::Pending
+    );
+    let approved = approval_records(&w)
+        .into_iter()
+        .filter(|v| field(v, "action") == "approved")
+        .count();
+    assert_eq!(approved, 1);
+}
+
+#[tokio::test]
+async fn app_origin_of_other_device_refused() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let a_ph = pair_app(&w, &mut link).await;
+    let b_ph = pair_app(&w, &mut link).await;
+    let pa = pending_land(&w);
+    let ch = challenge(&pa.record);
+    // A's key, but the origin names B's device: over A's session, refused.
+    let p = app_proof(&a_ph.kp, &b_ph.origin(), &pa.request_id.to_string(), &ch);
+    let a = send_touch(&w, &mut link, &a_ph.d, "box.land", land_args(&pa), p).await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_mismatch", "{a}");
+    // B's whole proof over A's session: refused too.
+    let a = send_touch(
+        &w,
+        &mut link,
+        &a_ph.d,
+        "box.land",
+        land_args(&pa),
+        b_ph.proof(pa.request_id, &ch),
+    )
+    .await;
+    assert_eq!(a["rule"], "touch_mismatch", "{a}");
+    // A prefix-only or look-alike origin is not A's either.
+    for o in [
+        "saiife-app:".to_string(),
+        format!("{} ", a_ph.origin()),
+        a_ph.origin().to_uppercase(),
+    ] {
+        let p = app_proof(&a_ph.kp, &o, &pa.request_id.to_string(), &ch);
+        let a = send_touch(&w, &mut link, &a_ph.d, "box.land", land_args(&pa), p).await;
+        assert_eq!(a["rule"], "touch_mismatch", "{o}: {a}");
+    }
+    assert_eq!(completes(&w), 0);
+    // Nothing was spent: A's own proof lands.
+    let a = send_touch(
+        &w,
+        &mut link,
+        &a_ph.d,
+        "box.land",
+        land_args(&pa),
+        a_ph.proof(pa.request_id, &ch),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(completes(&w), 1);
+}
+
+#[tokio::test]
+async fn app_proof_on_steer_refused() {
+    let (w, mut link, ph) = app_world().await;
+    let (rid, ch) = begin_touch(&w, &mut link, &ph.d, "box.steer", json!({"id": "b-run"})).await;
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "box.steer",
+        json!({"id": "b-run", "msg": "hi"}),
+        ph.proof(rid, &ch),
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_mismatch", "{a}");
+    assert_eq!(
+        a["message"], "the app key approves lands and requests only",
+        "{a}"
+    );
+    assert!(
+        !w.boxes
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Steer(..))),
+        "{:?}",
+        w.boxes.calls()
+    );
+}
+
+#[tokio::test]
+async fn app_land_not_signable_refused() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let ph = pair_app(&w, &mut link).await;
+    let (bd, soft) = pair_with_soft(&w, &mut link).await;
+    let pa = pending_land(&w);
+    assert!(w
+        .boxes
+        .set_pending_summary(pa.request_id, "land b-done \u{202E}exe.txt"));
+    let pa = pending_land(&w);
+    assert!(!pa.record.signable());
+    let ch = challenge(&pa.record);
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "box.land",
+        land_args(&pa),
+        ph.proof(pa.request_id, &ch),
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_not_signable", "{a}");
+    assert_eq!(
+        a["message"],
+        "this action has text the app cannot show; approve it on the machine or in the web Workspace",
+        "{a}"
+    );
+    assert_eq!(completes(&w), 0);
+    assert_eq!(w.boxes.pending_actions().len(), 1);
+    // The browser's passkey approves the same record.
+    let a = send_touch(
+        &w,
+        &mut link,
+        &bd,
+        "box.land",
+        land_args(&pa),
+        sign_for(&soft, pa.request_id, &ch),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(completes(&w), 1);
+}
+
+#[tokio::test]
+async fn begin_answer_carries_signed_action() {
+    let (w, mut link, ph) = app_world().await;
+    let r = make_request(&w, Some("deploy"));
+    let a = send(
+        &w,
+        &mut link,
+        &ph.d,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": r.id})),
+    )
+    .await;
+    let tr = touch_request(&a);
+    assert_eq!(tr.rp_id, "app.saiife.local", "{a}");
+    assert_eq!(a["result"]["app_signable"], true, "{a}");
+    let sa: saiife_touch::SignedAction =
+        serde_json::from_value(a["result"]["action"].clone()).unwrap();
+    let pre = preimage_of(&sa);
+    assert_eq!(pre.len(), 111);
+    assert_eq!(
+        ring::digest::digest(&ring::digest::SHA256, &pre).as_ref(),
+        tr.challenge.as_slice()
+    );
+    let rid: u64 = a["result"]["request_id"].as_str().unwrap().parse().unwrap();
+    let i = issued(&w, &ph.d, rid);
+    let rec = saiife_daemon::approvals::action_record(
+        &r,
+        saiife_touch::TouchClass::Deploy,
+        w.ctx.touch.instance_id(),
+        i.nonce,
+        i.expires_at,
+    );
+    assert_eq!(sa.canonical, rec.canonical_action());
+    assert_eq!(sa, rec.signed_action());
+}
+
+#[tokio::test]
+async fn inbox_items_carry_signed_action() {
+    let (w, mut link, ph) = app_world().await;
+    let pa = pending_land(&w);
+    let a = send(&w, &mut link, &ph.d, "box.inbox", json!({})).await;
+    assert_eq!(a["ok"], true, "{a}");
+    let items = a["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{a}");
+    assert_eq!(
+        items[0]["action"],
+        serde_json::to_value(pa.record.signed_action()).unwrap(),
+        "{a}"
+    );
+    assert_eq!(items[0]["app_signable"], true, "{a}");
+    let sa: saiife_touch::SignedAction =
+        serde_json::from_value(items[0]["action"].clone()).unwrap();
+    assert_eq!(
+        ring::digest::digest(&ring::digest::SHA256, &preimage_of(&sa)).as_ref(),
+        challenge(&pa.record).as_slice()
+    );
+}
+
+#[tokio::test]
+async fn app_signable_false_for_arrow_summary() {
+    let (w, mut link, ph) = app_world().await;
+    let (bd, soft) = pair_with_soft(&w, &mut link).await;
+    let r = request_with_op(&w, "refund \u{2192} all");
+    // The begin answer: the action is there, flagged not signable.
+    let a = send(
+        &w,
+        &mut link,
+        &ph.d,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": r.id})),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["result"]["app_signable"], false, "{a}");
+    assert!(a["result"]["action"]["canonical"]
+        .as_str()
+        .unwrap()
+        .contains('\u{2192}'));
+    // The app's proof for it is refused, and the request stays pending.
+    let rid: u64 = a["result"]["request_id"].as_str().unwrap().parse().unwrap();
+    let ch = touch_request(&a).challenge;
+    let t = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        ph.proof(rid, &ch),
+    )
+    .await;
+    assert_eq!(t["error"], "forbidden", "{t}");
+    assert_eq!(t["rule"], "touch_not_signable", "{t}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Pending
+    );
+    // The inbox flags a land with an arrow in its summary.
+    let pa = pending_land(&w);
+    assert!(w
+        .boxes
+        .set_pending_summary(pa.request_id, "land b-done \u{2192} main"));
+    let i = send(&w, &mut link, &ph.d, "box.inbox", json!({})).await;
+    assert_eq!(i["result"]["items"][0]["app_signable"], false, "{i}");
+    assert!(i["result"]["items"][0]["action"].is_object(), "{i}");
+    // The browser still approves the request.
+    let a = touched_frame(
+        &w,
+        &mut link,
+        &bd,
+        &soft,
+        "approval.approve",
+        json!({"id": r.id}),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Approved
+    );
+}
+
+#[tokio::test]
+async fn expired_app_touch_refused() {
+    use std::sync::atomic::Ordering;
+    let (w, mut link, _bd, _soft, skew) = skewed().await;
+    let ph = pair_app(&w, &mut link).await;
+    approvals_on(&w);
+    let r = make_request(&w, Some("deploy"));
+    let (rid, ch) = begin_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+    )
+    .await;
+    skew.store(saiife_touch::CHALLENGE_TTL_SECS + 1, Ordering::SeqCst);
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        ph.proof(rid, &ch),
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_failed", "{a}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Pending
+    );
 }

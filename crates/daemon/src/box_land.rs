@@ -261,8 +261,9 @@ fn guest_text(s: &str) -> String {
     review::escape(&s[..k])
 }
 
-/// `land <id>: <k> files (+a −r)[; flagged: <path> (<why>), …]`, every
-/// guest string escaped, cut at [`MAX_SUMMARY`] chars.
+/// `land <id>: <k> files (+a -r)[; flagged: <path> (<why>), …]`, every
+/// guest string escaped, cut at [`MAX_SUMMARY`] chars. ASCII `-`: the phone
+/// app signs only text in its showable set (CLI-T7), which has no U+2212.
 pub fn summary(id: &BoxId, r: &Review) -> String {
     summary_with(id, r, &[])
 }
@@ -274,7 +275,7 @@ fn summary_with(id: &BoxId, r: &Review, git: &[String]) -> String {
     let added: u64 = files.iter().map(|f| u64::from(f.added)).sum();
     let removed: u64 = files.iter().map(|f| u64::from(f.removed)).sum();
     let mut s = format!(
-        "land {}: {} files (+{added} \u{2212}{removed})",
+        "land {}: {} files (+{added} -{removed})",
         id.as_str(),
         files.len()
     );

@@ -406,7 +406,7 @@ fn pending_issues_four_per_owner() {
         assert_eq!(f["target_ref"], format!("saiife/box-{}", i.as_str()));
         assert!(
             x.summary
-                .starts_with(&format!("land {}: 3 files (+2 \u{2212}1)", i.as_str())),
+                .starts_with(&format!("land {}: 3 files (+2 -1)", i.as_str())),
             "{}",
             x.summary
         );
