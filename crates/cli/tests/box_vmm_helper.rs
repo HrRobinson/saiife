@@ -436,6 +436,29 @@ fn helper_calc_requires_calc_id_and_data() {
     assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
     assert!(stderr(&o).contains("data"), "{}", stderr(&o));
     assert!(!f.out.exists());
+    // --calc with a repo disk, or a restore: refused
+    for (bad, word) in [
+        (
+            LaunchSpec {
+                repo: true,
+                ..spec.clone()
+            },
+            "repo",
+        ),
+        (
+            LaunchSpec {
+                restore: Some(f.root.join("v/c1.snap")),
+                ..spec.clone()
+            },
+            "restore",
+        ),
+    ] {
+        launch::write_spec(&bad, &cp).unwrap();
+        let o = go(&cp.dir, &["--calc"]);
+        assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+        assert!(stderr(&o).contains(word), "{}", stderr(&o));
+        assert!(!f.out.exists());
+    }
     // the good pair still runs
     launch::write_spec(&spec, &cp).unwrap();
     let o = go(&cp.dir, &["--calc"]);

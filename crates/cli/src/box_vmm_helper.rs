@@ -72,6 +72,13 @@ mod imp {
         let id = spec.id.as_str().as_bytes();
         let calc_id =
             (2..=10).contains(&id.len()) && id[0] == b'c' && id[1..].iter().all(u8::is_ascii_digit);
+        // a calculator box has no repo disk and is never restored
+        if calc && spec.repo {
+            return Err("repo: a calculator box has no repo disk".into());
+        }
+        if calc && spec.restore.is_some() {
+            return Err("restore: a calculator box is never restored".into());
+        }
         match (calc, calc_id, spec.data) {
             (true, true, true) | (false, _, false) => Ok(()),
             (true, false, _) => Err("id: a calculator box is c<digits>".into()),

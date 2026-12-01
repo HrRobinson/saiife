@@ -48,6 +48,8 @@ const CALC_ARG: &str = "__blind-calc";
 const GUEST_BINARY: &str = "/usr/local/bin/saiife";
 /// The job's wall cap is this much longer for the guest's own timer.
 const WALL_SLACK_MS: u64 = 5_000;
+/// The longest job wall cap the guest honours (one hour).
+const MAX_WALL_MS: u64 = 3_600_000;
 /// The calculator's stderr kept (the rest is read and dropped).
 const STDERR_CAP: usize = 4096;
 /// The longest stderr line logged, in chars.
@@ -276,7 +278,13 @@ fn run_job(conn: &mut Conn, mut job: CalcJob, cfg: &Config, slots: &Slots) -> Ca
     if cfg.map_snapshot {
         job.snapshot = cfg.snapshot.clone();
     }
-    let wall = Duration::from_millis(job.caps.wall_ms.saturating_add(WALL_SLACK_MS));
+    // An absurd cap would overflow `Instant + Duration` below: clamp it.
+    let wall = Duration::from_millis(
+        job.caps
+            .wall_ms
+            .min(MAX_WALL_MS)
+            .saturating_add(WALL_SLACK_MS),
+    );
     let started = Instant::now();
     let Some(_slot) = slots.acquire(wall) else {
         return err_answer("time_cap");

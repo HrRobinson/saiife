@@ -91,7 +91,7 @@ pub fn box_unit(t: &Tier) -> String {
         user: BOX_USER,
         groups: "saiife-images kvm",
         dir: "boxes",
-        proc_line: "",
+        proc_line: "ProtectProc=invisible\n",
         vault: "BindReadOnlyPaths=-/var/lib/saiife-box/vault/%i.snap\n",
         tier: t,
     })
@@ -104,8 +104,9 @@ pub fn box_unit(t: &Tier) -> String {
 /// box, no vault, no snapshot (a calculator box is never snapshotted).
 /// `SupplementaryGroups=saiife-images kvm`: the group read on the images
 /// dir, and KVM; no `saiife-box` (that group owns `boxes/` and the vault of
-/// agent memory snapshots). `ProtectProc=invisible` hides other users' processes, so an
-/// agent box's VMM is not even listed in `/proc` here, and the reverse.
+/// agent memory snapshots). `ProtectProc=invisible` (on [`box_unit`] too)
+/// hides other users' processes, so an agent box's VMM is not even listed
+/// in `/proc` here, and the reverse.
 pub fn calc_unit() -> String {
     let m = saiife_boxes::template::tier_named("m").unwrap_or(&TIERS[0]);
     vmm_unit(&UnitKind {
@@ -984,7 +985,7 @@ User=saiife-box\nGroup=saiife-box\nSupplementaryGroups=saiife-images kvm\n\
 ExecStart=/opt/saiife/bin/saiife __box-vmm /var/lib/saiife-box/boxes/%i --locked\n\
 UMask=0007\nNoNewPrivileges=yes\nDevicePolicy=closed\nDeviceAllow=/dev/kvm rw\n\
 PrivateNetwork=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n\
-TemporaryFileSystem=/var/lib/saiife-box:ro\n\
+ProtectProc=invisible\nTemporaryFileSystem=/var/lib/saiife-box:ro\n\
 BindPaths=/var/lib/saiife-box/boxes/%i\n\
 BindReadOnlyPaths=/var/lib/saiife-box/images\n\
 BindReadOnlyPaths=-/var/lib/saiife-box/vault/%i.snap\n\

@@ -555,8 +555,14 @@ impl Manifest {
             }
         }
         // A calculator image has no Claude Code: `none`/`none`, and only
-        // with the capability.
+        // with the capability (R52-6: a shield manifest with a real pin is
+        // refused).
         let claude_none = m.claude.version == "none" && m.claude.sha256 == "none";
+        if shield && !claude_none {
+            return Err(format!(
+                "manifest claude: a {SHIELD_CALC} image carries no Claude Code (none/none)"
+            ));
+        }
         if claude_none && !shield {
             return Err(format!(
                 "manifest claude: none is only for a {SHIELD_CALC} image"
@@ -1136,8 +1142,12 @@ pub(crate) mod tests {
             },
         );
         assert!(Manifest::parse(&bad.to_json()).is_err());
-        // a shield image with a real claude pin still parses; a bad digest
-        // that is not `none` does not
+        // a shield image with a real claude pin (R52-6) or a bad digest is
+        // refused
+        let mut bad = m.clone();
+        bad.claude = manifest().claude;
+        let e = Manifest::parse(&bad.to_json()).unwrap_err();
+        assert!(e.contains("none/none"), "{e}");
         let mut bad = m;
         bad.claude.sha256 = "xyz".into();
         assert!(Manifest::parse(&bad.to_json()).is_err());

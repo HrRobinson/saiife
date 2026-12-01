@@ -89,14 +89,14 @@ impl FakeVmm {
         self.lock().repo_disk.get(id).copied()
     }
 
-    /// What `image_id` answers from now on (`None`: no image, like a
-    /// driver that cannot say).
     /// The data disk the spec of `id`'s last `create` named (`None` outer:
     /// never created; `None` inner: an agent box).
     pub fn saw_data(&self, id: &BoxId) -> Option<Option<super::DataDisk>> {
         self.lock().data_disk.get(id).cloned()
     }
 
+    /// What `image_id` answers from now on (`None`: no image, like a
+    /// driver that cannot say).
     pub fn set_image(&self, image: Option<&str>) {
         self.lock().image = image.map(str::to_string);
     }

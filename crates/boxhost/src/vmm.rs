@@ -675,7 +675,7 @@ impl ChVmmInit {
     }
 
     /// R52-2: `data.img` is the file `create` hashed: same plain file, same
-    /// identity (device, inode, size, mtime). The full sha256 ran in
+    /// identity (device, inode, size, mtime, ctime, owner uid). The full sha256 ran in
     /// `create`; the plan-53 daemon makes a fresh box on every start.
     fn check_data_disk(&self, h: &VmHandle, paths: &BoxPaths) -> Result<(), String> {
         let v: serde_json::Value = serde_json::from_str(&h.data).map_err(|e| e.to_string())?;
@@ -1059,6 +1059,19 @@ impl Vmm for ChVmm {
                     spec.size.vcpus, spec.size.mem_mib
                 ))
             })?;
+        // The calculator unit is capped at tier m (`saiife-calc@.service`):
+        // a bigger calculator VM would be OOM-killed mid-job by the cgroup,
+        // so locked mode refuses it before any VMM starts.
+        if inner.layout.locked && spec.data.is_some() {
+            if let Some(m) = saiife_boxes::template::tier_named("m") {
+                if tier.vcpus > m.vcpus || tier.mem_mib > m.mem_mib {
+                    return Err(VmmError::Failed(format!(
+                        "a calculator VM is capped at tier m ({} vCPUs, {} MiB); {} vCPUs and {} MiB is too big",
+                        m.vcpus, m.mem_mib, spec.size.vcpus, spec.size.mem_mib
+                    )));
+                }
+            }
+        }
         let handover =
             crate::repo_handover::take_repo_disk(&spec.dir, &paths.dir, inner.layout.locked)
                 .map_err(VmmError::Failed)?;

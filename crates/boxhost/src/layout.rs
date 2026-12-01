@@ -122,9 +122,8 @@ impl Layout {
     }
 
     /// The personal calculator layout: `boxes` is `<state>/calc-run`, apart
-    /// from the agent boxes' `box-run`; the rest as [`Layout::personal`]
-    /// (the data home does not matter for the dirs a calc VMM may touch
-    /// besides the VMM files, so it is given as `data_home`).
+    /// from the agent boxes' `box-run`; everything else is as
+    /// [`Layout::personal`] (the VMM dir lives under `data_home`).
     pub fn calc_personal(state_dir: &Path, data_home: &Path) -> Layout {
         Layout {
             boxes: state_dir.join("calc-run"),

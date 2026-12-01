@@ -8,12 +8,16 @@ use std::process::Command;
 
 #[test]
 fn real_mke2fs_holds_the_snapshot() {
-    let mke2fs = Path::new("/usr/bin/mke2fs");
-    let debugfs = Path::new("/usr/bin/debugfs");
-    if !mke2fs.exists() || !debugfs.exists() {
-        println!("skipped: no mke2fs");
+    let find = |n: &str| {
+        ["/usr/bin", "/usr/sbin", "/sbin"]
+            .iter()
+            .map(|d| Path::new(d).join(n))
+            .find(|p| p.exists())
+    };
+    let (Some(_mke2fs), Some(debugfs)) = (find("mke2fs"), find("debugfs")) else {
+        eprintln!("skipped: no mke2fs or debugfs in /usr/bin, /usr/sbin or /sbin");
         return;
-    }
+    };
     let d = tempfile::tempdir().unwrap();
     let boxd = d.path().join("box");
     std::fs::create_dir(&boxd).unwrap();
@@ -27,7 +31,7 @@ fn real_mke2fs_holds_the_snapshot() {
     let tools = Tools::system(Path::new("/nonexistent-p52-t2"));
     let img = build(&tools, Imager::Mke2fs, &snap, body.len() as u64, &boxd).unwrap();
     assert!(img.bytes >= 64 * 1024 * 1024);
-    let out = Command::new(debugfs)
+    let out = Command::new(&debugfs)
         .args(["-R", "cat /snapshot.sqlite"])
         .arg(&img.path)
         .output()
@@ -39,7 +43,7 @@ fn real_mke2fs_holds_the_snapshot() {
     );
     assert_eq!(out.stdout, body);
     // no journal, the label, and nothing else at the root
-    let feat = Command::new(debugfs)
+    let feat = Command::new(&debugfs)
         .args(["-R", "stats"])
         .arg(&img.path)
         .output()
@@ -47,7 +51,7 @@ fn real_mke2fs_holds_the_snapshot() {
     let s = String::from_utf8_lossy(&feat.stdout);
     assert!(s.contains("shield-data"), "{s}");
     assert!(!s.contains("has_journal"), "{s}");
-    let ls = Command::new(debugfs)
+    let ls = Command::new(&debugfs)
         .args(["-R", "ls -p /"])
         .arg(&img.path)
         .output()

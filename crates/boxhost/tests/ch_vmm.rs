@@ -2312,6 +2312,38 @@ fn create_refuses_a_wrong_data_sha_or_path() {
     assert!(failed(v.create(&s)).contains("data.img"));
 }
 
+/// The calculator unit is tier m: in locked mode a bigger calculator VM is
+/// refused before any VMM starts; agent boxes are unchanged.
+#[test]
+fn locked_calc_vm_is_capped_at_tier_m() {
+    let mut w = World::shield();
+    w.layout.locked = true;
+    let (v, _l) = w.vmm(&[]);
+    // tier m itself is accepted
+    let mut s = w.data_spec("c1", b"snapshot");
+    s.size.vcpus = 2;
+    s.size.mem_mib = 4096;
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    for (id, vcpus, mem) in [("c2", 4, 4096), ("c3", 2, 8192)] {
+        let mut s = w.data_spec(id, b"snapshot");
+        s.size.vcpus = vcpus;
+        s.size.mem_mib = mem;
+        let m = failed(v.create(&s));
+        assert!(m.contains("capped at tier m"), "{m}");
+        assert!(!w.paths(id).dir.join("fake-ch.argv").exists());
+    }
+    // personal mode has no unit and no cap
+    let mut w = World::shield();
+    w.layout.locked = false;
+    let (v, _l) = w.vmm(&[]);
+    let mut s = w.data_spec("c4", b"snapshot");
+    s.size.vcpus = 4;
+    s.size.mem_mib = 8192;
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+}
+
 #[test]
 fn boot_attaches_the_data_disk_read_only() {
     let w = World::shield();
