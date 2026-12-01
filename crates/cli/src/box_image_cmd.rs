@@ -33,6 +33,10 @@ pub enum ImageAction {
         /// recipe section on for this build; it must be pinned. Repeatable.
         #[arg(long = "with", value_name = "AGENT")]
         with: Vec<String>,
+        /// Build the Data Shield calculator image instead: no coding agent,
+        /// no network; signed and published by the owner. Not with --with.
+        #[arg(long)]
+        shield: bool,
     },
     /// Put a built image into the daemon's store (`<path>` is the
     /// `base-<sha256>.raw`; its `.json` manifest and any `.vmlinuz` are
@@ -337,7 +341,7 @@ mod imp {
     use saiife_boxhost::bake::{self, BakeInputs};
     use saiife_boxhost::image::{
         self, ubuntu, AgentKind, Manifest, ManifestBoot, ManifestPackage, ManifestPin,
-        ManifestUbuntu, ManifestVmm, Recipe,
+        ManifestUbuntu, ManifestVmm, Recipe, RecipeKind,
     };
     use saiife_boxhost::layout::Layout;
     use saiife_boxhost::pins;
@@ -359,7 +363,6 @@ mod imp {
     const MAX_ACTUAL_BYTES: u64 = 5 << 30;
     const BASE_VIRTUAL_GIB: u64 = 10;
     const SOCK_MAX: usize = 100;
-    const KERNEL_CMDLINE: &str = "console=ttyS0 root=/dev/vda1 rw quiet";
     const KEYRING: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../assets/box/ubuntu-cloudimage-keyring.gpg"
@@ -400,6 +403,8 @@ mod imp {
         pub cache: PathBuf,
         pub saiife_bin: PathBuf,
         pub direct_kernel: bool,
+        /// The agent image, or the Data Shield calculator image (`--shield`).
+        pub kind: RecipeKind,
         /// `--with`: the optional agents turned on for this build (D9).
         pub with: Vec<AgentKind>,
         pub vmm: PathBuf,
@@ -434,6 +439,7 @@ mod imp {
             saiife_bin,
             direct_kernel,
             with,
+            shield,
         } = action
         else {
             return Err(Fail::Failed("not a build".into()));
@@ -444,6 +450,17 @@ mod imp {
             .map(|a| parse_with(a))
             .collect::<Result<Vec<_>, _>>()
             .map_err(failed)?;
+        let kind = if shield {
+            RecipeKind::Shield
+        } else {
+            RecipeKind::Agent
+        };
+        if shield && !with.is_empty() {
+            return Err(Fail::Refused(
+                "--shield builds the calculator image, which has no agent; it cannot be combined with --with"
+                    .into(),
+            ));
+        }
         let home = abs_env("HOME");
         let cache_home = abs_env("XDG_CACHE_HOME")
             .or_else(|| home.as_ref().map(|h| h.join(".cache")))
@@ -464,6 +481,7 @@ mod imp {
         let recipe_text = match &recipe {
             Some(p) => fs::read_to_string(p)
                 .map_err(|e| failed(format!("cannot read the recipe {}: {e}", p.display())))?,
+            None if shield => image::SHIELD_RECIPE.to_string(),
             None => image::DEFAULT_RECIPE.to_string(),
         };
         let saiife_bin = match saiife_bin {
@@ -507,6 +525,7 @@ mod imp {
             cache,
             saiife_bin,
             direct_kernel,
+            kind,
             with,
             vmm,
             keyring,
@@ -528,6 +547,9 @@ mod imp {
         let done = build(&tools, &b, actual_size).map_err(failed)?;
         let raw = sanitize(&done.raw.display().to_string());
         outln!("image {}", sanitize(&done.id));
+        if shield {
+            outln!("  a Data Shield calculator image (shield image): no agent, no network");
+        }
         outln!("  {raw}");
         outln!("  {}", sanitize(&done.manifest.display().to_string()));
         outln!("next: saiife box image import {raw}");
@@ -587,14 +609,15 @@ mod imp {
         check_saiife_bin(&b.saiife_bin)?;
         check_vmm(b)?;
         let ubuntu_img = ubuntu::fetch_verified(tools, &b.cache, &recipe, &b.keyring)?;
-        let claude_bin = b.cache.join(format!("claude-{}", recipe.claude.sha256));
-        pins::fetch(
-            tools,
-            &recipe.claude.url,
-            &recipe.claude.sha256,
-            &claude_bin,
-            0o755,
-        )?;
+        // the calculator image has no Claude Code to download
+        let claude_bin = match b.kind {
+            RecipeKind::Agent => {
+                let p = b.cache.join(format!("claude-{}", recipe.claude.sha256));
+                pins::fetch(tools, &recipe.claude.url, &recipe.claude.sha256, &p, 0o755)?;
+                p
+            }
+            RecipeKind::Shield => PathBuf::new(),
+        };
         let agents = fetch_agents(tools, b, &recipe)?;
         let work = work_dir(b, &out);
         fs::DirBuilder::new()
@@ -789,7 +812,10 @@ mod imp {
     }
 
     fn load_recipe(b: &Build) -> Result<Recipe, String> {
-        let mut r = image::parse_recipe_with(&b.recipe_text, &b.with)?;
+        let mut r = match b.kind {
+            RecipeKind::Agent => image::parse_recipe_with(&b.recipe_text, &b.with)?,
+            RecipeKind::Shield => Recipe::parse_kind(RecipeKind::Shield, &b.recipe_text)?,
+        };
         r.direct_kernel |= b.direct_kernel;
         Ok(r)
     }
@@ -869,9 +895,10 @@ mod imp {
         )?;
         let seed = work.join("seed.img");
         let payload = work.join("payload.img");
-        let user_data = bake::render_user_data(bake::USER_DATA_TMPL, bake::BAKE_SCRIPT);
+        let user_data = bake::render_user_data(bake::USER_DATA_TMPL, bake::bake_script(b.kind));
         bake::make_seed(tools, &seed, &user_data)?;
         let inputs = BakeInputs {
+            kind: b.kind,
             saiife_bin: b.saiife_bin.clone(),
             claude_bin: claude_bin.to_path_buf(),
             guest_assets: b.guest_assets.clone(),
@@ -917,7 +944,7 @@ mod imp {
             ManifestBoot::Kernel {
                 kernel: format!("{id}.vmlinuz"),
                 sha256: kernel_sha,
-                cmdline: KERNEL_CMDLINE.into(),
+                cmdline: bake::kernel_cmdline(b.kind),
             }
         } else {
             ManifestBoot::Firmware
@@ -953,8 +980,7 @@ mod imp {
                 sha256: recipe.claude.sha256.clone(),
             },
             agents: manifest_agents(recipe),
-            // the bake always installs Claude Code's managed settings (FU2)
-            capabilities: vec![saiife_boxhost::image::CLAUDE_MANAGED_SETTINGS.into()],
+            capabilities: bake::capabilities(b.kind),
             packages,
             images: recipe.images.clone(),
             boot,

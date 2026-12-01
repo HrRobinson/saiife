@@ -59,6 +59,72 @@ pub const DEFAULT_IMAGE_HINT: &str =
 
 pub const DEFAULT_RECIPE: &str = include_str!("../../../assets/box/recipe.toml");
 
+/// The Data Shield calculator image's recipe (plan 52): no agent sections.
+pub const SHIELD_RECIPE: &str = include_str!("../../../assets/shield/recipe.toml");
+
+/// Which image a recipe builds: the coding-agent box image, or the Data
+/// Shield calculator image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipeKind {
+    Agent,
+    Shield,
+}
+
+/// A shield recipe: the Ubuntu pin, the packages and the boot mode only. A
+/// `[claude]`, `[codex]`, `[gemini]` or `[images]` section is an unknown
+/// field and refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawShieldRecipe {
+    ubuntu: RawUbuntu,
+    packages: RawPackages,
+    boot: RawBoot,
+}
+
+impl Recipe {
+    /// Parses a recipe of the given kind. A shield recipe has no agent
+    /// sections, pulls no images, must boot a direct kernel (its command
+    /// line is the manifest's), and its `claude` is fixed at `none`.
+    pub fn parse_kind(kind: RecipeKind, text: &str) -> Result<Recipe, String> {
+        match kind {
+            RecipeKind::Agent => parse_recipe(text),
+            RecipeKind::Shield => parse_shield_recipe(text),
+        }
+    }
+}
+
+fn parse_shield_recipe(text: &str) -> Result<Recipe, String> {
+    let raw: RawShieldRecipe = toml::from_str(text).map_err(|e| format!("recipe: {e}"))?;
+    if !is_sha256(&raw.ubuntu.sha256) {
+        return Err("ubuntu.sha256 must be 64 lowercase hex".into());
+    }
+    if raw.ubuntu.release.is_empty() {
+        return Err("ubuntu.release must not be empty".into());
+    }
+    for p in &raw.packages.apt {
+        if !valid_apt_name(p) {
+            return Err(format!("packages.apt: bad package name {p:?}"));
+        }
+    }
+    if !raw.boot.direct_kernel {
+        return Err("boot.direct_kernel must be true in a shield recipe".into());
+    }
+    Ok(Recipe {
+        ubuntu_release: raw.ubuntu.release,
+        ubuntu_sha256: raw.ubuntu.sha256,
+        packages: raw.packages.apt,
+        images: Vec::new(),
+        claude: ClaudePin {
+            version: "none".into(),
+            url: "none".into(),
+            sha256: "none".into(),
+        },
+        direct_kernel: true,
+        codex: None,
+        gemini: None,
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRecipe {
@@ -571,6 +637,45 @@ pub(crate) mod tests {
         assert!(!DEFAULT_IMAGE_HINT.contains("not in this build"));
         assert!(DEFAULT_IMAGE_HINT.contains("saiife box image build"));
         assert!(DEFAULT_IMAGE_HINT.contains("saiife box image import --default <path>"));
+    }
+
+    #[test]
+    fn shield_recipe_parses() {
+        let r = Recipe::parse_kind(RecipeKind::Shield, SHIELD_RECIPE).unwrap();
+        assert_eq!(r.packages, vec!["socat", "ca-certificates"]);
+        assert!(r.direct_kernel);
+        assert!(r.images.is_empty() && r.codex.is_none() && r.gemini.is_none());
+        assert_eq!(
+            r.claude,
+            ClaudePin {
+                version: "none".into(),
+                url: "none".into(),
+                sha256: "none".into()
+            }
+        );
+        let agent = Recipe::parse_kind(RecipeKind::Agent, DEFAULT_RECIPE);
+        assert_eq!(agent, parse_recipe(DEFAULT_RECIPE));
+        // the same ubuntu pin as the agent image
+        let a: toml::Value = toml::from_str(DEFAULT_RECIPE).unwrap();
+        let s: toml::Value = toml::from_str(SHIELD_RECIPE).unwrap();
+        assert_eq!(a["ubuntu"], s["ubuntu"]);
+        // an agent section, an image pull, or firmware boot is refused
+        for extra in [
+            "\n[claude]\nversion = \"1\"\nurl = \"u\"\nsha256 = \"s\"\n",
+            "\n[codex]\nenabled = false\n",
+            "\n[gemini]\nenabled = false\n",
+            "\n[images]\npull = []\n",
+        ] {
+            let t = format!("{SHIELD_RECIPE}{extra}");
+            assert!(
+                Recipe::parse_kind(RecipeKind::Shield, &t).is_err(),
+                "{extra}"
+            );
+        }
+        let fw = SHIELD_RECIPE.replace("direct_kernel = true", "direct_kernel = false");
+        assert!(Recipe::parse_kind(RecipeKind::Shield, &fw).is_err());
+        // and the agent parser still refuses the shield recipe (no [claude])
+        assert!(parse_recipe(SHIELD_RECIPE).is_err());
     }
 
     fn hex(c: char) -> String {

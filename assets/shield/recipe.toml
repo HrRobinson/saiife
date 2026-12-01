@@ -1,0 +1,9 @@
+# The Data Shield calculator image (plan 52): small, signed, no coding agent,
+# no network inside the VM. Same Ubuntu pin as assets/box/recipe.toml.
+[ubuntu]
+release = "release-20261017"
+sha256 = "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
+[packages]
+apt = ["socat", "ca-certificates"]
+[boot]
+direct_kernel = true

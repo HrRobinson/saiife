@@ -1,0 +1,14 @@
+[Unit]
+Description=saiife Data Shield calculator vsock listener
+Requires=saiife-calc.service
+After=saiife-calc.service
+
+[Service]
+Type=simple
+User=calc
+ExecStart=/usr/bin/socat VSOCK-LISTEN:1100,reuseaddr,fork UNIX-CONNECT:/run/saiife-calc/calc.sock
+NoNewPrivileges=yes
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
