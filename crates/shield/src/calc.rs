@@ -11,12 +11,23 @@
 //! `ORDER BY` output, [`ResultSet::tie_at_cut`] says so and the answer gets
 //! [`tie_note`].
 //!
+//! Plan 50 R50-4: before the method runs, each of [`Validated::scalars`]
+//! runs on its own (the scalar null guard, under the same caps and step
+//! budget). A scalar that is NULL (an aggregate over no rows) is
+//! `empty_result` with no `empty_for`, never a comparison that silently
+//! counts 0. Checks run through the same path, so they get the guard too.
+//! `[NOT] EXISTS` and the `LEFT JOIN … IS NULL` anti-join need nothing of
+//! their own here: they run as the method's SQL, and the snapshot's FK
+//! indexes ([`crate::dataset::snapshot_index_columns`]) make each probe a
+//! `SEARCH`.
+//!
 //! `PRAGMA hard_heap_limit` is process-wide in SQLite: the calculator process
 //! runs one job.
 
 use crate::schema::{rows_band, Bound, Lang, Param};
 use crate::sql::{
-    limit_value, split_placeholder, EntityFilter, ErrorClass, Suffix, Validated, ValidatedCheck,
+    limit_value, split_placeholder, EntityFilter, ErrorClass, ScalarSub, Suffix, Validated,
+    ValidatedCheck,
 };
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, ErrorCode, Statement};
@@ -271,6 +282,10 @@ fn run_one(
     for f in &v.entity_filters {
         existence_check(conn, f, v.count_only, ctx)?;
     }
+    // R50-4: a scalar over no rows (NULL) refuses before the method runs.
+    for s in &v.scalars {
+        scalar_guard(conn, s, ctx)?;
+    }
     let started = Instant::now();
     // R49-4: N + 1 for the fetch only; `v.sql` (with N) is the count's.
     let limit = limit_value(v, ctx.params).map_err(|e| class(e.class))?;
@@ -396,6 +411,36 @@ fn fetch_one_more(v: &Validated, n: u64) -> Result<String, CalcFailure> {
         .ok_or_else(|| class(ErrorClass::RuntimeError))?;
     *e = Expr::value(SqlValue::Number(m.to_string(), false));
     Ok(q.to_string())
+}
+
+/// R50-4: runs one scalar sub-query on its own, under the same caps (the
+/// progress handler is the connection's). Its standalone SQL may carry the
+/// method's whole `WITH`, so every placeholder in it is bound, also one that
+/// only a CTE the scalar does not read uses. One row with one cell, or a
+/// `runtime_error`; a NULL cell (an aggregate over no rows) is
+/// `empty_result` with no `empty_for`: the comparison would be NULL and the
+/// method would print a silent 0. A `COUNT` is never NULL.
+fn scalar_guard(conn: &Connection, s: &ScalarSub, ctx: &Ctx<'_>) -> Result<(), CalcFailure> {
+    let mut stmt = conn.prepare(&s.sql).map_err(|e| ctx.map_err(&e))?;
+    if stmt.column_count() != 1 {
+        return Err(class(ErrorClass::RuntimeError));
+    }
+    bind_all(&mut stmt, ctx.params)?;
+    let mut q = stmt.raw_query();
+    let null = match q.next() {
+        Ok(Some(r)) => matches!(r.get_ref(0).map_err(|e| ctx.map_err(&e))?, ValueRef::Null),
+        Ok(None) => return Err(class(ErrorClass::RuntimeError)),
+        Err(e) => return Err(ctx.map_err(&e)),
+    };
+    match q.next() {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(class(ErrorClass::RuntimeError)),
+        Err(e) => return Err(ctx.map_err(&e)),
+    }
+    if null {
+        return Err(class(ErrorClass::EmptyResult));
+    }
+    Ok(())
 }
 
 fn quote(id: &str) -> String {
