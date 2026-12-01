@@ -707,8 +707,8 @@ fn check_disks(d: Option<&Value>, paths: &BoxPaths, spec: &LaunchSpec) -> Result
     let Some(disks) = d.and_then(Value::as_array) else {
         return Err("disks: missing".into());
     };
-    let (root, repo) = (paths.root_disk(), paths.repo_disk());
-    let (mut seen_root, mut seen_repo) = (false, false);
+    let (root, repo, data) = (paths.root_disk(), paths.repo_disk(), paths.data_disk());
+    let (mut seen_root, mut seen_repo, mut seen_data) = (false, false, false);
     for disk in disks {
         if !nullish(disk.get("vhost_user")) || !nullish(disk.get("vhost_socket")) {
             return Err("disks: a vhost-user disk".into());
@@ -717,8 +717,17 @@ fn check_disks(d: Option<&Value>, paths: &BoxPaths, spec: &LaunchSpec) -> Result
             seen_root = true;
         } else if spec.repo && is_path(disk.get("path"), &repo) && !seen_repo {
             seen_repo = true;
+        } else if spec.data
+            && is_path(disk.get("path"), &data)
+            && !seen_data
+            && disk.get("readonly").and_then(Value::as_bool) == Some(true)
+        {
+            seen_data = true;
         } else {
-            return Err("disks: a disk that is not the box's root.qcow2 or repo.img".into());
+            return Err(
+                "disks: a disk that is not the box's root.qcow2, repo.img or (read-only) data.img"
+                    .into(),
+            );
         }
     }
     if !seen_root {
@@ -768,6 +777,7 @@ mod tests {
             mem_mib: 1024,
             base: PathBuf::from("/i/base"),
             repo: true,
+            data: false,
             boot: Boot::Firmware {
                 fw: PathBuf::from("/v/CLOUDHV.fd"),
             },

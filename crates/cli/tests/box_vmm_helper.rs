@@ -54,6 +54,7 @@ fn fx() -> Fx {
         mem_mib: 1024,
         base: base_img,
         repo: false,
+        data: false,
         boot: Boot::Firmware { fw },
         landlock: true,
         restore: None,

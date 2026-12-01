@@ -47,6 +47,12 @@ pub struct LaunchSpec {
     pub mem_mib: u64,
     pub base: PathBuf,
     pub repo: bool,
+    /// A calculator VM (plan 52): `data.img` is attached read-only. The
+    /// path is always `paths.data_disk()`, never a field of the spec, so a
+    /// hand-edited spec cannot name another file. Absent in an older
+    /// `vm.json`: false.
+    #[serde(default)]
+    pub data: bool,
     pub boot: Boot,
     pub landlock: bool,
     /// The verified snapshot copy to restore from: `<vault>/<id>.snap`.
@@ -200,6 +206,9 @@ pub fn check_spec(spec: &LaunchSpec, paths: &BoxPaths, allowed: &Allowed) -> Res
     if spec.repo {
         files.push((crate::paths::REPO_DISK, paths.repo_disk()));
     }
+    if spec.data {
+        files.push((crate::paths::DATA_DISK, paths.data_disk()));
+    }
     for (name, p) in files {
         check_plain(name, &p)?;
     }
@@ -292,6 +301,13 @@ pub fn argv(spec: &LaunchSpec, paths: &BoxPaths) -> Vec<OsString> {
             OsStr::new("path="),
             paths.repo_disk().as_os_str(),
             OsStr::new(",image_type=raw"),
+        ]));
+    }
+    if spec.data {
+        v.push(arg(&[
+            OsStr::new("path="),
+            paths.data_disk().as_os_str(),
+            OsStr::new(",image_type=raw,readonly=on"),
         ]));
     }
     v.push(o("--cpus"));
@@ -1216,6 +1232,7 @@ mod tests {
             mem_mib: 4096,
             base: e.root.join("images/base.qcow2"),
             repo: true,
+            data: false,
             boot: Boot::Firmware {
                 fw: e.root.join("vmm/CLOUDHV.fd"),
             },
@@ -1266,6 +1283,7 @@ mod tests {
             mem_mib: 4096,
             base: PathBuf::from("/i/base.qcow2"),
             repo: true,
+            data: false,
             boot: Boot::Firmware {
                 fw: PathBuf::from("/v/CLOUDHV.fd"),
             },
@@ -1306,6 +1324,55 @@ mod tests {
                 "path=/b/b1/api.sock",
             ]
         );
+    }
+
+    #[test]
+    fn argv_attaches_data_read_only() {
+        let (mut s, p) = fixed();
+        s.repo = false;
+        s.data = true;
+        let a = strs(argv(&s, &p));
+        let want = "path=/b/b1/data.img,image_type=raw,readonly=on";
+        assert_eq!(a.iter().filter(|x| x.contains("data.img")).count(), 1);
+        let root = a.iter().position(|x| x.contains("root.qcow2")).unwrap();
+        assert_eq!(a[root + 1], want, "right after the root disk");
+        assert!(!a.iter().any(|x| x.contains("repo.img")));
+        // no data disk, no data argument
+        s.data = false;
+        assert!(!strs(argv(&s, &p)).iter().any(|x| x.contains("data.img")));
+    }
+
+    #[test]
+    fn old_vm_json_parses() {
+        let (s, _) = fixed();
+        let mut v = serde_json::to_value(&s).unwrap();
+        v.as_object_mut().unwrap().remove("data").unwrap();
+        let back: LaunchSpec = serde_json::from_value(v).unwrap();
+        assert!(!back.data);
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn check_spec_refuses_foreign_data_path() {
+        let e = env();
+        let p = mkbox(&e, "b1");
+        let mut s = spec(&e, "b1");
+        s.data = true;
+        // the field is a bool: a path in it does not parse
+        let mut v = serde_json::to_value(&s).unwrap();
+        v["data"] = serde_json::json!("/etc/shadow");
+        assert!(serde_json::from_value::<LaunchSpec>(v).is_err());
+        // the path is always the box's own data.img, and a link is refused
+        check_spec(&s, &p, &e.allowed).unwrap();
+        let outside = e.root.join("elsewhere/f");
+        std::fs::write(&outside, b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, p.data_disk()).unwrap();
+        assert!(check_spec(&s, &p, &e.allowed)
+            .unwrap_err()
+            .contains("data.img"));
+        // an agent spec does not look at it
+        s.data = false;
+        check_spec(&s, &p, &e.allowed).unwrap();
     }
 
     #[test]

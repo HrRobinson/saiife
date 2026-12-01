@@ -414,9 +414,19 @@ pub const MANIFEST_AGENTS: [&str; 3] = ["codex", "gemini", "node"];
 pub const CLAUDE_MANAGED_SETTINGS: &str = "claude_managed_settings";
 
 /// The values of `Manifest::capabilities` this saiife knows.
-pub const MANIFEST_CAPABILITIES: [&str; 1] = [CLAUDE_MANAGED_SETTINGS];
+pub const MANIFEST_CAPABILITIES: [&str; 2] = [CLAUDE_MANAGED_SETTINGS, SHIELD_CALC];
+
+/// The capability of a Data Shield calculator image (plan 52, R52-1): it
+/// boots only a calculator VM (`VmSpec.data`), never a coding agent. Its
+/// manifest has no Claude Code (`claude` is `none`/`none`) and no agents.
+pub const SHIELD_CALC: &str = "shield-calc";
 
 impl Manifest {
+    /// Whether this is a calculator image (carries [`SHIELD_CALC`]).
+    pub fn is_shield_calc(&self) -> bool {
+        self.capabilities.iter().any(|c| c == SHIELD_CALC)
+    }
+
     /// The agents a box on this image can run (D10, FU2): Claude Code when
     /// its managed settings are baked in, Codex when baked in, Gemini only
     /// with its Node runtime.
@@ -464,14 +474,37 @@ impl Manifest {
         if m.id != image_id(&m.sha256) {
             return Err("manifest id does not match its sha256".into());
         }
-        let digests = [
+        let shield = m.is_shield_calc();
+        if shield {
+            if m.capabilities.iter().any(|c| c == CLAUDE_MANAGED_SETTINGS) {
+                return Err(format!(
+                    "manifest capabilities: {SHIELD_CALC} cannot be combined with {CLAUDE_MANAGED_SETTINGS}"
+                ));
+            }
+            if !m.agents.is_empty() {
+                return Err(format!(
+                    "manifest agents: a {SHIELD_CALC} image carries no agent"
+                ));
+            }
+        }
+        // A calculator image has no Claude Code: `none`/`none`, and only
+        // with the capability.
+        let claude_none = m.claude.version == "none" && m.claude.sha256 == "none";
+        if claude_none && !shield {
+            return Err(format!(
+                "manifest claude: none is only for a {SHIELD_CALC} image"
+            ));
+        }
+        let mut digests = vec![
             ("recipe_sha256", &m.recipe_sha256),
             ("ubuntu.image_sha256", &m.ubuntu.image_sha256),
             ("vmm.ch_sha256", &m.vmm.ch_sha256),
             ("vmm.fw_sha256", &m.vmm.fw_sha256),
             ("saiife.sha256", &m.saiife.sha256),
-            ("claude.sha256", &m.claude.sha256),
         ];
+        if !(shield && claude_none) {
+            digests.push(("claude.sha256", &m.claude.sha256));
+        }
         for (field, v) in digests {
             if !is_sha256(v) {
                 return Err(format!("manifest {field} must be 64 lowercase hex"));
@@ -492,7 +525,7 @@ impl Manifest {
         for c in &m.capabilities {
             if !MANIFEST_CAPABILITIES.contains(&c.as_str()) {
                 return Err(format!(
-                    "manifest capabilities: unknown capability {c:?} (want {CLAUDE_MANAGED_SETTINGS})"
+                    "manifest capabilities: unknown capability {c:?} (want {CLAUDE_MANAGED_SETTINGS} or {SHIELD_CALC})"
                 ));
             }
         }
@@ -964,6 +997,46 @@ pub(crate) mod tests {
         bad.capabilities.push("root_shell".into());
         let e = Manifest::parse(&bad.to_json()).unwrap_err();
         assert!(e.contains("unknown capability \"root_shell\""), "{e}");
+    }
+
+    /// Plan 52: the calculator image's manifest.
+    #[test]
+    fn shield_manifest_parses() {
+        let mut m = manifest();
+        m.capabilities = vec![SHIELD_CALC.into()];
+        m.claude = ManifestPin {
+            version: "none".into(),
+            sha256: "none".into(),
+        };
+        let back = Manifest::parse(&m.to_json()).unwrap();
+        assert_eq!(back, m);
+        assert!(back.is_shield_calc());
+        assert!(back.agent_names().is_empty());
+        // `none` without the capability is refused
+        let mut bad = manifest();
+        bad.claude = m.claude.clone();
+        assert!(Manifest::parse(&bad.to_json()).is_err());
+        // the capability with managed settings is refused
+        let mut bad = m.clone();
+        bad.capabilities.push(CLAUDE_MANAGED_SETTINGS.into());
+        assert!(Manifest::parse(&bad.to_json()).is_err());
+        // so is the capability with an agent
+        let mut bad = m.clone();
+        bad.agents.insert(
+            "codex".into(),
+            ManifestPin {
+                version: "1".into(),
+                sha256: hex('7'),
+            },
+        );
+        assert!(Manifest::parse(&bad.to_json()).is_err());
+        // a shield image with a real claude pin still parses; a bad digest
+        // that is not `none` does not
+        let mut bad = m;
+        bad.claude.sha256 = "xyz".into();
+        assert!(Manifest::parse(&bad.to_json()).is_err());
+        // an agent manifest is not a shield image
+        assert!(!manifest().is_shield_calc());
     }
 
     #[test]

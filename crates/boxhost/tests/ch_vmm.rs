@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use saiife_boxes::template::{AgentKind, ImageRef, Size};
-use saiife_boxes::vmm::{VmHandle, VmSpec, VmStatus, Vmm, VmmError};
+use saiife_boxes::vmm::{DataDisk, VmHandle, VmSpec, VmStatus, Vmm, VmmError};
 use saiife_boxhost::launch::{
     argv, read_spec, Boot, ChildLauncher, FakeUnitBus, Launcher, UnitLauncher,
 };
@@ -18,7 +18,7 @@ use saiife_boxhost::pins::sha256_file;
 use saiife_boxhost::tools::Tools;
 use saiife_boxhost::vmm::{
     missing_agent, ChVmm, ChVmmInit, ImageResolver, ResolvedImage, StopTimes, VmHooks,
-    STALE_CLAUDE_IMAGE,
+    DATA_DISK_CHANGED, NOT_SHIELD_IMAGE, SHIELD_IMAGE_FOR_AGENT, STALE_CLAUDE_IMAGE,
 };
 use saiife_wire::source::BoxId;
 use std::os::unix::fs::OpenOptionsExt;
@@ -123,6 +123,7 @@ impl World {
                 fw: root.join("v/CLOUDHV.fd"),
             },
             agents: vec!["claude-code".into()],
+            shield_calc: false,
         };
         World {
             records: root.join("r"),
@@ -320,6 +321,7 @@ impl World {
             image: ImageRef::Default,
             agent: AgentKind::ClaudeCode,
             dir,
+            data: None,
         }
     }
 
@@ -501,6 +503,7 @@ fn boot_refuses_missing_agent() {
             image: ImageRef::Default,
             agent,
             dir: dir.clone(),
+            data: None,
         };
         let e = failed(v.create(&spec));
         assert_eq!(e, missing_agent(&format!("base-{HEX}"), agent));
@@ -549,6 +552,7 @@ fn create_refuses_claude_on_a_stale_image() {
         image: ImageRef::Default,
         agent: AgentKind::ClaudeCode,
         dir: dir.clone(),
+        data: None,
     };
     let e = failed(v.create(&spec));
     assert_eq!(
@@ -2232,4 +2236,158 @@ fn unit_boot_starts_the_recorded_tier_unit() {
         ..h
     };
     assert!(failed(v.boot(&small)).contains("no size tier"));
+}
+
+// ---- plan 52 T1: the calculator VM ----
+
+impl World {
+    /// A world whose image is a calculator image: `shield-calc`, no agents.
+    fn shield() -> World {
+        let mut w = World::new();
+        w.image.shield_calc = true;
+        w.image.agents.clear();
+        w
+    }
+
+    /// A calculator spec for `id`: `data.img` holds `bytes`, in the
+    /// runtime dir, as the daemon puts it before `create`.
+    fn data_spec(&self, id: &str, bytes: &[u8]) -> VmSpec {
+        let mut s = self.spec(id);
+        let p = self.paths(id).data_disk();
+        std::fs::write(&p, bytes).unwrap();
+        s.data = Some(DataDisk {
+            sha256: sha256_file(&p).unwrap(),
+            path: p,
+        });
+        s
+    }
+}
+
+#[test]
+fn create_refuses_agent_image_for_data_vm() {
+    let w = World::new(); // claude-code image, no shield-calc
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    assert_eq!(failed(v.create(&s)), NOT_SHIELD_IMAGE);
+    assert_eq!(
+        NOT_SHIELD_IMAGE,
+        "this image is not a Data Shield calculator image (it lacks shield-calc)"
+    );
+}
+
+#[test]
+fn create_refuses_shield_image_for_agent() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.spec("b1");
+    assert_eq!(failed(v.create(&s)), SHIELD_IMAGE_FOR_AGENT);
+    assert_eq!(
+        SHIELD_IMAGE_FOR_AGENT,
+        "a Data Shield calculator image cannot run a coding agent"
+    );
+}
+
+#[test]
+fn data_vm_skips_agent_check() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    let data: serde_json::Value = serde_json::from_str(&h.data).unwrap();
+    assert_eq!(data["data_sha256"], s.data.unwrap().sha256);
+    assert_eq!(data["repo"], false);
+}
+
+#[test]
+fn create_refuses_a_wrong_data_sha_or_path() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let mut s = w.data_spec("c1", b"snapshot");
+    s.data.as_mut().unwrap().sha256 = HEX.into();
+    assert_eq!(failed(v.create(&s)), DATA_DISK_CHANGED);
+    let mut s = w.data_spec("c2", b"snapshot");
+    s.data.as_mut().unwrap().path = w.root.join("i/base");
+    assert!(failed(v.create(&s)).contains("data.img"));
+}
+
+#[test]
+fn boot_attaches_the_data_disk_read_only() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    v.boot(&h).unwrap();
+    let argv = std::fs::read_to_string(w.paths("c1").dir.join("fake-ch.argv")).unwrap();
+    assert!(
+        argv.contains("data.img,image_type=raw,readonly=on"),
+        "{argv}"
+    );
+    assert!(!argv.contains("repo.img"), "{argv}");
+    w.halt(&v, &h);
+}
+
+#[test]
+fn boot_refuses_changed_data_disk() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    // a longer file, and the same length: both are a different disk
+    for bytes in [&b"snapshot, and more"[..], &b"snapsh0t"[..]] {
+        std::fs::write(w.paths("c1").data_disk(), bytes).unwrap();
+        assert_eq!(failed(v.boot(&h)), DATA_DISK_CHANGED);
+        assert!(!w.paths("c1").dir.join("fake-ch.argv").exists());
+    }
+    // swapped for another file with the same bytes (a new inode)
+    let p = w.paths("c1").data_disk();
+    std::fs::remove_file(&p).unwrap();
+    std::fs::write(&p, b"snapshot").unwrap();
+    assert_eq!(failed(v.boot(&h)), DATA_DISK_CHANGED);
+    assert!(!w.paths("c1").dir.join("fake-ch.argv").exists());
+    assert!(w.events().iter().all(|e| !e.contains("before")));
+}
+
+#[test]
+fn boot_refuses_data_disk_symlink() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    let p = w.paths("c1").data_disk();
+    let other = w.root.join("i/other");
+    std::fs::write(&other, b"snapshot").unwrap();
+    std::fs::remove_file(&p).unwrap();
+    std::os::unix::fs::symlink(&other, &p).unwrap();
+    assert!(v.boot(&h).is_err());
+    assert!(!w.paths("c1").dir.join("fake-ch.argv").exists());
+    // a missing disk is refused too
+    std::fs::remove_file(&p).unwrap();
+    assert!(v.boot(&h).is_err());
+}
+
+#[test]
+fn data_vm_binds_no_listener() {
+    let w = World::shield();
+    let l = w.launcher(&[]);
+    let v = w.vmm_with(Arc::clone(&l), vec![w.hook("h", false)]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    v.boot(&h).unwrap();
+    assert!(
+        w.events().iter().all(|e| !e.contains("before")),
+        "{:?}",
+        w.events()
+    );
+    let ports = std::fs::read_dir(w.paths("c1").dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("vsock.sock_"))
+        .count();
+    assert_eq!(ports, 0);
+    w.halt(&v, &h);
 }
