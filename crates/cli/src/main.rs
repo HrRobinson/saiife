@@ -33,6 +33,9 @@ mod audit_locked;
 // `__blind-calc`, the Data Shield calculator process (plan 45).
 #[cfg(target_os = "linux")]
 mod blind_calc;
+// `__calc-guest`, the Data Shield calculator VM's server (plan 52).
+#[cfg(target_os = "linux")]
+mod calc_guest;
 // `saiife blind ask | status | audit`: Data Shield (plan 48; Linux only).
 mod blind_cmd;
 #[cfg(unix)]
@@ -284,6 +287,19 @@ enum Cmd {
     /// read-only snapshot, writes one answer frame. Linux only.
     #[command(name = "__blind-calc", hide = true)]
     BlindCalc,
+    /// The Data Shield calculator VM's server (plan 52): serves PING and JOB
+    /// connections, one `__blind-calc` child per job. Linux only.
+    #[command(name = "__calc-guest", hide = true)]
+    CalcGuest {
+        /// Debug builds only: one connection on stdin and stdout.
+        #[cfg(debug_assertions)]
+        #[arg(long, requires = "data")]
+        stdio: bool,
+        /// Debug builds only: the snapshot file `GUEST_SNAPSHOT` maps to.
+        #[cfg(debug_assertions)]
+        #[arg(long, requires = "stdio")]
+        data: Option<std::path::PathBuf>,
+    },
     /// The box VMM launcher (the daemon runs it): checks a box's vm.json,
     /// then execs the pinned Cloud Hypervisor. Unix only.
     #[command(name = "__box-vmm", hide = true)]
@@ -533,6 +549,7 @@ fn windows_refusal(cmd: &Cmd) -> Option<&'static str> {
         // does not compile.
         // Says itself that it needs Linux (exit 5).
         Cmd::BlindCalc
+        | Cmd::CalcGuest { .. }
         | Cmd::Blind { .. }
         | Cmd::System { .. }
         | Cmd::Doctor { .. }
@@ -635,6 +652,26 @@ fn main() -> ExitCode {
     if let Cmd::BlindCalc = cli.command {
         #[cfg(target_os = "linux")]
         return blind_calc::run();
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("saiife: Data Shield runs on Linux in this release");
+            return ExitCode::from(5);
+        }
+    }
+    if let Cmd::CalcGuest { .. } = cli.command {
+        #[cfg(target_os = "linux")]
+        return {
+            #[cfg(debug_assertions)]
+            let Cmd::CalcGuest { stdio, data } = cli.command
+            else {
+                unreachable!()
+            };
+            #[cfg(debug_assertions)]
+            let code = calc_guest::run(stdio, data);
+            #[cfg(not(debug_assertions))]
+            let code = calc_guest::run();
+            code
+        };
         #[cfg(not(target_os = "linux"))]
         {
             eprintln!("saiife: Data Shield runs on Linux in this release");
@@ -899,6 +936,7 @@ fn main() -> ExitCode {
         | Cmd::Eval { .. }
         | Cmd::McpSpawn
         | Cmd::BlindCalc
+        | Cmd::CalcGuest { .. }
         | Cmd::BoxVmm { .. }
         | Cmd::Guest { .. }
         | Cmd::Daemon { .. }
