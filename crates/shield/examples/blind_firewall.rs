@@ -169,6 +169,7 @@ fn main() {
         original: q.to_string(),
         text: q.to_string(),
         params: vec![],
+        param_spans: vec![],
         pending: vec![],
     };
 

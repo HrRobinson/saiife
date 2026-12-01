@@ -1224,6 +1224,162 @@ fn int_literal(d: Decimal) -> Option<i64> {
 /// The reason a number is refused under ruling P-27.
 pub const AMBIGUOUS_NUMBER: &str = "ambiguous number; write 10 000 or pass --lang";
 
+/// Plan 49 R49-5: how an ambiguous grouping (`10.000`, `10,000`) reads: by
+/// the Danish convention (`.` groups thousands, `,` is the decimal mark) or
+/// the English one. Set per dataset (`number_locale`) or per user; never
+/// guessed from the detected language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NumberLocale {
+    Da,
+    En,
+}
+
+impl NumberLocale {
+    /// `"da"` or `"en"` (the policy's spelling); anything else is `None`.
+    pub fn parse(s: &str) -> Option<NumberLocale> {
+        match s {
+            "da" => Some(NumberLocale::Da),
+            "en" => Some(NumberLocale::En),
+            _ => None,
+        }
+    }
+
+    /// The locale of a language given explicitly (`--lang`).
+    pub fn of(lang: Lang) -> NumberLocale {
+        match lang {
+            Lang::Da => NumberLocale::Da,
+            Lang::En => NumberLocale::En,
+        }
+    }
+
+    /// The locale in which separator `sep` (`.` or `,`) groups thousands.
+    pub fn grouping_with(sep: u8) -> NumberLocale {
+        if sep == b'.' {
+            NumberLocale::Da
+        } else {
+            NumberLocale::En
+        }
+    }
+}
+
+/// Per separator, how an ambiguous grouping reads: `Some(true)` groups
+/// thousands, `Some(false)` is the decimal mark, `None` is not decided.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Readings {
+    pub dot: Option<bool>,
+    pub comma: Option<bool>,
+}
+
+impl Readings {
+    /// Both separators decided by `locale`; `None` decides nothing.
+    pub fn of(locale: Option<NumberLocale>) -> Readings {
+        match locale {
+            Some(NumberLocale::Da) => Readings {
+                dot: Some(true),
+                comma: Some(false),
+            },
+            Some(NumberLocale::En) => Readings {
+                dot: Some(false),
+                comma: Some(true),
+            },
+            None => Readings::default(),
+        }
+    }
+
+    pub fn get(self, sep: u8) -> Option<bool> {
+        if sep == b'.' {
+            self.dot
+        } else {
+            self.comma
+        }
+    }
+
+    pub fn set(&mut self, sep: u8, grouping: bool) {
+        if sep == b'.' {
+            self.dot = Some(grouping);
+        } else {
+            self.comma = Some(grouping);
+        }
+    }
+
+    /// Every undecided separator set to `grouping`.
+    pub fn or_all(self, grouping: bool) -> Readings {
+        Readings {
+            dot: self.dot.or(Some(grouping)),
+            comma: self.comma.or(Some(grouping)),
+        }
+    }
+}
+
+/// An ambiguous grouping in a text (R49-5): the digit run's byte span and
+/// its two readings, grouping (`10.000` = 10000) and decimal (= 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ambiguous {
+    pub start: usize,
+    pub end: usize,
+    pub grouping: Decimal,
+    pub decimal: Decimal,
+}
+
+/// The two readings of the ambiguous run at `i` (see
+/// [`ambiguous_grouping`]): (separator, grouping, decimal).
+fn ambiguous_values(text: &str, i: usize) -> Option<(u8, Decimal, Decimal)> {
+    let b = text.as_bytes();
+    let n = digits_at(b, i);
+    let sep = *b.get(i + n)?;
+    let first = text.get(i..i + n)?;
+    let three = text.get(i + n + 1..i + n + 4)?;
+    let g = Decimal::parse_plain(&format!("{first}{three}"))?;
+    let d = Decimal::parse_plain(&format!("{first}.{three}"))?;
+    Some((sep, g, d))
+}
+
+/// The canonical form of a value read from an ambiguous number (R49-5),
+/// in `lang`: no trailing zeros; en `10,000.5`, da `10 000,5` (a space
+/// groups, so the Danish form is never ambiguous again).
+pub fn canonical_number(d: Decimal, lang: Lang) -> String {
+    let mut d = d;
+    while d.scale > 0 && d.units % 10 == 0 {
+        d.units /= 10;
+        d.scale -= 1;
+    }
+    let (group, point) = match lang {
+        Lang::En => (',', '.'),
+        Lang::Da => (' ', ','),
+    };
+    let plain = d.to_plain();
+    let (neg, rest) = match plain.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, plain.as_str()),
+    };
+    let (int, frac) = match rest.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (rest, None),
+    };
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    let n = int.len();
+    for (k, c) in int.chars().enumerate() {
+        if k > 0 && (n - k).is_multiple_of(3) {
+            out.push(group);
+        }
+        out.push(c);
+    }
+    if let Some(f) = frac {
+        out.push(point);
+        out.push_str(f);
+    }
+    out
+}
+
+/// How [`literals`] treats an ambiguous grouping no [`Readings`] decide:
+/// refuse it, or (for [`find_ambiguous`] and the parameterizer's
+/// provisional pass) record it and read it as a grouping.
+type Seen<'a> = Option<&'a mut Vec<Ambiguous>>;
+
 /// Ruling P-27: `10,000` / `10.000` (1-3 digits, one `,` or `.`, exactly
 /// three digits, nothing more) reads as ten thousand in one language and as
 /// ten in the other. `end` is where [`scan_digits`] stopped.
@@ -1268,16 +1424,35 @@ fn digit_literal(
     lang: Lang,
     prefix_cur: Option<&'static str>,
     span_start: usize,
-    detected: bool,
+    readings: Readings,
+    seen: &mut Seen<'_>,
 ) -> Result<(usize, Literal), LiteralError> {
     // R49-3: `½`, `1½`, `2¾` are amounts.
     let (end, mut value, grouped, digits_len) = if let Some((fe, fv)) = fraction_at(text, i) {
         (fe, fv, false, 0)
     } else {
-        let (end, value, grouped) =
+        let (end, mut value, mut grouped) =
             scan_digits(text, i, lang).map_err(|(s, e)| lit_err(s, e, "bad digit grouping"))?;
-        if detected && ambiguous_grouping(text, i, end) {
-            return Err(lit_err(span_start, end, AMBIGUOUS_NUMBER));
+        // R49-5: an ambiguous grouping reads by `readings` only (an
+        // explicit language, a locale or the user's answer); never by the
+        // detected language.
+        if ambiguous_grouping(text, i, end) {
+            let (sep, g, d) = ambiguous_values(text, i)
+                .ok_or_else(|| lit_err(span_start, end, AMBIGUOUS_NUMBER))?;
+            let as_grouping = match (readings.get(sep), seen.as_deref_mut()) {
+                (Some(x), _) => x,
+                (None, Some(v)) => {
+                    v.push(Ambiguous {
+                        start: i,
+                        end,
+                        grouping: g,
+                        decimal: d,
+                    });
+                    true
+                }
+                (None, None) => return Err(lit_err(span_start, end, AMBIGUOUS_NUMBER)),
+            };
+            (value, grouped) = if as_grouping { (g, true) } else { (d, false) };
         }
         match fraction_at(text, end) {
             Some((fe, fv)) => {
@@ -1402,8 +1577,8 @@ fn word_literal(text: &str, i: usize, lang: Lang) -> Option<(usize, Literal)> {
 /// its byte span. A literal that does not parse refuses the question.
 ///
 /// `lang` was given explicitly (`--lang`): `10,000` and `10.000` read by its
-/// decimal mark. Use [`find_literals_detected`] when `lang` came from
-/// [`detect_lang`].
+/// decimal mark ([`find_literals_with`] and the locale of `lang`). Use
+/// [`find_literals_detected`] when `lang` came from [`detect_lang`].
 ///
 /// Ruling P-29: a digit run glued to a word (`address2`, `B2B`, `abc12`:
 /// a letter right before it, or a letter right after it other than the
@@ -1411,7 +1586,7 @@ fn word_literal(text: &str, i: usize, lang: Lang) -> Option<(usize, Literal)> {
 /// word) is not a literal; it stays text (the firewall's allow-list word
 /// exemption applies to it, and any other glued digit is a `number` hit).
 pub fn find_literals(text: &str, lang: Lang) -> Result<Vec<LiteralSpan>, LiteralError> {
-    literals(text, lang, false)
+    find_literals_with(text, lang, Some(NumberLocale::of(lang)))
 }
 
 /// [`find_literals`] for a language [`detect_lang`] chose (ruling P-27): a
@@ -1419,10 +1594,56 @@ pub fn find_literals(text: &str, lang: Lang) -> Result<Vec<LiteralSpan>, Literal
 /// first group of 1-3 digits (`10,000`, `1.500`) is ambiguous and refused
 /// ([`AMBIGUOUS_NUMBER`]), never read as a guess.
 pub fn find_literals_detected(text: &str, lang: Lang) -> Result<Vec<LiteralSpan>, LiteralError> {
-    literals(text, lang, true)
+    find_literals_with(text, lang, None)
 }
 
-fn literals(text: &str, lang: Lang, detected: bool) -> Result<Vec<LiteralSpan>, LiteralError> {
+/// Plan 49 R49-5: [`find_literals`] with the number locale that reads an
+/// ambiguous grouping (`10.000`: one `.` or `,`, exactly three digits after
+/// it, 1-3 before). `None`: such a number refuses with
+/// [`AMBIGUOUS_NUMBER`] (the caller asks the user). An unambiguous form
+/// (`10.000,50`, `12,345.67`, `10 000`) reads the same in every locale. The
+/// caller maps an explicit language to its locale.
+pub fn find_literals_with(
+    text: &str,
+    lang: Lang,
+    locale: Option<NumberLocale>,
+) -> Result<Vec<LiteralSpan>, LiteralError> {
+    literals(text, lang, Readings::of(locale), &mut None)
+}
+
+/// [`find_literals`] with a reading per separator. With `seen`, an
+/// undecided ambiguous grouping is recorded there and read as a grouping
+/// (the parameterizer's provisional pass); without, it refuses.
+pub fn find_literals_read(
+    text: &str,
+    lang: Lang,
+    readings: Readings,
+    seen: Option<&mut Vec<Ambiguous>>,
+) -> Result<Vec<LiteralSpan>, LiteralError> {
+    let mut seen = seen;
+    literals(text, lang, readings, &mut seen)
+}
+
+/// Plan 49 R49-5: the ambiguous groupings of `text` that a literal holds,
+/// in order, each with both readings. Read in the detected language; a
+/// text that does not parse lists those found before the bad literal.
+pub fn find_ambiguous(text: &str) -> Vec<Ambiguous> {
+    let mut v = Vec::new();
+    let _ = literals(
+        text,
+        detect_lang(text),
+        Readings::default(),
+        &mut Some(&mut v),
+    );
+    v
+}
+
+fn literals(
+    text: &str,
+    lang: Lang,
+    readings: Readings,
+    seen: &mut Seen<'_>,
+) -> Result<Vec<LiteralSpan>, LiteralError> {
     // Fail closed: a digit this parser cannot read is never passed through
     // (R49-3: a `²`/`³` inside a unit token and a lone or glued vulgar
     // fraction are read).
@@ -1466,8 +1687,12 @@ fn literals(text: &str, lang: Lang, detected: bool) -> Result<Vec<LiteralSpan>, 
             .then(|| currency_prefix(text, i))
             .flatten()
         {
-            let (end, lit) = digit_literal(text, p, lang, Some(cur), i, detected)?;
+            let mark = seen.as_ref().map_or(0, |v| v.len());
+            let (end, lit) = digit_literal(text, p, lang, Some(cur), i, readings, seen)?;
             if glued_after(text, end) {
+                if let Some(v) = seen.as_deref_mut() {
+                    v.truncate(mark);
+                }
                 // P-29: the currency stays text with the glued run.
                 i = glued_end(text, p);
                 continue;
@@ -1477,8 +1702,12 @@ fn literals(text: &str, lang: Lang, detected: bool) -> Result<Vec<LiteralSpan>, 
             continue;
         }
         if c.is_ascii_digit() || vulgar(c).is_some() {
-            let (end, lit) = digit_literal(text, i, lang, None, i, detected)?;
+            let mark = seen.as_ref().map_or(0, |v| v.len());
+            let (end, lit) = digit_literal(text, i, lang, None, i, readings, seen)?;
             if glued_after(text, end) {
+                if let Some(v) = seen.as_deref_mut() {
+                    v.truncate(mark);
+                }
                 // P-29: `12abc` stays text.
                 i = glued_end(text, i);
                 continue;
@@ -1847,27 +2076,23 @@ fn is_ignorable(c: char) -> bool {
     )
 }
 
-/// Review round 4: the letters outgoing free text may hold: Basic Latin,
-/// the Latin-1 Supplement letters, Latin Extended-A and -B and Latin
-/// Extended Additional.
+/// The letters outgoing free text may hold (owner ruling O-1, R13; was
+/// review round 4): `a`-`z`, `A`-`Z` and the Latin-1 Supplement letters
+/// U+00C0..U+00FF except `×` (U+D7) and `÷` (U+F7). Nothing else: not
+/// `ª` `µ` `º`, and no letter of Latin Extended-A/-B (U+0100..U+024F: `Œ`
+/// `œ` `Ÿ` `ł` `İ` `ı` `ǀ` `Ƽ` `ƽ` `Ʒ` `Ȣ`) or Latin Extended Additional
+/// (U+1E00..U+1EFF: `ẞ`). A wider set only adds look-alikes (`fırst`).
 fn is_latin_letter(c: char) -> bool {
     matches!(
         c,
-        'a'..='z'
-            | 'A'..='Z'
-            | '\u{aa}'
-            | '\u{b5}'
-            | '\u{ba}'
-            | '\u{c0}'..='\u{d6}'
-            | '\u{d8}'..='\u{f6}'
-            | '\u{f8}'..='\u{24f}'
-            | '\u{1e00}'..='\u{1eff}'
+        'a'..='z' | 'A'..='Z' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{ff}'
     )
 }
 
 /// Review round 4: one character of outgoing free text is in form: not a
 /// format, control (whitespace aside), default-ignorable or combining
-/// character, a letter only from the Latin blocks of [`is_latin_letter`],
+/// character, a letter only from the set of [`is_latin_letter`] (a-z,
+/// A-Z, the Latin-1 letters),
 /// and NFKC on its own.
 pub fn char_form_ok(c: char) -> bool {
     !is_format_char(c)

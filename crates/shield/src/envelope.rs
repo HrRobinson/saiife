@@ -699,6 +699,7 @@ mod tests {
                     role: None,
                 },
             ],
+            param_spans: vec![],
             pending: vec![],
         };
         let keys = KeySet::generate("2026-01-01T00:00:00Z").unwrap();
@@ -736,6 +737,7 @@ mod tests {
             original: "and her open invoices?".into(),
             text: "and her open invoices?".into(),
             params: vec![],
+            param_spans: vec![],
             pending: vec![],
         };
         assert_eq!(bind_context(&q, &[], &known, &schema).unwrap().params, []);

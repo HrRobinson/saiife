@@ -275,9 +275,17 @@ impl MethodEngine for RealEngine {
     fn check(&self, c: &Checked, f: &Filled, ctx: &Ctx) -> Result<(), Fail> {
         let d = ctx.draft;
         let params = template::answer_params(d, ctx.schema);
-        checker::check(&c.validated, &c.template, &params, f, &d.original, d.lang)
-            .map(|_| ())
-            .map_err(|r| Fail::new(r.class.as_str(), Some(r.reason)))
+        checker::check(
+            &c.validated,
+            &c.template,
+            &params,
+            f,
+            &d.original,
+            d.lang,
+            &d.param_spans,
+        )
+        .map(|_| ())
+        .map_err(|r| Fail::new(r.class.as_str(), Some(r.reason)))
     }
 }
 

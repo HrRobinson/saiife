@@ -1,5 +1,5 @@
 //! The bench end to end on a tiny dataset, in a temp dir (never the source
-//! tree): about 200 questions, every outcome classified, no WRONG answer and
+//! tree): about 200-300 questions, every outcome classified, no WRONG answer and
 //! no LEAK. Linux only (the bench refuses elsewhere); it needs the `saiife`
 //! binary (the calculator) next to the test's target dir, or
 //! `SAIIFE_CALC_BIN`.
@@ -29,7 +29,7 @@ fn tiny_run_has_no_wrong_answers() {
     };
     let r = saiife_shield_bench::bench(&work, &opts).unwrap();
     assert!(
-        (180..=260).contains(&r.outcomes.len()),
+        (180..=300).contains(&r.outcomes.len()),
         "{} questions",
         r.outcomes.len()
     );

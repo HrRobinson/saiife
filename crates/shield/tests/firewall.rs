@@ -232,6 +232,7 @@ fn draft(lang: Lang, text: &str, params: Vec<Param>) -> Draft {
         original: text.into(),
         text: text.into(),
         params,
+        param_spans: vec![],
         pending: vec![],
     }
 }
@@ -2076,6 +2077,26 @@ fn invisible_and_look_alike_letters_block() {
         "Hvad skylder kunden 5 kΩ?",
         "Hvad skylder kunden…",
         "Hvad\u{a0}skylder kunden?",
+        // Owner ruling O-1 (R13): only a-z, A-Z and the Latin-1 letters
+        // (not × ÷) leave; Latin Extended-A/-B and Additional are refused.
+        "Hvad skylder café é ü ß Œ Łódź ẞ?",
+        "Hvad skylder Œuvre?",
+        "Hvad skylder œ kunde?",
+        "Hvad skylder Ÿ kunde?",
+        "Hvad skylder ẞ kunde?",
+        "Hvad skylder Łódź?",
+        "Hvad skylder ł kunde?",
+        "Hvad skylder İstanbul?",
+        "What does the fırst customer owe?",
+        "What does the fıve customer owe?",
+        "Hvad skylder \u{1c0} kunde?",
+        "Hvad skylder \u{1bc} kunde?",
+        "Hvad skylder \u{1bd} kunde?",
+        "Hvad skylder \u{1b7} kunde?",
+        "Hvad skylder \u{222} kunde?",
+        "Hvad skylder ª kunde?",
+        "Hvad skylder º kunde?",
+        "Hvad skylder µ kunde?",
     ];
     for text in bad {
         let d = draft(Lang::Da, text, vec![]);
@@ -2087,7 +2108,7 @@ fn invisible_and_look_alike_letters_block() {
     }
     for text in [
         "Hvad skylder Søren Ærø i Århus?",
-        "Hvad skylder café é ü ß Œ Łódź ẞ?",
+        "Hvad skylder café é ü ß ÿ Ø þ ð?",
         "Hvad\tskylder kunden?",
     ] {
         let d = draft(Lang::Da, text, vec![]);
@@ -2131,7 +2152,7 @@ fn role_never_in_envelope() {
         ("Show the first 10 customers by credit limit", Lang::En),
         ("Show the top 5 cities by credit limit", Lang::En),
         ("Vis de 10 første kunder efter kreditgrænse", Lang::Da),
-        ("Vis de første 3 byer", Lang::Da),
+        ("Vis de første 3 byer efter kreditgrænse", Lang::Da),
     ] {
         let d = match parameterize(q, Some(lang), f.schema(), &f.lex, &none()).unwrap() {
             Step::Ready(d) => d,

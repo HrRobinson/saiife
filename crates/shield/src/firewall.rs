@@ -36,9 +36,10 @@
 //!    [`crate::lang::text_form_bad`] that the parameterizer shares): a
 //!    format character (category Cf), a control character other than
 //!    whitespace, a default-ignorable character or the braille blank, a
-//!    combining mark, a letter outside Basic Latin, the Latin-1 letters,
-//!    Latin Extended-A/-B and Latin Extended Additional, or text that is not
-//!    NFKC is a hit, so no lexical check can be dodged by a hidden or
+//!    combining mark, a letter other than `a`-`z`, `A`-`Z` and the Latin-1
+//!    letters U+00C0..U+00FF (owner ruling O-1: Latin Extended-A/-B and
+//!    Latin Extended Additional are hits), or text that is not NFKC is a
+//!    hit, so no lexical check can be dodged by a hidden or
 //!    look-alike character.
 //! 4. **Patterns** over every string: email (except the two exact stand-in
 //!    forms of ruling P-19), phone, IBAN (mod 97), CPR (`DDMMYY-?SSSS` with
@@ -113,7 +114,9 @@ pub const KNOWN_VALUE: &str = "known_value";
 pub const KNOWN_PHRASE: &str = "known_phrase";
 pub const NUMBER: &str = "number";
 /// Review round 3: a format character, a control character other than
-/// whitespace, text that is not NFKC, or a word that mixes scripts.
+/// whitespace, text that is not NFKC, or a word that mixes scripts; owner
+/// ruling O-1: also any letter but `a`-`z`, `A`-`Z` and the Latin-1 letters
+/// U+00C0..U+00FF (so `Œ`, `ł`, `ı`, `ẞ` are hits).
 pub const TEXT_FORM: &str = "text_form";
 pub const EMAIL: &str = "pattern:email";
 pub const PHONE: &str = "pattern:phone";

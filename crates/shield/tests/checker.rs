@@ -922,14 +922,14 @@ fn check_refuses_a_shown_filter_the_method_ignores() {
     // The method lacks the date filter: refused although the text is clean.
     let all_time = common::v(ALL_TIME, &ps);
     check_text(&f, q, Lang::En).unwrap();
-    let r = check(&all_time, &tpl, &ps, &f, q, Lang::En).unwrap_err();
+    let r = check(&all_time, &tpl, &ps, &f, q, Lang::En, &[]).unwrap_err();
     assert_eq!(r.class, ErrorClass::ParamMisuse);
     // With the filter it passes.
     let in_q3 = common::v(
         &format!("{ALL_TIME} AND i.issued >= :p2_from AND i.issued < :p2_to"),
         &ps,
     );
-    check(&in_q3, &tpl, &ps, &f, q, Lang::En).unwrap();
+    check(&in_q3, &tpl, &ps, &f, q, Lang::En, &[]).unwrap();
 }
 
 #[test]
@@ -950,7 +950,16 @@ fn check_refuses_a_shown_entity_the_method_ignores() {
         tie_at_cut: None,
     };
     let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
-    let r = check(&everyone, &tpl, &ps, &f, "What does Anna owe?", Lang::En).unwrap_err();
+    let r = check(
+        &everyone,
+        &tpl,
+        &ps,
+        &f,
+        "What does Anna owe?",
+        Lang::En,
+        &[],
+    )
+    .unwrap_err();
     assert_eq!(r.class, ErrorClass::ParamMisuse);
 }
 
@@ -982,11 +991,11 @@ fn check_refuses_an_echoed_threshold_the_method_ignores() {
     let q = "Is Anna Berg over 10,000?";
     check_text(&f, q, Lang::En).unwrap();
     let ignores = common::v(ALL_TIME, &ps);
-    let r = check(&ignores, &tpl, &ps, &f, q, Lang::En).unwrap_err();
+    let r = check(&ignores, &tpl, &ps, &f, q, Lang::En, &[]).unwrap_err();
     assert_eq!(r.class, ErrorClass::ParamMisuse);
     // A method that applies the threshold passes the same answer.
     let uses = common::v(&format!("{ALL_TIME} AND i.amount > :p2"), &ps);
-    let rep = check(&uses, &tpl, &ps, &f, q, Lang::En).unwrap();
+    let rep = check(&uses, &tpl, &ps, &f, q, Lang::En, &[]).unwrap();
     assert_eq!(rep.from_calc, 2);
 }
 
@@ -1024,7 +1033,7 @@ fn check_refuses_an_entity_shown_with_snapshot_values() {
         let ps = with(display);
         let tpl = parse_template("{param(p1)} owes {money(total)}.", &cols, &ps, 100).unwrap();
         let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
-        let r = check(&method, &tpl, &ps, &f, q, Lang::En).unwrap_err();
+        let r = check(&method, &tpl, &ps, &f, q, Lang::En, &[]).unwrap_err();
         assert_eq!(r.class, ErrorClass::CheckFailed, "{display}");
     }
     for (display, lang) in [
@@ -1035,11 +1044,73 @@ fn check_refuses_an_entity_shown_with_snapshot_values() {
         let ps = with(display);
         let tpl = parse_template("{param(p1)} owes {money(total)}.", &cols, &ps, 100).unwrap();
         let f = fill(&tpl, &rs, &ps, lang).unwrap();
-        check(&method, &tpl, &ps, &f, q, lang).unwrap();
+        check(&method, &tpl, &ps, &f, q, lang, &[]).unwrap();
     }
     // An entity the template does not show is not judged here.
     let ps = with("Anna Berg (customer #1)");
     let tpl = parse_template("It is {money(total)}.", &cols, &ps, 100).unwrap();
     let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
-    check(&method, &tpl, &ps, &f, q, Lang::En).unwrap();
+    check(&method, &tpl, &ps, &f, q, Lang::En, &[]).unwrap();
+}
+
+// ------------------------------- plan 49 T5: bound values (R49-5) ----
+
+/// R49-5 (owner decision D12): a span of the question that became a
+/// parameter counts by its bound value only, never by how it reads as
+/// written.
+#[test]
+fn checker_uses_bound_values_instead() {
+    let q = "How many invoices are over 10.000?";
+    let at = q.find("10.000").unwrap();
+    let spans = vec![("p1".to_string(), at, at + "10.000".len())];
+    let bound = |v: &str, display: &str| Param {
+        name: "p1".into(),
+        ty: ParamType::Amount,
+        bound: Some(Bound::Amount(dec(v))),
+        display: display.into(),
+        role: None,
+    };
+    let rs = ResultSet {
+        columns: vec!["n".into()],
+        rows: vec![vec![CellValue::Int(7)]],
+        truncated: false,
+        total_rows: None,
+        ms: 0,
+        row_band: "1-9".into(),
+        tie_at_cut: None,
+    };
+    let cols: Vec<String> = vec!["n".into()];
+    let run = |p: Param, fixed: &str| {
+        let ps = vec![p];
+        let method = common::v(
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > :p1",
+            &ps,
+        );
+        let tpl = parse_template(
+            &format!("{{int(n)}} invoices are over {fixed}."),
+            &cols,
+            &ps,
+            100,
+        )
+        .unwrap();
+        let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
+        check(&method, &tpl, &ps, &f, q, Lang::En, &spans)
+    };
+    // Read as ten thousand: `10,000` passes, `10` does not.
+    let rep = run(bound("10000", "10,000"), "10,000").unwrap();
+    assert_eq!(rep.from_question, 1);
+    assert!(run(bound("10000", "10,000"), "10").is_err());
+    // Read as ten: `10,000` is refused, `10` passes.
+    let r = run(bound("10", "10"), "10,000").unwrap_err();
+    assert_eq!(r.class, ErrorClass::CheckFailed);
+    run(bound("10", "10"), "10").unwrap();
+    // Without spans (a hand-built draft) the question reads as written.
+    let ps = vec![bound("10000", "10,000")];
+    let method = common::v(
+        "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > :p1",
+        &ps,
+    );
+    let tpl = parse_template("{int(n)} invoices are over 10.", &cols, &ps, 100).unwrap();
+    let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
+    check(&method, &tpl, &ps, &f, q, Lang::En, &[]).unwrap();
 }

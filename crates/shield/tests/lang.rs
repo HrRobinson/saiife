@@ -722,3 +722,91 @@ fn relative_periods_resolve() {
     // Not at a word start.
     assert_eq!(relative_period("xlast quarter", 1, Lang::En, today), None);
 }
+
+// ------------------------------------- plan 49 T5: the number locale ----
+
+fn with(text: &str, lang: Lang, locale: Option<NumberLocale>) -> Literal {
+    let v = find_literals_with(text, lang, locale).unwrap();
+    assert_eq!(v.len(), 1, "{text}: {v:?}");
+    v[0].lit.clone()
+}
+
+#[test]
+fn locale_reads_grouping() {
+    use NumberLocale::{Da, En};
+    // The locale decides, whatever the language.
+    assert_eq!(
+        with("over 10.000", Lang::En, Some(Da)),
+        amount("10000", None)
+    );
+    assert_eq!(
+        with("over 1.500 kr.", Lang::En, Some(Da)),
+        amount("1500", Some("kr"))
+    );
+    assert_eq!(
+        with("over 10,000", Lang::Da, Some(En)),
+        amount("10000", None)
+    );
+    assert_eq!(with("over 1.500", Lang::Da, Some(En)), amount("1.5", None));
+    assert_eq!(with("over 1,500", Lang::En, Some(Da)), amount("1.5", None));
+    // No locale: the ambiguous number refuses (never a guess).
+    let e = find_literals_with("over 10.000", Lang::En, None).unwrap_err();
+    assert_eq!(e.why, AMBIGUOUS_NUMBER);
+    assert_eq!((e.start, e.end), (5, 11));
+    // The wrappers keep their meaning.
+    assert_eq!(one("10.000", Lang::Da), amount("10000", None));
+    assert!(find_literals_detected("10.000", Lang::Da).is_err());
+}
+
+#[test]
+fn unambiguous_beats_locale() {
+    use NumberLocale::{Da, En};
+    assert_eq!(
+        with("10.000,50", Lang::En, Some(En)),
+        amount("10000.50", None)
+    );
+    assert_eq!(
+        with("12,345.67", Lang::Da, Some(Da)),
+        amount("12345.67", None)
+    );
+    assert_eq!(with("12,5", Lang::En, Some(En)), amount("12.5", None));
+    assert_eq!(
+        with("1234.567", Lang::Da, Some(Da)),
+        amount("1234.567", None)
+    );
+    assert_eq!(
+        with("1.234.567", Lang::En, Some(En)),
+        amount("1234567", None)
+    );
+    assert_eq!(with("10 000", Lang::En, Some(Da)), amount("10000", None));
+    for t in ["10.000,50", "12,345.67", "10 000", "3.14", "1.234.567"] {
+        assert!(find_ambiguous(t).is_empty(), "{t}");
+    }
+}
+
+#[test]
+fn find_ambiguous_lists_both_readings() {
+    let t = "between 1.500 and 10,000 kr. or $2,500";
+    let a = find_ambiguous(t);
+    assert_eq!(a.len(), 3, "{a:?}");
+    assert_eq!(&t[a[0].start..a[0].end], "1.500");
+    assert_eq!((a[0].grouping, a[0].decimal), (d("1500"), d("1.5")));
+    assert_eq!(&t[a[1].start..a[1].end], "10,000");
+    assert_eq!((a[1].grouping, a[1].decimal), (d("10000"), d("10")));
+    assert_eq!(&t[a[2].start..a[2].end], "2,500");
+    // Glued runs and dates are not numbers to read.
+    assert!(find_ambiguous("address1.500 1.7.2026").is_empty());
+}
+
+#[test]
+fn number_locale_serde_and_parse() {
+    assert_eq!(NumberLocale::parse("da"), Some(NumberLocale::Da));
+    assert_eq!(NumberLocale::parse("en"), Some(NumberLocale::En));
+    assert_eq!(NumberLocale::parse("fr"), None);
+    assert_eq!(NumberLocale::parse("DA"), None);
+    assert_eq!(serde_json::to_string(&NumberLocale::Da).unwrap(), "\"da\"");
+    assert_eq!(
+        serde_json::from_str::<NumberLocale>("\"en\"").unwrap(),
+        NumberLocale::En
+    );
+}

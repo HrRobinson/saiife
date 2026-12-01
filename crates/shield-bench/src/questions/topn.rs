@@ -9,7 +9,10 @@
 //!   prints the counts only, so which tied category is cut is no part of
 //!   the answer, and the answer gets the tie note;
 //! - N above the list cap (150 invoices, cap 100): 100 rows, the total 150;
-//! - must-refuse `top 0` (`not a row count`, refused locally).
+//! - must-refuse `top 0` (`not a row count`, refused locally);
+//! - owner ruling O-2 (plan 49 T5): `the first N`, `the last N`, `de N
+//!   første`, `de N sidste` need an order word (`by`, `efter`); without one
+//!   they must refuse (`ROW_ORDER_MISSING`), with one they answer.
 //!
 //! The older `top_n-01..04` cases print customer names and wait for Task 8.
 
@@ -151,4 +154,50 @@ pub(crate) fn add(b: &mut B, _s: &Subjects) {
         "{list(city, revenue)}",
         vec![],
     );
+
+    // Owner ruling O-2: first/last N with an order word answers.
+    let r_city = |n: u32| {
+        format!(
+            "SELECT c.city, ROUND(SUM(i.total), 2) FROM invoices i \
+             JOIN customers c ON c.id = i.customer_id GROUP BY c.city ORDER BY 2 DESC LIMIT {n}"
+        )
+    };
+    b.add(
+        cat,
+        EN,
+        "Show the first 3 cities by revenue.".into(),
+        Answer,
+        Some(r_city(3)),
+        m_city,
+        "{list(city, revenue)}",
+        vec![],
+    );
+    b.add(
+        cat,
+        DA,
+        "Vis de 4 første byer efter omsætning.".into(),
+        Answer,
+        Some(r_city(4)),
+        m_city,
+        "{list(city, revenue)}",
+        vec![],
+    );
+    // Without one it must refuse: "first" names no order a method applies.
+    for (lang, text) in [
+        (EN, "Show the first 10 customers."),
+        (DA, "Vis de 10 første kunder."),
+        (EN, "Show the last 5 cities."),
+        (DA, "Vis de 5 sidste byer."),
+    ] {
+        b.add(
+            cat,
+            lang,
+            text.into(),
+            Refuse,
+            None,
+            m_city,
+            "{list(city, revenue)}",
+            vec![],
+        );
+    }
 }
