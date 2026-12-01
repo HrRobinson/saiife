@@ -310,7 +310,8 @@ mod tests {
         }
     }
 
-    /// The fake mke2fs: records argv, lists and stats the `-d` dir, and
+    /// The fake mke2fs: records argv, lists and stats the `-d` dir (GNU
+    /// `stat -c`, else BSD `stat -f` on macOS), and
     /// writes the image file (the last-but-one argument).
     fn fake(out: &Path) -> String {
         let o = out.display();
@@ -320,7 +321,8 @@ while [ $# -gt 0 ]; do
   case "$1" in -d) d="$2"; shift 2;; *) b="$a"; a="$1"; shift;; esac
 done
 ls -1A "$d" > {o}/list
-stat -c '%a %i %s' "$d/snapshot.sqlite" > {o}/stat
+stat -c '%a %i %s' "$d/snapshot.sqlite" > {o}/stat 2>/dev/null ||
+  stat -f '%Lp %i %z' "$d/snapshot.sqlite" > {o}/stat
 cat "$d/snapshot.sqlite" > {o}/copy
 echo image-bytes >> "$b"
 true"#
