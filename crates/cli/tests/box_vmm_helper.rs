@@ -325,6 +325,7 @@ fn calc_fx(f: &Fx) -> (BoxPaths, LaunchSpec) {
     let paths = BoxPaths::new(dir);
     let spec = LaunchSpec {
         id: BoxId::parse("c1").unwrap(),
+        data: true,
         ..f.spec.clone()
     };
     launch::write_spec(&spec, &paths).unwrap();
@@ -358,13 +359,85 @@ fn helper_calc_flag() {
     };
     let o = run_at(&cp.dir, false);
     assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
-    assert!(stderr(&o).contains("dir"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("data"), "{}", stderr(&o));
     assert!(!f.out.exists(), "the VMM was not started");
     let o = run_at(&f.paths.dir, true);
     assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
-    assert!(stderr(&o).contains("dir"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("id"), "{}", stderr(&o));
     assert!(!f.out.exists(), "the VMM was not started");
     let o = run_at(&cp.dir, true);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(f.out.exists());
+}
+
+/// `--calc` needs a `c<digits>` id and a data disk; without `--calc` a spec
+/// with a data disk is refused (both directions, plan 52 fix round 1).
+#[test]
+#[cfg(debug_assertions)]
+fn helper_calc_requires_calc_id_and_data() {
+    let f = fx();
+    let (cp, spec) = calc_fx(&f);
+    let go = |dir: &Path, args: &[&str]| {
+        let _ = std::fs::remove_file(&f.out);
+        let mut c = Command::new(env!("CARGO_BIN_EXE_saiife"));
+        c.args(["__box-vmm"])
+            .arg(dir)
+            .args(args)
+            .env_clear()
+            .env("HOME", f.root.join("home"))
+            .env("XDG_STATE_HOME", f.root.join("s"))
+            .env("XDG_DATA_HOME", f.root.join("d"))
+            .env("XDG_RUNTIME_DIR", f.root.join("r"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("SAIIFE_TOOL_CH", &f.ch)
+            .env("SAIIFE_TEST_NO_PIN", "1")
+            .stdin(Stdio::null());
+        c.output().unwrap()
+    };
+    // --calc, but no data disk in the spec
+    launch::write_spec(
+        &LaunchSpec {
+            data: false,
+            ..spec.clone()
+        },
+        &cp,
+    )
+    .unwrap();
+    let o = go(&cp.dir, &["--calc"]);
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert!(stderr(&o).contains("data"), "{}", stderr(&o));
+    assert!(!f.out.exists());
+    // --calc, a box id that is not c<digits>
+    let bdir = f.root.join("s/saiife/broker/calc-run/b2");
+    std::fs::create_dir_all(&bdir).unwrap();
+    let bp = BoxPaths::new(bdir);
+    launch::write_spec(
+        &LaunchSpec {
+            id: BoxId::parse("b2").unwrap(),
+            ..spec.clone()
+        },
+        &bp,
+    )
+    .unwrap();
+    let o = go(&bp.dir, &["--calc"]);
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert!(stderr(&o).contains("id"), "{}", stderr(&o));
+    assert!(!f.out.exists());
+    // an agent box whose spec has a data disk, no --calc
+    launch::write_spec(
+        &LaunchSpec {
+            data: true,
+            ..f.spec.clone()
+        },
+        &f.paths,
+    )
+    .unwrap();
+    let o = go(&f.paths.dir, &[]);
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert!(stderr(&o).contains("data"), "{}", stderr(&o));
+    assert!(!f.out.exists());
+    // the good pair still runs
+    launch::write_spec(&spec, &cp).unwrap();
+    let o = go(&cp.dir, &["--calc"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
 }

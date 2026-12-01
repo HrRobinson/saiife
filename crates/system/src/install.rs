@@ -646,7 +646,7 @@ fn install_unlocked(
     fsops::remove_if_listed(&layout.at(PREVIOUS)).map_err(step("installed.toml"))?;
 
     // 3. Groups, the user, the audit-group membership.
-    let member_added = run.users()?;
+    let mut member_added = run.users()?;
     // 4. The binary.
     let binary_changed = run.binary(&binary_bytes)?;
     // macOS: the authorization right, before config.toml (a new config's
@@ -667,7 +667,8 @@ fn install_unlocked(
         // 5c. Boxes (plan 35): before the unit, which names their group.
         // Once installed, a reinstall keeps the unit's box lines.
         if opts.boxes {
-            run.boxes(opts.vmm_dir.as_deref())?;
+            // The daemon's new box groups reach it only at its start.
+            member_added |= run.boxes(opts.vmm_dir.as_deref())?;
         }
         // 6. The vault key.
         run.vault_key(key_mode)?;
@@ -1760,7 +1761,8 @@ impl Run<'_> {
 
     /// The `--boxes` steps ([`boxes_install`]); whatever they created is
     /// recorded even when one fails.
-    fn boxes(&mut self, vmm_dir: Option<&Path>) -> Result<(), InstallError> {
+    /// True when a membership was added (the daemon needs a restart).
+    fn boxes(&mut self, vmm_dir: Option<&Path>) -> Result<bool, InstallError> {
         let mut c = boxes_install::Created::default();
         let res = boxes_install::install_boxes_with(
             self.layout,
@@ -1780,6 +1782,7 @@ impl Run<'_> {
                 self.rec.groups.push(g);
             }
         }
+        let added = !c.memberships.is_empty();
         for (user, group) in c.memberships {
             let m = Membership { user, group };
             if !self.rec.memberships.contains(&m) {
@@ -1802,7 +1805,7 @@ impl Run<'_> {
         }
         self.report.changed.extend(c.changed);
         self.save()?;
-        res
+        res.map(|()| added)
     }
 
     fn unit(&mut self, key_mode: VaultKeyMode, systemd: u32) -> Result<bool, InstallError> {

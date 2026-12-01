@@ -66,6 +66,20 @@ mod imp {
         })
     }
 
+    /// A calculator box is `c<digits>` with a data disk; an agent box never
+    /// has one (plan 52 R52-8: the two kinds never share a launcher).
+    fn check_kind(spec: &launch::LaunchSpec, calc: bool) -> Result<(), String> {
+        let id = spec.id.as_str().as_bytes();
+        let calc_id =
+            (2..=10).contains(&id.len()) && id[0] == b'c' && id[1..].iter().all(u8::is_ascii_digit);
+        match (calc, calc_id, spec.data) {
+            (true, true, true) | (false, _, false) => Ok(()),
+            (true, false, _) => Err("id: a calculator box is c<digits>".into()),
+            (true, true, false) => Err("data: a calculator box has a data disk".into()),
+            (false, _, true) => Err("data: only a calculator box (--calc) has a data disk".into()),
+        }
+    }
+
     pub(super) fn prepare(dir: PathBuf, locked: bool, calc: bool) -> Result<Command, String> {
         // A calculator box is checked against the calc layout only, an
         // agent box against its own: a dir of one kind is refused by the
@@ -84,6 +98,7 @@ mod imp {
         // vm.json is in the VMM-writable runtime dir: fail closed on a
         // spec no daemon writes, before anything else
         launch::check_limits(&spec)?;
+        check_kind(&spec, calc)?;
         launch::check_spec(&spec, &paths, &allowed)?;
         let tools = Tools::system(&layout.vmm).with_env(&env);
         let ch = tools.path(Tool::Ch).to_path_buf();
