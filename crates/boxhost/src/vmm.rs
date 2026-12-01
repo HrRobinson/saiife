@@ -79,12 +79,16 @@ pub const NOT_SHIELD_IMAGE: &str =
     "this image is not a Data Shield calculator image (it lacks shield-calc)";
 /// An agent box on a `shield-calc` image.
 pub const SHIELD_IMAGE_FOR_AGENT: &str = "a Data Shield calculator image cannot run a coding agent";
+/// A calculator VM is never snapshotted.
+pub const CALC_NO_SNAPSHOT: &str = "a Data Shield calculator VM cannot be snapshotted";
 /// `data.img` is not the file the box was made with.
 pub const DATA_DISK_CHANGED: &str =
     "the calculator's data disk is not the one this box was made with";
 
-/// `data.img` as `create` saw it: `(dev, ino, size, mtime s, mtime ns)`.
-type DataStat = [i64; 5];
+/// `data.img` as `create` saw it: `(dev, ino, size, mtime s, mtime ns,
+/// ctime s, ctime ns, owner uid)`. ctime cannot be set from userspace, so
+/// restoring mtime after a rewrite does not restore the identity.
+type DataStat = [i64; 8];
 
 /// Opens a calculator VM's data disk without following a link: a plain
 /// file with one link only. Returns the open file and its identity.
@@ -114,6 +118,9 @@ fn open_data_disk(p: &Path) -> Result<(std::fs::File, DataStat), String> {
             n(m.size()),
             m.mtime(),
             m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+            i64::from(m.uid()),
         ],
     ))
 }
@@ -678,7 +685,7 @@ impl ChVmmInit {
             .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
             .unwrap_or_default();
         let (_f, got) = open_data_disk(&paths.data_disk())?;
-        if want.len() != 5 || want != got {
+        if want.len() != 8 || want != got {
             return Err(DATA_DISK_CHANGED.into());
         }
         Ok(())
@@ -1199,6 +1206,12 @@ impl Vmm for ChVmm {
     /// new snapshot is sealed into the vault (`snapshot::seal`) while the VM
     /// is still paused, so only a snapshot the daemon took is ever restored.
     fn snapshot(&self, h: &VmHandle, dest: &Path) -> Result<(), VmmError> {
+        // a calculator VM's memory holds real data: never sealed into the vault
+        if serde_json::from_str::<serde_json::Value>(&h.data)
+            .is_ok_and(|v| v.get("data_sha256").is_some())
+        {
+            return Err(VmmError::Failed(CALC_NO_SNAPSHOT.into()));
+        }
         let inner = &self.inner;
         let paths = inner.paths(&h.id);
         // the manager's dest (the record dir's) is checked, never written:

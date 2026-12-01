@@ -18,7 +18,8 @@ use saiife_boxhost::pins::sha256_file;
 use saiife_boxhost::tools::Tools;
 use saiife_boxhost::vmm::{
     missing_agent, ChVmm, ChVmmInit, ImageResolver, ResolvedImage, StopTimes, VmHooks,
-    DATA_DISK_CHANGED, NOT_SHIELD_IMAGE, SHIELD_IMAGE_FOR_AGENT, STALE_CLAUDE_IMAGE,
+    CALC_NO_SNAPSHOT, DATA_DISK_CHANGED, NOT_SHIELD_IMAGE, SHIELD_IMAGE_FOR_AGENT,
+    STALE_CLAUDE_IMAGE,
 };
 use saiife_wire::source::BoxId;
 use std::os::unix::fs::OpenOptionsExt;
@@ -2341,8 +2342,25 @@ fn boot_refuses_changed_data_disk() {
         assert_eq!(failed(v.boot(&h)), DATA_DISK_CHANGED);
         assert!(!w.paths("c1").dir.join("fake-ch.argv").exists());
     }
-    // swapped for another file with the same bytes (a new inode)
+    // same-size rewrite with the original mtime put back: ctime still moved
     let p = w.paths("c1").data_disk();
+    let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+    std::fs::write(&p, b"snapsh0t").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(failed(v.boot(&h)), DATA_DISK_CHANGED);
+    assert!(!w.paths("c1").dir.join("fake-ch.argv").exists());
+    // a handle without the identity fails closed
+    let mut old = h.clone();
+    let mut d: serde_json::Value = serde_json::from_str(&old.data).unwrap();
+    d.as_object_mut().unwrap().remove("data_stat");
+    old.data = d.to_string();
+    assert_eq!(failed(v.boot(&old)), DATA_DISK_CHANGED);
+    // swapped for another file with the same bytes (a new inode)
     std::fs::remove_file(&p).unwrap();
     std::fs::write(&p, b"snapshot").unwrap();
     assert_eq!(failed(v.boot(&h)), DATA_DISK_CHANGED);
@@ -2389,5 +2407,20 @@ fn data_vm_binds_no_listener() {
         .filter(|e| e.file_name().to_string_lossy().starts_with("vsock.sock_"))
         .count();
     assert_eq!(ports, 0);
+    w.halt(&v, &h);
+}
+
+#[test]
+fn calculator_vm_is_never_snapshotted() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    v.boot(&h).unwrap();
+    v.pause(&h).unwrap();
+    assert_eq!(failed(v.snapshot(&h, &w.dest("c1"))), CALC_NO_SNAPSHOT);
+    assert!(!w.marker("c1").exists());
+    assert!(!w.snap("c1").exists());
     w.halt(&v, &h);
 }
