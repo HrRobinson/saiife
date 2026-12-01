@@ -165,6 +165,44 @@ impl ActionRecord {
     }
 }
 
+/// The preimage of a touch as the app receives it: every field of the
+/// challenge, so the phone can rebuild the challenge and show the action.
+/// `request_id` is a decimal string, `instance_id` and `nonce` are lowercase hex.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignedAction {
+    pub instance_id: String,
+    pub request_id: String,
+    pub nonce: String,
+    pub expires_at: u64,
+    pub canonical: String,
+}
+
+impl ActionRecord {
+    /// The record as the app gets it (see [`SignedAction`]).
+    pub fn signed_action(&self) -> SignedAction {
+        SignedAction {
+            instance_id: hex(&self.instance_id),
+            request_id: self.request_id.to_string(),
+            nonce: hex(&self.nonce),
+            expires_at: self.expires_at,
+            canonical: self.canonical_action(),
+        }
+    }
+
+    /// Whether the app may show and sign this action: the class and the field
+    /// keys are showable names, the summary and the values showable texts.
+    pub fn signable(&self) -> bool {
+        use crate::showable::{showable_name, showable_text};
+        showable_name(self.class.name())
+            && showable_text(&self.summary)
+            && self
+                .fields
+                .iter()
+                .all(|(k, v)| showable_name(k) && showable_text(v))
+    }
+}
+
 /// The action-bound challenge: SHA-256 of the preimage.
 pub fn challenge(a: &ActionRecord) -> [u8; 32] {
     sha256(&a.preimage())
@@ -229,6 +267,46 @@ mod tests {
         TouchClass::BlindApprove,
         TouchClass::BlindName,
     ];
+
+    #[test]
+    fn signed_action_matches_challenge() {
+        let a = fixture();
+        let s = a.signed_action();
+        assert_eq!(s.request_id, "42");
+        assert_eq!(s.instance_id, "11".repeat(16));
+        assert_eq!(s.nonce, "22".repeat(32));
+        assert_eq!(s.canonical, a.canonical_action());
+        let mut pre = Vec::new();
+        pre.extend_from_slice(DOMAIN);
+        pre.extend(crate::codec::unhex_vec(&s.instance_id).unwrap());
+        pre.extend(s.request_id.parse::<u64>().unwrap().to_be_bytes());
+        pre.extend(crate::codec::unhex_vec(&s.nonce).unwrap());
+        pre.extend(s.expires_at.to_be_bytes());
+        pre.extend(sha256(s.canonical.as_bytes()));
+        assert_eq!(sha256(&pre), challenge(&a));
+        let j = serde_json::to_string(&s).unwrap();
+        assert!(j.starts_with("{\"instance_id\":"));
+        assert!(j.contains("\"request_id\":\"42\""));
+        assert_eq!(serde_json::from_str::<SignedAction>(&j).unwrap(), s);
+        assert!(serde_json::from_str::<SignedAction>(&j.replace('}', ",\"x\":1}")).is_err());
+    }
+
+    #[test]
+    fn signable_rejects_bad_field() {
+        assert!(fixture().signable());
+        let mut a = fixture();
+        a.summary = "a\u{202E}b".into();
+        assert!(!a.signable());
+        let mut a = fixture();
+        a.fields.insert("service".into(), "e\u{0301}".into());
+        assert!(!a.signable());
+        let mut a = fixture();
+        a.fields.insert("Bad".into(), "x".into());
+        assert!(!a.signable());
+        let mut a = fixture();
+        a.class = TouchClass::Land;
+        assert!(a.signable());
+    }
 
     #[test]
     fn canonical_action_is_pinned() {

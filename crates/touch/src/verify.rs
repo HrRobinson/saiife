@@ -233,6 +233,10 @@ fn check_kind(cred: &Credential, asr: &Assertion) -> Result<(), TouchError> {
 /// `need_uv` is honoured as passed: the caller decides. (`verify` passes true
 /// for every WebAuthn assertion or `webauthn` credential, D4; a published
 /// vector without UV passes false.) Returns the authData flags and the new sign counter.
+///
+/// The counter does not protect an app key: its assertions carry counter 0
+/// every time (StrongBox and TEE keys do not count), so the same proof verifies
+/// again. Replay protection is the caller's single-use nonce, its expiry and epoch.
 pub fn verify_parts(
     cred: &Credential,
     asr: &Assertion,

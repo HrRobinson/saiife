@@ -792,3 +792,74 @@ fn reverify_checks_rp_origin_type_and_presence() {
     let v = audit_of(&a, &asr);
     assert_eq!(reverify(&v, &enrolled(&s, true)), Err(TouchError::Mismatch));
 }
+
+mod app {
+    use super::*;
+    use crate::app::{app_credential, app_origin, APP_RP_ID};
+    use crate::cose::CoseKey;
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+    fn app_assertion(origin: &str, a: &ActionRecord) -> (Credential, Assertion) {
+        let s = SoftAuthenticator::new_es256();
+        let (_, pkcs8, _, _) = s.parts();
+        let kp = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_ASN1_SIGNING,
+            &pkcs8,
+            &SystemRandom::new(),
+        )
+        .unwrap();
+        let CoseKey::Es256 { x, y } = s.public_key() else {
+            panic!("an ES256 key")
+        };
+        let mut p = [0u8; 65];
+        p[0] = 4;
+        p[1..33].copy_from_slice(&x);
+        p[33..].copy_from_slice(&y);
+        let cred = app_credential(&p, "dev1", "Pixel", 1000, "2026-12-01T00:00:00Z").unwrap();
+        let mut ad = sha256(APP_RP_ID.as_bytes()).to_vec();
+        ad.push(0x05);
+        ad.extend([0u8; 4]);
+        let cdj = format!(
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"{origin}\"}}",
+            crate::codec::b64(&challenge(a))
+        )
+        .into_bytes();
+        let mut msg = ad.clone();
+        msg.extend(sha256(&cdj));
+        let sig = kp
+            .sign(&SystemRandom::new(), &msg)
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        let asr = Assertion::WebAuthn {
+            credential_id: cred.id.clone(),
+            auth_data: ad,
+            signature: sig,
+            client_data_json: cdj,
+            origin: origin.into(),
+        };
+        (cred, asr)
+    }
+
+    #[test]
+    fn app_assertion_counter_zero_verifies_twice() {
+        let a = fixture();
+        let (cred, asr) = app_assertion(&app_origin("dev1"), &a);
+        for _ in 0..2 {
+            let ev = verify(std::slice::from_ref(&cred), &a, &asr, APP_RP_ID, NOW).unwrap();
+            assert_eq!(ev.sign_count, 0);
+            assert!(ev.user_verified);
+        }
+    }
+
+    #[test]
+    fn app_assertion_wrong_device_origin() {
+        let a = fixture();
+        let (cred, asr) = app_assertion(&app_origin("dev2"), &a);
+        assert_eq!(
+            verify(&[cred], &a, &asr, APP_RP_ID, NOW).unwrap_err(),
+            TouchError::Mismatch
+        );
+    }
+}
