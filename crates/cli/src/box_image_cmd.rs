@@ -59,6 +59,15 @@ pub enum ImageAction {
         #[arg(value_name = "ID")]
         image: String,
     },
+    /// Sign an image's manifest with the owner's ed25519 key (plan 52, D52-1).
+    #[command(hide = true)]
+    Sign {
+        /// The `base-<sha256>.raw`; its `.json` manifest beside it is rewritten.
+        path: PathBuf,
+        /// The raw 32-byte ed25519 seed, a regular file with mode 0600.
+        #[arg(long)]
+        key: PathBuf,
+    },
     /// Remove an image no box uses and that is not the default.
     Rm {
         /// The image id (`base-<sha256>`).
@@ -89,7 +98,122 @@ pub fn run(_config: Option<&std::path::Path>, _action: ImageAction) -> Result<()
 pub fn run(config: Option<&std::path::Path>, action: ImageAction) -> Result<(), Fail> {
     match action {
         ImageAction::Build { .. } => imp::run(config, action),
+        ImageAction::Sign { path, key } => sign_cmd::run(&path, &key),
         other => store::run(config, other),
+    }
+}
+
+/// `sign`: the owner's signing command (plan 52 Task 5). Local files only.
+#[cfg(target_os = "linux")]
+mod sign_cmd {
+    use super::Fail;
+    use crate::text::sanitize;
+    use saiife_boxhost::image::{sign, Manifest};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+    use zeroize::Zeroize;
+
+    const MANIFEST_MAX_BYTES: u64 = 1 << 20;
+
+    fn open_plain(p: &Path, what: &str) -> Result<std::fs::File, Fail> {
+        let shown = sanitize(&p.display().to_string());
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(p)
+            .map_err(|e| match e.raw_os_error() {
+                Some(libc::ELOOP) => Fail::Refused(format!(
+                    "the {what} {shown} is a symlink; give the file itself"
+                )),
+                _ => Fail::Refused(format!("cannot open the {what} {shown}: {e}")),
+            })?;
+        let m = f
+            .metadata()
+            .map_err(|e| Fail::Refused(format!("{shown}: {e}")))?;
+        if !m.file_type().is_file() {
+            return Err(Fail::Refused(format!(
+                "the {what} {shown} is not a regular file"
+            )));
+        }
+        Ok(f)
+    }
+
+    /// The 32-byte seed: a regular file, no group or other permission bit.
+    fn read_seed(p: &Path) -> Result<[u8; 32], Fail> {
+        let shown = sanitize(&p.display().to_string());
+        let f = open_plain(p, "key file")?;
+        let m = f
+            .metadata()
+            .map_err(|e| Fail::Refused(format!("{shown}: {e}")))?;
+        if m.mode() & 0o077 != 0 {
+            return Err(Fail::Refused(format!(
+                "the key file {shown} is accessible to others (mode {:04o}); chmod 600 it",
+                m.mode() & 0o7777
+            )));
+        }
+        let mut buf = Vec::with_capacity(33);
+        let r = f.take(33).read_to_end(&mut buf);
+        let out = match r {
+            Ok(_) if buf.len() == 32 => {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&buf);
+                Ok(seed)
+            }
+            Ok(_) => Err(Fail::Refused(format!(
+                "the key file {shown} must be exactly 32 bytes (a raw ed25519 seed)"
+            ))),
+            Err(e) => Err(Fail::Refused(format!("the key file {shown}: {e}"))),
+        };
+        buf.zeroize();
+        out
+    }
+
+    pub(super) fn run(path: &Path, key: &Path) -> Result<(), Fail> {
+        let shown = sanitize(&path.display().to_string());
+        if path.extension().and_then(|e| e.to_str()) != Some("raw") {
+            return Err(Fail::Refused(format!("{shown} is not a .raw image")));
+        }
+        let json_path = path.with_extension("json");
+        let mut seed = read_seed(key)?;
+        let result = (|| {
+            let mut text = String::new();
+            open_plain(&json_path, "manifest")?
+                .take(MANIFEST_MAX_BYTES + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| Fail::Refused(format!("the manifest: {e}")))?;
+            if text.len() as u64 > MANIFEST_MAX_BYTES {
+                return Err(Fail::Refused("the manifest is too large".into()));
+            }
+            let mut m = Manifest::parse(&text).map_err(Fail::Refused)?;
+            sign::sign(&mut m, &seed);
+            let id = sign::key_id(&sign::public_key(&seed));
+            let json = m.to_json();
+            Manifest::parse(&json).map_err(Fail::Refused)?;
+            let dir = json_path.parent().filter(|d| !d.as_os_str().is_empty());
+            let name = json_path.file_name().unwrap_or_default().to_string_lossy();
+            let tmp = dir
+                .unwrap_or(Path::new("."))
+                .join(format!(".{name}.sign.tmp"));
+            let wrote = (|| -> std::io::Result<()> {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o644)
+                    .open(&tmp)?;
+                f.write_all(json.as_bytes())?;
+                f.sync_all()?;
+                std::fs::rename(&tmp, &json_path)
+            })();
+            if let Err(e) = wrote {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Fail::Failed(format!("writing the manifest: {e}")));
+            }
+            Ok(id)
+        })();
+        seed.zeroize();
+        outln!("signed {shown} with key {}", result?);
+        Ok(())
     }
 }
 
@@ -212,7 +336,9 @@ mod store {
                 outln!("removed {}", sanitize(&image));
                 Ok(())
             }
-            ImageAction::Build { .. } => Err(Fail::Failed("not a store command".into())),
+            ImageAction::Build { .. } | ImageAction::Sign { .. } => {
+                Err(Fail::Failed("not a store command".into()))
+            }
         }
     }
 

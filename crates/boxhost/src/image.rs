@@ -5,6 +5,7 @@ pub use saiife_boxes::template::AgentKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod sign;
 pub mod store;
 pub mod ubuntu;
 
