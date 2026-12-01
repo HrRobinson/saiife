@@ -6,11 +6,11 @@
 
 **Architecture:** A small `tokio_postgres::tls::MakeTlsConnect` over the `rustls` and `tokio-rustls` the daemon already links, in a new `crates/daemon/src/blind/pg_tls.rs`. Its root store holds only the certificates of the policy's `ca_file`; the server name is the host or the policy's `server_name`; the TLS stream reports `tls-server-end-point` so `ChannelBinding::Require` works with SCRAM-SHA-256-PLUS. `pg_source` uses it when `tls` is set, `NoTls` only for a socket dir or loopback with no `tls`. Nothing else in the snapshot path changes: the session stays read only, errors stay fixed texts.
 
-**Tech Stack:** `tokio-postgres =0.7.18`, `rustls =0.23.46` (ring), `tokio-rustls =0.26.6`; `rustls-pemfile =2.2.0` added to the daemon (already in `Cargo.lock` through `crates/broker`, same pin); `rcgen =0.14.10` (daemon dev-dependency already) for test certificates.
+**Tech Stack:** `tokio-postgres =0.7.18`, `rustls =0.23.46` (ring), `tokio-rustls =0.26.6`; `rustls-pki-types` (already in `Cargo.lock` as a rustls dependency; its `pem::PemObject` reads the CA file, so no PEM crate is added: `rustls-pemfile` is unmaintained, RUSTSEC-2025-0134); `rcgen =0.14.10` (daemon dev-dependency already) for test certificates.
 
 **Spec:** `docs/superpowers/specs/2026-11-17-saiife-data-shield-design.md` §2.1.1 (Postgres read-only role, password in the vault), §6.1, §9 ("fail closed everywhere"). Plan 47 R47-4 (`crates/daemon/src/blind/pg.rs`).
 
-**Base and branches:** off `data-shield-next` after plan 51 T1 is merged (Task 1 edits `crates/policy/src/blind.rs`). Task 2 touches only `pg.rs` and a new file, which no other plan touches. Integration branch `shield-p55`; worktrees `.worktrees/p55-tN`.
+**Base and branches:** off `data-shield-next` after plan 49 T5, plan 51 T1 and plan 53 T1 are merged (Task 1 edits `crates/policy/src/blind.rs`). Task 2 touches only `pg.rs` and a new file, which no other plan touches. Integration branch `shield-p55`; worktrees `.worktrees/p55-tN`.
 
 ## Plan rulings
 
@@ -21,7 +21,7 @@
 
 ## Global Constraints
 
-- One added dependency, `rustls-pemfile = "=2.2.0"` in `crates/daemon/Cargo.toml`, the version `crates/broker` pins (in `Cargo.lock`, older than 14 days).
+- No new crate in `Cargo.lock`. `rustls-pki-types` becomes a direct daemon dependency at the exact version `Cargo.lock` already holds, features `std`.
 - Tests offline: an in-process TLS server on 127.0.0.1 that speaks only the Postgres TLS request and the handshake; no real Postgres. A real remote Postgres is owner smoke.
 - **Every task** (worktree `.worktrees/p55-tN`):
   ```bash
@@ -51,14 +51,14 @@
 - Test: the policy crate's blind tests
 
 - [ ] **Step 1: Write the failing tests:** `remote_needs_tls` (host `db.example.internal` without `tls` → the text above); `remote_with_tls_loads`; `ca_file_must_be_absolute`; `tls_unknown_key_refused`; `local_without_tls_unchanged` (stage-1 policies load and hash as before).
-- [ ] **Step 2: Run** `cargo test -p saiife-policy blind` → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS.
+- [ ] **Step 2: Run** `cargo test -p saiife-policy blind` → FAIL. **Step 3: Implement** the struct and the three checks in `BlindDataset`'s existing validation (texts name the dataset and key, never the host). **Step 4: Run** → PASS.
 - [ ] **Step 5: Commit** `feat(policy): tls.ca_file for a remote Data Shield Postgres source (plan 55 T1)`.
 
 ### Task 2: the verified TLS connector (size M)
 
 **Files:**
 - Create: `crates/daemon/src/blind/pg_tls.rs` (`pub mod pg_tls;` in `blind/mod.rs`)
-- Modify: `crates/daemon/src/blind/pg.rs` (`pg_source`: R55-1 choice; `cfg.ssl_mode(SslMode::Require)` and `cfg.channel_binding(ChannelBinding::Require)` with TLS; the error mapping of R55-4), `crates/daemon/Cargo.toml` (`rustls-pemfile`), `docs/data-shield.md` ("Postgres on another host")
+- Modify: `crates/daemon/src/blind/pg.rs` (`pg_source`: R55-1 choice; `cfg.ssl_mode(SslMode::Require)` and `cfg.channel_binding(ChannelBinding::Require)` with TLS; the error mapping of R55-4), `crates/daemon/Cargo.toml` (`rustls-pki-types`, exact locked version), `docs/data-shield.md` ("Postgres on another host")
 - Test: `crates/daemon/tests/blind_pg_tls.rs` (Create)
 
 **Interfaces:**
@@ -89,7 +89,7 @@ pub const TLS_UNTRUSTED: &str; pub const TLS_REFUSED: &str; pub const CB_REFUSED
 
 ## Order
 
-T1 (after plan 51 T1) → T2. Independent of plans 52–54.
+T1 (after plan 49 T5, plan 51 T1 and plan 53 T1: the policy file's merge order is 53 T1 → 55 T1 → 54 T2) → T2. Independent of plans 52–54.
 
 ## Owner smoke
 

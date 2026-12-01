@@ -15,7 +15,7 @@
 ## Plan rulings (each with its safety argument)
 
 - **R54-1 What a remote device may do.** Signed: `blind.datasets`, `blind.ask.start`, `blind.ask.reply`, `blind.ask.poll`. Touch: `blind.keep_name` (`blind:name`), `blind.approve` (`blind:approve`, approver role as on the machine), `blind.show` (`blind:show`, only once plan 49 T10 is in). Everything else of Data Shield stays machine-only: `data`, `keys`, `loosen`, `methods rm`, `ner fetch`, `outbox`, `status`, `audit` (spec §5.3: "Policy, classes and keys stay machine-only"). `--yes` does not exist remotely: every remote ask waits at the Run / Stop card. *Safety:* a stolen or misused browser can ask what its owner may already ask on the machine, and nothing more.
-- **R54-2 Off until an admin turns it on.** `[blind] remote_ask`: `"off"` (default), `"local"` (the Workspace served on this machine, `Via::Local`), `"hub"` (also sealed hub sessions, `Via::Hub`). Refused with rule `remote_ask_off` and the fixed text `REMOTE_OFF_TEXT`. *Safety:* answers hold real values and now reach another device's screen; that is an admin's decision (spec §2.3.6, §6.1 "curious coworker").
+- **R54-2 Off until an admin turns it on.** `[blind] remote_ask`: `"off"` (default), `"local"` (only the Workspace that `saiife workspace serve` serves on this machine at 127.0.0.1, `Via::Local`: people at the server itself), `"hub"` (also sealed hub sessions, `Via::Hub`: coworkers on laptops). Coworkers on other machines need `"hub"`, and their page is the copy of `crates/link/assets` that `workspace.saiife.com` serves: that page's JavaScript sees the decrypted questions and answers, so "the hub never sees answers" also rests on the integrity of the hosted page (decision D54-5). Refused with rule `remote_ask_off` and the fixed text `REMOTE_OFF_TEXT`. *Safety:* answers hold real values and now reach another device's screen; that is an admin's decision (spec §2.3.6, §6.1 "curious coworker").
 - **R54-3 The asker is the device owner.** The daemon builds the asker as `PeerCred { uid: <owner uid from the directory>, gid: <their primary gid>, pid: 0, sid: None, group_sids: [] }` and calls the stage-1 code with it. An owner that no longer resolves is refused (`unknown_owner`). The device's own state is checked by `Workspace::check` as for every frame. *Safety:* one identity rule for the CLI and the browser; a dataset's `users` and `approvers` decide, and its approved methods are shared across all of them exactly as on the machine.
 - **R54-4 Jobs.** `blind.ask.start` and `blind.ask.reply` return `{job}` at once and run the step in a task. `blind.ask.poll {job}` returns `{state: "working"}`, `{state: "done", ask, step}` or `{state: "failed", rule, message}` (a fixed text). A job belongs to the uid that made it; another uid's poll is `not_found`, the same as an unknown job. Limits: `MAX_JOBS_PER_UID = 4` working, `MAX_JOBS = 32` in all (`busy`); a finished job is kept `JOB_TTL = 120 s`, then dropped. A job id is 16 random bytes, hex. The ask's own limits (plan 48: 4 open asks per uid, 10 minutes) still apply.
 - **R54-5 Nothing of an ask reaches a log.** The Workspace frame records (`kind = "workspace"`) of these actions hold the action, the device, the level, the touch evidence, and for a refusal the rule and a fixed text; never `args` (question, answers, labels), never a step, never the touch summary (which for `blind:name` holds the kept name). The `touch_begin` detail of a blind touch is reduced to `{class, request_id, expires_at}`. Data Shield's own records are written by the stage-1 code as for a CLI ask. *Safety:* spec §6.5 holds on the remote path too.
@@ -57,7 +57,7 @@
 1. **The kept name in a touch summary** (`blind:name` for "Jens Hansen", not in the dataset). Expected: the summary is in the sealed answer to `workspace.touch.begin` and in the touch challenge only; the workspace record, the daemon log and the outbox do not hold it (Task 3: `keep_name_summary_never_logged`).
 2. **A device whose owner is not a dataset user** (or lost the role between start and poll). Expected: `forbidden` at start; at a later reply the stage-1 R-C12 refusal ends the ask (Task 2: `non_user_device_forbidden`, `role_lost_mid_ask`).
 3. **Another uid's job or ask id** (guessed or replayed in a frame from a second device of another owner). Expected: `not_found` for the job, `NOT_YOURS` for the ask, nothing about either revealed (Task 2: `other_uids_job_is_not_found`).
-4. **A slow planner** (the scripted planner sleeps 40 s). Expected: `start` answers within 1 s; polls say `working`; the step arrives; no frame call times out (Task 2: `slow_planner_answers_by_poll`).
+4. **A slow planner** (the scripted planner sleeps 12 s, past the link's 10 s daemon call, `crates/link/src/daemon.rs:27`). Expected: `start` answers within 1 s; polls say `working`; the step arrives; no frame call times out (Task 2: `slow_planner_answers_by_poll`).
 5. **Hostile text in a step** (a candidate's display or a refusal reason containing `<img src=x onerror=…>`). Expected: shown as text (Task 4: `step_text_is_never_html`).
 
 ---
@@ -70,12 +70,12 @@
 - Test: `crates/wire/src/level.rs` tests, `crates/daemon/tests/workspace_link.rs`
 
 - [ ] **Step 1: Write the failing tests:** `blind_actions_levels` (each of the seven at its level; `blind.ask`, `blind.ask.answer`, `blind.touch.begin` still `MachineOnly`); `remote_table_is_sorted_and_unique` (existing) passes; `blind_actions_unavailable_until_filled`.
-- [ ] **Step 2: Run** `cargo test -p saiife-wire level` and `cargo test -p saiife-daemon --test workspace_link` → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS.
+- [ ] **Step 2: Run** `cargo test -p saiife-wire level` and `cargo test -p saiife-daemon --test workspace_link` → FAIL. **Step 3: Implement** the consts and table rows; each new action's `act` arm answers `unavailable` (rule `unavailable`) for now. **Step 4: Run** → PASS.
 - [ ] **Step 5: Commit** `feat(wire): the Data Shield Workspace actions in the access table (plan 54 T1)`.
 
 ### Task 2: remote asks as jobs (size L)
 
-Needs: Task 1; plan 49 T9 merged. The `[blind] remote_ask` field waits for plan 51 T1 (`crates/policy/src/blind.rs`).
+Needs: Task 1; plan 49 T9 merged. The `[blind] remote_ask` field waits for plan 49 T5, plan 51 T1, plan 53 T1 and plan 55 T1 (`crates/policy/src/blind.rs`, merged in that order).
 
 **Files:**
 - Create: `crates/daemon/src/blind/remote.rs` (`pub mod remote;` and `Blind.remote: Mutex<remote::Jobs>` in `crates/daemon/src/blind/mod.rs`)
@@ -102,7 +102,7 @@ pub fn spawn_job(ctx: &Arc<Ctx>, uid: u32, f: impl Future<Output = Result<Value,
   - `start_poll_answer` (the namesake fixture: start → `{job}`; poll → `working` then `done` with step `pick`; reply `{pick: 1}` → `preview`; reply `{run: true}` → `answer` with `method_line` and footer, the same text the CLI gets for the same scripted plan).
   - `start_refuses_yes_and_unknown_keys` (`yes: true`, `limit`, `judgment` → `invalid`).
   - `keep_name_true_needs_touch` (reply `{keep_name: true}` → `KEEP_NEEDS_TOUCH`).
-  - `slow_planner_answers_by_poll` (a scripted reply with `"delay_ms": 40000` → `start` answers within 1 s; the step arrives by poll).
+  - `slow_planner_answers_by_poll` (a scripted reply with `"delay_ms": 12000` → `start` answers within 1 s; the step arrives by poll).
   - `non_user_device_forbidden`, `role_lost_mid_ask` (policy reload drops alice between preview and run → the stage-1 `ROLE_LOST` refusal).
   - `other_uids_job_is_not_found` (bob's device polls alice's job → `not_found`; replies to alice's ask → `NOT_YOURS`).
   - `job_limits` (a fifth working job of alice → `busy`; a finished job is gone after `JOB_TTL` seam).
@@ -119,13 +119,13 @@ pub fn spawn_job(ctx: &Arc<Ctx>, uid: u32, f: impl Future<Output = Result<Value,
 Needs: Task 2; plan 49 T10 merged (`crates/daemon/src/blind/touch.rs`, `blind:show`).
 
 **Files:**
-- Modify: `crates/daemon/src/blind/touch.rs` (split `commit` into `verify_local` (today's assertion check) and `pub(crate) async fn apply(ctx, peer, purpose: &Purpose, evidence: &TouchEvidence) -> Result<Value, Refusal>` (the R-C12 recheck, the record, the action); add `pub(crate) async fn bind_remote(ctx, peer, action: &str, args: &Map<String, Value>) -> Result<(TouchClass, String, BTreeMap<String, String>, Purpose), Refusal>` for `keep_name`, `approve`, `show`; `Purpose` becomes `pub(crate)`)
-- Modify: `crates/daemon/src/workspace_touch.rs` (`bind_inner`: the three blind actions call `blind::touch::bind_remote`; R54-5 on the `touch_begin` detail), `crates/daemon/src/workspace_link.rs` (`touched`: `Proven::Web` for a blind action → `blind::touch::apply`; `keep_name` continues the ask through `remote::spawn_job` and answers `{job}`; `approve` answers `{method, version}`; `show` answers `{value}`)
+- Modify: `crates/daemon/src/blind/touch.rs` (split `commit` into `verify_local` (today's assertion check) and `pub(crate) async fn apply(ctx, peer, action: &Action, evidence: &TouchEvidence) -> Result<Value, Refusal>` (the R-C12 recheck, the record, the action); the private `enum Action` (`touch.rs:90-126`, whose `purpose()` names it) becomes `pub(crate)`; add `pub(crate) async fn bind_remote(ctx, peer, wire_action: &str, args: &Map<String, Value>) -> Result<(TouchClass, String, BTreeMap<String, String>), Refusal>` (the same 3-tuple `workspace_touch::bind` returns) and `pub(crate) fn action_of(wire_action: &str, args: &Map<String, Value>) -> Result<Action, Refusal>`, which `touched` uses to rebuild the `Action` for `apply`)
+- Modify: `crates/daemon/src/workspace_touch.rs` (`bind_inner`: the three blind actions call `blind::touch::bind_remote`; R54-5 on the `touch_begin` detail; `verify_frame`'s action match (today `BOX_STEER | BOX_REVISE | BOX_RESUME | BOX_SPAWN` only, `workspace_touch.rs:497`) gains an arm for the three blind actions: consume the `IssueKey::Web` entry, re-run `bind_remote` on the frame's args and compare class, summary and fields with the issued record, then answer `Proven::Web`), `crates/daemon/src/workspace_link.rs` (`touched`: `Proven::Web` for a blind action → `blind::touch::apply`; `keep_name` continues the ask through `remote::spawn_job` and answers `{job}`; `approve` answers `{method, version}`; `show` answers `{value}`)
 - Test: `crates/daemon/tests/workspace_blind.rs`, `crates/daemon/tests/blind_touch.rs` (unchanged tests must pass)
 
 **Interfaces:**
 - Consumes: `workspace_touch::verify_frame` → `Proven::Web(evidence, …)`; Task 2's `remote_peer`, `spawn_job`.
-- Produces: `blind::touch::{bind_remote, apply, Purpose}` as above.
+- Produces: `blind::touch::{bind_remote, action_of, apply, Action}` as above.
 
 - [ ] **Step 1: Write the failing tests** (a test passkey on alice's device, as `workspace_link.rs` tests make one):
   - `keep_name_by_passkey` (an unknown outsider name → step `keep_name`; `workspace.touch.begin {action: "blind.keep_name", args: {ask}}` → class `blind:name`, the summary names the name; the touch frame → `{job}`; poll → `preview`; one `blind_name` record with the keyed hash, as the CLI writes).
@@ -171,7 +171,7 @@ Needs: Task 2 (the actions' answers), Task 3 for the touch buttons (the screen c
 ## Order and dependencies
 
 ```
-T1 ─► T2 (after plan 49 T9; plan 51 T1 for the policy field; plans 50 T6 + 51 T6 for the planner delay seam) ─┬─► T3 (after plan 49 T10)
+T1 ─► T2 (after plan 49 T9; plans 49 T5, 51 T1, 53 T1, 55 T1 for the policy field; plans 50 T6 + 51 T6 for the planner delay seam) ─┬─► T3 (after plan 49 T10)
                                                                    └─► T4 ─► T5
 ```
 T1 can start now (wire and two lists only). T4 can be built against the fake machine in parallel with T3.
@@ -185,6 +185,7 @@ T1 can start now (wire and two lists only). T4 can be built against the fake mac
 
 ## Data Shield stage 2: owner decisions (plans 52–55)
 
+- **D52-2 A separate VMM user for calculator boxes.** `saiife-calc` (plan 52 R52-8), so an escaped agent-box VMM shares no uid with a calculator VMM; `system install --boxes` creates it. Recommendation: yes.
 - **D52-1 Image signing.** Ed25519 detached signatures over the canonical manifest, trusted keys in `[blind.calc] image_keys`; locked hosts refuse unsigned or unknown-key images, personal hosts run them labelled "unsigned image". The release key is created and kept by the owner. Recommendation: yes.
 - **D53-1 Release builds.** A new `calc-box` feature, on in the Linux release, so calculator boxes ship while agent boxes stay off. Recommendation: yes.
 - **D53-2 Default calculator mode.** `"auto"`: the box when it can run, the labelled weaker process otherwise; `"box"` for admins who want refusals instead. Recommendation: `"auto"`.
@@ -192,6 +193,7 @@ T1 can start now (wire and two lists only). T4 can be built against the fake mac
 - **D53-4 Box size.** 2 vCPU, 2 GiB, 15 idle minutes, at most 4 boxes. Recommendation: yes; revisit after the owner's 3 M-row smoke.
 - **D54-1 Remote Ask off by default.** `[blind] remote_ask = "off" | "local" | "hub"`, default `"off"`. Recommendation: yes; answers with real values reach another device only when an admin says so.
 - **D54-2 Where Team is enforced.** The spec makes Workspace Ask for coworkers on other machines Team (§7). The CLI cannot verify a subscription, and the hub sees only sealed frames. Recommendation: no gate in the CLI; the hub enforces Team by seats (devices of more than one account paired to one machine), and the local Workspace on the server stays Free (same machine, spec §7). The calculator box is a safety feature and is never gated.
-- **D54-3 Workspace inbox for Data Shield touches.** Spec §5.3 names `blind:release` and `blind:reveal` in the inbox; those classes come with stage 4. Stage 2's touches are the asker's own, inside the ask. Recommendation: no inbox entries or push for Data Shield in stage 2.
+- **D54-3 Workspace inbox for Data Shield touches.** Spec §5.3 (an [owner] section) names `blind:release` and `blind:reveal` in the inbox; those classes come with stage 4. Stage 2's touches are the asker's own, inside the ask. Recommendation: no inbox entries or push for Data Shield in stage 2; the owner confirms deferring this [owner] item to stage 4.
+- **D54-5 Data Shield answers in the hosted Workspace page.** Over the hub, the decrypted questions and answers are handled by the JavaScript `workspace.saiife.com` serves (a vendored copy of `crates/link/assets`). Recommendation: allow it under `remote_ask = "hub"`, say so in the docs next to the setting, and later offer a self-hosted origin for companies that want the page served from inside their boundary.
 - **D54-4 Which touches go remote.** `blind:name`, `blind:approve`, `blind:show` (R54-1); `blind:keys`, `blind:loosen` and `methods rm` stay machine-only. Recommendation: yes.
 - **D55-1 Remote Postgres over TLS in stage 2.** The stage-1 ruling said "TLS comes in stage 2"; the spec's stage table does not list it. Recommendation: build plan 55 in stage 2 (a company server rarely has the database on the same host), CA file only, full verification, channel binding required.

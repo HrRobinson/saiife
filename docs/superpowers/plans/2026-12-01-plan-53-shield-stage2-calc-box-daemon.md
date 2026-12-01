@@ -21,10 +21,10 @@
   *Safety:* every answer names the calculator it came from; an admin who wants no weaker answers sets `"box"` and gets refusals instead (spec §9: "every fallback is either a refusal or a touch" holds for `"box"`; `"auto"` is the labelled weaker mode the spec allows in §2.3.3).
 - **R53-2 One box per live snapshot, built from the ask's held file.** The key is (dataset, `snapshot_sha256`). The data image is made from the ask's `HeldSnapshot` file (plan 52 T2 links its inode), so a refresh during an ask never changes what that ask's box reads. A refresh makes the next ask start a new box; the superseded box stops when no ask holds its snapshot (its `Arc` count) and its jobs are done. At most `MAX_BOXES_PER_DATASET = 2` boxes per dataset and `[blind.calc] max_boxes` (default 4) in all; a start over the limit waits up to 30 s for a superseded box to stop, then refuses (`box` mode) or falls back (`auto`).
 - **R53-3 The data image is real data and is treated as the snapshot.** It lives in the calc box dir (0700 personal; the locked calc dir is 3770 saiife:saiife-box with only its own dir in each unit's namespace, plan 52 R52-8). `data rm` stops the dataset's boxes and deletes their dirs before it answers; a crash leftover is removed at daemon start (a calc box dir whose dataset is not live is removed). `status` reports the disk the images use.
-- **R53-4 The box must speak this saiife's job version.** After boot, `PING` must answer `proto == "saiife-calc/1"`, `calc_job_version == CALC_JOB_VERSION`, `snapshot: true` and `landlock: true`, within `BOOT_TIMEOUT = 30 s`. A mismatch stops the box: `"box"` refuses with `IMAGE_STALE_TEXT`; `"auto"` falls back, labelled. *Safety:* an old image can never run a job its calculator would read differently (plan 49 T6 bumps the version).
+- **R53-4 The box must speak this saiife's job version.** After boot, `PING` must answer `proto == "saiife-calc/1"`, `calc_job_version == CALC_JOB_VERSION`, `saiife ==` this daemon's version (plans 50 and 51 change the validator without bumping `CALC_JOB_VERSION`, and an older calculator would refuse their methods), `snapshot: true` and `landlock: true`, within `BOOT_TIMEOUT = 30 s`. A mismatch stops the box: `"box"` refuses with `IMAGE_STALE_TEXT`; `"auto"` falls back, labelled. *Safety:* an old image can never run a job its calculator would read differently (plan 49 T6 bumps the version).
 - **R53-5 The image is verified at every start.** The image comes from `[blind.calc] image` (an image id in the store) or, when unset, the newest store image with `shield-calc`. Locked mode: `image::sign::verify` against `[blind.calc] image_keys` must pass, else refused (both modes treat it as "no usable image"). Personal mode: an unsigned or unknown-key image runs, and the label says `calculator box (unsigned image)`. The image's own sha256 is checked by the store as today.
 - **R53-6 Caps.** Per job: the job's `caps.wall_ms` + 5 s guest slack + 2 s vsock slack on the daemon's timer; a timeout drops the connection (the guest kills the child, plan 52 R52-5) and answers `time_cap`. Then a `PING` with a 2 s deadline; no answer stops the box (the next run starts a fresh one). Per box: `[blind.calc] vcpus` (default 2, at most 4) and `mem_mib` (default 2048, 1024..=8192), inside the `saiife-calc@` unit's tier-`m` caps. Jobs per box: a semaphore of `vcpus` permits; a job waits at most its wall cap for a permit, then `time_cap`.
-- **R53-7 Idle and lifecycle.** A box with no job for `[blind.calc] idle_minutes` (default 15, 1..=240) is stopped. The daemon stops every calc box at shutdown. Calc boxes are not in the box store: `box ls`, `box gc`, templates and the Workspace box views never see them; only `blind status` does.
+- **R53-7 Idle and lifecycle.** A box with no job for `[blind.calc] idle_minutes` (default 15, 1..=240) is stopped. **Every stop (idle, superseded, failed ping, `forget`, shutdown) deletes the box dir** (`data.img`, the qcow2 overlay, `serial.log`, `ch.log`) once the VMM has exited, so no copy of real data and no overlay outlives its box (spec §5.4: the scratch overlay is discarded on stop); the next start is a fresh `create`. `ch.log` and `serial.log` tails are never put into a status reason, a record or a refusal (fixed texts only). The daemon stops every calc box at shutdown. Calc boxes are not in the box store: `box ls`, `box gc`, templates and the Workspace box views never see them; only `blind status` does.
 - **R53-8 Records.** `blind_run.calculator` is `"calculator box"`, `"calculator box (unsigned image)"` or plan 47's `CALC_LABEL`; the record gains `image: Option<String>` (the image id). A new `blind_calc_box {dataset, action: "start"|"stop"|"refused", image, data_sha256, reason?}` record (`reason` a fixed text) on each start, stop and refused start. None of them holds a value, a path under the dataset dir, or a method.
 
 ## Global Constraints
@@ -51,7 +51,7 @@
 
 | Name | Value |
 |---|---|
-| policy | `[blind.calc]`: `mode` (`"auto"` default, `"box"`, `"process"`), `image` (optional id `shield-<64 hex>`), `image_keys` (list of 64-hex ed25519 public keys), `vcpus` (2, 1..=4), `mem_mib` (2048, 1024..=8192), `idle_minutes` (15, 1..=240), `max_boxes` (4, 1..=16) |
+| policy | `[blind.calc]`: `mode` (`"auto"` default, `"box"`, `"process"`), `image` (optional id `base-<64 hex>` of a store image that carries `shield-calc`), `image_keys` (list of 64-hex ed25519 public keys), `vcpus` (2, 1..=4), `mem_mib` (2048, 1024..=8192), `idle_minutes` (15, 1..=240), `max_boxes` (4, 1..=16) |
 | class | `CLASS_BOX_UNAVAILABLE = "box_unavailable"` (never sent to the planner: a run-time class, R45-8) |
 | texts | `BOX_UNAVAILABLE_TEXT = "the calculator box is not available: saiife blind status says why"`; `IMAGE_STALE_TEXT = "the calculator image is older than this saiife: build or pull a new shield image"`; `NOT_BUILT_TEXT = "this saiife was built without calculator boxes"`; `UNSIGNED_LOCKED_TEXT = "the calculator image is not signed by a key in [blind.calc] image_keys"` |
 | labels | `BOX_LABEL = "calculator box"`; `BOX_UNSIGNED_LABEL = "calculator box (unsigned image)"`; plan 47's `CALC_LABEL` unchanged |
@@ -71,7 +71,7 @@
 
 ### Task 1: the `[blind.calc]` policy (size S)
 
-Waits for: plan 51 T1 merged (same file, `crates/policy/src/blind.rs`).
+Waits for: plan 49 T5 and plan 51 T1 merged (same file, `crates/policy/src/blind.rs`). Stage 2's own edits of that file run in this order: plan 53 T1 → plan 55 T1 → plan 54 T2, each rebased on the one before.
 
 **Files:**
 - Modify: `crates/policy/src/blind.rs` (`BlindCfg.calc: Option<CalcCfg>`, `#[serde(default, skip_serializing_if = "Option::is_none")]`; `CalcCfg` with the Fixed values fields, each optional with the defaults as `pub const`; validation in the existing `validate`)
@@ -96,8 +96,8 @@ impl CalcCfg { pub fn mode(&self) -> CalcMode; pub fn vcpus(&self) -> u32; pub f
                pub fn idle(&self) -> Duration; pub fn max_boxes(&self) -> u32; pub fn keys(&self) -> Vec<[u8; 32]> }
 ```
 
-- [ ] **Step 1: Write the failing tests:** `calc_defaults` (absent → `Auto`, 2, 2048, 15 min, 4); `calc_ranges` (`vcpus = 5`, `mem_mib = 512`, `idle_minutes = 0`, `max_boxes = 17`, `mode = "fast"`, an `image` that is not `shield-<64 hex>`, a key that is not 64 hex → each `Invalid` naming the key, never the value); `calc_absent_keeps_policy_hash` (a policy without `[blind.calc]` hashes as before).
-- [ ] **Step 2: Run** `cargo test -p saiife-policy blind` → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS.
+- [ ] **Step 1: Write the failing tests:** `calc_defaults` (absent → `Auto`, 2, 2048, 15 min, 4); `calc_ranges` (`vcpus = 5`, `mem_mib = 512`, `idle_minutes = 0`, `max_boxes = 17`, `mode = "fast"`, an `image` that is not `base-<64 hex>`, a key that is not 64 hex → each `Invalid` naming the key, never the value); `calc_absent_keeps_policy_hash` (a policy without `[blind.calc]` hashes as before).
+- [ ] **Step 2: Run** `cargo test -p saiife-policy blind` → FAIL. **Step 3: Implement** the struct, the accessors with the Fixed values defaults, and the range checks in `BlindCfg`'s existing validation (errors name the key). **Step 4: Run** → PASS.
 - [ ] **Step 5: Commit** `feat(policy): [blind.calc] for the Data Shield calculator box (plan 53 T1)`.
 
 ### Task 2: the calc box manager (size L)
@@ -106,7 +106,7 @@ Needs: plan 52 (all), Task 1.
 
 **Files:**
 - Create: `crates/daemon/src/blind/calcbox.rs` (`#[cfg(all(target_os = "linux", feature = "calc-box"))] pub mod calcbox;` in `crates/daemon/src/blind/mod.rs`, and `Blind.calcboxes: calcbox::CalcBoxes` beside `touches`; a stub with the same API that answers `NOT_BUILT_TEXT` otherwise)
-- Modify: `crates/daemon/Cargo.toml` and `crates/cli/Cargo.toml` (feature `calc-box`), `crates/daemon/src/start.rs` (sweep leftover calc dirs at start; `stop_all` at shutdown, beside the forwarder's), `crates/boxhost/src/bin/fake_ch.rs` (with `FAKE_CH_CALC_GUEST=<exe>`: binds the `--vsock` socket, answers `CONNECT 1100\n` with `OK 1\n` and runs `<exe> __calc-guest --stdio --data <the readonly --disk path>` on that connection; any other port is refused)
+- Modify: `crates/daemon/Cargo.toml` and `crates/cli/Cargo.toml` (feature `calc-box`), `crates/daemon/src/lib.rs` (`box_vmm` under `any(feature = "boxes", feature = "calc-box")`), `crates/daemon/src/box_ops.rs` (`image_paths` and the `box.image.*` ops under the same `any(...)`, so a `calc-box`-only build can import and list shield images while every agent box op still answers "boxes are not enabled in this build"), `crates/daemon/src/start.rs` (sweep leftover calc dirs at start; `stop_all` at shutdown, beside the forwarder's), `crates/boxhost/src/bin/fake_ch.rs` (with `FAKE_CH_CALC_GUEST=<exe>`: binds the `--vsock` socket, answers `CONNECT 1100\n` with `OK 1\n` and runs `<exe> __calc-guest --stdio --data <the readonly --disk path>` on that connection; any other port is refused)
 - Test: `crates/daemon/tests/blind_calcbox.rs` (Create), helpers in `crates/daemon/tests/common/`
 
 **Interfaces:**
@@ -125,6 +125,8 @@ impl CalcBoxes {
 }
 ```
 
+Steps 1–4 run twice: first the lifecycle tests (`first_run_boots_and_answers` to `idle_box_stops`, `max_boxes_respected`, `stop_deletes_box_dir`, `leftover_dirs_swept_at_start`), then the verification tests (signatures, stale image, hung guest, data disk, build features, records); commit after each round.
+
 - [ ] **Step 1: Write the failing tests** (`blind_calcbox.rs`, personal mode, `saiife-fake-ch` with `FAKE_CH_CALC_GUEST` = the built `saiife`, `SAIIFE_TEST_CALCBOX_RAW_DATA=1`, a fixture dataset from `tests/common/blind.rs`, a test image manifest with `shield-calc` signed by seed `[7u8; 32]`):
   - `first_run_boots_and_answers` (a count job → the same `CalcAnswer` as stage 1's process on the same fixture; one `blind_calc_box {action: start}`; `box ls` empty).
   - `second_run_reuses_box` (no second start record).
@@ -138,6 +140,9 @@ impl CalcBoxes {
   - `max_boxes_respected` (`max_boxes = 1`, two datasets → the second waits, then `Unavailable` after the 30 s seam `SAIIFE_TEST_CALCBOX_WAIT_MS`).
   - `data_disk_checked_each_boot` (rewrite `data.img` between stop and a new boot of the same key → rebuilt from the held file, never booted with the changed one).
   - `leftover_dirs_swept_at_start`.
+  - `stop_deletes_box_dir` (idle, superseded and failed-ping stops each leave no `data.img`, overlay or logs).
+  - `calc_box_only_build_imports_images` (built with `calc-box` and without `boxes`: `box image import` of a shield image works; `box ls`/`box spawn` answer "not enabled").
+  - `status_reason_has_no_ch_log` (a boot that fails with a `ch.log` holding a marker string → the marker is in no record, refusal or status).
   - `records_hold_no_paths_or_values` (every `blind_calc_box` record: no dataset-dir path, no fixture name).
 - [ ] **Step 2: Run** `cargo test -p saiife-daemon --features calc-box --test blind_calcbox` → FAIL.
 - [ ] **Step 3: Implement.** Box ids `c<n>` from a daemon counter persisted under `<state>/blind/calc-ids` (never reused within a state dir). `ChVmm` built once, lazily, like `box_vmm::real_vmm` (personal `ChildLauncher::helper`, locked `UnitLauncher::calc`), with no `VmHooks`. Blocking box-layer calls run in `spawn_blocking`. The job's `snapshot` is set to `GUEST_SNAPSHOT` and `snapshot_sha256` to the held sha; `params[*].display` cleared, as `calc::run` does.
@@ -146,7 +151,7 @@ impl CalcBoxes {
 
 ### Task 3: the dispatch, the labels and the records (size M)
 
-Waits for: plan 49 T9 (`ask_run.rs`) and T10 (`audit.rs`) merged.
+Waits for: plan 49 T8, T9 and T10 merged (they change the ask flow around `ask_run.rs`, `ask.rs` and `audit.rs`).
 
 **Files:**
 - Modify: `crates/daemon/src/blind/calc.rs` (`run` picks by R53-1 and returns `Ran { answer, calculator: Calculator }`), `crates/daemon/src/blind/ask_run.rs` (the run record and the footer take the label from `Calculator`; the ask keeps its first choice in its state for later runs), `crates/daemon/src/blind/audit.rs` (`Run.calculator` stays `&'static str`, gains `image: Option<String>`; new `CalcBox` variant, R53-8), `crates/daemon/src/blind/ask.rs` only if the ask state needs the kept choice (one field; else in `ask_run.rs`)
@@ -166,7 +171,7 @@ pub const CLASS_BOX_UNAVAILABLE: &str = "box_unavailable";
 
 - [ ] **Step 1: Write the failing tests:** `box_mode_answers_from_box` (footer and `blind_run.calculator == "calculator box"`, `image` set, no "weaker" anywhere in the answer); `auto_without_kvm_is_labelled` (`SAIIFE_TEST_CALCBOX_NO_KVM=1` → process; footer and record say `CALC_LABEL`); `stale_image_falls_back_labelled` (`auto`); `box_mode_refuses_without_box` (`"box"`, no image → step `Refused { code: "box_unavailable" }`, nothing ran, the planner never sees the class); `process_mode_unchanged` (all stage-1 `blind_calc` tests pass with `mode = "process"`); `choice_kept_within_ask` (a box failure on the second run of one ask in `auto` → refused with `box_unavailable`, not a silent switch to the process); `not_built_refuses_box_mode` (built without `calc-box`: `"box"` refuses with `NOT_BUILT_TEXT`, `"auto"` uses the process).
 - [ ] **Step 2: Run** `cargo test -p saiife-daemon --features calc-box --test blind_calc --test blind_ask --test blind_audit` → FAIL.
-- [ ] **Step 3: Implement.**
+- [ ] **Step 3: Implement**: `run` reads the ask's kept `Calculator` (R53-1: decided at the first run, stored in the ask state), else decides from `CalcCfg::mode()` and `CalcBoxes::usable()`; `CLASS_BOX_UNAVAILABLE` is a run-time class that `ask_run.rs` maps to a refused step and never to a planner retry.
 - [ ] **Step 4: Run** → PASS, and the same without `--features calc-box`.
 - [ ] **Step 5: Commit** `feat(daemon): methods run in the calculator box; every answer names its calculator (plan 53 T3)`.
 
@@ -179,7 +184,7 @@ Waits for: plan 51 T1 merged (`crates/daemon/src/blind/data.rs`).
 - Test: `crates/daemon/tests/blind_calcbox.rs`
 
 - [ ] **Step 1: Write the failing tests:** `rm_deletes_data_images` (a running box; `data rm` with the touch → the calc dir is gone and the VMM exited before the op answers); `refresh_prewarms` (a running box on A; refresh to B → a box for B is starting when the refresh answers; A's stops once released); `refresh_without_box_starts_none`.
-- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS.
+- [ ] **Step 2: Run** → FAIL. **Step 3: Implement**: `forget` is awaited inside `rm_as` after the shred and before the answer; the refresh prewarm is a `tokio::spawn` of `CalcBoxes::run`'s start path for the new held snapshot, never awaited by the refresh. **Step 4: Run** → PASS.
 - [ ] **Step 5: Commit** `feat(daemon): data rm removes the calculator's data images; refresh prewarms the box (plan 53 T4)`.
 
 ### Task 5: status, docs, smoke and CI (size M)
@@ -188,13 +193,13 @@ Waits for: plan 49 T9 merged (`crates/daemon/src/blind/ops.rs`).
 
 **Files:**
 - Modify: `crates/daemon/src/blind/ops.rs` (`status`: the calculator line becomes `{"mode", "label", "image", "signed", "boxes": [BoxStatus]}`; `landlock` and `gap` stay for the process), `crates/cli/src/blind_cmd/admin.rs` (prints it: `calculator: box (image shield-ab12…, signed by 1f2e…) · 1 running, 2.1 GB of data images` or the weaker line with its reason)
-- Modify: `docs/data-shield.md` ("Calculator box": what it is, `[blind.calc]`, image build/import/sign, the disk cost, the labels, the fallback rules), `docs/superpowers/specs/2026-11-17-saiife-data-shield-design.md` §2.3.3 (stage 2: point at `[blind.calc] mode` and R53-1)
+- Modify: `docs/data-shield.md` ("Calculator box": what it is, `[blind.calc]`, image build/import/sign, the disk cost, the labels, the fallback rules), `docs/superpowers/specs/2026-11-17-saiife-data-shield-design.md` §2.3.3 (stage 2: point at `[blind.calc] mode` and R53-1; this edit waits for plans 50 T6 and 51 T6, which edit the same section)
 - Create: `scripts/blind-smoke.d/35-calcbox.sh` (owner-run: needs KVM, a built and imported shield image; runs a count question with `mode = "box"`, checks the footer, refreshes during an ask, `data rm`, checks the calc dir is empty)
 - Modify: `.github/workflows/ci.yml` (the Linux job builds `saiife-fake-ch` and runs `cargo test -p saiife-daemon --features calc-box --test blind_calcbox`)
 - Test: `crates/daemon/tests/blind_status.rs`, `crates/cli/tests/blind_cli.rs`
 
 - [ ] **Step 1: Write the failing tests:** `status_box_line` (a running box → the JSON above, no path); `status_weaker_line_names_reason` (`auto` without KVM → label `CALC_LABEL` and `reason: "no /dev/kvm"`); `cli_status_prints_box_line`.
-- [ ] **Step 2: Run** → FAIL. **Step 3: Implement**; `bash -n scripts/blind-smoke.d/35-calcbox.sh`. **Step 4: Run** → PASS.
+- [ ] **Step 2: Run** → FAIL. **Step 3: Implement** the status JSON from `CalcBoxes::status()` and the weaker reason from `usable()`'s fixed text; the CLI line as shown; `bash -n scripts/blind-smoke.d/35-calcbox.sh`. **Step 4: Run** → PASS.
 - [ ] **Step 5: Commit** `feat(blind): the calculator box in status, docs and the owner smoke (plan 53 T5)`.
 
 ## Order and dependencies
@@ -204,7 +209,7 @@ plan 52 ──► T1 (after plan 51 T1) ──► T2 ──┬─► T3 (after p
                                            ├─► T4 (after plan 51 T1)
                                            └─► T5 (after plan 49 T9)
 ```
-T3, T4 and T5 touch different files and can run in parallel once their waits are met. T2's only edit to a shared file is one field and one `mod` line in `blind/mod.rs` and two lines in `start.rs`.
+T3, T4 and T5 touch different files and can run in parallel once their waits are met. T2's only edit to a shared file is one field and one `mod` line in `blind/mod.rs` and two lines in `start.rs`; plans 53 T2, 54 T2 and 55 T2 each add one line there and merge in that order.
 
 ## Owner decisions (see the stage 2 summary in plan 54 for the full list)
 
