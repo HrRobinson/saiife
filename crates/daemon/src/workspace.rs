@@ -52,6 +52,36 @@ pub enum SignPurpose {
     /// The hub hello (`saiife_wire::seal::HUB_HELLO_DOMAIN`, over
     /// `saiife_wire::seal::hub_hello_msg`).
     HubHello,
+    /// A hub claim statement (`saiife_wire::seal::HUB_CLAIM_DOMAIN`, over
+    /// `saiife_wire::seal::hub_claim_msg`).
+    HubClaim,
+    /// A hub release statement (`saiife_wire::seal::HUB_RELEASE_DOMAIN`,
+    /// over `saiife_wire::seal::hub_release_msg`).
+    HubRelease,
+}
+
+/// How long a confirmed hub pairing's claim waits for the hub link.
+pub const HUB_CLAIM_TTL_SECS: u64 = 600;
+/// How long a requested hub release waits for the hub link to confirm it.
+pub const HUB_RELEASE_TTL_SECS: u64 = 600;
+
+/// A hub pairing the owner accepted: the link sends the hub a machine-signed
+/// claim for it (`workspace.hub.outbox`). The hub claims the machine only
+/// on such a statement, never on a `p:` seal hello (security review
+/// 2026-12-01, M1): so only a device that proved the offer's secret, and
+/// that the owner then confirmed, makes the claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubClaim {
+    /// The hub's id of the pairing session the device's proof came over;
+    /// the hub knows which account opened it.
+    pub pair_session: String,
+    pub pair_id: String,
+    /// The device the owner confirmed.
+    pub device_id: String,
+    /// Who began the offer (the link that sends it must run as this user).
+    pub owner_user: String,
+    /// Dropped from then on.
+    pub until: u64,
 }
 
 impl SignPurpose {
@@ -59,6 +89,8 @@ impl SignPurpose {
         match self {
             SignPurpose::Seal => saiife_wire::seal::MACHINE_HELLO_DOMAIN,
             SignPurpose::HubHello => saiife_wire::seal::HUB_HELLO_DOMAIN,
+            SignPurpose::HubClaim => saiife_wire::seal::HUB_CLAIM_DOMAIN,
+            SignPurpose::HubRelease => saiife_wire::seal::HUB_RELEASE_DOMAIN,
         }
     }
 }
@@ -76,6 +108,19 @@ struct Inner {
     /// A verified passkey held with its offer until the owner decides
     /// (`pair_id -> credential`); never stored before an accept.
     passkeys: std::collections::HashMap<String, Credential>,
+    /// The hub pairing session a device's request came over (`pair_id ->
+    /// session`), held with the offer until the owner decides; only a
+    /// request whose proof verified is held.
+    hub_sessions: std::collections::HashMap<String, String>,
+    /// Accepted hub pairings whose claim the link sends.
+    hub_claims: Vec<HubClaim>,
+    /// A release of the hub claim, waiting for the hub link until then.
+    hub_release: Option<u64>,
+    /// The uid of the link that fetched the signed release (only its
+    /// `workspace.hub.released` counts).
+    hub_release_fetcher: Option<u32>,
+    /// Releases the hub confirmed, since this opened.
+    hub_releases: u64,
 }
 
 pub struct Workspace {
@@ -155,6 +200,11 @@ impl Workspace {
                 dirty: false,
                 owners: Default::default(),
                 passkeys: Default::default(),
+                hub_sessions: Default::default(),
+                hub_claims: Vec::new(),
+                hub_release: None,
+                hub_release_fetcher: None,
+                hub_releases: 0,
             }),
             dir,
             locked,
@@ -250,9 +300,13 @@ impl Workspace {
             .open(&self.machine, owner_user, label, &self.rng, now)?;
         g.owners.retain(|_, (_, exp)| now < *exp);
         let Inner {
-            owners, passkeys, ..
+            owners,
+            passkeys,
+            hub_sessions,
+            ..
         } = &mut *g;
         passkeys.retain(|k, _| owners.contains_key(k));
+        hub_sessions.retain(|k, _| owners.contains_key(k));
         g.owners.insert(
             offer.pair_id.clone(),
             (owner_user.to_string(), offer.expires_at),
@@ -285,6 +339,20 @@ impl Workspace {
         passkey: Option<Credential>,
         now: u64,
     ) -> Result<(Device, String), WireError> {
+        self.finish_pair_via(req, passkey, None, now)
+    }
+
+    /// As [`Workspace::finish_pair_with`], for a request that came over the
+    /// hub pairing session `hub_session`: once the owner accepts it, the
+    /// link sends the hub a claim for that session ([`HubClaim`]). A refused
+    /// request holds nothing, its session included.
+    pub fn finish_pair_via(
+        &self,
+        req: &PairRequest,
+        passkey: Option<Credential>,
+        hub_session: Option<&str>,
+        now: u64,
+    ) -> Result<(Device, String), WireError> {
         self.unlocked()?;
         let mut g = self.inner();
         let Inner {
@@ -307,6 +375,9 @@ impl Workspace {
             PairStatus::Requested { short_code, .. } => {
                 if let Some(c) = passkey {
                     g.passkeys.insert(req.pair_id.clone(), c);
+                }
+                if let Some(s) = hub_session {
+                    g.hub_sessions.insert(req.pair_id.clone(), s.to_string());
                 }
                 Ok((device, short_code))
             }
@@ -345,6 +416,8 @@ impl Workspace {
         add: &dyn Fn(&Credential) -> Result<(), String>,
     ) -> io::Result<Option<Device>> {
         let mut g = self.inner();
+        // Whatever the decision, the offer's hub session is spent here.
+        let hub_session = g.hub_sessions.remove(pair_id);
         if !matches!(g.offers.status(pair_id, now), PairStatus::Requested { .. }) {
             g.passkeys.remove(pair_id);
             return Ok(None);
@@ -373,7 +446,73 @@ impl Workspace {
         self.save(&next)?;
         g.devices = next;
         g.dirty = false;
+        if let Some(pair_session) = hub_session {
+            g.hub_claims.push(HubClaim {
+                pair_session,
+                pair_id: pair_id.to_string(),
+                device_id: device.id.clone(),
+                owner_user: device.owner_user.clone(),
+                until: now + HUB_CLAIM_TTL_SECS,
+            });
+        }
         Ok(Some(device))
+    }
+
+    /// The accepted hub pairings whose claims the link sends (lapsed ones
+    /// are dropped first).
+    pub fn hub_claims(&self, now: u64) -> Vec<HubClaim> {
+        let mut g = self.inner();
+        g.hub_claims.retain(|c| now < c.until);
+        g.hub_claims.clone()
+    }
+
+    /// The owner gives up the machine's hub claim: claims not sent yet and
+    /// hub pairings not decided yet are dropped (they would claim again),
+    /// and the link sends the hub a release until the hub confirms it or
+    /// [`HUB_RELEASE_TTL_SECS`] pass. Returns [`Workspace::hub_releases`]
+    /// as it was, so the caller can wait for it to grow.
+    pub fn request_hub_release(&self, now: u64) -> u64 {
+        let mut g = self.inner();
+        g.hub_claims.clear();
+        g.hub_sessions.clear();
+        g.hub_release = Some(now + HUB_RELEASE_TTL_SECS);
+        g.hub_release_fetcher = None;
+        g.hub_releases
+    }
+
+    /// Whether a release waits for the hub link.
+    pub fn hub_release_pending(&self, now: u64) -> bool {
+        let mut g = self.inner();
+        if g.hub_release.is_some_and(|until| now >= until) {
+            g.hub_release = None;
+            g.hub_release_fetcher = None;
+        }
+        g.hub_release.is_some()
+    }
+
+    /// The link running as `uid` fetched the signed release to send it.
+    pub fn hub_release_fetched_by(&self, uid: u32) {
+        let mut g = self.inner();
+        if g.hub_release.is_some() {
+            g.hub_release_fetcher = Some(uid);
+        }
+    }
+
+    /// The hub confirmed a release (the link's `workspace.hub.released`).
+    /// Counts only from the uid that fetched the signed release, so another
+    /// local user cannot cancel a waiting release or fake its confirmation.
+    pub fn note_hub_released(&self, uid: u32) {
+        let mut g = self.inner();
+        if g.hub_release.is_some() && g.hub_release_fetcher == Some(uid) {
+            g.hub_release = None;
+            g.hub_release_fetcher = None;
+            g.hub_releases += 1;
+        }
+    }
+
+    /// Releases the hub confirmed, since this opened.
+    pub fn hub_releases(&self) -> u64 {
+        self.inner().hub_releases
     }
 
     /// Marks a device Revoked (the tombstone stays), in memory first and
@@ -921,5 +1060,121 @@ mod tests {
         let (ws, warning) = Workspace::open(dir);
         assert!(warning.unwrap().contains("regular file"));
         assert!(ws.locked());
+    }
+
+    // ---- hub claims (security review 2026-12-01, M1) ------------------------------------
+
+    fn finish_via(ws: &Workspace, d: &TestDevice, session: Option<&str>) -> PairOffer {
+        let o = ws.begin_pair("alice", None, NOW).unwrap();
+        ws.finish_pair_via(&request(&o, d, "phone"), None, session, NOW)
+            .unwrap();
+        o
+    }
+
+    #[test]
+    fn a_hub_pairing_queues_its_claim_only_on_accept() {
+        let ws = Workspace::memory();
+        let d = TestDevice::generate();
+        let o = finish_via(&ws, &d, Some("S1"));
+        // Proven but not confirmed: nothing to claim yet.
+        assert!(ws.hub_claims(NOW).is_empty());
+        ws.confirm_pair(&o.pair_id, true, NOW).unwrap().unwrap();
+        let c = ws.hub_claims(NOW);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].pair_session, "S1");
+        assert_eq!(c[0].pair_id, o.pair_id);
+        assert_eq!(c[0].device_id, d.device_id());
+        assert_eq!(c[0].owner_user, "alice");
+        // Kept for the link (sent once per hub connection) until it lapses.
+        assert_eq!(ws.hub_claims(NOW + 1).len(), 1);
+        assert!(ws.hub_claims(NOW + HUB_CLAIM_TTL_SECS).is_empty());
+    }
+
+    #[test]
+    fn a_rejected_or_lapsed_hub_pairing_queues_no_claim() {
+        let ws = Workspace::memory();
+        let o = finish_via(&ws, &TestDevice::generate(), Some("S1"));
+        assert!(ws.confirm_pair(&o.pair_id, false, NOW).unwrap().is_none());
+        assert!(ws.hub_claims(NOW).is_empty());
+        let o = finish_via(&ws, &TestDevice::generate(), Some("S2"));
+        let late = NOW + saiife_wire::pair::OFFER_TTL_SECS;
+        assert!(ws.confirm_pair(&o.pair_id, true, late).unwrap().is_none());
+        assert!(ws.hub_claims(late).is_empty());
+    }
+
+    #[test]
+    fn a_local_pairing_queues_no_claim() {
+        let ws = Workspace::memory();
+        let o = finish_via(&ws, &TestDevice::generate(), None);
+        ws.confirm_pair(&o.pair_id, true, NOW).unwrap().unwrap();
+        assert!(ws.hub_claims(NOW).is_empty());
+    }
+
+    #[test]
+    fn a_proof_that_fails_holds_no_hub_session() {
+        let ws = Workspace::memory();
+        let d = TestDevice::generate();
+        let o = ws.begin_pair("alice", None, NOW).unwrap();
+        let mut bad = request(&o, &d, "phone");
+        bad.proof = b64::enc(&[0u8; 32]);
+        assert!(ws
+            .finish_pair_via(&bad, None, Some("S-attacker"), NOW)
+            .is_err());
+        // The right device then pairs over another session: only that one claims.
+        ws.finish_pair_via(&request(&o, &d, "phone"), None, Some("S-owner"), NOW)
+            .unwrap();
+        ws.confirm_pair(&o.pair_id, true, NOW).unwrap().unwrap();
+        let c = ws.hub_claims(NOW);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].pair_session, "S-owner");
+    }
+
+    #[test]
+    fn a_release_drops_waiting_claims_and_waits_for_the_hub() {
+        let ws = Workspace::memory();
+        let o = finish_via(&ws, &TestDevice::generate(), Some("S1"));
+        ws.confirm_pair(&o.pair_id, true, NOW).unwrap().unwrap();
+        assert!(!ws.hub_release_pending(NOW));
+        let before = ws.request_hub_release(NOW);
+        assert!(ws.hub_claims(NOW).is_empty());
+        assert!(ws.hub_release_pending(NOW));
+        assert_eq!(ws.hub_releases(), before);
+        // Only the uid that fetched the signed release may report it.
+        ws.note_hub_released(1000);
+        assert_eq!(ws.hub_releases(), before);
+        ws.hub_release_fetched_by(1000);
+        ws.note_hub_released(1001);
+        assert_eq!(ws.hub_releases(), before);
+        assert!(ws.hub_release_pending(NOW));
+        ws.note_hub_released(1000);
+        assert!(!ws.hub_release_pending(NOW));
+        assert_eq!(ws.hub_releases(), before + 1);
+        // A release nobody sends lapses.
+        ws.request_hub_release(NOW);
+        assert!(!ws.hub_release_pending(NOW + HUB_RELEASE_TTL_SECS));
+    }
+
+    #[test]
+    fn claim_and_release_sign_under_their_own_domains() {
+        let ws = Workspace::memory();
+        let pubkey = b64::dec_n::<65>(ws.hello()["machine_pub"].as_str().unwrap()).unwrap();
+        for (p, dom) in [
+            (SignPurpose::HubClaim, saiife_wire::seal::HUB_CLAIM_DOMAIN),
+            (
+                SignPurpose::HubRelease,
+                saiife_wire::seal::HUB_RELEASE_DOMAIN,
+            ),
+        ] {
+            let sig = ws.sign(p, b"x").unwrap();
+            assert!(saiife_wire::sig::verify_p256_domain(
+                &pubkey, dom, b"x", &sig
+            ));
+            assert!(!saiife_wire::sig::verify_p256_domain(
+                &pubkey,
+                saiife_wire::seal::HUB_HELLO_DOMAIN,
+                b"x",
+                &sig
+            ));
+        }
     }
 }

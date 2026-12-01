@@ -13,8 +13,9 @@ use crate::ops::{Conn, Ctx};
 pub use crate::workspace_link::{dispatch_link, execute, Refused, Via, HANDLED, LATER};
 use saiife_audit::{DecisionKind, Record};
 use saiife_ipc::msg::{
-    err, err_with, ok, ErrorCode, Request, OP_WORKSPACE_DEVICES, OP_WORKSPACE_PAIR_BEGIN,
-    OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_STATUS, OP_WORKSPACE_REVOKE,
+    err, err_with, ok, ErrorCode, Request, OP_WORKSPACE_DEVICES, OP_WORKSPACE_HUB_RELEASE,
+    OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_STATUS,
+    OP_WORKSPACE_REVOKE,
 };
 use saiife_ipc::peer::comm;
 use saiife_wire::pair::{self, PairStatus};
@@ -46,6 +47,7 @@ pub async fn handle(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         OP_WORKSPACE_PAIR_CONFIRM => confirm(ctx, conn, req).await,
         OP_WORKSPACE_DEVICES => devices(ctx, conn, req).await,
         OP_WORKSPACE_REVOKE => revoke(ctx, conn, req).await,
+        OP_WORKSPACE_HUB_RELEASE => hub_release(ctx, conn, req).await,
         other => err(
             req.id,
             ErrorCode::UnknownOp,
@@ -491,6 +493,72 @@ async fn devices(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let mut m = Map::new();
     m.insert("devices".into(), list.into());
     ok(req.id, m)
+}
+
+/// How long `workspace.hub.release` waits for the hub to confirm.
+pub const HUB_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `workspace.hub.release {}` -> `{released}`: the owner gives up this
+/// machine's hub claim (whichever account holds it). The machine key signs
+/// the release, so only this machine can do it; the hub link sends it and
+/// reports the hub's confirmation. Root and `[admin] groups` only: the
+/// machine may then be claimed by another hub account, so an approver must
+/// not be able to take it from the admin's. Recorded (`hub_release`).
+async fn hub_release(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
+    let id = req.id;
+    if let Some(k) = req.args.keys().next() {
+        return err(
+            id,
+            ErrorCode::BadRequest,
+            &format!("workspace.hub.release does not take {k:?}"),
+        );
+    }
+    match caller(ctx, conn, id, "hub_release").await {
+        Ok(who) if who.admin => {}
+        Ok(_) => {
+            return refuse(
+                ctx,
+                conn,
+                id,
+                "hub_release",
+                ErrorCode::Forbidden,
+                "forbidden",
+                "releasing the hub claim is for root and [admin] groups",
+            )
+            .await
+        }
+        Err(e) => return e,
+    }
+    if ctx.workspace.locked() {
+        return refuse(
+            ctx,
+            conn,
+            id,
+            "hub_release",
+            ErrorCode::Unavailable,
+            "workspace_locked",
+            "the Workspace is locked (see the daemon's start warning); its key signs nothing",
+        )
+        .await;
+    }
+    let before = ctx.workspace.request_hub_release(ctx.workspace.now());
+    let rec = record(ctx, conn, "hub_release").await;
+    if let Err(e) = ctx.writer.append(rec).await {
+        return unrecorded(id, "the release is queued for the hub link", &e);
+    }
+    let deadline = tokio::time::Instant::now() + HUB_RELEASE_WAIT;
+    let released = loop {
+        if ctx.workspace.hub_releases() > before {
+            break true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    let mut m = Map::new();
+    m.insert("released".into(), released.into());
+    ok(id, m)
 }
 
 /// `workspace.revoke {device_id, auth?}` -> `{device_id, state: "revoked"}`.
@@ -949,6 +1017,24 @@ mod tests {
         assert_eq!(c["ok"], true, "{c}");
         // The device belongs to the user who began the offer.
         assert_eq!(f.ctx.workspace.devices()[0].owner_user, "alice");
+    }
+
+    /// Releasing the hub claim may hand the machine to another hub account,
+    /// so it is for root and `[admin] groups` only: an approver could
+    /// otherwise take the machine from the admin's account (review of the
+    /// M1 fix). A refusal queues nothing.
+    #[tokio::test]
+    async fn hub_release_is_admin_only() {
+        let f = fx("reauth", ReauthResult::Authorized);
+        for uid in [ALICE, MALLORY] {
+            let a = call(&f, uid, OP_WORKSPACE_HUB_RELEASE, json!({})).await;
+            assert_eq!(a["error"], "forbidden", "{uid}: {a}");
+            assert!(!f.ctx.workspace.hub_release_pending(f.ctx.workspace.now()));
+        }
+        assert!(audit_text(&f).contains("hub_release"));
+        assert!(f.reauth.calls.lock().unwrap().is_empty());
+        let a = call(&f, ADMIN, OP_WORKSPACE_HUB_RELEASE, json!({"x": 1})).await;
+        assert_eq!(a["error"], "bad_request", "{a}");
     }
 
     #[tokio::test]
