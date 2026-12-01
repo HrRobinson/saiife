@@ -3167,3 +3167,308 @@ fn check_side_with_subquery() {
         other => panic!("{other:?}"),
     }
 }
+
+// ---- plan 50 Task 3: uncorrelated scalar sub-queries in comparisons ----
+
+const AVG_K: &str = "(SELECT AVG(k.amount) FROM invoices k)";
+
+fn inv_where(w: &str) -> String {
+    format!("SELECT COUNT(*) AS n FROM invoices i WHERE {w}")
+}
+
+#[test]
+fn scalar_above_average() {
+    let v = ok(&inv_where(&format!("i.amount > {AVG_K}")));
+    prepares(&v.sql);
+    assert_eq!(v.scalars.len(), 1, "{:?}", v.scalars);
+    prepares(&v.scalars[0].sql);
+    assert!(
+        v.scalars[0].sql.starts_with("SELECT AVG("),
+        "{}",
+        v.scalars[0].sql
+    );
+    assert!(v.subqueries.is_empty(), "{:?}", v.subqueries);
+    assert_eq!(v.scalars[0].fp, "scalar(avg(invoices.amount)|)");
+    let flipped = ok(&inv_where(&format!("{AVG_K} < i.amount")));
+    assert_eq!(flipped.scalars.len(), 1);
+    assert_eq!(flipped.scalars[0].fp, v.scalars[0].fp);
+}
+
+#[test]
+fn scalar_keeps_block_plain() {
+    // The scalar's aggregate does not make the enclosing block aggregate,
+    // so the plain `i.status` output needs no GROUP BY.
+    let v = ok(&format!(
+        "SELECT i.status FROM invoices i WHERE i.amount > {AVG_K}"
+    ));
+    prepares(&v.sql);
+    assert_eq!(v.scalars.len(), 1);
+}
+
+#[test]
+fn scalar_with_filters_and_params() {
+    let sql = inv_where(
+        "i.issued >= :p3_from AND i.issued < :p3_to AND i.amount > \
+         (SELECT AVG(k.amount) FROM invoices k WHERE k.issued >= :p8_from \
+         AND k.issued < :p8_to AND k.status = 'paid')",
+    );
+    let v = ok(&sql);
+    prepares(&v.sql);
+    prepares(&v.scalars[0].sql);
+    assert!(
+        v.params_used.contains(&"p3".to_string()),
+        "{:?}",
+        v.params_used
+    );
+    assert!(
+        v.params_used.contains(&"p8".to_string()),
+        "{:?}",
+        v.params_used
+    );
+    assert_eq!(
+        v.scalars[0].fp,
+        "scalar(avg(invoices.amount)|invoices.issued < :p8_to;\
+         invoices.issued >= :p8_from;invoices.status = 'paid')"
+    );
+    // An inner half pairs inside the scalar.
+    let split = inv_where(
+        "i.issued >= :p8_from AND i.amount > \
+         (SELECT AVG(k.amount) FROM invoices k WHERE k.issued < :p8_to)",
+    );
+    assert_eq!(refused(&split), ErrorClass::ParamMisuse);
+    // No entity parameter inside.
+    let pin =
+        inv_where("i.amount > (SELECT AVG(k.amount) FROM invoices k WHERE k.customer_id = :p1)");
+    assert_eq!(refused(&pin), ErrorClass::ParamMisuse);
+}
+
+#[test]
+fn scalar_in_having() {
+    let v = ok(&format!(
+        "SELECT c.city, SUM(i.amount) AS s FROM invoices i JOIN customers c \
+         ON c.id = i.customer_id GROUP BY c.city HAVING SUM(i.amount) > {AVG_K}"
+    ));
+    prepares(&v.sql);
+    assert_eq!(v.scalars.len(), 1);
+    prepares(&v.scalars[0].sql);
+}
+
+#[test]
+fn scalar_over_cte() {
+    let v = ok(
+        "WITH t AS (SELECT i.customer_id AS cid, SUM(i.amount) AS total \
+        FROM invoices i GROUP BY i.customer_id) \
+        SELECT COUNT(*) AS n FROM t WHERE t.total > (SELECT AVG(u.total) FROM t u)",
+    );
+    prepares(&v.sql);
+    assert_eq!(v.scalars.len(), 1, "{:?}", v.scalars);
+    assert!(v.scalars[0].sql.starts_with("WITH"), "{}", v.scalars[0].sql);
+    prepares(&v.scalars[0].sql);
+    // A scalar inside a CTE block over a base table needs no WITH.
+    let v = ok(&format!(
+        "WITH t AS (SELECT i.customer_id AS cid FROM invoices i WHERE i.amount > {AVG_K}) \
+         SELECT COUNT(*) AS n FROM t"
+    ));
+    assert_eq!(v.scalars.len(), 1);
+    assert!(
+        v.scalars[0].sql.starts_with("SELECT"),
+        "{}",
+        v.scalars[0].sql
+    );
+    prepares(&v.scalars[0].sql);
+}
+
+#[test]
+fn scalar_shape_is_narrow() {
+    use ErrorClass::*;
+    let cmp = |inner: &str| inv_where(&format!("i.amount > ({inner})"));
+    let cases: Vec<(String, ErrorClass)> = vec![
+        (
+            cmp("SELECT AVG(k.amount), MAX(k.amount) FROM invoices k"),
+            ConstructNotAllowed,
+        ),
+        (cmp("SELECT k.amount FROM invoices k"), ConstructNotAllowed),
+        (
+            cmp("SELECT AVG(k.amount) + 1 FROM invoices k"),
+            ConstructNotAllowed,
+        ),
+        (
+            cmp("SELECT AVG(k.amount) FROM invoices k GROUP BY k.status"),
+            ConstructNotAllowed,
+        ),
+        (
+            cmp("SELECT AVG(k.amount) FROM invoices k JOIN customers x ON x.id = k.customer_id"),
+            ConstructNotAllowed,
+        ),
+        (
+            cmp("SELECT AVG(k.amount) FROM invoices k LIMIT 1"),
+            ConstructNotAllowed,
+        ),
+        (
+            cmp("SELECT AVG(k.amount) FROM invoices k WHERE k.customer_id = i.customer_id"),
+            ConstructNotAllowed,
+        ),
+        (
+            cmp("SELECT AVG(k.amount) FROM invoices k WHERE k.amount > i.amount"),
+            ConstructNotAllowed,
+        ),
+        (
+            cmp("SELECT AVG(i.amount) FROM invoices k"),
+            ConstructNotAllowed,
+        ),
+        (
+            cmp("SELECT date(k.issued) FROM invoices k"),
+            ConstructNotAllowed,
+        ),
+        (
+            inv_where(&format!("i.amount = {AVG_K}")),
+            ConstructNotAllowed,
+        ),
+        (
+            inv_where(&format!("i.amount <> {AVG_K}")),
+            ConstructNotAllowed,
+        ),
+        (
+            inv_where(&format!("{AVG_K} > {AVG_K}")),
+            ConstructNotAllowed,
+        ),
+        (
+            format!("SELECT {AVG_K} AS a FROM invoices i"),
+            ConstructNotAllowed,
+        ),
+        (
+            format!(
+                "SELECT COUNT(*) AS n FROM invoices i JOIN customers c \
+                 ON c.id = i.customer_id AND c.credit_limit > {AVG_K}"
+            ),
+            ConstructNotAllowed,
+        ),
+        (
+            inv_where(&format!("i.amount IN ({AVG_K})")),
+            ConstructNotAllowed,
+        ),
+        (
+            inv_where(&format!("i.amount IN (1, {AVG_K})")),
+            ConstructNotAllowed,
+        ),
+        (
+            inv_where(&format!("NOT (i.amount > {AVG_K})")),
+            ConstructNotAllowed,
+        ),
+        (
+            inv_where(&format!("i.amount > {AVG_K} OR i.status = 'open'")),
+            ConstructNotAllowed,
+        ),
+        (
+            cmp("SELECT COUNT(DISTINCT k.customer_id) FROM invoices k"),
+            ConstructNotAllowed,
+        ),
+        (
+            cmp("SELECT AVG(k.amount) FROM invoices k WHERE k.amount > \
+                 (SELECT AVG(m.amount) FROM invoices m)"),
+            TooDeep,
+        ),
+        (
+            cust_where(&format!(
+                "EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id \
+                 AND i.amount > {AVG_K})"
+            )),
+            TooDeep,
+        ),
+    ];
+    for (sql, want) in cases {
+        assert_eq!(refused(&sql), want, "{sql}");
+    }
+}
+
+#[test]
+fn scalar_types() {
+    let v = ok(&inv_where(
+        "i.issued > (SELECT MAX(k.issued) FROM invoices k)",
+    ));
+    prepares(&v.sql);
+    let v = ok("SELECT COUNT(*) AS n FROM customers c \
+        WHERE c.credit_limit > (SELECT COUNT(x.email) FROM customers x)");
+    prepares(&v.sql);
+    let cases = [
+        inv_where("i.status > (SELECT MAX(k.status) FROM invoices k)"),
+        inv_where("i.amount > (SELECT MAX(k.issued) FROM invoices k)"),
+        inv_where("i.issued > (SELECT MAX(k.amount) FROM invoices k)"),
+        inv_where("i.issued > (SELECT COUNT(*) FROM invoices k)"),
+        inv_where("i.amount > (SELECT SUM(k.status) FROM invoices k)"),
+        inv_where("strftime('%Y', i.issued) > (SELECT MAX(k.issued) FROM invoices k)"),
+        "SELECT COUNT(*) AS n FROM customers c \
+         WHERE c.credit_limit > (SELECT MAX(x.phone) FROM customers x)"
+            .to_string(),
+        "SELECT COUNT(*) AS n FROM customers c \
+         WHERE c.credit_limit > (SELECT MIN(x.credit_limit) FROM customers x \
+         WHERE x.cpr IS NULL) AND c.city > (SELECT MAX(x.cpr) FROM customers x)"
+            .to_string(),
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.id > (SELECT COUNT(*) FROM invoices k)"
+            .to_string(),
+        inv_where("i.customer_id > (SELECT COUNT(*) FROM invoices k)"),
+    ];
+    for sql in cases {
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+    // Identifier class (ruling F-j): with `credit_limit` an Identifier, a
+    // number, MIN/MAX/SUM/AVG over it is refused although the types match;
+    // the COUNTs stay.
+    let mut ids = schema();
+    ids.tables[0].columns[4].class = ColumnClass::Identifier;
+    for f in ["MIN", "MAX", "SUM", "AVG"] {
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM invoices i \
+             WHERE i.amount > (SELECT {f}(x.credit_limit) FROM customers x)"
+        );
+        assert_eq!(
+            class_of(&sql, &ids, &no_entity()),
+            ErrorClass::ConstructNotAllowed,
+            "{sql}"
+        );
+    }
+    for f in ["COUNT(x.credit_limit)", "COUNT(DISTINCT x.credit_limit)"] {
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM invoices i \
+             WHERE i.amount > (SELECT {f} FROM customers x)"
+        );
+        assert!(
+            validate(&sql, &ids, &public(), &no_entity()).is_ok(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn scalar_duplicates_refused() {
+    let s1 = AVG_K;
+    let s2 = "(SELECT AVG(k.amount) FROM invoices k WHERE k.status = 'paid')";
+    assert_eq!(
+        refused(&inv_where(&format!("i.amount > {s1} AND i.amount < {s1}"))),
+        ErrorClass::ConstructNotAllowed
+    );
+    // The same scalar written with another alias is the same fingerprint.
+    assert_eq!(
+        refused(&inv_where(&format!(
+            "i.amount > {s1} AND i.discount < (SELECT AVG(m.amount) FROM invoices m)"
+        ))),
+        ErrorClass::ConstructNotAllowed
+    );
+    let v = ok(&inv_where(&format!("i.amount > {s1} AND i.amount < {s2}")));
+    prepares(&v.sql);
+    assert_eq!(v.scalars.len(), 2);
+    assert_ne!(v.scalars[0].fp, v.scalars[1].fp);
+    // One in a CTE block and the same in the outer block: two blocks.
+    let v = ok(&format!(
+        "WITH t AS (SELECT i.customer_id AS cid, i.amount AS amt FROM invoices i \
+         WHERE i.amount > {s1}) SELECT COUNT(*) AS n FROM t WHERE t.amt < {s1}"
+    ));
+    assert_eq!(v.scalars.len(), 2);
+}
+
+#[test]
+fn correlation_case_folded_outer_alias_refused() {
+    // Plan 50 T1 review M1: `C.id` names the outer `c` in another case.
+    let sql = cust_where("EXISTS (SELECT 1 FROM invoices i WHERE C.id = c.id)");
+    assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed);
+}

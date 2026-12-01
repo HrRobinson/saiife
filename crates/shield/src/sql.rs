@@ -37,6 +37,22 @@
 //!   refused. A sub-query's table is never linked to an entity
 //!   ([`EntityFilter::linked`]) nor part of the block's join graph. The
 //!   outermost block's predicates are listed in [`Validated::subqueries`].
+//! - Plan 50 R50-4 (`sql/subquery.rs`): in the WHERE or HAVING of any block,
+//!   one side of a `< <= > >=` conjunct may be an uncorrelated scalar
+//!   `(SELECT <agg> FROM S [a] [WHERE <conjuncts>])` (either side; `=` and
+//!   `<>` are refused). S is a base table or a CTE of the method; the block
+//!   shape, names, inner conjuncts, depth and join count are those of
+//!   R50-1, and any reference to the enclosing block is refused. `<agg>` is
+//!   one `COUNT(*)`, `COUNT([DISTINCT] col)`, `SUM|AVG(col)` over a number
+//!   or `MIN|MAX(col)` over a number or DATE, under the aggregate rules
+//!   above; `COUNT(DISTINCT key)` and `MIN/MAX/SUM/AVG` over an Identifier
+//!   are refused. The subject is a non-structural column or date expression
+//!   (WHERE) or an aggregate (HAVING); a numeric subject takes a numeric
+//!   aggregate, a DATE subject `MIN|MAX` over a DATE. Its fingerprint is
+//!   `scalar(<agg fp>|<sorted conjunct fps>)`, twice in a block refused. The
+//!   scalar's aggregate never makes its block aggregate. Every scalar is
+//!   listed in [`Validated::scalars`] with its standalone SQL (behind the
+//!   method's `WITH` when S is a CTE) for the calculator's null guard.
 //! - Owner ruling 2026-11-18 (R45-13): no outermost output column yields an
 //!   Identifier-class value (judged by column origin through CTEs): a plain
 //!   Identifier column, `date`/`strftime`/`MIN`/`MAX`/`SUM`/`AVG` over one,
@@ -71,8 +87,8 @@
 //!
 //! Every `match` over the parser's AST ends in a refusal, never in an
 //! accept. Masking routes (CASE, COALESCE, IS NULL outside a WHERE
-//! conjunct, constants, subqueries other than the `[NOT] EXISTS` above,
-//! `IN (SELECT …)`, LEFT JOIN, …) are outside the grammar,
+//! conjunct, constants, subqueries other than the `[NOT] EXISTS` and scalar
+//! comparisons above, `IN (SELECT …)`, LEFT JOIN, …) are outside the grammar,
 //! so `null_masking` is no longer produced here; the primary control is the
 //! executor's existence check over [`Validated::entity_filters`] (R45-6,
 //! Task 3).
@@ -356,10 +372,11 @@ pub struct SubQuery {
     pub fp: String,
 }
 
-/// Plan 50 R50-4: one scalar sub-query of the method (filled by Task 3).
+/// Plan 50 R50-4: one scalar sub-query of the method.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScalarSub {
-    /// Its standalone SQL (snapshot names).
+    /// Its standalone SQL (snapshot names, the method's placeholders),
+    /// prefixed with the method's rendered `WITH` when it reads a CTE.
     pub sql: String,
     /// The R50-4 fingerprint.
     pub fp: String,
@@ -404,7 +421,8 @@ pub struct Validated {
     /// R50-2: the outermost block's `[NOT] EXISTS` predicates, in WHERE
     /// order (a CTE's are not listed).
     pub subqueries: Vec<SubQuery>,
-    /// R50-4: every scalar sub-query of the method (Task 3).
+    /// R50-4: every scalar sub-query of the method, in walk order across
+    /// all blocks (the CTEs' first).
     pub scalars: Vec<ScalarSub>,
 }
 
@@ -587,7 +605,7 @@ fn validate_cols(
         order_outputs: Vec::new(),
         depth: 0,
         subqueries: Vec::new(),
-        scalars: Vec::new(),
+        scalar_qs: Vec::new(),
         block_fps: Vec::new(),
         sub_halves: Vec::new(),
     };
@@ -647,6 +665,16 @@ fn validate_cols(
     let count_only = !out.is_empty() && out.iter().all(|c| c.counted);
     let rendered = q.to_string();
     let (sources, joins, pinned_sources) = w.outer_view.take().unwrap_or_default();
+    // R50-4: each scalar's standalone SQL, behind the method's rendered
+    // `WITH` when it reads a CTE.
+    let scalars = w
+        .scalar_qs
+        .iter()
+        .map(|(sq, cte, fp)| ScalarSub {
+            sql: w.scalar_sql(sq, if *cte { q.with.as_ref() } else { None }),
+            fp: fp.clone(),
+        })
+        .collect();
     Ok((
         Validated {
             sources,
@@ -663,7 +691,7 @@ fn validate_cols(
             limit: w.limit,
             order_outputs: w.order_outputs,
             subqueries: w.subqueries,
-            scalars: w.scalars,
+            scalars,
         },
         out.len(),
     ))
@@ -1098,8 +1126,10 @@ struct Walk<'a> {
     depth: u8,
     /// R50-2: the outermost block's `[NOT] EXISTS` predicates.
     subqueries: Vec<SubQuery>,
-    /// R50-4: every scalar sub-query (Task 3).
-    scalars: Vec<ScalarSub>,
+    /// R50-4: every scalar sub-query in walk order, as (its rewritten query,
+    /// it reads a CTE, its fingerprint); [`Validated::scalars`] is built
+    /// from it once the method's `WITH` is rendered.
+    scalar_qs: Vec<(Query, bool, String)>,
     /// R50-2: the sub-query fingerprints of the block being walked.
     block_fps: Vec<String>,
     /// R50-1: the `DateRange` halves used inside the sub-query being walked.
@@ -2214,6 +2244,15 @@ impl<'a> Walk<'a> {
                 let Some(cmp) = Cmp::of(op) else {
                     return construct();
                 };
+                let sub = |e: &Expr| matches!(e, Expr::Subquery(_));
+                if sub(left) || sub(right) {
+                    let (subject, scalar, cmp) = match (sub(left), sub(right)) {
+                        (false, true) => (left, right, cmp),
+                        (true, false) => (right, left, cmp.flip()),
+                        _ => return construct(),
+                    };
+                    return self.scalar_cmp(subject, scalar, cmp, sc, having);
+                }
                 let (subject, operand, cmp) = match (is_value(left), is_value(right)) {
                     (false, true) => (left, right, cmp),
                     (true, false) => (right, left, cmp.flip()),
@@ -2267,6 +2306,41 @@ impl<'a> Walk<'a> {
             }
             _ => construct(),
         }
+    }
+
+    /// R50-4: `subject cmp (SELECT <agg> …)`, already flipped so the subject
+    /// is on the left. `<`, `<=`, `>`, `>=` only (an equality with a
+    /// computed `AVG` is a float-equality trap). The subject is what
+    /// [`Walk::subject`] allows and, unlike the entity pin that also goes
+    /// through it, never structural (review R3). A numeric subject takes a
+    /// numeric aggregate, a DATE subject `MIN`/`MAX` over a DATE.
+    fn scalar_cmp(
+        &mut self,
+        subject: &mut Expr,
+        scalar: &mut Expr,
+        cmp: Cmp,
+        sc: &Scope,
+        having: bool,
+    ) -> R<()> {
+        if !matches!(cmp, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge) {
+            return construct();
+        }
+        let it = self.subject(subject, sc, having)?;
+        if self.structural(&it) {
+            return construct();
+        }
+        let Expr::Subquery(q) = scalar else {
+            return construct();
+        };
+        let s = self.scalar(q, sc)?;
+        let date = it.ty == Some(ColType::Date) && s.ty == Some(ColType::Date);
+        if !(date || (is_num(it.ty) && is_num(s.ty))) {
+            return construct();
+        }
+        // One scalar fingerprint twice in a block (`x > S AND x < S`) is
+        // refused with the other sub-query fingerprints in `select`.
+        self.block_fps.push(s.fp);
+        Ok(())
     }
 
     fn subject(&mut self, e: &mut Expr, sc: &Scope, having: bool) -> R<Item> {

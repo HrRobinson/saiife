@@ -1,4 +1,5 @@
-//! Plan 50 R50-1 / R50-2: the sub-query block and `[NOT] EXISTS`.
+//! Plan 50 R50-1 / R50-2 / R50-4: the sub-query block, `[NOT] EXISTS` and
+//! uncorrelated scalar sub-queries.
 //!
 //! A sub-query is one narrow block, `SELECT <one item> FROM <one source>
 //! [[AS] a] [WHERE <AND of conjuncts>]`, walked in a fresh scope of its own
@@ -6,16 +7,17 @@
 //! a bare name resolves against its own source only, and every inner
 //! conjunct goes through the WHERE grammar of [`Walk::condition`]. The one
 //! correlation (`[NOT] EXISTS` only) is an equality on a declared key pair
-//! between R and the enclosing block. Every match on the parser's AST ends
-//! in a refusal.
+//! between R and the enclosing block. A scalar (`SubItem::Agg`) has no
+//! correlation: its one item is an aggregate under the R50-4 rules. Every
+//! match on the parser's AST ends in a refusal.
 
 use super::{
-    conjuncts, construct, fail, is_value, Clause, Cmp, Cols, ErrorClass, Item, Kind, MethodError,
-    Scope, SubQuery, Suffix, Walk, MAX_JOINS, R,
+    conjuncts, construct, fail, is_num, is_value, Clause, Cmp, ColType, Cols, ErrorClass, Item,
+    Kind, MethodError, Scope, SubQuery, Suffix, Walk, MAX_JOINS, R,
 };
 use sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, Query, Select, SelectFlavor, SelectItem, SetExpr, Value,
-    WildcardAdditionalOptions,
+    WildcardAdditionalOptions, With,
 };
 
 /// What the sub-query's one `SELECT` item must be.
@@ -23,8 +25,7 @@ use sqlparser::ast::{
 pub(super) enum SubItem {
     /// `1` or a bare `*`, rendered `SELECT 1` (`[NOT] EXISTS`, R50-2).
     One,
-    /// One aggregate (a scalar sub-query, R50-4; plan 50 Task 3).
-    #[allow(dead_code)]
+    /// One aggregate (a scalar sub-query, R50-4), with no correlation.
     Agg,
 }
 
@@ -38,9 +39,10 @@ pub(super) struct SubBlock {
     /// The correlation's fingerprint, `<R column>=<outer origin>` (empty
     /// when uncorrelated).
     pub(super) corr_fp: String,
-    /// `SubItem::Agg`: the aggregate (plan 50 Task 3 reads it).
-    #[allow(dead_code)]
+    /// `SubItem::Agg`: the aggregate.
     pub(super) item: Option<Item>,
+    /// S is a CTE of the method (its standalone SQL needs the `WITH`).
+    pub(super) cte: bool,
     /// The sorted fingerprints of the other conjuncts.
     pub(super) fps: Vec<String>,
 }
@@ -137,6 +139,32 @@ impl Walk<'_> {
             outer: at,
             fp,
         })
+    }
+
+    /// R50-4: an uncorrelated scalar sub-query `(SELECT <agg> FROM S [a]
+    /// [WHERE <conjuncts>])` compared in a block whose scope is `outer`. S is
+    /// a base table or a CTE of the method. Returns the aggregate's item with
+    /// the R50-4 fingerprint `scalar(<agg fp>|<sorted conjunct
+    /// fingerprints>)` as its `fp`; the caller checks it against the subject
+    /// (operator and type) and never outputs it. The query is kept for
+    /// [`Walk::scalar_sql`] (in walk order).
+    pub(super) fn scalar(&mut self, q: &mut Query, outer: &Scope) -> R<Item> {
+        let b = self.sub_block(q, outer, SubItem::Agg)?;
+        let (None, Some(mut it)) = (b.corr, b.item) else {
+            return construct();
+        };
+        it.fp = format!("scalar({}|{})", it.fp, b.fps.join(";"));
+        self.scalar_qs.push((q.clone(), b.cte, it.fp.clone()));
+        Ok(it)
+    }
+
+    /// R50-4: the standalone SQL of a walked scalar (snapshot names, the
+    /// planner's placeholders), prefixed with the method's rendered `WITH`
+    /// when it reads a CTE. The calculator's null guard runs it.
+    pub(super) fn scalar_sql(&self, q: &Query, with: Option<&With>) -> String {
+        let mut q = q.clone();
+        q.with = with.cloned();
+        q.to_string()
     }
 
     /// R50-1: one sub-query block. Depth 1, one join toward [`MAX_JOINS`];
@@ -317,8 +345,17 @@ impl Walk<'_> {
                 let SelectItem::UnnamedExpr(Expr::Function(f)) = &mut projection[0] else {
                     return construct();
                 };
+                // Through `function`: `Walk::aggregate`'s F3 repeat rule,
+                // I2's number rule for SUM / AVG and the structural rule.
                 let it = self.function(f, &sc).map_err(|e| outer_ref(e, outer))?;
-                if !matches!(it.kind, Kind::Agg { .. }) {
+                let Kind::Agg { count } = it.kind else {
+                    return construct();
+                };
+                // R50-4: no `COUNT(DISTINCT key)`; over an Identifier only the
+                // COUNTs (ruling F-j: `ident` is set for the others); MIN /
+                // MAX over a number or a DATE.
+                let typed = count || is_num(it.ty) || it.ty == Some(ColType::Date);
+                if it.key_count || it.ident || !typed {
                     return construct();
                 }
                 Some(it)
@@ -364,6 +401,7 @@ impl Walk<'_> {
             corr,
             corr_fp,
             item,
+            cte: !base,
             fps,
         })
     }
@@ -387,7 +425,9 @@ impl Walk<'_> {
         } else {
             (left, right)
         };
-        let a = self.term(inner_e, sc, false)?;
+        let a = self
+            .term(inner_e, sc, false)
+            .map_err(|e| outer_ref(e, outer))?;
         let b = self.term(outer_e, outer, false)?;
         let (Kind::Col, Kind::Col) = (a.kind, b.kind) else {
             return construct();
