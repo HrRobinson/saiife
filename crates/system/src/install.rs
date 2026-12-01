@@ -1772,6 +1772,13 @@ impl Run<'_> {
             &boxes_install::vmm_pins(),
             &mut c,
         );
+        let added = self.record_boxes(c)?;
+        res.map(|()| added)
+    }
+
+    /// Records what the boxes steps created (users, groups, memberships,
+    /// files). True when a membership was added.
+    fn record_boxes(&mut self, c: boxes_install::Created) -> Result<bool, InstallError> {
         for u in c.users {
             if !self.rec.users.contains(&u) {
                 self.rec.users.push(u);
@@ -1805,7 +1812,7 @@ impl Run<'_> {
         }
         self.report.changed.extend(c.changed);
         self.save()?;
-        res.map(|()| added)
+        Ok(added)
     }
 
     fn unit(&mut self, key_mode: VaultKeyMode, systemd: u32) -> Result<bool, InstallError> {
@@ -1813,6 +1820,22 @@ impl Run<'_> {
         // plain key from before a systemd upgrade keeps `LoadCredential=`.
         // With boxes installed (now or before) it names their group and dir.
         let boxes = boxes_install::recorded(&self.rec);
+        // The unit names the box groups: a host whose boxes were installed
+        // before one of them existed (saiife-calc, saiife-images) gets it
+        // here, so a plain install never writes a unit systemd refuses
+        // (216/GROUP). A membership added is a restart, like the unit.
+        let mut added = false;
+        if boxes {
+            let mut c = boxes_install::Created::default();
+            let res = boxes_install::ensure_accounts(
+                self.layout,
+                self.host,
+                self.layout.daemon_user(),
+                &mut c,
+            );
+            added = self.record_boxes(c)?;
+            res?;
+        }
         let text = match key_mode {
             VaultKeyMode::File | VaultKeyMode::DaemonFile => unit_text_for(systemd.min(249), boxes),
             VaultKeyMode::Credential => unit_text_for(systemd.max(250), boxes),
@@ -1822,7 +1845,8 @@ impl Run<'_> {
             .and_then(Path::to_str)
             .unwrap_or("/");
         self.dir(unit_dir, 0o755, false)?;
-        self.file(UNIT, text.as_bytes(), 0o644, FileKind::Unit, "unit")
+        let changed = self.file(UNIT, text.as_bytes(), 0o644, FileKind::Unit, "unit")?;
+        Ok(changed || added)
     }
 
     fn managed(&mut self, a: Agent) -> Result<(), InstallError> {

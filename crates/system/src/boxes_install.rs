@@ -395,99 +395,8 @@ pub(crate) fn install_boxes_with(
         .group_id("root")
         .ok_or_else(|| refused(&layout.at("/etc/group"), "no group root"))?;
 
-    // 2. The group, the user, the memberships.
-    if host.group_id(BOX_GROUP).is_none() {
-        host.create_system_group(BOX_GROUP).map_err(step("users"))?;
-        created.groups.push(BOX_GROUP.into());
-        created.changed.push(format!("group {BOX_GROUP}"));
-    }
-    let box_gid = host
-        .group_id(BOX_GROUP)
-        .ok_or_else(|| refused(&layout.at("/etc/group"), "group saiife-box did not appear"))?;
-    match host.user(BOX_USER) {
-        None => {
-            host.create_system_user(BOX_USER, BOX_GROUP)
-                .map_err(step("users"))?;
-            created.users.push(BOX_USER.into());
-            created.changed.push(format!("user {BOX_USER}"));
-        }
-        Some(u) if u.gid != box_gid => {
-            return Err(refused(
-                &layout.at("/etc/passwd"),
-                format!(
-                    "a user {BOX_USER} exists with another primary group; saiife does not adopt it"
-                ),
-            ))
-        }
-        Some(_) => {}
-    }
-    for (user, group) in [(BOX_USER, KVM_GROUP), (daemon_user, BOX_GROUP)] {
-        let member = host
-            .group_members(group)
-            .is_some_and(|m| m.iter().any(|u| u == user));
-        if !member {
-            created.memberships.push((user.into(), group.into()));
-            host.add_to_group(user, group).map_err(step("users"))?;
-            created.changed.push(format!("{user} in group {group}"));
-        }
-    }
-
-    // The calculator VMM's own group and user (R52-8): a system user with
-    // its own group and no login, like `saiife-box`.
-    if host.group_id(CALC_GROUP).is_none() {
-        host.create_system_group(CALC_GROUP)
-            .map_err(step("users"))?;
-        created.groups.push(CALC_GROUP.into());
-        created.changed.push(format!("group {CALC_GROUP}"));
-    }
-    let calc_gid = host
-        .group_id(CALC_GROUP)
-        .ok_or_else(|| refused(&layout.at("/etc/group"), "group saiife-calc did not appear"))?;
-    match host.user(CALC_USER) {
-        None => {
-            host.create_system_user(CALC_USER, CALC_GROUP)
-                .map_err(step("users"))?;
-            created.users.push(CALC_USER.into());
-            created.changed.push(format!("user {CALC_USER}"));
-        }
-        Some(u) if u.gid != calc_gid => {
-            return Err(refused(
-                &layout.at("/etc/passwd"),
-                format!(
-                    "a user {CALC_USER} exists with another primary group; saiife does not adopt it"
-                ),
-            ))
-        }
-        Some(_) => {}
-    }
-    // The images group (D52-2): no VMM user is a member, the units name it.
-    if host.group_id(IMAGES_GROUP).is_none() {
-        host.create_system_group(IMAGES_GROUP)
-            .map_err(step("users"))?;
-        created.groups.push(IMAGES_GROUP.into());
-        created.changed.push(format!("group {IMAGES_GROUP}"));
-    }
-    let images_gid = host.group_id(IMAGES_GROUP).ok_or_else(|| {
-        refused(
-            &layout.at("/etc/group"),
-            "group saiife-images did not appear",
-        )
-    })?;
-    // The daemon hands each calc box dir to saiife-calc (a chgrp needs
-    // membership) and writes the images as a saiife-images file.
-    for group in [CALC_GROUP, IMAGES_GROUP] {
-        let member = host
-            .group_members(group)
-            .is_some_and(|m| m.iter().any(|u| u == daemon_user));
-        if !member {
-            created.memberships.push((daemon_user.into(), group.into()));
-            host.add_to_group(daemon_user, group)
-                .map_err(step("users"))?;
-            created
-                .changed
-                .push(format!("{daemon_user} in group {group}"));
-        }
-    }
+    // 2. The groups, the users, the memberships.
+    let (box_gid, calc_gid, images_gid) = ensure_accounts(layout, host, daemon_user, created)?;
 
     // 3. The state dirs (R26 modes).
     ensure_dir(
@@ -500,13 +409,10 @@ pub(crate) fn install_boxes_with(
         created,
     )?;
     // An images/ from before saiife-images is group saiife-box: its
-    // entries move to saiife-images first (never following a symlink).
-    let images = layout.at(IMAGES_DIR);
-    if let Some(m) = fsops::lstat(&images).map_err(|e| refused(&images, e.to_string()))? {
-        use std::os::unix::fs::MetadataExt;
-        if m.is_dir() && m.gid() == box_gid && box_gid != images_gid {
-            regroup_tree(host, &images, box_gid, images_gid, created)?;
-        }
+    // entries move to saiife-images first, by fd (see `regroup_images`),
+    // on every run (idempotent), so a half-finished one is finished.
+    if box_gid != images_gid {
+        regroup_images(host, &layout.at(IMAGES_DIR), box_gid, images_gid, created)?;
     }
     for (abs, mode, gid) in [
         (BOXES_DIR, MODE_BOXES, box_gid),
@@ -668,35 +574,195 @@ pub(crate) fn install_boxes_with(
     Ok(())
 }
 
-/// Gives the dir `dir` and everything below it that is in group `from` to
-/// group `to` (owner kept). Symlinks are never followed or changed; an
-/// entry in another group is left alone.
-fn regroup_tree(
+/// The groups, the VMM users and the daemon's memberships `--boxes` needs
+/// (idempotent). A plain `system install` on a host whose boxes were
+/// installed before a group existed runs it too, so the daemon unit never
+/// names a group the host lacks (systemd refuses such a unit). Returns the
+/// gids of `saiife-box`, `saiife-calc` and `saiife-images`.
+pub(crate) fn ensure_accounts(
+    layout: &Layout,
     host: &dyn Host,
-    dir: &Path,
+    daemon_user: &str,
+    created: &mut Created,
+) -> Result<(u32, u32, u32), InstallError> {
+    if host.group_id(BOX_GROUP).is_none() {
+        host.create_system_group(BOX_GROUP).map_err(step("users"))?;
+        created.groups.push(BOX_GROUP.into());
+        created.changed.push(format!("group {BOX_GROUP}"));
+    }
+    let box_gid = host
+        .group_id(BOX_GROUP)
+        .ok_or_else(|| refused(&layout.at("/etc/group"), "group saiife-box did not appear"))?;
+    match host.user(BOX_USER) {
+        None => {
+            host.create_system_user(BOX_USER, BOX_GROUP)
+                .map_err(step("users"))?;
+            created.users.push(BOX_USER.into());
+            created.changed.push(format!("user {BOX_USER}"));
+        }
+        Some(u) if u.gid != box_gid => {
+            return Err(refused(
+                &layout.at("/etc/passwd"),
+                format!(
+                    "a user {BOX_USER} exists with another primary group; saiife does not adopt it"
+                ),
+            ))
+        }
+        Some(_) => {}
+    }
+    for (user, group) in [(BOX_USER, KVM_GROUP), (daemon_user, BOX_GROUP)] {
+        let member = host
+            .group_members(group)
+            .is_some_and(|m| m.iter().any(|u| u == user));
+        if !member {
+            created.memberships.push((user.into(), group.into()));
+            host.add_to_group(user, group).map_err(step("users"))?;
+            created.changed.push(format!("{user} in group {group}"));
+        }
+    }
+
+    // The calculator VMM's own group and user (R52-8): a system user with
+    // its own group and no login, like `saiife-box`.
+    if host.group_id(CALC_GROUP).is_none() {
+        host.create_system_group(CALC_GROUP)
+            .map_err(step("users"))?;
+        created.groups.push(CALC_GROUP.into());
+        created.changed.push(format!("group {CALC_GROUP}"));
+    }
+    let calc_gid = host
+        .group_id(CALC_GROUP)
+        .ok_or_else(|| refused(&layout.at("/etc/group"), "group saiife-calc did not appear"))?;
+    match host.user(CALC_USER) {
+        None => {
+            host.create_system_user(CALC_USER, CALC_GROUP)
+                .map_err(step("users"))?;
+            created.users.push(CALC_USER.into());
+            created.changed.push(format!("user {CALC_USER}"));
+        }
+        Some(u) if u.gid != calc_gid => {
+            return Err(refused(
+                &layout.at("/etc/passwd"),
+                format!(
+                    "a user {CALC_USER} exists with another primary group; saiife does not adopt it"
+                ),
+            ))
+        }
+        Some(_) => {}
+    }
+    // The images group (D52-2): no VMM user is a member, the units name it.
+    if host.group_id(IMAGES_GROUP).is_none() {
+        host.create_system_group(IMAGES_GROUP)
+            .map_err(step("users"))?;
+        created.groups.push(IMAGES_GROUP.into());
+        created.changed.push(format!("group {IMAGES_GROUP}"));
+    }
+    let images_gid = host.group_id(IMAGES_GROUP).ok_or_else(|| {
+        refused(
+            &layout.at("/etc/group"),
+            "group saiife-images did not appear",
+        )
+    })?;
+    // The daemon hands each calc box dir to saiife-calc (a chgrp needs
+    // membership) and writes the images as a saiife-images file.
+    for group in [CALC_GROUP, IMAGES_GROUP] {
+        let member = host
+            .group_members(group)
+            .is_some_and(|m| m.iter().any(|u| u == daemon_user));
+        if !member {
+            created.memberships.push((daemon_user.into(), group.into()));
+            host.add_to_group(daemon_user, group)
+                .map_err(step("users"))?;
+            created
+                .changed
+                .push(format!("{daemon_user} in group {group}"));
+        }
+    }
+
+    Ok((box_gid, calc_gid, images_gid))
+}
+
+/// Gives the entries of `images/` that are in group `from` to group `to`,
+/// owner kept. The walk holds a directory fd at every level (`openat` with
+/// `O_NOFOLLOW`, `fstatat` without following) and changes the group through
+/// an fd it opened itself, so a path swapped for a symlink while root walks
+/// a tree the daemon user can write is never followed. Only regular files
+/// with one link and directories are touched; the walk is idempotent (an
+/// entry already in `to` is skipped), so a failed run is finished by the
+/// next. Children first, the dir itself last.
+fn regroup_images(
+    host: &dyn Host,
+    images: &Path,
     from: u32,
     to: u32,
     created: &mut Created,
 ) -> Result<(), InstallError> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(dir).map_err(step("dirs"))?;
-    if m.file_type().is_symlink() || !m.is_dir() {
-        return Ok(());
+    use rustix::fs::{openat, Mode, OFlags, CWD};
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = match openat(CWD, images, dir_flags, Mode::empty()) {
+        Ok(fd) => fd,
+        // absent, or not a directory (a symlink is refused by ensure_dir)
+        Err(_) => return Ok(()),
+    };
+    regroup_dir(host, root, images, from, to, created)
+}
+
+fn regroup_dir(
+    host: &dyn Host,
+    dir: std::os::fd::OwnedFd,
+    shown: &Path,
+    from: u32,
+    to: u32,
+    created: &mut Created,
+) -> Result<(), InstallError> {
+    use rustix::fs::{fstat, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    let err = |e: rustix::io::Errno| step("dirs")(std::io::Error::from(e));
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let names: Vec<std::ffi::OsString> = {
+        use std::os::unix::ffi::OsStringExt;
+        Dir::read_from(&dir)
+            .map_err(err)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_bytes().to_vec())
+            .filter(|n| n != b"." && n != b"..")
+            .map(std::ffi::OsString::from_vec)
+            .collect()
+    };
+    for name in names {
+        let path = shown.join(&name);
+        let Ok(st) = statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue; // gone since the listing
+        };
+        match FileType::from_raw_mode(st.st_mode) {
+            FileType::Directory => {
+                if let Ok(sub) = openat(&dir, &name, dir_flags, Mode::empty()) {
+                    regroup_dir(host, sub, &path, from, to, created)?;
+                }
+            }
+            FileType::RegularFile if st.st_gid == from && st.st_nlink == 1 => {
+                let Ok(fd) = openat(&dir, &name, file_flags, Mode::empty()) else {
+                    continue;
+                };
+                // the opened file, not the name, decides
+                let now = fstat(&fd).map_err(err)?;
+                if FileType::from_raw_mode(now.st_mode) == FileType::RegularFile
+                    && now.st_gid == from
+                    && now.st_nlink == 1
+                {
+                    host.fchown(std::os::fd::AsFd::as_fd(&fd), &path, now.st_uid, to)
+                        .map_err(step("dirs"))?;
+                }
+            }
+            _ => {} // symlinks, devices, FIFOs, sockets: never touched
+        }
     }
-    if m.gid() == from {
-        host.chown(dir, m.uid(), to).map_err(step("dirs"))?;
+    let now = fstat(&dir).map_err(err)?;
+    if now.st_gid == from {
+        host.fchown(std::os::fd::AsFd::as_fd(&dir), shown, now.st_uid, to)
+            .map_err(step("dirs"))?;
         created
             .changed
-            .push(format!("{} (group saiife-images)", dir.display()));
-    }
-    for entry in std::fs::read_dir(dir).map_err(step("dirs"))? {
-        let path = entry.map_err(step("dirs"))?.path();
-        let em = std::fs::symlink_metadata(&path).map_err(step("dirs"))?;
-        if em.is_dir() {
-            regroup_tree(host, &path, from, to, created)?;
-        } else if em.is_file() && em.gid() == from {
-            host.chown(&path, em.uid(), to).map_err(step("dirs"))?;
-        }
+            .push(format!("{} (group saiife-images)", shown.display()));
     }
     Ok(())
 }
@@ -1138,6 +1204,13 @@ TimeoutStopSec=30\nKillMode=control-group\nRestart=no\n";
         let outside = w._t.path().join("outside");
         std::fs::write(&outside, b"x").unwrap();
         std::os::unix::fs::symlink(&outside, img.join("link")).unwrap();
+        // a SUBDIRECTORY that is a symlink to a dir outside images/ (the
+        // daemon user can plant it, even between listing and descending)
+        let out_dir = w._t.path().join("outdir");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join("shadow"), b"x").unwrap();
+        std::fs::create_dir_all(img.join(".incoming")).unwrap();
+        std::os::unix::fs::symlink(&out_dir, img.join(".incoming/x")).unwrap();
         run(&w, &mut Created::default()).unwrap();
         let uid = rustix::process::getuid().as_raw();
         for p in [
@@ -1150,6 +1223,23 @@ TimeoutStopSec=30\nKillMode=control-group\nRestart=no\n";
         }
         assert!(chowns(&w, &img.join("link")).is_empty());
         assert!(chowns(&w, &outside).is_empty());
+        // the linked dir and the file behind it are never reached or chowned
+        let all: Vec<_> = w
+            .host
+            .state()
+            .chowns
+            .iter()
+            .map(|c| c.path.clone())
+            .collect();
+        assert!(
+            all.iter()
+                .all(|p| !p.starts_with(&out_dir) && !p.starts_with(img.join(".incoming/x"))),
+            "{all:?}"
+        );
+        assert_eq!(
+            chowns(&w, &img.join(".incoming")).last().copied(),
+            Some((uid, 4243))
+        );
         assert_eq!(mode(&img), 0o2750);
         // an images/ the box group no longer owns is left alone: no file chowns
         w.host.set(|s| {
@@ -1646,6 +1736,68 @@ TimeoutStopSec=30\nKillMode=control-group\nRestart=no\n";
                 calls.contains(&"systemctl restart saiifed.service".to_string()),
                 "{calls:?}"
             );
+        }
+
+        /// A host whose boxes were installed before saiife-calc and
+        /// saiife-images existed: a plain install makes the groups (and the
+        /// daemon's memberships) before the unit that names them, and
+        /// restarts the daemon, so systemd never meets a missing group.
+        #[test]
+        fn a_plain_install_ensures_the_groups_the_unit_names() {
+            use crate::host::CmdOutput;
+            let e = env(255);
+            let (_src, opts) = with_boxes(&e);
+            e.run(&opts).unwrap();
+            e.host.set(|s| {
+                s.groups.insert(BOX_GROUP.into(), 4242);
+                s.users.get_mut(BOX_USER).unwrap().gid = 4242;
+                // the pre-plan-52 world: no calc user, no calc/images group
+                s.users.remove(CALC_USER);
+                s.groups.remove(CALC_GROUP);
+                s.groups.remove(IMAGES_GROUP);
+                s.members.remove(CALC_GROUP);
+                s.members.remove(IMAGES_GROUP);
+                s.run.insert(
+                    "systemctl is-active saiifed.service".into(),
+                    CmdOutput {
+                        status: 0,
+                        stdout: "active\n".into(),
+                        stderr: String::new(),
+                    },
+                );
+                s.calls.clear();
+            });
+            assert!(e.host.group_id(IMAGES_GROUP).is_none());
+            // a plain install: no --boxes
+            let r = e.install();
+            for g in [CALC_GROUP, IMAGES_GROUP] {
+                assert!(e.host.group_id(g).is_some(), "{g}");
+                assert!(
+                    e.host
+                        .group_members(g)
+                        .unwrap()
+                        .contains(&"saiife".to_string()),
+                    "{g}"
+                );
+                assert!(r.changed.contains(&format!("group {g}")), "{:?}", r.changed);
+            }
+            assert!(e.host.user(CALC_USER).is_some());
+            let rec = e.installed();
+            assert!(rec.groups.iter().any(|g| g == IMAGES_GROUP));
+            assert!(rec.users.iter().any(|u| u == CALC_USER));
+            assert!(rec
+                .memberships
+                .iter()
+                .any(|m| m.user == "saiife" && m.group == IMAGES_GROUP));
+            let unit = std::fs::read_to_string(e.at(UNIT)).unwrap();
+            assert!(unit.contains("saiife-calc saiife-images"), "{unit}");
+            let calls = e.host.state().calls;
+            assert!(
+                calls.contains(&"systemctl restart saiifed.service".to_string()),
+                "{calls:?}"
+            );
+            // and a plain install without boxes recorded changes no accounts
+            // (install_without_boxes_is_unchanged)
         }
 
         #[test]
