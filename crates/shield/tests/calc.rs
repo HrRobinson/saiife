@@ -612,3 +612,289 @@ fn bad_row_count_at_run_time() {
     let f = fail(run(&mut db, &val, &[], &[rc(0)], &caps()));
     assert_eq!(f.class, ErrorClass::ParamType);
 }
+
+// ------------------- plan 50 T4: sub-queries in the calculator (R50-1..4) ----
+
+use saiife_shield::dataset::snapshot_index_columns;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// The test's own plain-SQL reference count.
+fn reference(db: &rusqlite::Connection, sql: &str) -> i64 {
+    db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+}
+
+/// The single COUNT cell of a result.
+fn n_of(rs: &saiife_shield::calc::ResultSet) -> i64 {
+    match rs.rows.as_slice() {
+        [row] => match row.as_slice() {
+            [CellValue::Int(n)] => *n,
+            other => panic!("not one integer: {other:?}"),
+        },
+        other => panic!("not one row: {other:?}"),
+    }
+}
+
+fn count_of(db: &mut rusqlite::Connection, sql: &str, ps: &[Param]) -> i64 {
+    let val = v(sql, ps);
+    n_of(&run(db, &val, &[], ps, &caps()).unwrap())
+}
+
+fn date_range(name: &str, from: &str, to: &str) -> Param {
+    Param {
+        name: name.into(),
+        ty: ParamType::DateRange,
+        bound: Some(Bound::DateRange(from.into(), to.into())),
+        display: "range".into(),
+        role: None,
+    }
+}
+
+const NE_INV: &str = "SELECT COUNT(*) AS n FROM customers c WHERE NOT EXISTS \
+    (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)";
+const LEFT_INV: &str = "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+    ON i.customer_id = c.id WHERE i.customer_id IS NULL";
+const EX_INV: &str = "SELECT COUNT(*) AS n FROM customers c WHERE EXISTS \
+    (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)";
+const EX_PARENT: &str = "SELECT COUNT(*) AS n FROM invoices i WHERE EXISTS \
+    (SELECT 1 FROM customers c WHERE c.id = i.customer_id)";
+const REF_NE: &str = "SELECT COUNT(*) FROM customers WHERE id NOT IN \
+    (SELECT customer_id FROM invoices WHERE customer_id IS NOT NULL)";
+const REF_EX: &str = "SELECT COUNT(*) FROM customers WHERE id IN \
+    (SELECT customer_id FROM invoices WHERE customer_id IS NOT NULL)";
+const REF_PARENT: &str = "SELECT COUNT(*) FROM invoices WHERE customer_id IN \
+    (SELECT id FROM customers)";
+
+#[test]
+fn antijoin_counts_match_reference() {
+    let mut db = fixture();
+    add_orphan_invoice(&db);
+    let ne = reference(&db, REF_NE);
+    let ex = reference(&db, REF_EX);
+    // Customer 3 has no invoices (6 customers in all).
+    assert_eq!((ne, ex), (1, 5));
+    assert_eq!(count_of(&mut db, NE_INV, &[]), ne);
+    assert_eq!(count_of(&mut db, LEFT_INV, &[]), ne);
+    assert_eq!(count_of(&mut db, EX_INV, &[]), ex);
+    assert_eq!(
+        count_of(&mut db, EX_PARENT, &[]),
+        reference(&db, REF_PARENT)
+    );
+    // With an inner filter: customers with no open invoice.
+    let ne_open = "SELECT COUNT(*) AS n FROM customers c WHERE NOT EXISTS \
+        (SELECT 1 FROM invoices i WHERE i.customer_id = c.id AND i.status = 'open')";
+    let r = reference(
+        &db,
+        "SELECT COUNT(*) FROM customers WHERE id NOT IN (SELECT customer_id FROM invoices \
+         WHERE customer_id IS NOT NULL AND status = 'open')",
+    );
+    assert_eq!(count_of(&mut db, ne_open, &[]), r);
+}
+
+#[test]
+fn scalar_compare_matches_reference() {
+    let mut db = fixture();
+    add_orphan_invoice(&db);
+    let amounts: Vec<f64> = {
+        let mut st = db.prepare("SELECT amount FROM invoices").unwrap();
+        st.query_map([], |r| r.get::<_, f64>(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    };
+    let avg = amounts.iter().sum::<f64>() / amounts.len() as f64;
+    let above = amounts.iter().filter(|a| **a > avg).count() as i64;
+    assert!(above > 0 && above < amounts.len() as i64);
+    let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE \
+        i.amount > (SELECT AVG(k.amount) FROM invoices k)";
+    assert_eq!(count_of(&mut db, sql, &[]), above);
+}
+
+const AVG_2099: &str = "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > \
+    (SELECT AVG(k.amount) FROM invoices k WHERE k.issued >= :p2_from AND k.issued < :p2_to)";
+
+#[test]
+fn empty_scalar_refuses() {
+    let mut db = fixture();
+    let ps = vec![date_range("p2", "2099-01-01", "2100-01-01")];
+    let val = v(AVG_2099, &ps);
+    assert_eq!(val.scalars.len(), 1);
+    let f = fail(run(&mut db, &val, &[], &ps, &caps()));
+    assert_eq!(
+        f,
+        CalcFailure {
+            class: ErrorClass::EmptyResult,
+            empty_for: None
+        }
+    );
+    // The same range over rows that exist runs.
+    let ps = vec![date_range("p2", "2026-01-01", "2026-03-01")];
+    let val = v(AVG_2099, &ps);
+    // AVG(100, 200) = 150: the invoices above it.
+    let r = reference(&db, "SELECT COUNT(*) FROM invoices WHERE amount > 150");
+    assert_eq!(n_of(&run(&mut db, &val, &[], &ps, &caps()).unwrap()), r);
+    // A COUNT(*) scalar over no rows is 0, not NULL: it runs and compares
+    // with 0.
+    let ps = vec![date_range("p2", "2099-01-01", "2100-01-01")];
+    let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > \
+        (SELECT COUNT(*) FROM invoices k WHERE k.issued >= :p2_from AND k.issued < :p2_to)";
+    let r = reference(&db, "SELECT COUNT(*) FROM invoices WHERE amount > 0");
+    assert_eq!(count_of(&mut db, sql, &ps), r);
+    // In HAVING too: a NULL scalar refuses, whatever the groups.
+    let sql = "SELECT i.status, COUNT(*) AS n FROM invoices i GROUP BY i.status \
+        HAVING SUM(i.amount) > (SELECT AVG(k.amount) FROM invoices k \
+        WHERE k.issued >= :p2_from AND k.issued < :p2_to)";
+    let val = v(sql, &ps);
+    let f = fail(run(&mut db, &val, &[], &ps, &caps()));
+    assert_eq!((f.class, f.empty_for), (ErrorClass::EmptyResult, None));
+}
+
+/// Carried from the T3 review: a scalar over a CTE carries the method's
+/// whole `WITH`, so the guard binds a parameter that only another CTE uses.
+#[test]
+fn scalar_over_cte_binds_other_ctes_params() {
+    let mut db = fixture();
+    let sql = "WITH a AS (SELECT i.customer_id AS cid, SUM(i.amount) AS total \
+        FROM invoices i WHERE i.issued >= :p2_from AND i.issued < :p2_to \
+        GROUP BY i.customer_id), \
+        t AS (SELECT k.customer_id AS cid, SUM(k.amount) AS total FROM invoices k \
+        GROUP BY k.customer_id) \
+        SELECT COUNT(*) AS n FROM a WHERE a.total > (SELECT AVG(u.total) FROM t u)";
+    let ps = vec![date_range("p2", "2026-01-01", "2026-04-01")];
+    let val = v(sql, &ps);
+    assert_eq!(val.scalars.len(), 1);
+    let s = &val.scalars[0].sql;
+    assert!(s.starts_with("WITH") && s.contains(":p2_from"), "{s}");
+    let r = reference(
+        &db,
+        "SELECT COUNT(*) FROM (SELECT customer_id, SUM(amount) AS total FROM invoices \
+         WHERE issued >= '2026-01-01' AND issued < '2026-04-01' GROUP BY customer_id) \
+         WHERE total > (SELECT AVG(total) FROM (SELECT SUM(amount) AS total FROM invoices \
+         GROUP BY customer_id))",
+    );
+    assert_eq!(n_of(&run(&mut db, &val, &[], &ps, &caps()).unwrap()), r);
+}
+
+#[test]
+fn guard_runs_under_caps() {
+    let mut db = fixture();
+    heavy(&db, 200_000);
+    // S: the VM steps of one scan for the scalar.
+    let ops = Arc::new(AtomicU64::new(0));
+    let o = Arc::clone(&ops);
+    db.progress_handler(
+        1,
+        Some(move || {
+            o.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    let avg: Option<f64> = db
+        .query_row("SELECT AVG(k.amount) FROM invoices k", [], |r| r.get(0))
+        .unwrap();
+    assert!(avg.is_some());
+    db.progress_handler(0, None::<fn() -> bool>).unwrap();
+    let s = ops.load(Ordering::Relaxed);
+    assert!(s > 100_000, "{s}");
+    let sql = "SELECT COUNT(*) AS n FROM customers c WHERE \
+        c.credit_limit > (SELECT AVG(k.amount) FROM invoices k)";
+    let val = v(sql, &[]);
+    // With room for two scans it runs.
+    let roomy = Caps {
+        steps: 3 * s,
+        ..caps()
+    };
+    run(&mut db, &val, &[], &[], &roomy).unwrap();
+    // The guard and SQLite's own run each scan once: 1.5 × S trips the
+    // one shared budget.
+    let tight = Caps {
+        steps: s * 3 / 2,
+        ..caps()
+    };
+    let f = fail(run(&mut db, &val, &[], &[], &tight));
+    assert_eq!((f.class, f.empty_for), (ErrorClass::StepCap, None));
+}
+
+#[test]
+fn null_fk_rows_belong_to_no_one() {
+    let mut plain = fixture();
+    let mut db = fixture();
+    add_orphan_invoice(&db);
+    for (sql, refsql) in [
+        (NE_INV, REF_NE),
+        (LEFT_INV, REF_NE),
+        (EX_INV, REF_EX),
+        (EX_PARENT, REF_PARENT),
+    ] {
+        let with = count_of(&mut db, sql, &[]);
+        assert_eq!(with, reference(&db, refsql), "{sql}");
+        assert_eq!(with, count_of(&mut plain, sql, &[]), "{sql}");
+    }
+    // The orphan is an invoice all the same.
+    assert_eq!(
+        count_of(&mut db, "SELECT COUNT(*) AS n FROM invoices i", &[]),
+        count_of(&mut plain, "SELECT COUNT(*) AS n FROM invoices i", &[]) + 1
+    );
+}
+
+#[test]
+fn antijoin_uses_fk_index() {
+    let db = fixture();
+    add_orphan_invoice(&db);
+    let mut sch = schema();
+    sch.joins = sch.conventional_joins();
+    for (i, (t, c)) in snapshot_index_columns(&sch).iter().enumerate() {
+        db.execute_batch(&format!("CREATE INDEX \"ix{i}\" ON \"{t}\"(\"{c}\")"))
+            .unwrap();
+    }
+    for (sql, r_alias) in [(NE_INV, "i"), (EX_PARENT, "c"), (LEFT_INV, "i")] {
+        let val = validate(sql, &sch, &public(), &[]).unwrap();
+        let mut st = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", val.sql))
+            .unwrap();
+        let lines: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        let r_line = lines
+            .iter()
+            .find(|l| {
+                let mut w = l.split_whitespace();
+                // The validator renders alias `x` as `_p_x`.
+                matches!(w.next(), Some("SEARCH" | "SCAN"))
+                    && w.next() == Some(format!("_p_{r_alias}").as_str())
+            })
+            .unwrap_or_else(|| panic!("{sql}: no line for {r_alias}: {lines:?}"));
+        assert!(r_line.starts_with("SEARCH "), "{sql}: {lines:?}");
+        assert!(
+            r_line.contains("USING INDEX") || r_line.contains("USING COVERING INDEX"),
+            "{sql}: {lines:?}"
+        );
+        assert!(!r_line.contains("SCAN"), "{sql}: {lines:?}");
+    }
+}
+
+#[test]
+fn pinned_entity_without_children_answers() {
+    let mut db = fixture();
+    add_orphan_invoice(&db);
+    let sql = "SELECT COUNT(*) AS n FROM customers c WHERE c.id = :p1 AND NOT EXISTS \
+        (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)";
+    let ps = vec![entity(3)];
+    assert_eq!(count_of(&mut db, sql, &ps), 1);
+    // Customer 1 has invoices: a computed 0.
+    let ps = vec![entity(1)];
+    assert_eq!(count_of(&mut db, sql, &ps), 0);
+    // A key that does not exist: empty_for_key.
+    let ps = vec![entity(999)];
+    let f = fail(run(&mut db, &v(sql, &ps), &[], &ps, &caps()));
+    assert_eq!(
+        f,
+        CalcFailure {
+            class: ErrorClass::CheckFailed,
+            empty_for: Some("p1".into())
+        }
+    );
+}
