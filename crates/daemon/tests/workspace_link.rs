@@ -1017,6 +1017,8 @@ async fn non_approver_needs_a_device_for_a_hub_hello() {
         label: "phone".into(),
         proof: b64::enc(&pair::proof(&offer.secret, &offer.pair_id, &pubkey)),
         passkey: None,
+        app_key: None,
+        read_key: None,
     };
     ws.finish_pair(&req, now).unwrap();
     assert!(ws

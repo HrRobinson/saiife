@@ -586,6 +586,8 @@ mod tests {
             label: label.into(),
             proof: b64::enc(&proof(&o.secret, &o.pair_id, &pubkey)),
             passkey: None,
+            app_key: None,
+            read_key: None,
         }
     }
 
@@ -628,6 +630,7 @@ mod tests {
                 state: DeviceState::Active,
                 added_at: 1,
                 touch_credentials: vec![],
+                read_key: None,
             }],
         };
         std::fs::write(dir.join(DEVICES_FILE), list.to_bytes()).unwrap();

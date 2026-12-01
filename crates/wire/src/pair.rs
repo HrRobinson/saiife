@@ -17,6 +17,13 @@ pub const SHORT_CODE_DOMAIN: &[u8] = b"saiife-pair-code-v1\n";
 pub const PASSKEY_DOMAIN: &[u8] = b"saiife-pair-passkey-v1 sig\n";
 /// The domain of the passkey create challenge.
 pub const PASSKEY_CHALLENGE_DOMAIN: &[u8] = b"saiife-pair-passkey-v1\n";
+/// Domains of the app touch key's proof of possession (DER, by the touch key)
+/// and of the device key's signature over the same binding message.
+pub const APP_KEY_POP_DOMAIN: &[u8] = b"saiife-pair-app-key-v1 pop\n";
+pub const APP_KEY_SIG_DOMAIN: &[u8] = b"saiife-pair-app-key-v1 sig\n";
+/// The same two for the read key (both signatures raw r||s).
+pub const READ_KEY_POP_DOMAIN: &[u8] = b"saiife-pair-read-key-v1 pop\n";
+pub const READ_KEY_SIG_DOMAIN: &[u8] = b"saiife-pair-read-key-v1 sig\n";
 const MAX_LABEL_CHARS: usize = 40;
 
 #[derive(Clone)]
@@ -94,6 +101,120 @@ pub struct PairRequest {
     /// the owner confirms.
     #[serde(default)]
     pub passkey: Option<PasskeyAttestation>,
+    /// The phone app's touch key (CLI-T1).
+    #[serde(default)]
+    pub app_key: Option<AppKey>,
+    /// The phone app's read key (CLI-K1; stored only).
+    #[serde(default)]
+    pub read_key: Option<ReadKey>,
+}
+
+/// The app's touch key made during pairing (all fields base64url).
+/// `pop_sig` is DER ECDSA by the touch key over `APP_KEY_POP_DOMAIN || msg`;
+/// `device_sig` is raw 64 by the device key over `APP_KEY_SIG_DOMAIN || msg`.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppKey {
+    pub public_key: String,
+    pub credential_id: String,
+    pub pop_sig: String,
+    pub device_sig: String,
+}
+
+/// The app's read key; both signatures raw 64 under the `READ_KEY_*` domains.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadKey {
+    pub public_key: String,
+    pub pop_sig: String,
+    pub device_sig: String,
+}
+
+/// What both signatures of a key binding cover: pair_id ASCII || device_pub
+/// || key_pub (the signer adds the domain).
+pub fn key_binding_msg(pair_id: &str, device_pub: &[u8; 65], key_pub: &[u8; 65]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(pair_id.len() + 130);
+    m.extend_from_slice(pair_id.as_bytes());
+    m.extend_from_slice(device_pub);
+    m.extend_from_slice(key_pub);
+    m
+}
+
+fn bad_key(m: &str) -> WireError {
+    WireError::Malformed(m.into())
+}
+
+/// Point, not the device key, and the device key's signature (raw 64).
+fn check_bound_key(
+    what: &str,
+    pair_id: &str,
+    device_pub: &[u8; 65],
+    key_pub: &str,
+    device_sig: &str,
+    sig_domain: &[u8],
+) -> Result<([u8; 65], Vec<u8>), WireError> {
+    let kp = b64::dec_n::<65>(key_pub).map_err(|_| bad_key(&format!("{what} is not 65 bytes")))?;
+    if !crate::sig::is_p256_point(&kp) {
+        return Err(bad_key(&format!("{what} is not a P-256 point")));
+    }
+    if &kp == device_pub {
+        return Err(bad_key(&format!("{what} is the device key")));
+    }
+    let msg = key_binding_msg(pair_id, device_pub, &kp);
+    let ds = b64::dec_n::<64>(device_sig)
+        .map_err(|_| bad_key(&format!("{what} device signature is malformed")))?;
+    if !crate::sig::verify_p256_domain(device_pub, sig_domain, &msg, &ds) {
+        return Err(bad_key(&format!("{what} device signature is wrong")));
+    }
+    Ok((kp, msg))
+}
+
+/// Verifies the app's touch key for this pairing; returns its public key.
+pub fn verify_app_key(
+    pair_id: &str,
+    device_pub: &[u8; 65],
+    k: &AppKey,
+) -> Result<[u8; 65], WireError> {
+    let (kp, msg) = check_bound_key(
+        "app_key",
+        pair_id,
+        device_pub,
+        &k.public_key,
+        &k.device_sig,
+        APP_KEY_SIG_DOMAIN,
+    )?;
+    let cid =
+        b64::dec(&k.credential_id).map_err(|_| bad_key("app_key credential id is malformed"))?;
+    if cid != saiife_touch::app_credential_id(&kp) {
+        return Err(bad_key("app_key credential id does not match the key"));
+    }
+    let pop = b64::dec(&k.pop_sig).map_err(|_| bad_key("app_key proof is malformed"))?;
+    let m = [APP_KEY_POP_DOMAIN, msg.as_slice()].concat();
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, &kp)
+        .verify(&m, &pop)
+        .map_err(|_| bad_key("app_key proof is wrong"))?;
+    Ok(kp)
+}
+
+/// Verifies the app's read key for this pairing; returns its public key.
+pub fn verify_read_key(
+    pair_id: &str,
+    device_pub: &[u8; 65],
+    k: &ReadKey,
+) -> Result<[u8; 65], WireError> {
+    let (kp, msg) = check_bound_key(
+        "read_key",
+        pair_id,
+        device_pub,
+        &k.public_key,
+        &k.device_sig,
+        READ_KEY_SIG_DOMAIN,
+    )?;
+    let pop = b64::dec_n::<64>(&k.pop_sig).map_err(|_| bad_key("read_key proof is malformed"))?;
+    if !crate::sig::verify_p256_domain(&kp, READ_KEY_POP_DOMAIN, &msg, &pop) {
+        return Err(bad_key("read_key proof is wrong"));
+    }
+    Ok(kp)
 }
 
 /// A passkey created during pairing, with the device key's signature over it
@@ -280,6 +401,19 @@ impl Offers {
         {
             return Err(WireError::Malformed("device already paired".into()));
         }
+        let touch_pub = req
+            .app_key
+            .as_ref()
+            .map(|k| verify_app_key(&req.pair_id, &pubkey, k))
+            .transpose()?;
+        let read_pub = req
+            .read_key
+            .as_ref()
+            .map(|k| verify_read_key(&req.pair_id, &pubkey, k))
+            .transpose()?;
+        if touch_pub.is_some() && touch_pub == read_pub {
+            return Err(bad_key("read_key is the app touch key"));
+        }
         let device = Device {
             id,
             label: req.label.clone(),
@@ -288,6 +422,7 @@ impl Offers {
             state: DeviceState::Pending,
             added_at: now,
             touch_credentials: vec![],
+            read_key: read_pub.map(|k| b64::enc(&k)),
         };
         entry.requested = Some(Requested {
             device: device.clone(),
@@ -416,6 +551,8 @@ mod tests {
             label: label.into(),
             proof: b64::enc(&proof(&o.secret, &o.pair_id, &d.public_raw())),
             passkey: None,
+            app_key: None,
+            read_key: None,
         }
     }
 
@@ -625,6 +762,8 @@ mod tests {
                 label: "x".into(),
                 proof: b64::enc(&proof(&o.secret, &o.pair_id, &p)),
                 passkey: None,
+                app_key: None,
+                read_key: None,
             };
             assert!(matches!(
                 f.offers.request(&r, &known, 101),
@@ -637,6 +776,8 @@ mod tests {
             label: "x".into(),
             proof: b64::enc(&[0u8; 32]),
             passkey: None,
+            app_key: None,
+            read_key: None,
         };
         assert!(matches!(
             f.offers.request(&r, &known, 101),
@@ -660,6 +801,7 @@ mod tests {
                 state,
                 added_at: 1,
                 touch_credentials: vec![],
+                read_key: None,
             });
             assert_eq!(
                 f.offers
@@ -679,7 +821,218 @@ mod tests {
             state: DeviceState::Revoked,
             added_at: 1,
             touch_credentials: vec![],
+            read_key: None,
         });
         assert!(f.offers.request(&req(&o, &d, "x"), &known, 101).is_ok());
+    }
+
+    // ---- app_key / read_key (CLI-T1, CLI-T5, CLI-K1 storage)
+
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+    /// A touch key (DER signer) for tests.
+    struct DerKey(EcdsaKeyPair);
+    impl DerKey {
+        fn generate() -> DerKey {
+            let rng = SystemRandom::new();
+            let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+            DerKey(
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, doc.as_ref(), &rng)
+                    .unwrap(),
+            )
+        }
+        fn public(&self) -> [u8; 65] {
+            self.0.public_key().as_ref().try_into().unwrap()
+        }
+        fn sign(&self, domain: &[u8], msg: &[u8]) -> Vec<u8> {
+            let m = [domain, msg].concat();
+            self.0
+                .sign(&SystemRandom::new(), &m)
+                .unwrap()
+                .as_ref()
+                .to_vec()
+        }
+    }
+
+    /// A read key (raw signer) for tests.
+    fn raw_key() -> MachineKey {
+        MachineKey::generate(&SystemRandom::new()).unwrap().0
+    }
+
+    fn app_key_for(pair_id: &str, d: &TestDevice, t: &DerKey) -> AppKey {
+        let msg = key_binding_msg(pair_id, &d.public_raw(), &t.public());
+        AppKey {
+            public_key: b64::enc(&t.public()),
+            credential_id: b64::enc(&saiife_touch::app_credential_id(&t.public())),
+            pop_sig: b64::enc(&t.sign(APP_KEY_POP_DOMAIN, &msg)),
+            device_sig: b64::enc(&d.sign_domain(APP_KEY_SIG_DOMAIN, &msg)),
+        }
+    }
+
+    fn read_key_for(pair_id: &str, d: &TestDevice, k: &MachineKey) -> ReadKey {
+        let msg = key_binding_msg(pair_id, &d.public_raw(), &k.public_raw());
+        let rng = SystemRandom::new();
+        ReadKey {
+            public_key: b64::enc(&k.public_raw()),
+            pop_sig: b64::enc(&k.sign(READ_KEY_POP_DOMAIN, &msg, &rng)),
+            device_sig: b64::enc(&d.sign_domain(READ_KEY_SIG_DOMAIN, &msg)),
+        }
+    }
+
+    #[test]
+    fn app_key_verifies() {
+        let d = TestDevice::generate();
+        let t = DerKey::generate();
+        let k = app_key_for("AQIDBAUGBwg", &d, &t);
+        assert_eq!(
+            verify_app_key("AQIDBAUGBwg", &d.public_raw(), &k).unwrap(),
+            t.public()
+        );
+    }
+
+    #[test]
+    fn app_key_wrong_device_sig() {
+        let d = TestDevice::generate();
+        let other = TestDevice::generate();
+        let t = DerKey::generate();
+        let mut k = app_key_for("AQIDBAUGBwg", &d, &t);
+        k.device_sig = app_key_for("AQIDBAUGBwg", &other, &t).device_sig;
+        assert!(matches!(
+            verify_app_key("AQIDBAUGBwg", &d.public_raw(), &k),
+            Err(WireError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn app_key_pop_for_other_pair() {
+        let d = TestDevice::generate();
+        let t = DerKey::generate();
+        let mut k = app_key_for("AQIDBAUGBwg", &d, &t);
+        k.pop_sig = app_key_for("CQkJCQkJCQk", &d, &t).pop_sig;
+        assert!(matches!(
+            verify_app_key("AQIDBAUGBwg", &d.public_raw(), &k),
+            Err(WireError::Malformed(_))
+        ));
+        // a pop under the read-key domain does not count either
+        let mut k = app_key_for("AQIDBAUGBwg", &d, &t);
+        let msg = key_binding_msg("AQIDBAUGBwg", &d.public_raw(), &t.public());
+        k.pop_sig = b64::enc(&t.sign(READ_KEY_POP_DOMAIN, &msg));
+        assert!(verify_app_key("AQIDBAUGBwg", &d.public_raw(), &k).is_err());
+    }
+
+    #[test]
+    fn app_key_is_device_key() {
+        let d = TestDevice::generate();
+        let mut k = app_key_for("AQIDBAUGBwg", &d, &DerKey::generate());
+        k.public_key = b64::enc(&d.public_raw());
+        k.credential_id = b64::enc(&saiife_touch::app_credential_id(&d.public_raw()));
+        assert!(matches!(
+            verify_app_key("AQIDBAUGBwg", &d.public_raw(), &k),
+            Err(WireError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn app_key_wrong_credential_id() {
+        let d = TestDevice::generate();
+        let t = DerKey::generate();
+        let mut k = app_key_for("AQIDBAUGBwg", &d, &t);
+        k.credential_id = b64::enc(&[7u8; 16]);
+        assert!(matches!(
+            verify_app_key("AQIDBAUGBwg", &d.public_raw(), &k),
+            Err(WireError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn read_key_verifies_and_is_stored() {
+        let mut f = fx();
+        let o = open(&mut f, 100);
+        let d = TestDevice::generate();
+        let t = DerKey::generate();
+        let rk = raw_key();
+        let mut r = req(&o, &d, "phone");
+        r.app_key = Some(app_key_for(&o.pair_id, &d, &t));
+        r.read_key = Some(read_key_for(&o.pair_id, &d, &rk));
+        let dev = f.offers.request(&r, &DeviceList::default(), 101).unwrap();
+        assert_eq!(dev.read_key, Some(b64::enc(&rk.public_raw())));
+        // a wrong read-key pop signature is refused
+        let o2 = open(&mut f, 100);
+        let d2 = TestDevice::generate();
+        let mut r = req(&o2, &d2, "phone");
+        let mut bad = read_key_for(&o2.pair_id, &d2, &rk);
+        bad.pop_sig = read_key_for(&o2.pair_id, &d2, &raw_key()).pop_sig;
+        r.read_key = Some(bad);
+        assert!(matches!(
+            f.offers.request(&r, &DeviceList::default(), 101),
+            Err(WireError::Malformed(_))
+        ));
+        assert_eq!(f.offers.status(&o2.pair_id, 101), PairStatus::Waiting);
+        // read key equal to the device key is refused
+        let mut r = req(&o2, &d2, "phone");
+        let msg = key_binding_msg(&o2.pair_id, &d2.public_raw(), &d2.public_raw());
+        r.read_key = Some(ReadKey {
+            public_key: b64::enc(&d2.public_raw()),
+            pop_sig: b64::enc(&d2.sign_domain(READ_KEY_POP_DOMAIN, &msg)),
+            device_sig: b64::enc(&d2.sign_domain(READ_KEY_SIG_DOMAIN, &msg)),
+        });
+        assert!(f.offers.request(&r, &DeviceList::default(), 101).is_err());
+        assert_eq!(f.offers.status(&o2.pair_id, 101), PairStatus::Waiting);
+    }
+
+    #[test]
+    fn bad_app_key_leaves_the_offer_open() {
+        let mut f = fx();
+        let o = open(&mut f, 100);
+        let d = TestDevice::generate();
+        let mut r = req(&o, &d, "phone");
+        let mut k = app_key_for(&o.pair_id, &d, &DerKey::generate());
+        k.device_sig = b64::enc(&[0u8; 64]);
+        r.app_key = Some(k);
+        assert!(matches!(
+            f.offers.request(&r, &DeviceList::default(), 101),
+            Err(WireError::Malformed(_))
+        ));
+        assert_eq!(f.offers.status(&o.pair_id, 101), PairStatus::Waiting);
+        assert!(f
+            .offers
+            .request(&req(&o, &d, "phone"), &DeviceList::default(), 102)
+            .is_ok());
+    }
+
+    #[test]
+    fn read_key_same_as_touch_key_refused() {
+        let mut f = fx();
+        let o = open(&mut f, 100);
+        let d = TestDevice::generate();
+        // A key usable both as DER touch key and raw read key: same P-256 key.
+        let rng = SystemRandom::new();
+        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let der =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, doc.as_ref(), &rng).unwrap();
+        let raw = MachineKey::from_pkcs8(doc.as_ref(), &rng).unwrap();
+        let t = DerKey(der);
+        let mut r = req(&o, &d, "phone");
+        r.app_key = Some(app_key_for(&o.pair_id, &d, &t));
+        r.read_key = Some(read_key_for(&o.pair_id, &d, &raw));
+        assert_eq!(t.public(), raw.public_raw());
+        assert!(matches!(
+            f.offers.request(&r, &DeviceList::default(), 101),
+            Err(WireError::Malformed(_))
+        ));
+        assert_eq!(f.offers.status(&o.pair_id, 101), PairStatus::Waiting);
+    }
+
+    #[test]
+    fn pair_request_unknown_field_still_refused() {
+        let j = r#"{"pair_id":"a","device_pub":"x","label":"l","proof":"p","extra":1}"#;
+        assert!(serde_json::from_str::<PairRequest>(j).is_err());
+        let j = r#"{"pair_id":"a","device_pub":"x","label":"l","proof":"p","read_key":null,"app_key":null}"#;
+        assert!(serde_json::from_str::<PairRequest>(j).is_ok());
+        let j = r#"{"public_key":"a","pop_sig":"b","device_sig":"c","extra":1}"#;
+        assert!(serde_json::from_str::<ReadKey>(j).is_err());
+        let j =
+            r#"{"public_key":"a","credential_id":"d","pop_sig":"b","device_sig":"c","extra":1}"#;
+        assert!(serde_json::from_str::<AppKey>(j).is_err());
     }
 }

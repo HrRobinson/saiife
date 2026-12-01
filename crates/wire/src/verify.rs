@@ -178,6 +178,7 @@ mod tests {
             state,
             added_at: 1,
             touch_credentials: vec![],
+            read_key: None,
         }
     }
 

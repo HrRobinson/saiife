@@ -298,7 +298,7 @@ async fn post(req: Request<Incoming>, daemon: &Daemon, port: u16, opts: Opts, ki
             if !keys_ok(
                 &obj,
                 &["pair_id", "device_pub", "label", "proof"],
-                &["passkey"],
+                &["passkey", "app_key", "read_key"],
             ) {
                 return json_error(StatusCode::BAD_REQUEST, "bad_request");
             }

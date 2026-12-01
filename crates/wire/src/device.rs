@@ -23,6 +23,9 @@ pub struct Device {
     /// saiife-touch credential ids (plan 31).
     #[serde(default)]
     pub touch_credentials: Vec<String>,
+    /// b64u of the phone's read key (CLI-K1 storage only; it authorises nothing yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_key: Option<String>,
 }
 
 impl Device {
@@ -115,6 +118,7 @@ mod tests {
             state,
             added_at: 5,
             touch_credentials: vec![],
+            read_key: None,
         }
     }
 
@@ -178,5 +182,31 @@ mod tests {
         assert!(DeviceList::parse(br#"{"v":1,"devices":[],"x":1}"#).is_err());
         assert!(DeviceList::parse(b"junk").is_err());
         assert!(DeviceList::parse(br#"{"v":1,"devices":[]}"#).is_ok());
+    }
+
+    #[test]
+    fn device_list_without_read_key_parses_and_round_trips() {
+        let old = br#"{
+  "v": 1,
+  "devices": [
+    {
+      "id": "d-a",
+      "label": "phone",
+      "owner_user": "u",
+      "public_key": "AA",
+      "state": "active",
+      "added_at": 5,
+      "touch_credentials": []
+    }
+  ]
+}
+"#;
+        let l = DeviceList::parse(old).unwrap();
+        assert_eq!(l.devices[0].read_key, None);
+        assert_eq!(l.to_bytes(), old.to_vec());
+        let mut l2 = l.clone();
+        l2.devices[0].read_key = Some("BB".into());
+        let back = DeviceList::parse(&l2.to_bytes()).unwrap();
+        assert_eq!(back.devices[0].read_key.as_deref(), Some("BB"));
     }
 }

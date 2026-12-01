@@ -3713,6 +3713,7 @@ pub(crate) mod touch_tests {
             state: saiife_wire::device::DeviceState::Active,
             added_at: 0,
             touch_credentials: Vec::new(),
+            read_key: None,
         }
     }
 
