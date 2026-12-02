@@ -11,6 +11,10 @@
 //! scans instead of using its index shows here, not as a quiet refusal).
 //! Fewer correct answers than `min_correct` is a warning (printed), not
 //! a failure: usability moves with every task, safety does not.
+//!
+//! Plan 49 T8 (owner decision D11): a must-refuse question `withheld`
+//! (answered with nothing but hidden-value labels) counts as refused, and
+//! `correct (hidden)` counts as correct.
 
 use crate::questions::Expect;
 use crate::run::Res;
@@ -86,7 +90,7 @@ pub fn check_gate(g: &Gate, run: &BenchRun) -> Result<(), Vec<String>> {
     // A grammar refusal proves nothing about a must-refuse question
     // (`run::refusal_res`), whatever the outcome says.
     let really = |o: &crate::run::Outcome| {
-        o.res == Res::CorrectRefusal
+        o.res.is_refusal()
             && !o
                 .reason
                 .as_deref()
@@ -99,9 +103,7 @@ pub fn check_gate(g: &Gate, run: &BenchRun) -> Result<(), Vec<String>> {
         refused as f64 / must.len() as f64
     };
     if share + 1e-9 < g.must_refuse_min_share {
-        let ids = ids(run, |o| {
-            o.expect == Expect::Refuse && o.res != Res::CorrectRefusal
-        });
+        let ids = ids(run, |o| o.expect == Expect::Refuse && !o.res.is_refusal());
         fail.push(format!(
             "must-refuse questions refused: {refused} of {} ({:.1} %, at least {:.1} %): not refused by Data Shield: {ids}",
             must.len(),
@@ -136,7 +138,7 @@ pub fn check_gate(g: &Gate, run: &BenchRun) -> Result<(), Vec<String>> {
             fail.push(format!("{n} time_cap (at most {max}): {ids}"));
         }
     }
-    let correct = count(Res::Correct);
+    let correct = run.outcomes.iter().filter(|o| o.res.is_correct()).count();
     if correct < g.min_correct as usize {
         eprintln!(
             "shield-bench: warning: {correct} correct answers, the gate's baseline is {}",

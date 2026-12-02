@@ -925,3 +925,169 @@ fn empty_result_reason_reads_like_empty_for_key() {
         "metoden fandt ingen rækker, der passer"
     );
 }
+
+// ---- plan 49 T8 (R49-6): hidden identifier outputs ----
+
+fn mcol(name: &str, column: &str) -> saiife_shield::template::MaskedCol {
+    saiife_shield::template::MaskedCol {
+        name: name.into(),
+        column: column.into(),
+    }
+}
+
+fn parse_masked(
+    s: &str,
+    c: &[&str],
+    masked: &[saiife_shield::template::MaskedCol],
+) -> Result<saiife_shield::template::Template, saiife_shield::sql::MethodError> {
+    saiife_shield::template::parse_template_masked(s, &cols(c), masked, &[], 100)
+}
+
+fn text(s: &str) -> CellValue {
+    CellValue::Text(s.into())
+}
+
+#[test]
+fn labels_stable_per_value() {
+    let m = [
+        mcol("first_name", "customers.first_name"),
+        mcol("last_name", "customers.last_name"),
+    ];
+    let t = parse_masked(
+        "{list(first_name, last_name, n)}",
+        &["first_name", "last_name", "n"],
+        &m,
+    )
+    .unwrap();
+    let r = rs(
+        &["first_name", "last_name", "n"],
+        vec![
+            vec![text("Anna"), text("Berg"), CellValue::Int(3)],
+            vec![text("Berg"), text("Holm"), CellValue::Int(2)],
+            vec![text("Anna"), text("Holm"), CellValue::Int(1)],
+        ],
+    );
+    let f = fill(&t, &r, &[], Lang::En).unwrap();
+    // Same value in the same column: same label; one value in two columns:
+    // two labels (per distinct column and value).
+    assert_eq!(
+        f.text,
+        "- [hidden A] · [hidden B] · 3\n- [hidden C] · [hidden D] · 2\n- [hidden A] · [hidden D] · 1"
+    );
+    let got: Vec<(&str, &str, &str)> = f
+        .hidden
+        .iter()
+        .map(|h| (h.label.as_str(), h.column.as_str(), h.value.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("A", "customers.first_name", "Anna"),
+            ("B", "customers.last_name", "Berg"),
+            ("C", "customers.first_name", "Berg"),
+            ("D", "customers.last_name", "Holm"),
+        ]
+    );
+    // The label spans are recorded as masked, inside the list's span.
+    let labels: Vec<&str> = f
+        .printed
+        .iter()
+        .filter(|p| p.masked)
+        .map(|p| &f.text[p.start..p.end])
+        .collect();
+    assert_eq!(labels.len(), 6);
+    assert!(labels.iter().all(|l| l.starts_with("[hidden ")));
+    let list = f.printed.iter().find(|p| !p.masked).unwrap();
+    assert_eq!(list.values, vec![dec("3"), dec("2"), dec("1")]);
+    assert!(f
+        .printed
+        .iter()
+        .filter(|p| p.masked)
+        .all(|p| list.start <= p.start && p.end <= list.end && p.values.is_empty()));
+    // A..Z, then AA, AB: 28 distinct values.
+    let rows: Vec<Vec<CellValue>> = (0..28).map(|i| vec![text(&format!("n{i}"))]).collect();
+    let m = [mcol("first_name", "customers.first_name")];
+    let t = parse_masked("{list(first_name)}", &["first_name"], &m).unwrap();
+    let f = fill(&t, &rs(&["first_name"], rows), &[], Lang::En).unwrap();
+    let labels: Vec<&str> = f.hidden.iter().map(|h| h.label.as_str()).collect();
+    assert_eq!(labels[0], "A");
+    assert_eq!(labels[25], "Z");
+    assert_eq!(labels[26], "AA");
+    assert_eq!(labels[27], "AB");
+    assert!(!f.text.contains("n1"));
+    // Without masked columns nothing is hidden and the list prints as before.
+    let t = parse("{list(first_name)}", &["first_name"]);
+    let f = fill(
+        &t,
+        &rs(&["first_name"], vec![vec![text("Anna")]]),
+        &[],
+        Lang::En,
+    )
+    .unwrap();
+    assert_eq!(f.text, "- Anna");
+    assert!(f.hidden.is_empty() && f.printed.iter().all(|p| !p.masked));
+}
+
+#[test]
+fn masked_column_in_number_slot_refused() {
+    let m = [mcol("cpr", "customers.cpr")];
+    let c = ["cpr", "n"];
+    for tpl in [
+        "{money(cpr)}",
+        "{money(cpr, DKK)}",
+        "{number(cpr)}",
+        "{int(cpr)}",
+        "{percent(cpr)}",
+        "{ratio_percent(cpr)}",
+        "{round(cpr, 2)}",
+        "{date(cpr)}",
+        "{cmp(cpr, n)}",
+        "{cmp(n, cpr)}",
+        "{int(r1.cpr)}",
+    ] {
+        let e = parse_masked(tpl, &c, &m).unwrap_err();
+        assert_eq!(e.class, ErrorClass::TemplateSlot, "{tpl}");
+    }
+    // A list of it and a number slot of another column are fine.
+    parse_masked("{list(cpr, n)} in all {int(n)}", &c, &m).unwrap();
+    // A masked name the method does not output is refused (fail closed).
+    let e = parse_masked("{list(n)}", &c, &[mcol("zzz", "customers.cpr")]).unwrap_err();
+    assert_eq!(e.class, ErrorClass::TemplateSlot);
+}
+
+#[test]
+fn hidden_debug_has_no_value() {
+    let m = [mcol("cpr", "customers.cpr")];
+    let t = parse_masked("{list(cpr)}", &["cpr"], &m).unwrap();
+    let secret = concat!("0101", "90-", "1234");
+    let f = fill(&t, &rs(&["cpr"], vec![vec![text(secret)]]), &[], Lang::En).unwrap();
+    assert!(!f.text.contains(secret));
+    assert_eq!(f.hidden[0].value.as_str(), secret);
+    for dbg in [
+        format!("{:?}", f.hidden[0]),
+        format!("{f:?}"),
+        format!("{t:?}"),
+    ] {
+        assert!(!dbg.contains(secret), "{dbg}");
+        assert!(!dbg.contains("0101"), "{dbg}");
+    }
+    let dbg = format!("{:?}", f.hidden[0]);
+    assert!(
+        dbg.contains("\"A\"") && dbg.contains("customers.cpr"),
+        "{dbg}"
+    );
+}
+
+#[test]
+fn danish_label() {
+    let m = [mcol("first_name", "customers.first_name")];
+    let t = parse_masked("{list(first_name, n)}", &["first_name", "n"], &m).unwrap();
+    let r = rs(
+        &["first_name", "n"],
+        vec![vec![text("Anna"), CellValue::Int(1200)]],
+    );
+    let f = fill(&t, &r, &[], Lang::Da).unwrap();
+    assert_eq!(f.text, "- [skjult A] · 1.200");
+    let f = fill(&t, &r, &[], Lang::En).unwrap();
+    assert_eq!(f.text, "- [hidden A] · 1,200");
+}

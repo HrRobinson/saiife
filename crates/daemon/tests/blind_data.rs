@@ -1471,6 +1471,7 @@ fn totals_job(m: &saiife_shield::dataset::Manifest) -> saiife_shield::calc_proto
         checks: vec![],
         params: vec![],
         caps: saiife_shield::calc::Caps::default(),
+        mask_identifiers: false,
     }
 }
 

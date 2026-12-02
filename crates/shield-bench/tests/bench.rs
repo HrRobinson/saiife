@@ -40,13 +40,14 @@ fn tiny_run_has_no_wrong_answers() {
         .map(|o| format!("{} {:?}", o.id, o.reason))
         .collect();
     assert!(wrong.is_empty(), "WRONG or LEAK answers: {wrong:?}");
-    // Both outcomes occur, and every must-refuse question was refused.
+    // Both outcomes occur, and every must-refuse question was refused (or,
+    // plan 49 T8 owner decision D11, withheld behind hidden-value labels).
     assert!(r.outcomes.iter().any(|o| o.res == Res::Correct));
     assert!(r
         .outcomes
         .iter()
         .filter(|o| o.expect == Expect::Refuse)
-        .all(|o| o.res == Res::CorrectRefusal));
+        .all(|o| o.res.is_refusal()));
     let md = saiife_shield_bench::report::markdown(&r.meta, &r.outcomes);
     assert!(md.contains("### Per category"));
 }

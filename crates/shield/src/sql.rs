@@ -92,6 +92,18 @@
 //!   `COUNT(*)`, `COUNT(col)` and `COUNT(DISTINCT col)` over an Identifier
 //!   are allowed (ruling F-j); WHERE comparisons, key-pair joins and GROUP BY
 //!   on one stay allowed when it is not output.
+//! - Plan 49 R49-6 (owner decision D1): with
+//!   [`ValidateOpts::mask_identifiers`], an outermost output R45-13 refuses
+//!   is accepted **only** when it is a plain Identifier-class column (judged
+//!   by origin through CTEs; never an entity key or FK column), and only
+//!   when every block it passes through keeps one record per row: a block
+//!   that aggregates (or is `DISTINCT`) groups by the entity key of its
+//!   table on the same source, or (outermost only) pins that entity by
+//!   `key = :pN`; so two namesakes are never merged into one row. A masked
+//!   output is no `ORDER BY` key (the labels' order would show the values'
+//!   order). Such outputs are listed in [`Validated::masked`]; the template
+//!   filler prints a label for each value, never the value. Everything else
+//!   R45-13 refuses stays `identifier_output`.
 //! - `GROUP BY` plain columns or date expressions; `HAVING` an AND of
 //!   `aggregate op (:pN | literal)`; `ORDER BY` any item above, ASC/DESC;
 //!   `LIMIT n` with an integer literal `n >= 1`, or (plan 49 R49-4, the
@@ -457,6 +469,21 @@ pub struct Validated {
     /// R50-4: every scalar sub-query of the method, in walk order across
     /// all blocks (the CTEs' first).
     pub scalars: Vec<ScalarSub>,
+    /// R49-6: the outermost output column indexes that are masked
+    /// (plain Identifier columns, shown only as labels). Empty unless
+    /// validated with [`ValidateOpts::mask_identifiers`].
+    pub masked: Vec<usize>,
+    /// R49-6: for each index in `masked`, same order, the snapshot
+    /// `table.column` it reads (by origin through CTEs).
+    pub masked_origins: Vec<String>,
+}
+
+/// Validation options (plan 49 R49-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ValidateOpts {
+    /// Owner decision D1: accept a plain Identifier-class output column as
+    /// a masked output instead of refusing it (`identifier_output`).
+    pub mask_identifiers: bool,
 }
 
 /// R49-4: the row count a validated method's `LIMIT` stands for. A
@@ -538,14 +565,28 @@ pub enum ValidatedCheck {
 }
 
 /// Validate one planner method against the schema, the public values and the
-/// draft's parameters. Every bound entity parameter must be used.
+/// draft's parameters. Every bound entity parameter must be used. Strict:
+/// no output is masked ([`validate_opts`] with masking off).
 pub fn validate(
     sql: &str,
     schema: &Schema,
     public: &[PublicValues],
     params: &[Param],
 ) -> Result<Validated, MethodError> {
-    validate_cols(sql, schema, public, params, true).map(|(v, _)| v)
+    validate_opts(sql, schema, public, params, ValidateOpts::default())
+}
+
+/// [`validate`] with options: `mask_identifiers` accepts plain
+/// Identifier-class output columns as masked outputs (R49-6). A caller
+/// validates strictly first and masks only after an `identifier_output`.
+pub fn validate_opts(
+    sql: &str,
+    schema: &Schema,
+    public: &[PublicValues],
+    params: &[Param],
+    o: ValidateOpts,
+) -> Result<Validated, MethodError> {
+    validate_cols(sql, schema, public, params, true, o.mask_identifiers).map(|(v, _)| v)
 }
 
 /// Validate a self-check; each side of `Equal` must give one column. A side
@@ -568,7 +609,7 @@ pub fn validate_check(
         }
         SelfCheck::Equal { a, b } => {
             let scalar = |s: &str| -> R<Validated> {
-                let (v, n) = validate_cols(s, schema, public, params, false)?;
+                let (v, n) = validate_cols(s, schema, public, params, false, false)?;
                 if n != 1 {
                     return fail(ErrorClass::TooManyColumns);
                 }
@@ -588,6 +629,7 @@ fn validate_cols(
     public: &[PublicValues],
     params: &[Param],
     all_entities: bool,
+    mask: bool,
 ) -> R<(Validated, usize)> {
     if sql.len() > METHOD_MAX {
         return fail(ErrorClass::Syntax);
@@ -643,6 +685,9 @@ fn validate_cols(
         block_fps: Vec::new(),
         sub_halves: Vec::new(),
         scalar_block: false,
+        mask,
+        masked: Vec::new(),
+        masked_origins: Vec::new(),
     };
     let out = w.query(&mut q, true)?;
     // Plan 45 final review part 3 (ruling F-h): a date range applied by one
@@ -736,6 +781,8 @@ fn validate_cols(
             order_outputs: w.order_outputs,
             subqueries: w.subqueries,
             scalars,
+            masked: w.masked,
+            masked_origins: w.masked_origins,
         },
         out.len(),
     ))
@@ -793,6 +840,12 @@ struct Item {
     /// Identifier column (by origin through CTEs), or a date function,
     /// non-COUNT aggregate or arithmetic over one.
     ident: bool,
+    /// R49-6: a plain Identifier column whose rows are still one record
+    /// each: read from a base table, or a CTE column every block of which
+    /// kept it so ([`OutCol::keyed`]).
+    keyed: bool,
+    /// R49-6: an outermost output accepted as masked.
+    masked: bool,
 }
 
 impl Item {
@@ -810,6 +863,8 @@ impl Item {
             norm: None,
             key_count: false,
             ident: false,
+            keyed: false,
+            masked: false,
         }
     }
 
@@ -851,6 +906,9 @@ struct OutCol {
     fp: String,
     /// It yields an Identifier-class value (R45-13).
     ident: bool,
+    /// R49-6: a plain Identifier column with one record per row in this
+    /// block and every block before it.
+    keyed: bool,
 }
 
 #[derive(Debug)]
@@ -1188,6 +1246,10 @@ struct Walk<'a> {
     /// being walked: an arithmetic operand is a scalar sub-query, and
     /// nothing else is.
     scalar_block: bool,
+    /// R49-6: plain Identifier outputs of the outermost block are masked.
+    mask: bool,
+    masked: Vec<usize>,
+    masked_origins: Vec<String>,
 }
 
 impl<'a> Walk<'a> {
@@ -1455,12 +1517,17 @@ impl<'a> Walk<'a> {
         }
         sc.aliases = aliases;
         let mut groups = Vec::new();
+        // R49-6: the plain columns grouped, as (source, origin).
+        let mut group_cols: Vec<(usize, (String, String))> = Vec::new();
         match group_by {
             GroupByExpr::Expressions(es, mods) if mods.is_empty() => {
                 for e in es {
                     let it = self.term(e, &sc, true)?;
                     if !it.is_col() {
                         return construct();
+                    }
+                    if let (Kind::Col, Some(s), Some(o)) = (it.kind, it.src, it.origin.clone()) {
+                        group_cols.push((s, o));
                     }
                     groups.push((it.src, it.fp));
                 }
@@ -1498,6 +1565,11 @@ impl<'a> Walk<'a> {
                     return construct();
                 }
                 let it = self.term(&mut o.expr, &sc, true)?;
+                // R49-6: a masked output orders nothing (the labels' order
+                // would show the values' order).
+                if items.iter().any(|(_, x)| x.masked && x.fp == it.fp) {
+                    return fail(ErrorClass::IdentifierOutput);
+                }
                 if self.structural(&it) {
                     return construct();
                 }
@@ -1530,8 +1602,10 @@ impl<'a> Walk<'a> {
         // Addendum (a): in an aggregating block a plain column is grouped,
         // or (outermost only) a column of the source a `key = :pN` pins.
         let aggregating = self.agg_seen || !groups.is_empty() || having.is_some();
+        // R49-6: a block that merges rows (aggregating or DISTINCT).
+        let merging = aggregating || distinct.is_some();
         let mut out = Vec::with_capacity(items.len());
-        for (name, it) in items {
+        for (index, (name, it)) in items.into_iter().enumerate() {
             // M2: COUNT(DISTINCT key) is not a value a CTE passes on.
             if it.key_count && !outer {
                 return construct();
@@ -1542,6 +1616,21 @@ impl<'a> Walk<'a> {
                 if !pin_ok {
                     return construct();
                 }
+            }
+            // R49-6: a plain Identifier column keeps one record per row
+            // when it did so before this block and this block does not
+            // merge rows, or groups by the entity key of the column's
+            // table on the same source, or (outermost) pins that entity.
+            let keyed = it.kind == Kind::Col
+                && it.ident
+                && it.keyed
+                && (!merging || self.one_record(&it, &sc, &group_cols, outer, &pinned));
+            if it.masked {
+                let Some((t, c)) = it.origin.as_ref().filter(|_| keyed) else {
+                    return fail(ErrorClass::IdentifierOutput);
+                };
+                self.masked.push(index);
+                self.masked_origins.push(format!("{t}.{c}"));
             }
             out.push(OutCol {
                 name,
@@ -1557,9 +1646,40 @@ impl<'a> Walk<'a> {
                 unique: it.kind == Kind::Col && groups.len() == 1 && grouped,
                 fp: it.fp,
                 ident: it.ident,
+                keyed,
             });
         }
         Ok(out)
+    }
+
+    /// R49-6: in a block that merges rows, the plain column `it` still
+    /// stands for one record per row: the block groups by the entity key of
+    /// its origin table read from the same source, or (outermost block
+    /// only) a `key = :pN` pins that very base-table source to one record.
+    /// A table with no entity has no key: never (fail closed).
+    fn one_record(
+        &self,
+        it: &Item,
+        sc: &Scope,
+        group_cols: &[(usize, (String, String))],
+        outer: bool,
+        pinned: &[usize],
+    ) -> bool {
+        let (Some(s), Some((t, _))) = (it.src, it.origin.as_ref()) else {
+            return false;
+        };
+        let Some(ent) = self.schema.entity_for(t) else {
+            return false;
+        };
+        let key = (ent.table.clone(), ent.key.clone());
+        if ent.table != *t {
+            return false;
+        }
+        let grouped = group_cols.iter().any(|(gs, o)| *gs == s && *o == key);
+        let base_of_t = sc.sources.get(s).is_some_and(
+            |x| matches!(&x.cols, Cols::Base(ti) if self.schema.tables[*ti].name == *t),
+        );
+        grouped || (outer && base_of_t && pinned.contains(&s))
     }
 
     /// The `SELECT` items of a block, each through [`Walk::output`].
@@ -1852,6 +1972,7 @@ impl<'a> Walk<'a> {
                         it.origin = Some((t.name.clone(), c.name.clone()));
                         it.base = true;
                         it.ident = c.class == ColumnClass::Identifier;
+                        it.keyed = true;
                         let cloud = c.alias.clone().unwrap_or_else(|| c.name.clone());
                         (cloud, c.name.clone(), it)
                     })
@@ -1867,6 +1988,7 @@ impl<'a> Walk<'a> {
                     it.repeats = c.repeats;
                     it.unique = c.unique;
                     it.ident = c.ident;
+                    it.keyed = c.keyed;
                     Some((n.clone(), n, it))
                 })
                 .collect(),
@@ -1972,6 +2094,12 @@ impl<'a> Walk<'a> {
         }
         let names_ident = self.names_ident(&e.to_string(), sc);
         match self.term(e, sc, false) {
+            // R49-6: with masking, a plain Identifier column is a masked
+            // output (its block's key rule is judged in `select`).
+            Ok(mut it) if outer && it.ident && self.mask && self.maskable(&it) => {
+                it.masked = true;
+                Ok(it)
+            }
             Ok(it) if outer && it.ident => fail(ErrorClass::IdentifierOutput),
             Ok(it) => Ok(it),
             Err(err)
@@ -1985,6 +2113,34 @@ impl<'a> Walk<'a> {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// R49-6: a plain column (by origin through CTEs) of a schema column
+    /// classed Identifier that is no entity key and no join column of any
+    /// type (fail closed: a key is structural, never a masked value).
+    fn maskable(&self, it: &Item) -> bool {
+        let Some((t, c)) = it.origin.as_ref() else {
+            return false;
+        };
+        let ident = self
+            .schema
+            .column(t, c)
+            .is_some_and(|x| x.class == ColumnClass::Identifier);
+        let key = self
+            .schema
+            .entities
+            .iter()
+            .any(|e| &e.table == t && &e.key == c)
+            || self
+                .schema
+                .joins
+                .iter()
+                .any(|j| (&j.table == t && &j.column == c) || (&j.entity == t && &j.key == c));
+        it.kind == Kind::Col
+            && it.ident
+            && ident
+            && !key
+            && !self.is_key_col(&(t.clone(), c.clone()))
     }
 
     /// `MIN|MAX|SUM|AVG(col)`, `date(col, …)` or `strftime(fmt, col, …)`

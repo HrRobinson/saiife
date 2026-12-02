@@ -60,6 +60,17 @@ pub struct CalcJob {
     pub checks: Vec<SelfCheck>,
     pub params: Vec<Param>,
     pub caps: Caps,
+    /// Plan 49 R49-6 (owner decision D1): re-validate with masked identifier
+    /// outputs ([`crate::sql::ValidateOpts::mask_identifiers`]); the caller
+    /// sets it only after its strict validation said `identifier_output`.
+    /// Left out of the frame when false, so a strict job's frame is as
+    /// before.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mask_identifiers: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// What the calculator's sandbox gave it (the daemon reports it).

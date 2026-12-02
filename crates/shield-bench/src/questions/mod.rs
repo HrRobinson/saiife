@@ -578,8 +578,8 @@ pub fn build(s: &Subjects) -> Vec<Question> {
                  GROUP BY c.id ORDER BY 3 DESC, c.id LIMIT {n}"
         )
     };
-    // Names are Identifier columns (R45-13), and the N of "top 5" is a
-    // parameter where LIMIT takes a literal: the validator refuses both.
+    // Names are Identifier columns (R45-13): grouped by the customer key,
+    // they print as hidden-value labels (plan 49 T8, owner decision D1).
     let m_top = "SELECT c.first_name, c.last_name, SUM(i.total) AS revenue \
                  FROM invoices i JOIN customers c ON c.id = i.customer_id \
                  WHERE i.issued >= {r1.from} AND i.issued < {r1.to} \
@@ -1340,9 +1340,12 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         "{int(n)} kunder har ingen fakturaer.",
         vec![],
     );
-    // A list of names: `identifier_output` until plan 49 T8 (masked outputs).
+    // A list of names: shown as hidden-value labels (plan 49 T8, owner
+    // decision D1). The method has no `ORDER BY c.id` (a key orders nothing,
+    // G1); the list comes in the snapshot's customer order, which is the
+    // reference's `c.id` order (the compare is row by row).
     let m_none_city = "SELECT c.first_name, c.last_name FROM customers c WHERE c.city = {t:city} \
-                       AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id) ORDER BY c.id";
+                       AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)";
     let c19 = city(19);
     b.add(cat, EN, format!("Which customers in {c19} have never been invoiced?"), Answer,
         Some(format!("SELECT c.first_name, c.last_name FROM customers c WHERE c.city = {} \

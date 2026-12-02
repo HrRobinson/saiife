@@ -62,12 +62,14 @@ fn filled(text: &str, spans: &[(&str, &[&str], &[&str], bool)]) -> Filled {
                 values: vals.iter().map(|v| dec(v)).collect(),
                 dates: dates.iter().map(|d| d.to_string()).collect(),
                 from_param: *fp,
+                masked: false,
             }
         })
         .collect();
     Filled {
         text: text.into(),
         printed,
+        hidden: vec![],
     }
 }
 
@@ -255,9 +257,14 @@ fn never_panics_on_hostile_utf8() {
                 values: vec![dec("1")],
                 dates: vec!["2026-07-01".into()],
                 from_param: next() % 2 == 0,
+                masked: next() % 3 == 0,
             })
             .collect();
-        let f = Filled { text, printed };
+        let f = Filled {
+            text,
+            printed,
+            hidden: vec![],
+        };
         for lang in [Lang::En, Lang::Da] {
             let _ = check_text(&f, &q, lang);
         }
@@ -271,7 +278,9 @@ fn never_panics_on_hostile_utf8() {
             values: vec![],
             dates: vec![],
             from_param: true,
+            masked: false,
         }],
+        hidden: vec![],
     };
     assert!(check_text(&f, "q?", Lang::En).is_err());
 }
@@ -1113,4 +1122,108 @@ fn checker_uses_bound_values_instead() {
     let tpl = parse_template("{int(n)} invoices are over 10.", &cols, &ps, 100).unwrap();
     let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
     check(&method, &tpl, &ps, &f, q, Lang::En, &[]).unwrap();
+}
+
+// ---- plan 49 T8 (R49-6): label spans are sources like parameter spans ----
+
+#[test]
+fn labels_hold_no_digits_and_check_passes() {
+    use saiife_shield::template::{parse_template_masked, MaskedCol};
+    let cols: Vec<String> = ["cpr", "first_name", "n"].map(String::from).to_vec();
+    let m = [
+        MaskedCol {
+            name: "cpr".into(),
+            column: "customers.cpr".into(),
+        },
+        MaskedCol {
+            name: "first_name".into(),
+            column: "customers.first_name".into(),
+        },
+    ];
+    // Enough distinct values to reach two-letter labels (`EN`, `ET` are
+    // Danish number words; a label is never read as one).
+    let rows: Vec<Vec<CellValue>> = (0..140)
+        .map(|i| {
+            vec![
+                CellValue::Text(format!("{:06}-{:04}", 10190 + i, 1000 + i)),
+                CellValue::Text(format!("Name{i}")),
+                CellValue::Int(i64::from(i) + 1),
+            ]
+        })
+        .collect();
+    let rs = ResultSet {
+        columns: cols.clone(),
+        rows,
+        truncated: false,
+        total_rows: None,
+        ms: 0,
+        row_band: "100-999".into(),
+        tie_at_cut: None,
+    };
+    let t = parse_template_masked("{list(cpr, first_name, n)}", &cols, &m, &[], 200).unwrap();
+    for (lang, q) in [
+        (Lang::En, "List the customers."),
+        (Lang::Da, "Vis kunderne."),
+    ] {
+        let f = fill(&t, &rs, &[], lang).unwrap();
+        // Labels hold no digit: every digit of the text is a printed count.
+        let labels: Vec<&str> = f
+            .printed
+            .iter()
+            .filter(|p| p.masked)
+            .map(|p| &f.text[p.start..p.end])
+            .collect();
+        assert_eq!(labels.len(), 280);
+        assert!(labels
+            .iter()
+            .all(|l| !l.bytes().any(|b| b.is_ascii_digit())));
+        assert!(labels.iter().any(|l| l.ends_with(" EN]")));
+        assert!(!f.text.contains("-1000") && !f.text.contains("Name"));
+        let rep = check_text(&f, q, lang).unwrap();
+        assert_eq!(rep.numbers, 140);
+        assert_eq!(rep.from_calc, 140);
+    }
+    // A masked span that is not a label, or not inside a printed list span,
+    // refuses (the checker does not trust the filler's flags blindly).
+    let f = fill(&t, &rs, &[], Lang::En).unwrap();
+    let mut bad = f.clone();
+    let i = bad.printed.iter().position(|p| p.masked).unwrap();
+    bad.printed[i].end += 2;
+    assert!(check_text(&bad, "List the customers.", Lang::En).is_err());
+    let forged = Filled {
+        text: "- [hidden A]".into(),
+        printed: vec![Printed {
+            start: 2,
+            end: 12,
+            values: vec![],
+            dates: vec![],
+            from_param: false,
+            masked: true,
+        }],
+        hidden: vec![],
+    };
+    assert!(check_text(&forged, "Total?", Lang::En).is_err());
+    let forged = Filled {
+        text: "- twice".into(),
+        printed: vec![
+            Printed {
+                start: 0,
+                end: 7,
+                values: vec![],
+                dates: vec![],
+                from_param: false,
+                masked: false,
+            },
+            Printed {
+                start: 2,
+                end: 7,
+                values: vec![],
+                dates: vec![],
+                from_param: false,
+                masked: true,
+            },
+        ],
+        hidden: vec![],
+    };
+    assert!(check_text(&forged, "Total?", Lang::En).is_err());
 }

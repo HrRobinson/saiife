@@ -211,6 +211,8 @@ async fn execute(
             list_cap: st.opts.list_cap,
             ..Caps::default()
         },
+        // Plan 49 T8: strict until the ask flow masks (T9).
+        mask_identifiers: false,
     };
     let answer = match calc::run(ctx, &**snap, job).await {
         Ok(a) => a,

@@ -6,6 +6,15 @@
 //! Formatting is deterministic and locale-aware (en `18,420.00`, da
 //! `18.420,00`). A NULL cell or a non-number given to a number formatter
 //! refuses (`check_failed`): nothing is ever printed as 0 or empty.
+//!
+//! Plan 49 R49-6 (owner decision D1): a masked output column (a plain
+//! Identifier column, [`crate::sql::Validated::masked`]) prints each distinct
+//! `(column, value)` as a label, en `[hidden A]`, da `[skjult A]` (A–Z, then
+//! AA, AB, …), never the value; the labels carry no digit. Only a `list`
+//! slot may show a masked column: any other cell slot (every number
+//! formatter, `date`, `cmp`) naming one is `template_slot`. The values stay
+//! in [`Filled::hidden`] (zeroized on drop; `Debug` shows labels and
+//! columns only), local to the ask, for the touch-gated reveal.
 
 use crate::calc::{CellValue, ResultSet};
 use crate::grammar::{grammar_ok, Seg};
@@ -13,6 +22,7 @@ use crate::lexicon::Candidate;
 use crate::question::Draft;
 use crate::schema::{Bound, ColumnClass, Decimal, Lang, Param, ParamType, Schema};
 use crate::sql::{ErrorClass, MethodError, Validated};
+use zeroize::Zeroizing;
 
 const DETAIL_MAX: usize = 120;
 
@@ -50,11 +60,40 @@ enum Part {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Template {
     parts: Vec<Part>,
+    /// R49-6: the masked output columns a list prints as labels.
+    masked: Vec<MaskedCol>,
+}
+
+/// R49-6: one masked output column: its output name and the snapshot
+/// `table.column` it reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaskedCol {
+    pub name: String,
+    pub column: String,
+}
+
+/// R49-6: the masked output columns of a validated method, named by
+/// `columns` (the method's output names in output order, as the template
+/// is parsed against). An index beyond `columns` names no column and is
+/// left out.
+pub fn masked_cols(v: &Validated, columns: &[String]) -> Vec<MaskedCol> {
+    v.masked
+        .iter()
+        .zip(&v.masked_origins)
+        .filter_map(|(i, o)| {
+            columns.get(*i).map(|n| MaskedCol {
+                name: n.clone(),
+                column: o.clone(),
+            })
+        })
+        .collect()
 }
 
 /// One printed span of `Filled.text` (byte offsets on char boundaries) and the
 /// exact values and dates it shows. `from_param`: the span is a parameter
-/// display; the checker treats the whole span as a source.
+/// display; the checker treats the whole span as a source. `masked`
+/// (R49-6): the span is one hidden-value label, inside a list's span; the
+/// checker treats it like a parameter span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Printed {
     pub start: usize,
@@ -62,12 +101,70 @@ pub struct Printed {
     pub values: Vec<Decimal>,
     pub dates: Vec<String>,
     pub from_param: bool,
+    pub masked: bool,
+}
+
+/// R49-6: one hidden value of an answer: its label (`A`), the snapshot
+/// `table.column` it came from, and the value, zeroized on drop. Local
+/// only: never in an envelope, the outbox, a record or a report.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Hidden {
+    pub label: String,
+    pub column: String,
+    pub value: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hidden")
+            .field("label", &self.label)
+            .field("column", &self.column)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Filled {
     pub text: String,
     pub printed: Vec<Printed>,
+    /// R49-6: the values the labels stand for, in label order.
+    pub hidden: Vec<Hidden>,
+}
+
+/// R49-6: the label word, en `hidden`, da `skjult`.
+fn label_text(label: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("[hidden {label}]"),
+        Lang::Da => format!("[skjult {label}]"),
+    }
+}
+
+/// R49-6: whether `s` is exactly one label (`[hidden A]`, `[skjult AB]`):
+/// the checker accepts a masked span only then.
+pub fn is_label(s: &str) -> bool {
+    let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) else {
+        return false;
+    };
+    let Some(l) = inner
+        .strip_prefix("hidden ")
+        .or_else(|| inner.strip_prefix("skjult "))
+    else {
+        return false;
+    };
+    !l.is_empty() && l.len() <= 4 && l.bytes().all(|b| b.is_ascii_uppercase())
+}
+
+/// The `n`th label (0-based): A..Z, AA..AZ, BA.. (bijective base 26).
+fn nth_label(n: usize) -> String {
+    let mut n = n + 1;
+    let mut out = Vec::new();
+    while n > 0 {
+        n -= 1;
+        out.push(b'A' + (n % 26) as u8);
+        n /= 26;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
 }
 
 fn slot_err(name: &str) -> MethodError {
@@ -114,6 +211,7 @@ fn parse_cell(arg: &str, columns: &[String], list_cap: u32) -> Result<CellRef, M
 fn parse_slot(
     inner: &str,
     columns: &[String],
+    masked: &[MaskedCol],
     params: &[Param],
     list_cap: u32,
 ) -> Result<Slot, MethodError> {
@@ -131,7 +229,15 @@ fn parse_slot(
     } else {
         args_src.split(',').map(str::trim).collect()
     };
-    let cell = |i: usize| parse_cell(args[i], columns, list_cap);
+    // R49-6: a masked column is shown by a list only; every cell slot
+    // (number formatters, `date`, `cmp`) naming one is refused.
+    let cell = |i: usize| {
+        let c = parse_cell(args[i], columns, list_cap)?;
+        if masked.iter().any(|m| m.name == c.col) {
+            return Err(slot_err(args[i]));
+        }
+        Ok(c)
+    };
     let arity = |n: usize| {
         if args.len() == n {
             Ok(())
@@ -223,6 +329,25 @@ pub fn parse_template(
     params: &[Param],
     list_cap: u32,
 ) -> Result<Template, MethodError> {
+    parse_template_masked(s, columns, &[], params, list_cap)
+}
+
+/// [`parse_template`] with the method's masked output columns (R49-6,
+/// [`masked_cols`]): a `list` prints them as labels, and any other slot
+/// naming one is `template_slot`. A masked column that is not an output
+/// column is `template_slot` too (fail closed).
+pub fn parse_template_masked(
+    s: &str,
+    columns: &[String],
+    masked: &[MaskedCol],
+    params: &[Param],
+    list_cap: u32,
+) -> Result<Template, MethodError> {
+    for m in masked {
+        if !columns.contains(&m.name) {
+            return Err(slot_err(&m.name));
+        }
+    }
     let mut parts = Vec::new();
     let mut text = String::new();
     let mut it = s.char_indices().peekable();
@@ -249,7 +374,7 @@ pub fn parse_template(
                     return Err(slot_err(s.get(start..).unwrap_or("")));
                 };
                 let inner = s.get(start..end).unwrap_or("");
-                let slot = parse_slot(inner, columns, params, list_cap)?;
+                let slot = parse_slot(inner, columns, masked, params, list_cap)?;
                 if !text.is_empty() {
                     parts.push(Part::Text(std::mem::take(&mut text)));
                 }
@@ -279,10 +404,31 @@ pub fn parse_template(
         })
         .collect();
     grammar_ok(&segs).map_err(slot_err)?;
-    Ok(Template { parts })
+    Ok(Template {
+        parts,
+        masked: masked.to_vec(),
+    })
 }
 
 impl Template {
+    /// The columns of each `{list(..)}` slot, in template order (R49-6:
+    /// [`fill`] prints a list's masked cells row by row in this order, one
+    /// label span each).
+    pub fn list_columns(&self) -> Vec<&[String]> {
+        self.parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Slot(Slot::List(cols)) => Some(cols.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// R49-6: the masked output columns this template was parsed with.
+    pub fn masked(&self) -> &[MaskedCol] {
+        &self.masked
+    }
+
     /// The parameters a `{param(pN)}` slot shows, in template order, without
     /// repeats.
     pub fn param_slots(&self) -> Vec<&str> {
@@ -823,6 +969,8 @@ struct Out {
     values: Vec<Decimal>,
     dates: Vec<String>,
     from_param: bool,
+    /// R49-6: the label spans in `text` (byte offsets into it).
+    labels: Vec<(usize, usize)>,
 }
 
 impl Out {
@@ -832,11 +980,53 @@ impl Out {
             values: vec![d],
             dates: Vec::new(),
             from_param: false,
+            labels: Vec::new(),
+        }
+    }
+
+    fn plain(t: String) -> Out {
+        Out {
+            text: t,
+            values: Vec::new(),
+            dates: Vec::new(),
+            from_param: false,
+            labels: Vec::new(),
         }
     }
 }
 
-fn fill_slot(s: &Slot, r: &ResultSet, params: &[Param], lang: Lang) -> Result<Out, MethodError> {
+/// R49-6: the label of `v` in masked column `column`: the one it already
+/// has in this answer, else the next free one (recorded in `hidden`).
+fn label_for(v: &CellValue, column: &str, hidden: &mut Vec<Hidden>) -> Result<String, MethodError> {
+    let value = Zeroizing::new(match v {
+        CellValue::Text(t) => t.clone(),
+        CellValue::Int(i) => i.to_string(),
+        CellValue::Real(f) => f.to_string(),
+        _ => return Err(check_failed()),
+    });
+    if let Some(h) = hidden
+        .iter()
+        .find(|h| h.column == column && *h.value == *value)
+    {
+        return Ok(h.label.clone());
+    }
+    let label = nth_label(hidden.len());
+    hidden.push(Hidden {
+        label: label.clone(),
+        column: column.to_string(),
+        value,
+    });
+    Ok(label)
+}
+
+fn fill_slot(
+    s: &Slot,
+    r: &ResultSet,
+    params: &[Param],
+    lang: Lang,
+    masked: &[MaskedCol],
+    hidden: &mut Vec<Hidden>,
+) -> Result<Out, MethodError> {
     let fmt = |c: &CellRef, f: Formatter| -> Result<Out, MethodError> {
         let (t, d) = f(cell(r, c)?, lang).ok_or_else(check_failed)?;
         Ok(Out::num(t, d))
@@ -858,10 +1048,8 @@ fn fill_slot(s: &Slot, r: &ResultSet, params: &[Param], lang: Lang) -> Result<Ou
         Slot::Date(c) => {
             let (t, iso) = format_date(cell(r, c)?, lang).ok_or_else(check_failed)?;
             Ok(Out {
-                text: t,
-                values: Vec::new(),
                 dates: vec![iso],
-                from_param: false,
+                ..Out::plain(t)
             })
         }
         Slot::Cmp(a, b) => {
@@ -875,12 +1063,7 @@ fn fill_slot(s: &Slot, r: &ResultSet, params: &[Param], lang: Lang) -> Result<Ou
                 (std::cmp::Ordering::Less, Lang::Da) => "under",
                 (std::cmp::Ordering::Equal, Lang::Da) => "lig med",
             };
-            Ok(Out {
-                text: w.to_string(),
-                values: Vec::new(),
-                dates: Vec::new(),
-                from_param: false,
-            })
+            Ok(Out::plain(w.to_string()))
         }
         Slot::Param(name) => {
             let p = params
@@ -891,10 +1074,8 @@ fn fill_slot(s: &Slot, r: &ResultSet, params: &[Param], lang: Lang) -> Result<Ou
                 return Err(check_failed());
             }
             Ok(Out {
-                text: p.display.clone(),
-                values: Vec::new(),
-                dates: Vec::new(),
                 from_param: true,
+                ..Out::plain(p.display.clone())
             })
         }
         Slot::Rows => {
@@ -911,12 +1092,7 @@ fn fill_slot(s: &Slot, r: &ResultSet, params: &[Param], lang: Lang) -> Result<Ou
             Ok(Out::num(t, d))
         }
         Slot::List(cols) => {
-            let mut o = Out {
-                text: String::new(),
-                values: Vec::new(),
-                dates: Vec::new(),
-                from_param: false,
-            };
+            let mut o = Out::plain(String::new());
             for row in 0..r.rows.len() {
                 if row > 0 {
                     o.text.push('\n');
@@ -930,6 +1106,14 @@ fn fill_slot(s: &Slot, r: &ResultSet, params: &[Param], lang: Lang) -> Result<Ou
                         row,
                         col: col.clone(),
                     };
+                    // R49-6: a masked column prints its value's label.
+                    if let Some(m) = masked.iter().find(|m| m.name == *col) {
+                        let label = label_for(cell(r, &c)?, &m.column, hidden)?;
+                        let start = o.text.len();
+                        o.text.push_str(&label_text(&label, lang));
+                        o.labels.push((start, o.text.len()));
+                        continue;
+                    }
                     match cell(r, &c)? {
                         // A date cell (ISO `YYYY-MM-DD`, how the snapshot
                         // stores a `DATE`) prints as a date in the
@@ -964,11 +1148,12 @@ pub fn fill(
 ) -> Result<Filled, MethodError> {
     let mut text = String::new();
     let mut printed = Vec::new();
+    let mut hidden = Vec::new();
     for p in &t.parts {
         match p {
             Part::Text(s) => text.push_str(s),
             Part::Slot(s) => {
-                let o = fill_slot(s, r, params, lang)?;
+                let o = fill_slot(s, r, params, lang, &t.masked, &mut hidden)?;
                 let start = text.len();
                 text.push_str(&o.text);
                 printed.push(Printed {
@@ -977,9 +1162,25 @@ pub fn fill(
                     values: o.values,
                     dates: o.dates,
                     from_param: o.from_param,
+                    masked: false,
                 });
+                // Each label is its own masked span, inside the slot's.
+                for (a, b) in o.labels {
+                    printed.push(Printed {
+                        start: start + a,
+                        end: start + b,
+                        values: Vec::new(),
+                        dates: Vec::new(),
+                        from_param: false,
+                        masked: true,
+                    });
+                }
             }
         }
     }
-    Ok(Filled { text, printed })
+    Ok(Filled {
+        text,
+        printed,
+        hidden,
+    })
 }

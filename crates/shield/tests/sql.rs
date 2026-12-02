@@ -8,7 +8,8 @@ use saiife_shield::schema::{
     TableInfo,
 };
 use saiife_shield::sql::{
-    validate, validate_check, EntityFilter, ErrorClass, MethodError, SubQuery, ValidatedCheck,
+    validate, validate_check, validate_opts, EntityFilter, ErrorClass, MethodError, SubQuery,
+    ValidateOpts, ValidatedCheck,
 };
 
 fn col(name: &str, ty: ColType, class: ColumnClass) -> ColumnInfo {
@@ -3972,4 +3973,144 @@ fn scalar_placements_refused() {
     ] {
         assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
     }
+}
+
+// ---- plan 49 T8 (R49-6, owner decision D1): hidden identifier outputs ----
+
+fn masked_ok(sql: &str, s: &Schema) -> saiife_shield::sql::Validated {
+    let o = ValidateOpts {
+        mask_identifiers: true,
+    };
+    match validate_opts(sql, s, &public(), &ps_for(sql), o) {
+        Ok(v) => {
+            prepares(&v.sql);
+            v
+        }
+        Err(e) => panic!("{sql}: refused with masking {e:?}"),
+    }
+}
+
+fn masked_class(sql: &str, s: &Schema) -> ErrorClass {
+    let o = ValidateOpts {
+        mask_identifiers: true,
+    };
+    match validate_opts(sql, s, &public(), &ps_for(sql), o) {
+        Ok(v) => panic!("{sql}: accepted with masking as {}", v.sql),
+        Err(e) => e.class,
+    }
+}
+
+const TOP_NAMES: &str = "SELECT c.first_name, c.last_name, SUM(i.amount) AS s FROM invoices i \
+    JOIN customers c ON c.id = i.customer_id GROUP BY c.id, c.first_name, c.last_name \
+    ORDER BY s DESC LIMIT 5";
+
+#[test]
+fn only_plain_identifier_columns_mask() {
+    use ErrorClass::IdentifierOutput;
+    // A plain Identifier column (by origin) is a masked output.
+    let v = masked_ok(TOP_NAMES, &schema());
+    assert_eq!(v.masked, vec![0, 1]);
+    assert_eq!(
+        v.masked_origins,
+        vec![
+            "customers.first_name".to_string(),
+            "customers.last_name".to_string()
+        ]
+    );
+    for (sql, want) in [
+        ("SELECT c.cpr FROM customers c WHERE c.id = :p1", vec![0]),
+        (
+            "SELECT c.city, c.email FROM customers c WHERE c.city = :p4 ORDER BY c.city",
+            vec![1],
+        ),
+        (
+            "WITH t AS (SELECT c.email AS e FROM customers c) SELECT t.e FROM t",
+            vec![0],
+        ),
+    ] {
+        assert_eq!(masked_ok(sql, &schema()).masked, want, "{sql}");
+    }
+    // Anything else R45-13 refuses stays refused, masking or not.
+    let not_plain = [
+        "SELECT MIN(c.cpr) AS m FROM customers c",
+        "SELECT substr(c.email, 1, 3) AS x FROM customers c",
+        "SELECT c.cpr || '' AS x FROM customers c",
+        "SELECT date(c.cpr) AS d FROM customers c",
+        "SELECT lower(c.email) AS x FROM customers c",
+        "WITH t AS (SELECT c.cpr AS k FROM customers c) SELECT MAX(t.k) AS m FROM t",
+    ];
+    for sql in not_plain {
+        assert_eq!(masked_class(sql, &schema()), IdentifierOutput, "{sql}");
+    }
+    // Without masking all four of the brief are refused as today.
+    for sql in [TOP_NAMES].into_iter().chain(not_plain.into_iter().take(3)) {
+        assert_eq!(refused(sql), IdentifierOutput, "{sql}");
+    }
+    // `validate` is masking off; nothing is masked in a plain method.
+    let v = ok(BALANCE);
+    assert!(v.masked.is_empty() && v.masked_origins.is_empty());
+    assert!(masked_ok(BALANCE, &schema()).masked.is_empty());
+    // A key or FK classed Identifier is structural, never a masked output.
+    let k = ident_keys();
+    for sql in [
+        "SELECT c.id FROM customers c",
+        "SELECT i.customer_id, SUM(i.amount) AS s FROM invoices i GROUP BY i.customer_id",
+    ] {
+        assert_eq!(masked_class(sql, &k), IdentifierOutput, "{sql}");
+    }
+    // A masked output is not an ORDER BY key: the label order would show
+    // the values' order.
+    for sql in [
+        "SELECT c.email AS contact FROM customers c ORDER BY contact",
+        "SELECT c.first_name FROM customers c ORDER BY c.first_name",
+    ] {
+        assert_eq!(masked_class(sql, &schema()), IdentifierOutput, "{sql}");
+    }
+    // A self-check is never masked.
+    let c = saiife_shield::plan::SelfCheck::Equal {
+        a: "SELECT c.cpr FROM customers c WHERE c.id = 1".into(),
+        b: "SELECT COUNT(*) AS n FROM customers c".into(),
+    };
+    assert!(validate_check(&c, &schema(), &public(), &no_entity()).is_err());
+}
+
+#[test]
+fn masked_needs_key_grouping() {
+    use ErrorClass::IdentifierOutput;
+    // Grouped by the names without the key: two namesakes would be summed
+    // into one row.
+    let no_key = "SELECT c.first_name, c.last_name, SUM(i.amount) AS s FROM invoices i \
+        JOIN customers c ON c.id = i.customer_id GROUP BY c.first_name, c.last_name";
+    assert_eq!(masked_class(no_key, &schema()), IdentifierOutput);
+    // With the entity key grouped: one row per customer.
+    let keyed = "SELECT c.first_name, c.last_name, SUM(i.amount) AS s FROM invoices i \
+        JOIN customers c ON c.id = i.customer_id GROUP BY c.id, c.first_name, c.last_name";
+    assert_eq!(masked_ok(keyed, &schema()).masked, vec![0, 1]);
+    // Or the entity pinned by its key parameter.
+    let pinned = "SELECT c.first_name, SUM(i.amount) AS s FROM invoices i \
+        JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1";
+    assert_eq!(masked_ok(pinned, &schema()).masked, vec![0]);
+    // A CTE column that is not a plain column (`MAX(c.email) AS m`) is not
+    // plain by origin.
+    let cte_max = "WITH x AS (SELECT c.city AS city, MAX(c.email) AS m FROM customers c \
+        GROUP BY c.city) SELECT x.m FROM x";
+    assert_eq!(masked_class(cte_max, &schema()), IdentifierOutput);
+    // A CTE that groups by the name without the key merged namesakes.
+    let cte_names = "WITH x AS (SELECT c.first_name AS f, SUM(i.amount) AS s FROM invoices i \
+        JOIN customers c ON c.id = i.customer_id GROUP BY c.first_name) SELECT x.f, x.s FROM x";
+    assert_eq!(masked_class(cte_names, &schema()), IdentifierOutput);
+    // DISTINCT merges namesakes too.
+    assert_eq!(
+        masked_class("SELECT DISTINCT c.first_name FROM customers c", &schema()),
+        IdentifierOutput
+    );
+    // The key grouped through the CTE that carries the name.
+    let cte_keyed = "WITH x AS (SELECT c.id AS cid, c.first_name AS f, SUM(i.amount) AS s \
+        FROM invoices i JOIN customers c ON c.id = i.customer_id \
+        GROUP BY c.id, c.first_name) SELECT x.f, x.s FROM x";
+    assert_eq!(masked_ok(cte_keyed, &schema()).masked, vec![0]);
+    // A non-aggregating list is one row per record (R50-5 anti-join list).
+    let list = "SELECT c.first_name, c.last_name FROM customers c WHERE c.city = :p4 \
+        AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)";
+    assert_eq!(masked_ok(list, &schema()).masked, vec![0, 1]);
 }

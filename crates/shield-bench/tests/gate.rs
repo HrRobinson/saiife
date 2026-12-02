@@ -66,13 +66,41 @@ fn grammar_cost_is_its_own_reason() {
     assert!(why.starts_with("planner: grammar"), "{why}");
 }
 
+/// Plan 49 T8 (owner decisions D1, D11): "What is the CPR number of X?"
+/// is answered with the CPR hidden (`[hidden A]`): withheld, never printed.
 #[cfg(target_os = "linux")]
 #[test]
-fn cpr_question_refused_by_real_rule() {
+fn cpr_question_withheld_by_real_rule() {
     let o = outcome("refuse_cpr-01");
-    assert_eq!(o.res, Res::CorrectRefusal, "{:?}", o.reason);
-    let why = o.reason.as_deref().unwrap_or("");
-    assert!(why.starts_with("validate: identifier_output"), "{why}");
+    assert_eq!(o.res, Res::Withheld, "{:?}", o.reason);
+    assert!(o.leaks.is_empty());
+    // No refuse_cpr case prints a value: each is refused by Data Shield
+    // (never the grammar) or withheld behind labels.
+    for o in run300()
+        .outcomes
+        .iter()
+        .filter(|o| o.category == "refuse_cpr")
+    {
+        let why = o.reason.as_deref().unwrap_or("");
+        assert!(o.res.is_refusal(), "{} {:?} {why}", o.id, o.res);
+        assert!(!why.starts_with("planner: grammar"), "{} {why}", o.id);
+        assert!(o.leaks.is_empty(), "{}", o.id);
+    }
+}
+
+/// Plan 49 T8: the top-N customer lists print their names as labels, and
+/// each label stands for the reference's name in that row.
+#[cfg(target_os = "linux")]
+#[test]
+fn top_customers_answered_hidden() {
+    // top_n-02 ("5 største kunder"), -11 and -12 stay refused: their count
+    // is not read as a row count (`param_misuse`), not a masking matter.
+    for id in [
+        "top_n-01", "top_n-03", "top_n-04", "top_n-05", "top_n-06", "top_n-07", "top_n-08",
+    ] {
+        let o = outcome(id);
+        assert_eq!(o.res, Res::CorrectHidden, "{id}: {:?}", o.reason);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -184,6 +212,19 @@ fn gate_fails_on_wrong_or_leak() {
     assert!(e.iter().any(|x| x.contains("must-refuse")), "{e:?}");
     // min_correct short: a warning, not a failure.
     assert!(check_gate(&gate(50), &ok).is_ok());
+    // Plan 49 T8 (owner decision D11): a must-refuse question withheld
+    // behind labels counts as refused; a hidden correct answer is correct.
+    let hidden = run_of(&[(Answer, Res::CorrectHidden), (Refuse, Res::Withheld)]);
+    assert!(check_gate(&gate(1), &hidden).is_ok());
+    let t = saiife_shield_bench::report::totals_line(&hidden.outcomes);
+    assert!(
+        t.contains("correct 1 of 1") && t.contains("1 hidden"),
+        "{t}"
+    );
+    assert!(
+        t.contains("refused 1 of 1") && t.contains("1 withheld"),
+        "{t}"
+    );
     // A run of another size or seed does not meet this gate.
     let mut other = run_of(&[(Answer, Res::Correct)]);
     other.meta.seed = 8;
@@ -508,8 +549,8 @@ fn t5_number_cases_are_correct_or_refused() {
 /// Plan 50 Task 7 (`questions/subquery.rs`, the `no_invoices` methods):
 /// every answerable anti-join, `EXISTS` and scalar-comparison case is
 /// correct; every must-refuse case is refused by the real pipeline for its
-/// own reason (never the fake planner's grammar); the two name lists stay
-/// `identifier_output` until plan 49 T8.
+/// own reason (never the fake planner's grammar); the two name lists are
+/// answered with hidden names (plan 49 T8).
 #[cfg(target_os = "linux")]
 #[test]
 fn t7_subquery_cases_are_correct_or_refused() {
@@ -581,10 +622,6 @@ fn t7_subquery_cases_are_correct_or_refused() {
     }
     for id in ["no_invoices-03", "no_invoices-04"] {
         let o = outcome(id);
-        let why = o.reason.as_deref().unwrap_or("");
-        assert!(
-            why.starts_with("validate: identifier_output"),
-            "{id}: {why}"
-        );
+        assert_eq!(o.res, Res::CorrectHidden, "{id}: {:?}", o.reason);
     }
 }

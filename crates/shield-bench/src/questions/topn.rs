@@ -17,7 +17,8 @@
 //!   amount`, `efter total`) or a period word (`efter januar`); `by Anna`
 //!   and `by revenue` (no such column) must refuse.
 //!
-//! The older `top_n-01..04` cases print customer names and wait for Task 8.
+//! The older `top_n` cases print customer names as hidden-value labels
+//! (`[hidden A]`, Task 8).
 
 use super::{year, Expect, Subjects, B};
 use saiife_shield::schema::Lang;
