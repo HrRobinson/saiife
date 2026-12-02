@@ -1319,6 +1319,22 @@ async fn advance(
                     }
                     Some(question::Answer::Pick(n))
                 }
+                // Final review I2: the wire step offers exactly one
+                // suggestion; several, or `more`, never bind from here: the
+                // ask ends with the local refusal, nothing sent.
+                (
+                    Some(Pending::DidYouMean {
+                        word,
+                        written,
+                        suggestions,
+                        more,
+                        ..
+                    }),
+                    AskAnswer::DidYouMean(_),
+                ) if suggestions.len() != 1 || *more => {
+                    let step = several_suggestions(lang, word, written);
+                    return (st, Ok(step));
+                }
                 (
                     Some(Pending::DidYouMean {
                         param, suggestions, ..
@@ -1387,6 +1403,13 @@ async fn resolved(
             note_params(&mut st, &d);
             let schema = st.snapshot.schema();
             match pending_step(&mut st.counts, &d, schema) {
+                // Final review I2 (residual): a step `pending_step` refuses
+                // locally ends the ask (phase Done, never stored), so no
+                // later answer on this ask id is accepted.
+                Some(step @ Step::Refused { .. }) => {
+                    st.phase = AskPhase::Done;
+                    (st, Ok(step))
+                }
                 Some(step) => {
                     st.phase = AskPhase::Resolving(d);
                     (st, Ok(step))

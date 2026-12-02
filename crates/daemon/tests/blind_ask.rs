@@ -779,8 +779,17 @@ async fn yearless_period_refuses_without_sending() {
     let f = fx(t.path(), &[balance()]).await;
     // Plan 49 T4 asks for the year; the wire has no such prompt yet, so a
     // prompt that cannot be shown refuses locally (fail closed).
-    let (_, step) = ask_q(&f, "What was the revenue in Q3?").await;
+    let (id, step) = ask_q(&f, "What was the revenue in Q3?").await;
     assert_refused(&step, "bad_literal", "no year given");
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    // Final review I2 (residual): the refusal ended the ask.
+    let v = answer_as(&f, OWN, &id, json!({"pick": 1})).await;
+    assert_eq!(
+        err(&v),
+        ("bad_request".to_string(), ask::NO_SUCH_ASK.to_string()),
+        "{v}"
+    );
     assert!(outbox(&f).is_empty());
     assert!(records(&f, "blind_send").is_empty());
 }
@@ -799,12 +808,26 @@ async fn several_suggestions_refuse_without_sending() {
             "Emia Jensen",
             SpanLabel::Person,
         )]))));
-    let (_, step) = ask_q(&f, "What is the balance of Emia Jensen?").await;
+    let (id, step) = ask_q(&f, "What is the balance of Emia Jensen?").await;
     assert_refused(
         &step,
         "no_match",
         "no customer named \"Emia Jensen\" (more names are as close; type the name in full)",
     );
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    // The refusal ended the ask: a later "yes" on the same id binds nothing.
+    for a in [
+        json!({"did_you_mean": true}),
+        json!({"did_you_mean": false}),
+    ] {
+        let v = answer_as(&f, OWN, &id, a).await;
+        assert_eq!(
+            err(&v),
+            ("bad_request".to_string(), ask::NO_SUCH_ASK.to_string()),
+            "{v}"
+        );
+    }
     assert!(outbox(&f).is_empty());
     assert!(records(&f, "blind_send").is_empty());
     // One suggestion keeps the (y/N) step.
