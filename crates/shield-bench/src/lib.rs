@@ -56,16 +56,20 @@ pub const PHASES_FILE: &str = "build-phases.json";
 
 /// The `saiife` binary next to the running executable: the bench's own
 /// target dir (`target/release/shield-bench` → `target/release/saiife`), or
-/// for a test binary one level up (`target/debug/deps/…` →
-/// `target/debug/saiife`). `SAIIFE_CALC_BIN` overrides it.
+/// for a test binary up to four levels up (`target/debug/deps/…` or
+/// `target/debug/build/<pkg>/<hash>/out/…` → `target/debug/saiife`).
+/// `SAIIFE_CALC_BIN` overrides it.
 pub fn default_calc_bin() -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("SAIIFE_CALC_BIN") {
         return Ok(PathBuf::from(p));
     }
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let name = format!("saiife{}", std::env::consts::EXE_SUFFIX);
+    // `target/debug/deps/bench-<hash>` (2 levels to `target/debug`), or
+    // Cargo's newer build-dir layout `target/debug/build/<pkg>/<hash>/out/
+    // bench-<hash>` (5 levels).
     let mut dir = exe.parent();
-    for _ in 0..2 {
+    for _ in 0..5 {
         let Some(d) = dir else { break };
         let p = d.join(&name);
         if p.is_file() {
