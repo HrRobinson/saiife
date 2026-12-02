@@ -52,11 +52,20 @@ struct TestBroker {
 
 impl TestBroker {
     /// The temp tree, no config and no broker yet. Only the runner and SYSTEM can use it, as
-    /// `check_private_dir` asks of the broker's own dirs.
+    /// `check_private_dir` asks of the broker's own dirs. It sits in a folder that Users may
+    /// write, so with no seam a system file in the tree is planted on every runner: the
+    /// runner is the built-in Administrator (`LA`), so a tree only it can write is rightly
+    /// trusted, and the folders above the runner's temp dir differ between runner VMs.
     fn prepare(test: &str) -> TestBroker {
         let root = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
         let me = me();
-        let top = root.path().join("t");
+        let open = root.path().join("o");
+        acl::create_dir_with_sddl(
+            &open,
+            &format!("O:{me}D:PAI(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BU)"),
+        )
+        .unwrap();
+        let top = open.join("t");
         acl::create_dir_with_sddl(
             &top,
             &format!("O:{me}D:PAI(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)"),
