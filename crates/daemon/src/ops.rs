@@ -1357,6 +1357,9 @@ pub async fn dispatch_conn(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     }
     #[cfg(unix)]
     drop(conn.take_out_fds());
+    // Each handler's future is boxed: unboxed, this future holds the largest
+    // of them inline, and a debug build copies it into every caller's frame
+    // (hundreds of KiB: the cloud_sign tests overflowed a 2 MiB test stack).
     match req.op.as_str() {
         #[cfg(all(test, unix))]
         TEST_FDS_OP => test_fds(conn, req.id),
@@ -1368,7 +1371,7 @@ pub async fn dispatch_conn(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
             "box.fds is taken by a unix control connection only",
         ),
         OP_APPROVAL_LIST | OP_APPROVAL_SHOW | OP_APPROVAL_DECIDE | OP_APPROVAL_CREATE
-        | OP_GRANT_CONSUME => crate::approval_ops::handle(ctx, conn, req).await,
+        | OP_GRANT_CONSUME => Box::pin(crate::approval_ops::handle(ctx, conn, req)).await,
         // Machine local only: the touch admin ops (enrol, remove, list,
         // test) trust that this peer reached the local socket, the only
         // transport `dispatch_conn` serves today (`Conn` names none). A
@@ -1377,24 +1380,32 @@ pub async fn dispatch_conn(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         | saiife_ipc::msg::OP_TOUCH_ENROL
         | saiife_ipc::msg::OP_TOUCH_REMOVE
         | saiife_ipc::msg::OP_TOUCH_LIST
-        | saiife_ipc::msg::OP_TOUCH_CHECK => crate::touch_ops::handle(ctx, conn, req).await,
+        | saiife_ipc::msg::OP_TOUCH_CHECK => {
+            Box::pin(crate::touch_ops::handle(ctx, conn, req)).await
+        }
         OP_HELLO => hello_in(req.id, ctx.mode.as_str()),
-        OP_AUDIT_APPEND => append(ctx, conn, req).await,
+        OP_AUDIT_APPEND => Box::pin(append(ctx, conn, req)).await,
         OP_HOOK_BEGIN => hook_begin(ctx, conn, req),
         OP_HOOK_BIND => hook_bind(ctx, conn, req),
         OP_STATUS => status(ctx, req.id),
-        OP_AUDIT_ROTATE_KEY => rotate_key(ctx, peer, req.id).await,
-        saiife_ipc::msg::OP_AUDIT_QUERY => crate::audit_query::handle(ctx, peer, req).await,
-        OP_SECRET_LEASE => crate::secret_ops::lease(ctx, peer, req).await,
-        OP_CLOUD_LEASE => crate::cloud_ops::lease(ctx, peer, req).await,
-        OP_SECRET_ADD | OP_SECRET_ROTATE | OP_SECRET_REMOVE | OP_SECRET_LIST => {
-            crate::secret_ops::handle(ctx, peer, req).await
+        OP_AUDIT_ROTATE_KEY => Box::pin(rotate_key(ctx, peer, req.id)).await,
+        saiife_ipc::msg::OP_AUDIT_QUERY => {
+            Box::pin(crate::audit_query::handle(ctx, peer, req)).await
         }
-        OP_API_CALL | OP_API_LIST | OP_API_RESULT => crate::api_ops::handle(ctx, peer, req).await,
-        OP_API_TOKEN => crate::api_ops::token(ctx, peer, req.id).await,
-        OP_MCP_LIST | OP_MCP_CALL => crate::mcp_ops::handle(ctx, peer, req).await,
-        OP_LOCKDOWN_SET => crate::lockdown::set(ctx, conn, req).await,
-        OP_POLICY_SHOW | OP_POLICY_RELOAD => crate::policy_ops::handle(ctx, peer, req).await,
+        OP_SECRET_LEASE => Box::pin(crate::secret_ops::lease(ctx, peer, req)).await,
+        OP_CLOUD_LEASE => Box::pin(crate::cloud_ops::lease(ctx, peer, req)).await,
+        OP_SECRET_ADD | OP_SECRET_ROTATE | OP_SECRET_REMOVE | OP_SECRET_LIST => {
+            Box::pin(crate::secret_ops::handle(ctx, peer, req)).await
+        }
+        OP_API_CALL | OP_API_LIST | OP_API_RESULT => {
+            Box::pin(crate::api_ops::handle(ctx, peer, req)).await
+        }
+        OP_API_TOKEN => Box::pin(crate::api_ops::token(ctx, peer, req.id)).await,
+        OP_MCP_LIST | OP_MCP_CALL => Box::pin(crate::mcp_ops::handle(ctx, peer, req)).await,
+        OP_LOCKDOWN_SET => Box::pin(crate::lockdown::set(ctx, conn, req)).await,
+        OP_POLICY_SHOW | OP_POLICY_RELOAD => {
+            Box::pin(crate::policy_ops::handle(ctx, peer, req)).await
+        }
         // Workspace (plan 29): machine side, control socket only.
         saiife_ipc::msg::OP_WORKSPACE_PAIR_BEGIN
         | saiife_ipc::msg::OP_WORKSPACE_PAIR_STATUS
@@ -1402,11 +1413,15 @@ pub async fn dispatch_conn(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         | saiife_ipc::msg::OP_WORKSPACE_DEVICES
         | saiife_ipc::msg::OP_WORKSPACE_REVOKE
         | saiife_ipc::msg::OP_WORKSPACE_HUB_RELEASE => {
-            crate::workspace_ops::handle(ctx, conn, req).await
+            Box::pin(crate::workspace_ops::handle(ctx, conn, req)).await
         }
-        op if crate::box_ops::OPS.contains(&op) => crate::box_ops::handle(ctx, conn, req).await,
+        op if crate::box_ops::OPS.contains(&op) => {
+            Box::pin(crate::box_ops::handle(ctx, conn, req)).await
+        }
         // Data Shield (plan 47): control socket, machine local only.
-        op if crate::blind::OPS.contains(&op) => crate::blind::ops::handle(ctx, conn, req).await,
+        op if crate::blind::OPS.contains(&op) => {
+            Box::pin(crate::blind::ops::handle(ctx, conn, req)).await
+        }
         other => {
             // An fd op this daemon does not serve: what it was passed goes.
             #[cfg(unix)]
