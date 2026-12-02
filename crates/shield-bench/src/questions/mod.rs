@@ -117,6 +117,8 @@ pub struct Subjects {
     pub no_invoices: Vec<Cust>,
     /// A unique full name, invoiced, every invoice paid.
     pub only_paid: Vec<Cust>,
+    /// A unique full name with a payment on an open invoice (plan 51).
+    pub part_paid: Vec<Cust>,
     /// (customer, nickname): a unique single first name with a nickname.
     pub nick: Vec<(Cust, &'static str)>,
     pub cities: Vec<String>,
@@ -175,6 +177,14 @@ pub fn subjects(conn: &Connection) -> Result<Subjects, String> {
     )?;
     let no_invoices = custs(conn, &format!("{base} n.k = 1 AND i.id IS NULL{order}"))?;
     let only_paid = custs(conn, &format!("{base} n.k = 1 AND i.unpaid = 0{order}"))?;
+    let part_paid = custs(
+        conn,
+        &format!(
+            "{base} n.k = 1 AND c.first_name NOT LIKE '% %' AND c.id IN \
+             (SELECT x.customer_id FROM invoices x JOIN payments p ON p.invoice_id = x.id \
+             WHERE x.status = 'open'){order}"
+        ),
+    )?;
     let mut nick = Vec::new();
     for (full, nickname) in NICKNAMES {
         let v = custs(
@@ -211,6 +221,7 @@ pub fn subjects(conn: &Connection) -> Result<Subjects, String> {
         namesakes,
         no_invoices,
         only_paid,
+        part_paid,
         nick,
         cities,
         products,
@@ -308,6 +319,7 @@ impl B {
     }
 }
 
+mod balance;
 mod literals;
 mod names;
 mod numbers;
@@ -327,6 +339,7 @@ pub fn extra(s: &Subjects) -> Vec<Question> {
     topn::add(&mut b, s);
     numbers::add(&mut b, s);
     subquery::add(&mut b, s);
+    balance::add(&mut b, s);
     b.out
 }
 
@@ -373,15 +386,25 @@ use Expect::{Answer, Refuse};
 // the planner reads in the cloud schema).
 const M_TOTAL: &str = "SELECT SUM(i.total) AS total FROM invoices i \
      JOIN customers c ON c.id = i.customer_id WHERE c.id = {c1}";
-// What is owed: the open and overdue totals less their part payments. That
-// needs an outer join (an open invoice may have no payment), which R45-1
-// has not got; nor does it join payments to invoices (only entity keys have
-// declared key pairs, and invoices is not an entity).
+// What is owed: the open and overdue totals less their part payments
+// (plan 51 R51-2, the balance shape): payments pre-summed per invoice in a
+// child CTE, left-joined on the declared row key `invoices.id` (an open
+// invoice may have no payment, which counts 0). Under the customer pin the
+// parent sum is the existence-backed zero (D51-3): a customer with
+// invoices, none of them open, owes 0; one with no invoices at all is
+// still refused by the existence check.
+pub(crate) const M_OWED: &str =
+    "WITH pd AS (SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid \
+     FROM payments p GROUP BY p.invoice_id) \
+     SELECT COALESCE(SUM(i.total), 0) - COALESCE(SUM(pd.paid), 0) AS owed FROM invoices i \
+     JOIN customers c ON c.id = i.customer_id LEFT JOIN pd ON pd.invoice_id = i.id \
+     WHERE c.id = {c1} AND i.status IN ('open', 'overdue')";
 fn m_owed() -> String {
-    grammar("LEFT JOIN")
+    M_OWED.to_string()
 }
-// The planner writes this one; the validator judges the payments join.
-const M_PAID: &str = "SELECT SUM(p.amount) AS paid FROM payments p \
+// What a customer has paid: payments joined to invoices on the declared row
+// key `invoices.id` (plan 51 R51-1), then to the customer.
+pub(crate) const M_PAID: &str = "SELECT SUM(p.amount) AS paid FROM payments p \
      JOIN invoices i ON i.id = p.invoice_id JOIN customers c ON c.id = i.customer_id WHERE c.id = {c1}";
 const M_COUNT_INV: &str = "SELECT COUNT(*) AS n FROM invoices i \
      JOIN customers c ON c.id = i.customer_id WHERE c.id = {c1}";
@@ -519,7 +542,8 @@ pub fn build(s: &Subjects) -> Vec<Question> {
         );
     }
     for (i, c) in s.only_paid.iter().take(2).enumerate() {
-        // Owes nothing: the right answer is 0.00 (the reference coalesces).
+        // Owes nothing: the right answer is 0.00 (the reference coalesces),
+        // which the existence-backed parent zero prints (plan 51 D51-3).
         let n = c.name();
         let (lang, text) = if i == 0 {
             (EN, format!("How much does {n} owe?"))
@@ -556,13 +580,15 @@ pub fn build(s: &Subjects) -> Vec<Question> {
                 "{param(c1)} skylder {money(owed)}.",
             )
         };
+        // The city the coworker named is a text parameter: the method
+        // uses it (an unused parameter is `param_misuse`).
         b.add(
             cat,
             lang,
             text,
             Answer,
             Some(owed_ref(c.id)),
-            &m_owed(),
+            &format!("{M_OWED} AND c.city = {{t:city}}"),
             t,
             vec![means(c, &n)],
         );

@@ -1,8 +1,9 @@
 //! Builds the Data Shield dataset from the generated SQLite file with the
 //! real plan 43 pipeline: stage the snapshot, take the classifier's
 //! proposals as a user who accepts every suggestion would (a refused
-//! `public` becomes `sensitive`), declare the two entities, finish (lexicon,
-//! public values, keyed index, allow list) with a fixed test key.
+//! `public` becomes `sensitive`), declare the two entities and the invoices
+//! row key with its two joins (plan 51), finish (lexicon, public values,
+//! keyed index, allow list) with a fixed test key.
 
 use crate::report::BuildPhase;
 use crate::rss;
@@ -12,7 +13,9 @@ use saiife_shield::dataset::{
 };
 use saiife_shield::index::{read_allow, AllowList, IndexKey, KnownIndex, ALLOW_FILE};
 use saiife_shield::lexicon::Lexicon;
-use saiife_shield::schema::{ColumnClass, ColumnInfo, EntitySpec, Schema, TableInfo};
+use saiife_shield::schema::{
+    ColumnClass, ColumnInfo, EntitySpec, KeyJoin, RowKey, Schema, TableInfo,
+};
 use saiife_shield::source::SqliteSource;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -111,8 +114,11 @@ pub fn build(source: &Path, root: &Path) -> Result<Built, String> {
         dataset: name.parse().map_err(|_| "a bad dataset name".to_string())?,
         tables,
         entities,
-        joins: vec![],
-        row_keys: vec![],
+        joins: invoice_joins(),
+        row_keys: vec![RowKey {
+            table: "invoices".into(),
+            column: "id".into(),
+        }],
     };
     let mut timeline: Vec<BuildPhase> = Vec::new();
     let mut cur: Option<(Phase, Instant)> = None;
@@ -150,6 +156,22 @@ pub fn build(source: &Path, root: &Path) -> Result<Built, String> {
         classes,
         bytes: dir_bytes(root),
     })
+}
+
+/// Plan 51 (R51-1): `invoices.id` is a declared row key (invoices is no
+/// entity), and payments and invoice lines join it by hand (row keys have
+/// no naming convention). `finish` adds the conventional customer and
+/// product joins.
+pub fn invoice_joins() -> Vec<KeyJoin> {
+    ["payments", "invoice_lines"]
+        .into_iter()
+        .map(|t| KeyJoin {
+            entity: "invoices".into(),
+            key: "id".into(),
+            table: t.into(),
+            column: "invoice_id".into(),
+        })
+        .collect()
 }
 
 /// The bench's two entities: customers (first and last name, shown with the

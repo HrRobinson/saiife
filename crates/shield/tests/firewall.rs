@@ -2241,3 +2241,57 @@ fn signable_ranges_match_showable() {
         assert!(!char_form_ok(c), "{c}");
     }
 }
+
+/// Plan 51 R51-1/R51-6: a declared row-key relation reaches the planner in
+/// `schema.joins` with a key side that is no entity (`invoices.id` here),
+/// and the firewall passes it; a key side that is neither an entity's
+/// column nor an INTEGER column stays `bad_part`.
+#[test]
+fn row_key_joins_pass_the_firewall() {
+    use saiife_shield::schema::RowKey;
+    let f = fx_with(|s| {
+        s.entities.retain(|e| e.table != "invoices");
+        s.row_keys = vec![RowKey {
+            table: "invoices".into(),
+            column: "id".into(),
+        }];
+    });
+    let mut s = session(&f);
+    let mut base = envelope(&f, &mut s, &clean_draft(&f));
+    assert!(base
+        .schema
+        .tables
+        .iter()
+        .any(|t| t.name == "invoices" && t.entity.is_none()));
+    // A name-level stand-in for `payments.invoice_id -> invoices.id` (the
+    // fixture has no payments table): the FK side is an INTEGER column of
+    // another table.
+    base.schema.joins.push(CloudJoin {
+        entity: "invoices".into(),
+        key: "id".into(),
+        table: "customers".into(),
+        column: "id".into(),
+    });
+    base.schema.joins.sort();
+    let ji = base
+        .schema
+        .joins
+        .iter()
+        .position(|j| j.entity == "invoices")
+        .unwrap();
+    let nodet = none();
+    let w = fw(&f, &nodet, &[]);
+    let h = hits(w.check_outgoing(&base, base.lang).unwrap());
+    assert!(
+        !h.contains(&bad_part(&format!("schema.joins[{ji}]"))),
+        "{h:?}"
+    );
+    // A text key side on a non-entity table is refused.
+    let mut e = base.clone();
+    e.schema.joins[ji].key = "status".into();
+    let h = hits(w.check_outgoing(&e, e.lang).unwrap());
+    assert!(
+        h.contains(&bad_part(&format!("schema.joins[{ji}]"))),
+        "{h:?}"
+    );
+}

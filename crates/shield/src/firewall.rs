@@ -9,7 +9,8 @@
 //!    `retry.error_class` is a plan 45 planner class ([`PLANNER_ERROR_CLASSES`],
 //!    ruling P-20) and `retry.previous_method_sha256` is `sha256:` and 64
 //!    lowercase hex; every name of a schema join is a table or column of
-//!    the envelope's own schema (plan 48 C1); every synthetic value has the exact shape the generator
+//!    the envelope's own schema (plan 48 C1; a key side that is no entity
+//!    must be an INTEGER column, plan 51's row key); every synthetic value has the exact shape the generator
 //!    (`synth.rs`, R44-6) makes for its column. A part that fails is
 //!    `bad_part` (`oversize` for a size).
 //! 2. **Known values.** Every token and every 2-4-token window of every
@@ -688,15 +689,18 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
     }
 
     // The joins (plan 48 C1): every name is one of the envelope's own
-    // tables and columns (an entity table and its column; another table
-    // and its INTEGER column), from the allow list, no duplicates.
+    // tables and columns (the key side: an entity table and its column, or
+    // plan 51's declared row key, an INTEGER column of a table that need
+    // not be an entity; the FK side: another table and its INTEGER
+    // column), from the allow list, no duplicates. Names only: the
+    // validator judges a join against the dataset's declared pairs.
     for (ji, j) in e.schema.joins.iter().enumerate() {
         let jp = format!("schema.joins[{ji}]");
         let table = |n: &str| e.schema.tables.iter().find(|t| t.name == n);
         let column =
             |t: &str, c: &str| table(t).and_then(|t| t.columns.iter().find(|x| x.name == c));
-        let ok = table(&j.entity).is_some_and(|t| t.entity.is_some())
-            && column(&j.entity, &j.key).is_some()
+        let entity = table(&j.entity).is_some_and(|t| t.entity.is_some());
+        let ok = column(&j.entity, &j.key).is_some_and(|c| entity || c.ty == ColType::Integer)
             && j.table != j.entity
             && column(&j.table, &j.column).is_some_and(|c| c.ty == ColType::Integer)
             && [&j.entity, &j.key, &j.table, &j.column]

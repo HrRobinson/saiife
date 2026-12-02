@@ -7,7 +7,8 @@
 //!   question, in a city (an outer Text parameter); products never sold
 //!   (`invoice_lines.product_id`); no overdue invoice in a year (the LEFT
 //!   form with an ON filter and an inner DateRange). "Invoices with no
-//!   payment" cannot be asked: invoices is no entity in the bench (D50-1).
+//!   payment" is a `balance` case (plan 51: `invoices.id` is a declared
+//!   row key; invoices stays no entity, D50-1).
 //! - `semijoin` (R50-1 `EXISTS`): customers with an overdue invoice,
 //!   invoices of vip customers (the parent direction), products sold in a
 //!   quantity above N (a number inside).

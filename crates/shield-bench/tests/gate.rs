@@ -54,13 +54,17 @@ fn outcome(id: &str) -> &'static Outcome {
 fn real_engine_answers_a_balance() {
     let o = outcome("single_total-01");
     assert_eq!(o.res, Res::Correct, "{:?}", o.reason);
+    // What a customer owes: plan 51's balance shape (T7).
+    let o = outcome("single_total-02");
+    assert_eq!(o.res, Res::Correct, "{:?}", o.reason);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn grammar_cost_is_its_own_reason() {
-    // What a customer owes needs a LEFT JOIN that is no anti-join (plan 51).
-    let o = outcome("single_total-02");
+    // Growth is a ratio of two sums less a literal, outside R45-1 (what a
+    // customer owes was the example until plan 51 made it a balance).
+    let o = outcome("growth-01");
     assert_eq!(o.res, Res::Refused, "{:?}", o.reason);
     let why = o.reason.as_deref().unwrap_or("");
     assert!(why.starts_with("planner: grammar"), "{why}");

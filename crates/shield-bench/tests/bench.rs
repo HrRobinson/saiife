@@ -1,5 +1,5 @@
 //! The bench end to end on a tiny dataset, in a temp dir (never the source
-//! tree): about 200-300 questions, every outcome classified, no WRONG answer and
+//! tree): about 200-340 questions, every outcome classified, no WRONG answer and
 //! no LEAK. Linux only (the bench refuses elsewhere); it needs the `saiife`
 //! binary (the calculator) next to the test's target dir, or
 //! `SAIIFE_CALC_BIN`.
@@ -29,7 +29,7 @@ fn tiny_run_has_no_wrong_answers() {
     };
     let r = saiife_shield_bench::bench(&work, &opts).unwrap();
     assert!(
-        (180..=300).contains(&r.outcomes.len()),
+        (180..=340).contains(&r.outcomes.len()),
         "{} questions",
         r.outcomes.len()
     );
@@ -50,4 +50,42 @@ fn tiny_run_has_no_wrong_answers() {
         .all(|o| o.res.is_refusal()));
     let md = saiife_shield_bench::report::markdown(&r.meta, &r.outcomes);
     assert!(md.contains("### Per category"));
+}
+
+/// Plan 51 T7: the owed cases are real balance methods, never a grammar
+/// marker the fake planner refuses.
+#[test]
+fn owed_method_is_real() {
+    use saiife_shield_bench::questions::{build, Cust, Prod, Subjects};
+    let cust = |id: i64, first: &str, last: &str| Cust {
+        id,
+        first: first.into(),
+        last: last.into(),
+        city: "Århus".into(),
+    };
+    let s = Subjects {
+        unique: (1..=40).map(|i| cust(i, "Søren", "Bækgaard")).collect(),
+        namesakes: (41..=44).map(|i| cust(i, "Anna", "Berg")).collect(),
+        no_invoices: vec![cust(50, "Åse", "Ørum")],
+        only_paid: vec![cust(51, "Mette", "Lund"), cust(52, "Jens", "Holm")],
+        part_paid: vec![cust(54, "Ditte", "Krogh")],
+        nick: vec![(cust(53, "Kristian", "Dahl"), "Kris")],
+        cities: vec!["Århus".into(), "Odense".into()],
+        products: vec![Prod {
+            id: 1,
+            name: "Æble".into(),
+        }],
+    };
+    let qs = build(&s);
+    let marked: Vec<_> = qs
+        .iter()
+        .filter(|q| matches!(q.category, "single_total" | "typos" | "nicknames"))
+        .filter(|q| q.method.starts_with("!grammar:"))
+        .map(|q| q.id.clone())
+        .collect();
+    assert!(
+        marked.is_empty(),
+        "owed cases with a grammar marker: {marked:?}"
+    );
+    assert!(qs.iter().any(|q| q.category == "balance"));
 }

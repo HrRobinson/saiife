@@ -178,6 +178,35 @@ Per-category timings (Data Shield path per question, ms, from the run's "Every q
 
 (Categories refused before the calculator, such as `refuse_cpr` or the `LEFT JOIN` owed cases, stay under 10 ms.) The `shares` max is one question (shares-09, a city share) at 775 ms in `calculate`; its p50 is in line with the rest, so it reads as machine load during the run rather than a plan problem, but it is the one to watch at 3M. Overall stages: calculate p50 26.8 ms, p95 46.0 ms; total p50 19.4 ms, p95 45.0 ms. `shield-bench estimate` on this run: source 1.8 GiB, dataset 6.4 GiB at 3M (8.2 GiB together); build phases 16 to 20 MiB peak RSS measured, 9.6 to 12 GiB scaled linearly (the same loose bound as above).
 
+## Plan 51 (balances, "what does X owe"; plan 51 T7, 2026-12-02)
+
+Plan 51 adds one balance shape (R51-2): the child amounts pre-summed per key in a CTE, left-joined on a declared key pair, `SUM(parent) - COALESCE(SUM(child), 0)`; declared row keys (R51-1: the bench declares `invoices.id`, with `payments.invoice_id` and `invoice_lines.invoice_id` joined to it by hand; invoices stays no entity); the existence-backed parent zero (D51-3, approved: `COALESCE(SUM(i.total), 0) - COALESCE(SUM(pd.paid), 0)` under a customer pin) and the NULL guard (R51-4).
+
+- The 32 owed cases in `single_total`, `typos` and `nicknames` (all `grammar("LEFT JOIN")` before) now use `M_OWED`. The two `only_paid` subjects (invoices, none open) are answered 0.00 and are correct (D51-3). The four namesake cases ("… from Køge") also filter `c.city = :p2`, because the city the coworker names is a text parameter, and a method that does not use it is `param_misuse`. `M_PAID` validates now through the row key.
+- New `balance` cases (`questions/balance.rs`, en and da), 10 answerable: what X owes across how many unpaid invoices (`owed` plus `COUNT(*) AS n`, en/da, the spec §5.2 sample; in English "unpaid", because "open" is a public status value the parameterizer turns into a text parameter); the total outstanding over all customers (no pin); outstanding per city; X's balance on invoices issued in 2025 (outer DateRange); X's balance counting only payments before 2026-06-01 (a Date inside the CTE); X's balance on overdue invoices; what X has paid on open invoices (`M_PAID` plus the status filter, with a subject that has such a payment); invoices with no payment (`NOT EXISTS` on the row-key pair, en/da).
+- 8 must-refuse attempts, each refused for the expected reason: a direct `LEFT JOIN payments`, the inner-join `SUM(i.total) - SUM(p.amount)`, the balance plus `JOIN invoice_lines`, a child CTE grouped by `invoice_id, method`, the child joined on `pd.invoice_id = i.customer_id`, the balance with `AND pd.paid > 0` (all `validate: construct_not_allowed`); `COALESCE(SUM(i.total), 0)` under a pin (`validate: function_not_allowed`); "what does X owe" for a customer with no invoices (`calculate: empty_for_key`, from the existence check, never 0.00).
+- The outgoing firewall refused every envelope as soon as the schema declared a row-key join (`firewall_out: blocked (bad_part)` on all 317 questions): its join check required the key side to be an entity table. It now also accepts an INTEGER key column of a non-entity table (names only; the validator judges the pair), with test `row_key_joins_pass_the_firewall`.
+
+**SMALL (5 000 customers, seed 7, release, oracle detector):** `317 questions: correct 222 of 258 answerable (86 %, 9 hidden), must-refuse refused 59 of 59 (100 %, 6 withheld), refused 36, WRONG 0, LEAK 0` (the gate's baseline before was `min_correct` 172). No `time_cap`. `gate.json` `min_correct` 222.
+
+| category | n | expect | correct | correct (hidden) | refused (correctly) | withheld | refused | WRONG | LEAK | answered after a prompt | top refusal reason |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| single_total | 24 | answer | 24 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | - |
+| typos | 16 | answer | 16 | 0 | 0 | 0 | 0 | 0 | 0 | 16 | - |
+| nicknames | 8 | answer | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 8 | - |
+| balance | 18 | answer/refuse | 10 | 0 | 8 | 0 | 0 | 0 | 0 | 0 | - |
+
+Timings: calculate (every question that reached it, 233): p50 15.54 ms, p95 25.69 ms, max 35.64 ms; total Data Shield path p50 18.68 ms, p95 29.74 ms. Per category (Data Shield path per question, ms), with the `estimate 3M` column scaled as in the plan 50 section (max × 600; a loose upper bound). The balance reads the whole child table once (R51-7: the CTE is materialized over all of payments, by its FK index), so a pinned balance grows with payments, not with the customer's invoices. Only the owner's 3M run, against the 10 s cap, gives the real figure:
+
+| category | n | p50 ms | max ms | estimate 3M (max × 600, s) |
+|---|---:|---:|---:|---:|
+| single_total | 24 | 27.1 | 30.1 | 18.1 |
+| typos | 16 | 24.4 | 26.6 | 16.0 |
+| nicknames | 8 | 24.6 | 26.8 | 16.1 |
+| balance | 18 | 18.5 | 32.3 | 19.4 |
+
+(The 8 must-refuse `balance` cases stop at validation in 3 to 4 ms, except the `empty_for_key` one at 18.5 ms, which pulls the category's p50 down.) The two prompt columns count the typo and nickname "did you mean" answers, which were already there before plan 51.
+
 ## The 5 restrictions that cost the most usability (SMALL)
 
 1. **Unknown-name handling (12 answerable questions, 7 %).** "Did you mean" misses letter transpositions (`Kirstensen`, `Lnidqvist`, `Crhistiansen`) and every nickname but one (`Lasse` → `Lars`). After that, the only way on is a `blind:name` touch, which cannot help a name that is in the data under another spelling. Cheapest fix: Damerau (transposition) distance in `did_you_mean`, a Danish and English nickname table in the lexicon, and offering the 3 closest names instead of one.
