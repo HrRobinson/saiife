@@ -65,7 +65,7 @@ fn sym(c: Cmp) -> &'static str {
 }
 
 /// Strip redundant parentheses.
-fn bare_expr(e: &Expr) -> &Expr {
+pub(super) fn bare_expr(e: &Expr) -> &Expr {
     let mut e = e;
     while let Expr::Nested(i) = e {
         e = i;
@@ -162,7 +162,7 @@ fn names(text: &str) -> R<Names> {
 
 /// The reference name of a `FROM` / `JOIN` table factor (its alias, or the
 /// table's own one-part name); `None` for anything else.
-fn ref_name(tf: &TableFactor) -> Option<String> {
+pub(super) fn ref_name(tf: &TableFactor) -> Option<String> {
     let TableFactor::Table { name, alias, .. } = tf else {
         return None;
     };
@@ -176,7 +176,7 @@ fn ref_name(tf: &TableFactor) -> Option<String> {
 }
 
 /// The `ON` of a join the block may keep (inner) or rewrite (LEFT).
-fn on_of(op: &JoinOperator) -> Option<&Expr> {
+pub(super) fn on_of(op: &JoinOperator) -> Option<&Expr> {
     match op {
         JoinOperator::Join(JoinConstraint::On(e))
         | JoinOperator::Inner(JoinConstraint::On(e))
@@ -186,7 +186,7 @@ fn on_of(op: &JoinOperator) -> Option<&Expr> {
     }
 }
 
-fn eq_ci(a: &str, b: &str) -> bool {
+pub(super) fn eq_ci(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
@@ -225,7 +225,7 @@ fn is_allowed(e: &Expr, allowed: &[*const Expr]) -> bool {
 }
 
 /// The plain expression arguments of a function call.
-fn fn_args(f: &Function) -> Vec<&Expr> {
+pub(super) fn fn_args(f: &Function) -> Vec<&Expr> {
     match &f.args {
         FunctionArguments::List(l) => l
             .args
@@ -359,6 +359,10 @@ impl Walk<'_> {
     /// side an earlier source, and R's reference name (or a bare column name
     /// of R) nowhere else in the block. Other non-inner joins are left for
     /// the JOIN loop of [`Walk::select`] to refuse.
+    ///
+    /// Plan 51 R51-2: a `LEFT JOIN` of a CTE of the method with no top-level
+    /// `IS NULL` conjunct on it is left untouched for [`Walk::left_balance`]
+    /// to judge; with such an `IS NULL` it stays this refusal.
     pub(super) fn left_anti(&self, sel: &mut Select, order_by: Option<&OrderBy>) -> R<()> {
         loop {
             let [twj] = sel.from.as_slice() else {
@@ -369,7 +373,7 @@ impl Walk<'_> {
                 matches!(
                     j.join_operator,
                     JoinOperator::Left(_) | JoinOperator::LeftOuter(_)
-                )
+                ) && !self.balance_candidate(sel, &j.relation)
             }) else {
                 return Ok(());
             };
@@ -414,6 +418,38 @@ impl Walk<'_> {
                 negated: true,
             };
         }
+    }
+
+    /// R51-2: the right side `tf` of a LEFT join is a CTE of the method
+    /// (ignoring case) and no top-level WHERE conjunct is `IS NULL` on a
+    /// column qualified with its reference or CTE name.
+    fn balance_candidate(&self, sel: &Select, tf: &TableFactor) -> bool {
+        let TableFactor::Table { name, .. } = tf else {
+            return false;
+        };
+        let [ObjectNamePart::Identifier(tn)] = name.0.as_slice() else {
+            return false;
+        };
+        if !self.ctes.iter().any(|c| eq_ci(&c.name, &tn.value)) {
+            return false;
+        }
+        let Some(r) = ref_name(tf) else {
+            return false;
+        };
+        let Some(w) = &sel.selection else {
+            return true;
+        };
+        let mut cs = Vec::new();
+        conjuncts_ref(w, &mut cs);
+        !cs.iter().any(|c| match c {
+            Expr::IsNull(x) => match bare_expr(x) {
+                Expr::CompoundIdentifier(p) => {
+                    matches!(p.as_slice(), [q, _] if eq_ci(&q.value, &r) || eq_ci(&q.value, &tn.value))
+                }
+                _ => false,
+            },
+            _ => false,
+        })
     }
 
     /// R50-3: the conditions for rewriting join `k` of the block; returns

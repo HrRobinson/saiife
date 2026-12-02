@@ -54,11 +54,42 @@
 //!   the `IS NULL` use qualified names only, there is exactly one such `IS
 //!   NULL`, and R's reference name (or a bare column name of R) appears
 //!   nowhere else in the block: not in the `SELECT` list, the other WHERE
-//!   conjuncts, `GROUP BY`, `HAVING`, `ORDER BY` or another `ON`. Every
+//!   conjuncts, `GROUP BY`, `HAVING`, `ORDER BY` or another `ON`
+//!   (`subquery::ref_used_elsewhere`). A `LEFT JOIN` of a CTE with no
+//!   top-level `IS NULL` on it is left for the balance join below. Every
 //!   other `LEFT JOIN` (no such `IS NULL`, `IS NOT NULL`, `IS NULL` on a
-//!   non-key column, a CTE as R, a condition on R in WHERE) is refused
-//!   before the projection is walked; `RIGHT`, `FULL`, `CROSS`, `USING` and
-//!   `NATURAL` stay refused.
+//!   non-key column, a CTE as R with such an `IS NULL`, a condition on R in
+//!   WHERE) is refused before the projection is walked; `RIGHT`, `FULL`,
+//!   `CROSS`, `USING` and `NATURAL` stay refused.
+//! - Plan 51 R51-2 / R51-3 (`sql/balance.rs`), the balance shape and no
+//!   other spelling: `WITH x AS (SELECT c.<fk> AS <k>, SUM(c.<amt>) AS <s>
+//!   FROM <C> c [WHERE …] GROUP BY c.<fk>) SELECT [<items>,] SUM(p.<pamt>) -
+//!   COALESCE(SUM(x.<s>), 0) AS <alias> [, <items>] FROM … <P> p … LEFT
+//!   [OUTER] JOIN x ON x.<k> = p.<key> …`. x is a child CTE: one base table,
+//!   exactly the FK column (not a key side) and one `SUM` without DISTINCT
+//!   over a number column that is not structural, in either order, grouped
+//!   by the FK alone, no `HAVING`, `DISTINCT`, join or sub-query. The one
+//!   `LEFT JOIN` of a method stands in its outermost block (never in a CTE
+//!   or a self-check side), `ON` exactly one equality, a declared key pair
+//!   with p, a base table of the block, the key side and x the FK side: a
+//!   non-fan edge in the block's join graph (rendered `LEFT JOIN`), with no
+//!   entity link; it counts toward [`MAX_JOINS`]. Before the block is
+//!   walked, x's reference name, its CTE name and its bare column names
+//!   appear nowhere in the block but in that `ON` and inside a `COALESCE`
+//!   at the top of a `SELECT` item (`ORDER BY owed` reads the alias, so it
+//!   stays allowed), and no other block reads x as a source. The balance
+//!   item is exactly one top-level item of the outermost `SELECT`: a `-`
+//!   whose left operand is `SUM` without DISTINCT over a number column of p
+//!   that is not structural and whose right operand is `COALESCE(SUM(x.<s>),
+//!   0)` with the integer `0`; both aggregates follow the rules below (F3
+//!   repeats, I2, R45-13). It renders canonically, is nullable, has no C-CAP
+//!   leaves (so it is never an operand) and the fingerprint
+//!   `bal(<left>|<right>)`. Every other `COALESCE` stays
+//!   `function_not_allowed`; the item in HAVING, GROUP BY or ORDER BY
+//!   written out, a second balance, or a balance join without the item is
+//!   `construct_not_allowed`. Both halves of a `DateRange` stand in one
+//!   block against one column. [`Validated::balance`] lists it with
+//!   saiife's NULL-guard queries (R51-4).
 //! - Plan 50 R50-4 (`sql/subquery.rs`): in the WHERE or HAVING of any block,
 //!   one side of a `< <= > >=` conjunct may be an uncorrelated scalar
 //!   `(SELECT <agg> FROM S [a] [WHERE <conjuncts>])` (either side; `=` and
@@ -141,7 +172,8 @@
 //! accept. Masking routes (CASE, COALESCE, IS NULL outside a WHERE
 //! conjunct, constants, subqueries other than the `[NOT] EXISTS` and scalar
 //! comparisons above, `IN (SELECT …)`, a LEFT JOIN other than the R50-3
-//! anti-join, …) are outside the grammar,
+//! anti-join and the R51-2 balance join, a `COALESCE` other than the
+//! balance item's zero for an absent child, …) are outside the grammar,
 //! so `null_masking` is no longer produced here; the primary control is the
 //! executor's existence check over [`Validated::entity_filters`] (R45-6,
 //! Task 3).
@@ -171,7 +203,10 @@ use sqlparser::ast::{
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 
+mod balance;
 mod subquery;
+
+use balance::{BalJoin, ChildSum};
 
 /// Caps (R45-1, ruling C-G).
 pub const MAX_JOINS: usize = 4;
@@ -435,6 +470,32 @@ pub struct ScalarSub {
     pub fp: String,
 }
 
+/// Plan 51 R51-2: the balance item of a method,
+/// `SUM(p.<pamt>) - COALESCE(SUM(x.<s>), 0)` over a per-key child sum `x`
+/// left-joined on a declared key pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Balance {
+    /// Index of the balance item in the outermost SELECT.
+    pub output: usize,
+    /// Snapshot `(P, pamt)`: the parent table and its summed column.
+    pub parent: (String, String),
+    /// Index of p in [`Validated::sources`].
+    pub parent_source: usize,
+    /// Snapshot `(C, amt)`: the child table and its summed column.
+    pub child: (String, String),
+    /// C's FK column (snapshot name), the child CTE's only GROUP BY item.
+    pub child_fk: String,
+    /// x's name (the child CTE).
+    pub cte: String,
+    /// R51-4: saiife's NULL guards, built from the schema, never from the
+    /// planner's text: the parent guard, then the child guard
+    /// (`SELECT 1 FROM "<T>" WHERE "<col>" IS NULL LIMIT 1`).
+    pub guards: [String; 2],
+    /// D51-3 (plan 51 Task 3): the left operand is the existence-backed
+    /// `COALESCE(SUM(p.<pamt>), 0)`. Always false until then.
+    pub parent_zero: bool,
+}
+
 /// A validated method.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Validated {
@@ -484,6 +545,8 @@ pub struct Validated {
     /// R49-6: for each index in `masked`, same order, the snapshot
     /// `table.column` it reads (by origin through CTEs).
     pub masked_origins: Vec<String>,
+    /// R51-2: the method's balance item, if it has one.
+    pub balance: Option<Balance>,
 }
 
 /// Validation options (plan 49 R49-6).
@@ -696,6 +759,14 @@ fn validate_cols(
         mask,
         masked: Vec::new(),
         masked_origins: Vec::new(),
+        balance_ok: all_entities,
+        bal: None,
+        bal_top: false,
+        bal_hit: false,
+        bal_out: None,
+        cur_block: 0,
+        block_seq: 0,
+        block_halves: Vec::new(),
     };
     let out = w.query(&mut q, true)?;
     // Plan 45 final review part 3 (ruling F-h): a date range applied by one
@@ -716,6 +787,44 @@ fn validate_cols(
             return fail(ErrorClass::ParamMisuse);
         }
     }
+    // R51-2: in a balance method both halves of a date range stand in one
+    // block (x's body or the outer block), against one column.
+    let balance = match (w.bal.take(), w.bal_out) {
+        (None, None) => None,
+        (Some(b), Some(output)) => {
+            for (base, _, blk, fp) in &w.block_halves {
+                let split = w
+                    .block_halves
+                    .iter()
+                    .any(|(b2, _, blk2, fp2)| b2 == base && (blk2 != blk || fp2 != fp));
+                if split {
+                    return fail(ErrorClass::ParamMisuse);
+                }
+            }
+            let Some(cte) = w.ctes.get(b.cte) else {
+                return construct();
+            };
+            // x is read by the balance join alone: no other CTE or
+            // sub-query has it as a source.
+            let (Some(child), Some(parent), 1) = (cte.child_sum.clone(), b.parent, cte.uses) else {
+                return construct();
+            };
+            Some(Balance {
+                output,
+                guards: [
+                    balance::null_guard(&parent.0, &parent.1),
+                    balance::null_guard(&child.table, &child.amt),
+                ],
+                parent,
+                parent_source: b.p_src,
+                child: (child.table, child.amt),
+                child_fk: child.fk,
+                cte: cte.name.clone(),
+                parent_zero: false,
+            })
+        }
+        _ => return construct(),
+    };
     // A bound entity the method ignores answers another question.
     if all_entities {
         let unused = params.iter().any(|p| {
@@ -791,6 +900,7 @@ fn validate_cols(
             scalars,
             masked: w.masked,
             masked_origins: w.masked_origins,
+            balance,
         },
         out.len(),
     ))
@@ -955,6 +1065,11 @@ type Edge = (usize, usize, bool);
 struct Cte {
     name: String,
     cols: Vec<OutCol>,
+    /// R51-2: the CTE is a per-key child sum.
+    child_sum: Option<ChildSum>,
+    /// How many FROM / JOIN sources of the method (any block, sub-queries
+    /// too) read it.
+    uses: usize,
 }
 
 /// A declared key pair the method joins on (ruling C-G1).
@@ -1258,6 +1373,25 @@ struct Walk<'a> {
     mask: bool,
     masked: Vec<usize>,
     masked_origins: Vec<String>,
+    /// R51-2: a balance join is allowed (`validate`, never a self-check
+    /// side).
+    balance_ok: bool,
+    /// R51-2: the outermost block's balance join.
+    bal: Option<BalJoin>,
+    /// R51-2: the term about to be walked is a top-level item of the
+    /// outermost projection of a block with a balance join; taken (reset)
+    /// by the first [`Walk::term`] call, so nothing nested sees it.
+    bal_top: bool,
+    /// R51-2: the last item walked was the balance item.
+    bal_hit: bool,
+    /// R51-2: the balance item's output index.
+    bal_out: Option<usize>,
+    /// The block (CTE body or outer SELECT) being walked, and the last id.
+    cur_block: usize,
+    block_seq: usize,
+    /// R51-2: the `DateRange` halves outside sub-queries, as (`pN`, half,
+    /// block, partner fingerprint).
+    block_halves: Vec<(String, Suffix, usize, String)>,
 }
 
 impl<'a> Walk<'a> {
@@ -1300,7 +1434,13 @@ impl<'a> Walk<'a> {
                 self.check_ref_name(&name, None, &Scope::default())?;
                 let cols = self.query(&mut cte.query, false)?;
                 cte.alias.name = quoted(&render_ref(&name));
-                self.ctes.push(Cte { name, cols });
+                let child_sum = self.child_sum(&cte.query, &cols);
+                self.ctes.push(Cte {
+                    name,
+                    cols,
+                    child_sum,
+                    uses: 0,
+                });
             }
         }
         let SetExpr::Select(sel) = body.as_mut() else {
@@ -1327,10 +1467,13 @@ impl<'a> Walk<'a> {
         let saved = std::mem::replace(&mut self.agg_seen, false);
         let saved_outer = std::mem::replace(&mut self.outer, outer);
         let saved_limited = std::mem::replace(&mut self.limited, outer && limit.is_some());
+        self.block_seq += 1;
+        let saved_block = std::mem::replace(&mut self.cur_block, self.block_seq);
         let r = self.select(sel, order_by.as_mut(), outer);
         self.agg_seen = saved;
         self.outer = saved_outer;
         self.limited = saved_limited;
+        self.cur_block = saved_block;
         let out = r?;
         if let Some(l) = limit {
             self.limit = Some(if is_placeholder(l) {
@@ -1352,6 +1495,9 @@ impl<'a> Walk<'a> {
         // before anything of the block is walked; any other LEFT JOIN is
         // refused here, before the projection.
         self.left_anti(sel, order_by.as_deref())?;
+        // R51-2: the one remaining LEFT JOIN is the balance join, checked
+        // on the unwalked block (names as the planner wrote them).
+        let bal_join = self.left_balance(sel, order_by.as_deref(), outer)?;
         // Every field is named: a field a newer parser adds is a compile
         // error here, not silently accepted (review F6).
         let Select {
@@ -1432,14 +1578,24 @@ impl<'a> Walk<'a> {
                 return fail(ErrorClass::TooManyJoins);
             }
             self.factor(&mut twj.relation, &mut sc)?;
-            for j in &mut twj.joins {
+            for (k, j) in twj.joins.iter_mut().enumerate() {
                 let inner = matches!(
                     j.join_operator,
                     JoinOperator::Join(JoinConstraint::On(_))
                         | JoinOperator::Inner(JoinConstraint::On(_))
                 );
-                if j.global || !inner {
+                let balance = Some(k) == bal_join
+                    && matches!(
+                        j.join_operator,
+                        JoinOperator::Left(JoinConstraint::On(_))
+                            | JoinOperator::LeftOuter(JoinConstraint::On(_))
+                    );
+                if j.global || !(inner || balance) {
                     return construct();
+                }
+                // Canonical rendering: `LEFT JOIN`.
+                if let JoinOperator::LeftOuter(c) = &j.join_operator {
+                    j.join_operator = JoinOperator::Left(c.clone());
                 }
                 self.factor(&mut j.relation, &mut sc)?;
             }
@@ -1452,13 +1608,23 @@ impl<'a> Walk<'a> {
             }
             let mut edges = Vec::with_capacity(twj.joins.len());
             for (k, j) in twj.joins.iter_mut().enumerate() {
-                let (JoinOperator::Join(JoinConstraint::On(on))
-                | JoinOperator::Inner(JoinConstraint::On(on))) = &mut j.join_operator
-                else {
-                    return construct();
+                let balance = Some(k) == bal_join;
+                let on = match &mut j.join_operator {
+                    JoinOperator::Join(JoinConstraint::On(on))
+                    | JoinOperator::Inner(JoinConstraint::On(on)) => on,
+                    JoinOperator::Left(JoinConstraint::On(on)) if balance => on,
+                    _ => return construct(),
                 };
                 // Source k + 1 is the joined one; 0..=k come before it.
-                edges.push(self.on_clause(on, k + 1, &sc)?);
+                let edge = self.on_clause(on, k + 1, &sc, balance)?;
+                if balance {
+                    let Some(b) = self.bal.as_mut() else {
+                        return construct();
+                    };
+                    b.x_src = k + 1;
+                    b.p_src = edge.0;
+                }
+                edges.push(edge);
             }
             sc.repeated = fan_out(sc.sources.len(), &edges)?;
             let label = |i: usize| -> String {
@@ -1492,6 +1658,10 @@ impl<'a> Walk<'a> {
         let r = self.projection(projection, &sc, outer, &mut items, &mut aliases);
         self.scalar_block = saved_scalar;
         r?;
+        // R51-2: a balance join without its balance item is refused.
+        if outer && self.bal.is_some() && self.bal_out.is_none() {
+            return construct();
+        }
         if scalar_block {
             if items.iter().any(|(_, it)| it.kind != Kind::Arith) {
                 return construct();
@@ -1709,7 +1879,7 @@ impl<'a> Walk<'a> {
                         Expr::CompoundIdentifier(p) => p.last().map(|i| i.value.clone()),
                         _ => None,
                     };
-                    let it = self.output(e, sc, outer)?;
+                    let it = self.item_output(e, sc, outer, items.len())?;
                     // The outermost output names reach the template and the
                     // result set: a computed item needs its own `AS alias`.
                     if written.is_none() && outer {
@@ -1729,7 +1899,7 @@ impl<'a> Walk<'a> {
                     if !plain_name(&name) || implicit(&name) {
                         return construct();
                     }
-                    let it = self.output(expr, sc, outer)?;
+                    let it = self.item_output(expr, sc, outer, items.len())?;
                     *alias = quoted(&name);
                     aliases.push((name.clone(), expr.clone(), it.clone()));
                     items.push((Some(name), it));
@@ -1738,6 +1908,24 @@ impl<'a> Walk<'a> {
             }
         }
         Ok(())
+    }
+
+    /// One top-level `SELECT` item (index `at`) through [`Walk::output`]; in
+    /// the outermost block of a balance method it may be the balance item
+    /// (R51-2), at most once.
+    fn item_output(&mut self, e: &mut Expr, sc: &Scope, outer: bool, at: usize) -> R<Item> {
+        self.bal_top = outer && self.bal.is_some();
+        self.bal_hit = false;
+        let r = self.output(e, sc, outer);
+        self.bal_top = false;
+        let it = r?;
+        if std::mem::take(&mut self.bal_hit) {
+            if self.bal_out.is_some() {
+                return construct();
+            }
+            self.bal_out = Some(at);
+        }
+        Ok(it)
     }
 
     /// One FROM / JOIN source: a schema table or a CTE.
@@ -1778,22 +1966,24 @@ impl<'a> Walk<'a> {
                 ));
             }
         };
-        let (cols, rendered, ident) = if let Some(c) = self.ctes.iter().find(|c| c.name == written)
-        {
-            (
-                Cols::Cte(c.cols.clone()),
-                render_ref(&written),
-                format!("cte:{written}"),
-            )
-        } else if let Some(ti) = self.schema.tables.iter().position(|t| tcloud(t) == written) {
-            (
-                Cols::Base(ti),
-                self.schema.tables[ti].name.clone(),
-                format!("table:{ti}"),
-            )
-        } else {
-            return Err(MethodError::named(ErrorClass::UnknownTable, &written));
-        };
+        let (cols, rendered, ident) =
+            if let Some(c) = self.ctes.iter_mut().find(|c| c.name == written) {
+                // R51-2: the child CTE of a balance is read once.
+                c.uses += 1;
+                (
+                    Cols::Cte(c.cols.clone()),
+                    render_ref(&written),
+                    format!("cte:{written}"),
+                )
+            } else if let Some(ti) = self.schema.tables.iter().position(|t| tcloud(t) == written) {
+                (
+                    Cols::Base(ti),
+                    self.schema.tables[ti].name.clone(),
+                    format!("table:{ti}"),
+                )
+            } else {
+                return Err(MethodError::named(ErrorClass::UnknownTable, &written));
+            };
         *name = ObjectName::from(vec![quoted(&rendered)]);
         let refname = match alias {
             Some(a) => {
@@ -1859,7 +2049,12 @@ impl<'a> Walk<'a> {
     /// source and one before it, by column origin (ruling C-G1), all between
     /// the same two sources. The key side must be one row per key: a base
     /// table, or a CTE grouped by that column alone (review F3).
-    fn on_clause(&mut self, on: &mut Expr, joined: usize, sc: &Scope) -> R<Edge> {
+    ///
+    /// R51-2, `balance`: the balance join's ON. The joined source is the
+    /// child CTE x on the FK side (its grouped FK column), the key side a
+    /// base table p before it: a non-fan edge. It pushes no entity link
+    /// (payments are never part of the existence check).
+    fn on_clause(&mut self, on: &mut Expr, joined: usize, sc: &Scope, balance: bool) -> R<Edge> {
         let mut cs = Vec::new();
         conjuncts(on, &mut cs);
         let mut edge: Option<Edge> = None;
@@ -1894,12 +2089,17 @@ impl<'a> Walk<'a> {
             if !crosses || !(key.base || key.unique) {
                 return construct();
             }
+            if balance && (fk.src != Some(joined) || !key.base || !fk.unique || edge.is_some()) {
+                return construct();
+            }
             let this = (key.src.unwrap_or(0), fk.src.unwrap_or(0), !fk.unique);
             match edge {
                 Some(e) if e != this => return construct(),
                 _ => edge = Some(this),
             }
-            self.links.push(link);
+            if !balance {
+                self.links.push(link);
+            }
         }
         edge.map_or_else(construct, Ok)
     }
@@ -2226,6 +2426,8 @@ impl<'a> Walk<'a> {
     /// arithmetic between aggregates. A literal is `literal_not_allowed`, a
     /// placeholder `param_misuse`; anything else is refused.
     fn term(&mut self, e: &mut Expr, sc: &Scope, alias_ok: bool) -> R<Item> {
+        // R51-2: only the top-level item itself may be the balance item.
+        let top = std::mem::take(&mut self.bal_top);
         match e {
             Expr::Identifier(id) => {
                 let (new, it) = self.bare(id, sc, alias_ok)?;
@@ -2256,6 +2458,11 @@ impl<'a> Walk<'a> {
                     BinaryOperator::Divide => "/",
                     _ => return construct(),
                 };
+                // R51-2: `<left> - COALESCE(…)` at the top of an outermost
+                // item of a block with a balance join.
+                if top && sym == "-" && balance::is_coalesce(right) {
+                    return self.balance_item(left, right, sc);
+                }
                 let divide = sym == "/";
                 // Final review (T8 M1): between two scalar sub-queries only
                 // the share `/` (D50-1); `+ - *` asks something else.
@@ -2819,6 +3026,14 @@ impl<'a> Walk<'a> {
                 }
                 if self.depth == 0 && !self.outer_halves.iter().any(|(b, x)| b == base && *x == s) {
                     self.outer_halves.push((base.to_string(), s));
+                }
+                if self.depth == 0 {
+                    self.block_halves.push((
+                        base.to_string(),
+                        s,
+                        self.cur_block,
+                        partner.fp.clone(),
+                    ));
                 }
                 true
             }
