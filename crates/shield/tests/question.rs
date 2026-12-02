@@ -2590,7 +2590,7 @@ fn row_count_out_of_range_refuses() {
 // ------------------------- plan 49 T5: number locale and reading prompts ----
 
 use saiife_shield::lang::{NumberLocale, AMBIGUOUS_NUMBER};
-use saiife_shield::question::ROW_ORDER_MISSING;
+use saiife_shield::question::{ROW_ORDER_MISSING, SCALE_ONE_READING};
 
 fn run_opts(f: &Fx, q: &str, lang: Option<Lang>, locale: Option<NumberLocale>) -> Step {
     let o = ParamOptions {
@@ -2870,17 +2870,31 @@ fn scale_reading_prompts() {
         }
         other => panic!("{other:?}"),
     }
-    // Final review (p49 T5): an upside-down reading is dropped; the one
-    // left is the range, asked nothing.
-    let r = ready(run(
-        &f,
-        "Which customers owe from 500 to 2 million?",
-        &none(),
-    ));
-    assert!(r.pending.is_empty(), "{:?}", r.pending);
-    assert_eq!(amount_of(&r, 0), dec("500"));
-    assert_eq!(amount_of(&r, 1), dec("2000000"));
-    assert!(r.params.iter().all(|p| p.ty == ParamType::Amount));
+    // Owner decision 1 (2026-12-02): an upside-down reading is dropped; a
+    // single reading left is never bound silently. It refuses, with its
+    // span, until the T9 confirmation prompt exists.
+    for (q, range) in [
+        (
+            "Which customers owe from 500 to 2 million?",
+            "500 to 2 million",
+        ),
+        (
+            "Which customers owe between 2 and 1 million?",
+            "2 and 1 million",
+        ),
+        (
+            "Hvilke kunder skylder mellem 2 og 1 million kr.?",
+            "2 og 1 million kr.",
+        ),
+    ] {
+        match refusal(run(&f, q, &none())) {
+            Refusal::BadLiteral { span, why } => {
+                assert_eq!(why, SCALE_ONE_READING, "{q}");
+                assert_eq!(&q[span.0..span.1], range, "{q}");
+            }
+            other => panic!("{q}: {other:?}"),
+        }
+    }
     let d = ask(run(
         &f,
         "Hvilke kunder skylder mellem 1 og 2 millioner kr.?",

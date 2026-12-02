@@ -14,7 +14,9 @@
 //! Plan 49 R49-5: an ambiguous grouping (`10.000`) reads by an explicit
 //! language, else by [`ParamOptions::number_locale`], else asks
 //! [`Pending::NumberReading`]; one scale word for two numbers (`1 and 2
-//! million`) asks [`Pending::ScaleReading`]. Owner ruling O-2: `the first
+//! million`) asks [`Pending::ScaleReading`]; when only one reading is a
+//! range it refuses ([`SCALE_ONE_READING`], owner decision 1). Owner
+//! ruling O-2: `the first
 //! N` / `the last N` need an order word ([`ROW_ORDER_MISSING`]).
 //!
 //! Spans are claimed in this order (ruling P-12): the literals
@@ -581,28 +583,17 @@ fn scan(
         ))?;
         // Final review (p49 T5): a reading whose low end exceeds its high
         // end is no range (`from 500 to 2 million` is never 500 million ..
-        // 2 million). Both left: ask. One left: it is the range, bound as
-        // written. None left: refuse.
-        let ok: Vec<[Decimal; 2]> = r.into_iter().filter(|[lo, hi]| lo <= hi).collect();
-        match ok.as_slice() {
-            [_, _] => {
+        // 2 million). Both left: ask. One left: owner decision 1
+        // (2026-12-02) refuses with [`SCALE_ONE_READING`]: never bound
+        // silently until the T9 confirmation prompt exists. None left:
+        // refuse.
+        let ok = r.iter().filter(|[lo, hi]| lo <= hi).count();
+        match ok {
+            2 => {
                 out[i].2 = Found::Scale(r, false);
                 out[i + 1].2 = Found::Scale(r, true);
             }
-            [[lo, hi]] => {
-                let cur = |l: &Literal| match l {
-                    Literal::Amount { currency, .. } => currency.clone(),
-                    _ => None,
-                };
-                out[i].2 = Found::Lit(Literal::Amount {
-                    value: *lo,
-                    currency: cur(&x.lit),
-                });
-                out[i + 1].2 = Found::Lit(Literal::Amount {
-                    value: *hi,
-                    currency: cur(&y.lit),
-                });
-            }
+            1 => return Err((x.start, y.end, SCALE_ONE_READING)),
             _ => return Err((x.start, y.end, ONE_SCALE_TWO_NUMBERS)),
         }
     }
@@ -1184,6 +1175,12 @@ pub const SIDE_BY_SIDE: &str = "two numbers side by side";
 /// ends (`between 1 and 2 million`, `10 and 20 percent`, `1st and 2nd
 /// quarter 2025`).
 pub const ONE_SCALE_TWO_NUMBERS: &str = "one scale word, unit or period for two numbers";
+/// Refused (owner decision 1, 2026-12-02): a range with one scale word
+/// where only one reading is a range (`between 2 and 1 million` can only
+/// be 2 .. 1,000,000). It is never bound without the user confirming it,
+/// and the confirmation prompt (plan 49 T9) does not exist yet.
+pub const SCALE_ONE_READING: &str =
+    "one scale word for two numbers: write both numbers in full (e.g. 2 to 1,000,000)";
 
 /// The closed list, English and Danish, of words that change what a number
 /// beside them means. Lower case; compared with whole tokens.

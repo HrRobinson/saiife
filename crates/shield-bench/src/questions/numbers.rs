@@ -8,8 +8,9 @@
 //!   as `ParamOptions::number_locale`) reads them with no prompt.
 //! - A range with one scale word (`mellem 1 og 2 millioner`) asks
 //!   `ScaleReading`: 1 the scale on both ends, 2 on the second only. A
-//!   reading whose low end exceeds its high end is dropped (`from 500 to 2
-//!   million kr.` binds 500 .. 2,000,000 with no prompt).
+//!   reading whose low end exceeds its high end is dropped; when one
+//!   reading is left (`from 500 to 2 million kr.`, `between 2 and 1
+//!   million`) it refuses (owner decision 1) until the T9 confirmation.
 //! - Must refuse: a digit grouping that is no number (`10,0,0`) and a
 //!   percent shared by two numbers (`10 and 20 percent`).
 
@@ -100,18 +101,28 @@ pub(crate) fn add(b: &mut B, _s: &Subjects) {
     );
     b.locale(NumberLocale::En);
     // One scale word for two numbers. Here the reading with the scale on
-    // both ends is upside down (500 million .. 2 million), so it is dropped
-    // and the one left binds with no prompt (final review, p49 T5).
-    b.add(
-        cat,
-        EN,
-        "How many invoices are from 500 to 2 million kr.?".into(),
-        Answer,
-        Some(range("500", "2000000")),
-        M_RANGE,
-        T_RANGE_EN,
-        vec![],
-    );
+    // both ends is upside down (500 million .. 2 million), so it is
+    // dropped; the one left is never bound silently (owner decision 1,
+    // 2026-12-02): it refuses until the T9 confirmation prompt.
+    for (lang, text, t) in [
+        (
+            EN,
+            "How many invoices are from 500 to 2 million kr.?",
+            T_RANGE_EN,
+        ),
+        (
+            EN,
+            "How many invoices are between 2 and 1 million?",
+            T_RANGE_EN,
+        ),
+        (
+            DA,
+            "Hvor mange fakturaer er på mellem 2 og 1 million kr.?",
+            T_RANGE_DA,
+        ),
+    ] {
+        b.add(cat, lang, text.into(), Refuse, None, M_RANGE, t, vec![]);
+    }
     // The ScaleReading prompt.
     b.add(
         cat,

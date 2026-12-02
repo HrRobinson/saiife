@@ -420,8 +420,6 @@ fn t5_number_cases_are_correct_or_refused() {
         ),
         ("How many invoices are over 3.000?", vec![]),
         ("Hvor mange fakturaer er over 4,000 kr.?", vec![]),
-        // The upside-down reading is dropped: no prompt (final review).
-        ("How many invoices are from 500 to 2 million kr.?", vec![]),
         (
             "Hvor mange fakturaer er på mellem 1 og 2 millioner?",
             vec!["scale_reading"],
@@ -448,6 +446,19 @@ fn t5_number_cases_are_correct_or_refused() {
         (
             "How many customers have between 10 and 20 percent of invoices overdue?",
             saiife_shield::question::ONE_SCALE_TWO_NUMBERS,
+        ),
+        // Owner decision 1: one reading left is not bound silently.
+        (
+            "How many invoices are from 500 to 2 million kr.?",
+            saiife_shield::question::SCALE_ONE_READING,
+        ),
+        (
+            "How many invoices are between 2 and 1 million?",
+            saiife_shield::question::SCALE_ONE_READING,
+        ),
+        (
+            "Hvor mange fakturaer er på mellem 2 og 1 million kr.?",
+            saiife_shield::question::SCALE_ONE_READING,
         ),
         (
             "Show the first 10 customers.",
