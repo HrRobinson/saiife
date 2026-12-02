@@ -303,6 +303,7 @@ const MAX_JSON_BYTES: u64 = 64 << 20;
 const PUBLIC_REFUSED: &str = "a public column holds names, IDs or amounts";
 const RESERVED: &str = "names starting with _p_ are reserved; rename it";
 const BAD_JOIN: &str = "a join must link an entity key to an INTEGER column of another table";
+const ROW_KEY_ON_ENTITY: &str = "a declared key may not be on an entity table";
 const BAD_ROW_KEY: &str = "a declared key is not an INTEGER column of the snapshot";
 const MISMATCH: &str = "a dataset file does not match its manifest";
 
@@ -712,6 +713,9 @@ fn check_reserved(schema: &Schema) -> Result<(), ShieldError> {
 /// snapshot.
 fn check_row_keys(schema: &Schema, layout: &Layout) -> Result<(), ShieldError> {
     for k in &schema.row_keys {
+        if schema.entities.iter().any(|e| e.table == k.table) {
+            return Err(policy_err(&k.table, Some(&k.column), ROW_KEY_ON_ENTITY));
+        }
         let int = layout
             .iter()
             .find(|(t, _)| *t == k.table)

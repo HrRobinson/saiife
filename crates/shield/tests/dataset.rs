@@ -1448,6 +1448,28 @@ fn row_key_join_checked() {
     }
 }
 
+/// Plan 51 T3 review I1: a row key may not sit on an entity table (the
+/// existence check would count FK rows against an unrelated column).
+#[test]
+fn row_key_on_entity_table_refused() {
+    use saiife_shield::schema::RowKey;
+    let t = tempfile::tempdir().unwrap();
+    let csv = fixture(t.path(), "csv", 200, 400, 33);
+    let dir = ds(t.path());
+    let mut schema = stage(&dir, &csv);
+    let ent = schema.entities[0].table.clone();
+    schema.row_keys = vec![RowKey {
+        table: ent,
+        column: "id".into(),
+    }];
+    let e = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap_err();
+    assert!(
+        e.to_string()
+            .ends_with("a declared key may not be on an entity table"),
+        "{e}"
+    );
+}
+
 /// Review Focus 5: a repeated or NULL value in a declared key column is
 /// refused at build, for a row key as for an entity key (the entity-key
 /// cases are `repeated_entity_key_is_refused` and friends above).

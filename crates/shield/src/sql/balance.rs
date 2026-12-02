@@ -40,8 +40,8 @@
 
 use super::subquery::{bare_expr, conjuncts_ref, eq_ci, fn_args, ref_name, ref_used_elsewhere};
 use super::{
-    construct, fail, is_num, num_ty, Cols, ErrorClass, Item, JoinEdge, Kind, OutCol, Scope, Walk,
-    FUNCTIONS, R,
+    construct, fail, is_num, num_ty, Cols, ErrorClass, Item, JoinEdge, Kind, Link, OutCol, Scope,
+    Walk, FUNCTIONS, R,
 };
 use sqlparser::ast::{
     BinaryOperator, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -509,19 +509,20 @@ impl Walk<'_> {
     pub(super) fn parent_zero_pinned(
         &self,
         edges: &[JoinEdge],
+        links: &[Option<Link>],
         pins: &[usize],
         sources: &[String],
         p_src: usize,
     ) -> bool {
-        edges.iter().any(|e| {
+        // A link exists only for an entity-key pair (never a row key), so
+        // the edge's own link names the entity and P.
+        edges.iter().zip(links).any(|(e, l)| {
             e.fk == p_src
                 && e.key != p_src
                 && pins.contains(&e.key)
                 && !pins.contains(&p_src)
-                && sources.get(e.key).is_some_and(|k| {
-                    self.links
-                        .iter()
-                        .any(|l| &l.entity == k && Some(&l.table) == sources.get(p_src))
+                && l.as_ref().is_some_and(|l| {
+                    sources.get(e.key) == Some(&l.entity) && sources.get(p_src) == Some(&l.table)
                 })
         })
     }

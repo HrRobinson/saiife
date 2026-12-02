@@ -5030,3 +5030,38 @@ fn parent_zero_needs_parent_rows() {
         "{sql}: {c:?}"
     );
 }
+
+/// Plan 51 T3 review I1: a row key declared on an entity table must not
+/// back the parent zero (the pin edge is not an entity-key pair).
+#[test]
+fn parent_zero_refuses_row_key_pin_edge() {
+    use saiife_shield::schema::RowKey;
+    let mut s = schema();
+    s.tables[0]
+        .columns
+        .push(col("code", ColType::Integer, ColumnClass::Identifier));
+    s.tables[1]
+        .columns
+        .push(col("cust_code", ColType::Integer, ColumnClass::Identifier));
+    s.row_keys = vec![RowKey {
+        table: "customers".into(),
+        column: "code".into(),
+    }];
+    s.joins = s.conventional_joins();
+    s.joins.push(KeyJoin {
+        entity: "customers".into(),
+        key: "code".into(),
+        table: "invoices".into(),
+        column: "cust_code".into(),
+    });
+    s.joins.sort();
+    let rest = BAL_REST.replace("c.id = i.customer_id", "c.code = i.cust_code");
+    let sql = bal(BAL_CTE, BAL_ZERO_ITEM, &rest);
+    assert_eq!(
+        class_of(&sql, &s, &ps_for(&sql)),
+        ErrorClass::ConstructNotAllowed,
+        "{sql}"
+    );
+    // The same method over the entity-key pair stays accepted.
+    prepares(&ok(&bal(BAL_CTE, BAL_ZERO_ITEM, BAL_REST)).sql);
+}

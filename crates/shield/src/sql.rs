@@ -752,6 +752,7 @@ fn validate_cols(
         range_halves: Vec::new(),
         outer_halves: Vec::new(),
         links: Vec::new(),
+        edge_link: None,
         agg_seen: false,
         outer: true,
         outer_view: None,
@@ -1081,6 +1082,7 @@ struct Cte {
 }
 
 /// A declared key pair the method joins on (ruling C-G1).
+#[derive(Clone)]
 struct Link {
     /// The entity's snapshot table.
     entity: String,
@@ -1350,6 +1352,9 @@ struct Walk<'a> {
     /// The `DateRange` halves seen outside any sub-query (final review I1).
     outer_halves: Vec<(String, Suffix)>,
     links: Vec<Link>,
+    /// The entity link of the ON conjunct [`Walk::on_clause`] read last
+    /// (none for a row-key pair or the balance join).
+    edge_link: Option<Link>,
     /// An aggregate was seen in the block being walked.
     agg_seen: bool,
     /// The block being walked is the outermost one.
@@ -1577,6 +1582,7 @@ impl<'a> Walk<'a> {
         }
         let mut sc = Scope::default();
         let mut view_edges: Vec<JoinEdge> = Vec::new();
+        let mut edge_links: Vec<Option<Link>> = Vec::new();
         let saved_fps = std::mem::take(&mut self.block_fps);
 
         // FROM and JOIN: register every source, then check each ON.
@@ -1633,6 +1639,7 @@ impl<'a> Walk<'a> {
                     b.p_src = edge.0;
                 }
                 edges.push(edge);
+                edge_links.push(self.edge_link.take());
             }
             sc.repeated = fan_out(sc.sources.len(), &edges)?;
             let label = |i: usize| -> String {
@@ -1788,7 +1795,7 @@ impl<'a> Walk<'a> {
             // then the balance item is a number, not a possible NULL.
             if let (Some(b), Some(at)) = (&self.bal, self.bal_out) {
                 if b.parent_zero {
-                    if !self.parent_zero_pinned(&view_edges, &pins, &names, b.p_src) {
+                    if !self.parent_zero_pinned(&view_edges, &edge_links, &pins, &names, b.p_src) {
                         return construct();
                     }
                     if let Some((_, it)) = items.get_mut(at) {
@@ -2078,6 +2085,7 @@ impl<'a> Walk<'a> {
         let mut cs = Vec::new();
         conjuncts(on, &mut cs);
         let mut edge: Option<Edge> = None;
+        self.edge_link = None;
         for c in cs {
             let Expr::BinaryOp {
                 left,
@@ -2118,7 +2126,10 @@ impl<'a> Walk<'a> {
                 _ => edge = Some(this),
             }
             if !balance {
-                self.links.push(link);
+                self.edge_link.clone_from(&link);
+                if let Some(l) = link {
+                    self.links.push(l);
+                }
             }
         }
         edge.map_or_else(construct, Ok)
@@ -2141,7 +2152,7 @@ impl<'a> Walk<'a> {
     /// from the schema, so the outcome never depends on a snapshot name
     /// behind an alias (review F1). Returns the link and whether `a` is the
     /// key side.
-    fn key_pair(&self, a: &(String, String), b: &(String, String)) -> Option<(Link, bool)> {
+    fn key_pair(&self, a: &(String, String), b: &(String, String)) -> Option<(Option<Link>, bool)> {
         if !self.is_int(a) || !self.is_int(b) {
             return None;
         }
@@ -2151,11 +2162,18 @@ impl<'a> Walk<'a> {
         if !self.schema.is_key_side(&j.entity, &j.key) || j.table == j.entity {
             return None;
         }
-        let link = Link {
-            entity: j.entity.clone(),
-            table: j.table.clone(),
-            column: j.column.clone(),
-        };
+        // Only an entity key makes a link (the existence check counts the
+        // FK table's rows for that entity); a row-key pair never does.
+        let link = self
+            .schema
+            .entities
+            .iter()
+            .any(|e| e.table == j.entity && e.key == j.key)
+            .then(|| Link {
+                entity: j.entity.clone(),
+                table: j.table.clone(),
+                column: j.column.clone(),
+            });
         Some((link, a_is_key))
     }
 
