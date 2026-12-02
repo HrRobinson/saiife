@@ -2162,8 +2162,8 @@ fn role_never_in_envelope() {
     for (q, lang) in [
         ("Show the first 10 customers by credit limit", Lang::En),
         ("Show the top 5 cities by credit limit", Lang::En),
-        ("Vis de 10 første kunder efter kreditgrænse", Lang::Da),
-        ("Vis de første 3 byer efter kreditgrænse", Lang::Da),
+        ("Vis de 10 første kunder efter credit_limit", Lang::Da),
+        ("Vis de første 3 byer efter segment", Lang::Da),
     ] {
         let d = match parameterize(q, Some(lang), f.schema(), &f.lex, &none()).unwrap() {
             Step::Ready(d) => d,

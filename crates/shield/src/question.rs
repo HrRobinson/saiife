@@ -455,6 +455,7 @@ fn scan(
     lang: Lang,
     readings: Readings,
     today: &str,
+    orders: &OrderNames,
 ) -> Result<Vec<(usize, usize, Found)>, (usize, usize, &'static str)> {
     let mut amb = Vec::new();
     let lits = find_literals_read(q, lang, readings, Some(&mut amb))
@@ -490,7 +491,7 @@ fn scan(
     }
     // R49-4: the closed list of row-count phrases, before anything reads
     // `first 10` as two numbers.
-    let lits = row_counts(q, lits)?;
+    let lits = row_counts(q, lits, orders)?;
     let mut periods: Vec<(usize, usize, Found)> = Vec::new();
     let mut i = 0;
     while let Some(c) = q.get(i..).and_then(|t| t.chars().next()) {
@@ -681,10 +682,11 @@ pub fn parameterize_with(
     // macOS input or a PDF) hides a word from the parsers: the composed
     // text must read the same, and is checked first, so such a question
     // refuses as decomposed.
-    let found = scan(question, lang, readings, &o.today);
+    let orders = OrderNames::of(schema);
+    let found = scan(question, lang, readings, &o.today, &orders);
     if !is_nfc(question) {
         let nfc: String = question.nfc().collect();
-        let same = match (&found, scan(&nfc, lang, readings, &o.today)) {
+        let same = match (&found, scan(&nfc, lang, readings, &o.today, &orders)) {
             (Ok(a), Ok(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.2 == y.2),
             _ => false,
         };
@@ -896,11 +898,13 @@ pub fn parameterize_with(
 /// Refused (R49-4): the N of a row-count phrase is outside
 /// 1..=[`MAX_ROW_COUNT`] (`top 0`).
 pub const NOT_ROW_COUNT: &str = "not a row count";
-/// Refused (owner ruling O-2, R14): `the first N`, `the last N`, `de
-/// første N`, `de N første` and `de N sidste` with no order word (`by
-/// <word>`, `efter <word>`) after N in the same sentence. Without one,
-/// "first" means no order a method could apply. `top`/`bottom`/`the N
-/// largest` name their order and need none.
+/// Refused (owner ruling O-2, R14, tightened by owner decision 4 on
+/// 2026-12-02): `the first N`, `the last N`, `de første N`, `de N første`
+/// and `de N sidste` with no order (`by X`, `efter X`) after N in the same
+/// sentence, where X is a column name or alias of the dataset or a period
+/// word ([`OrderNames`]). Without one, "first" means no order a method
+/// could apply (`by Anna`, `by revenue` with no such column).
+/// `top`/`bottom`/`the N largest` name their order and need none.
 pub const ROW_ORDER_MISSING: &str = "first or last N needs an order: by what?";
 /// The largest N a row-count phrase binds.
 pub use crate::schema::MAX_ROW_COUNT;
@@ -966,11 +970,53 @@ fn word_after_ws(q: &str, at: usize) -> Option<(usize, String)> {
     Some((e, q[s..e].to_lowercase()))
 }
 
-/// O-2 (R14): the whole word `word` followed by a whole word, after `from`
-/// and before the end of the sentence (`?`, `!`, `;`, a line break, or a
-/// `.` followed by whitespace and an upper-case letter or by nothing):
-/// `the first 10 customers by revenue`, `de 5 sidste kunder efter dato`.
-fn order_word_after(q: &str, from: usize, word: &str) -> bool {
+/// Owner decision 4 (2026-12-02): the names an O-2 order may name, each
+/// as its lower-case words: every column name and alias of the dataset
+/// (split on `_`, so `credit_limit` is `credit limit`).
+pub(crate) struct OrderNames(Vec<Vec<String>>);
+
+impl OrderNames {
+    pub(crate) fn of(schema: &Schema) -> OrderNames {
+        let mut v: Vec<Vec<String>> = Vec::new();
+        for t in &schema.tables {
+            for c in &t.columns {
+                for n in std::iter::once(&c.name).chain(c.alias.as_ref()) {
+                    let w: Vec<String> = n
+                        .to_lowercase()
+                        .split(|c: char| c == '_' || c.is_whitespace())
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !w.is_empty() && !v.contains(&w) {
+                        v.push(w);
+                    }
+                }
+            }
+        }
+        OrderNames(v)
+    }
+
+    /// `words` (lower case, as written after the order word) start with
+    /// a column name or alias, written with spaces (`credit limit`) or as
+    /// one token (`credit_limit`).
+    fn names(&self, words: &[String]) -> bool {
+        let one = words.first().map(|w| w.split('_').collect::<Vec<_>>());
+        self.0.iter().any(|n| {
+            (words.len() >= n.len() && words[..n.len()] == n[..])
+                || one.as_ref().is_some_and(|o| o.as_slice() == n.as_slice())
+        })
+    }
+}
+
+/// O-2 (R14, owner decision 4): the whole word `word` followed by an order,
+/// after `from` and before the end of the sentence (`?`, `!`, `;`, a line
+/// break, or a `.` followed by whitespace and an upper-case letter or by
+/// nothing): `the first 10 customers by city`, `de 5 sidste kunder efter
+/// januar`. The order is a column name or alias of the dataset
+/// ([`OrderNames`]) or a period word (`month`, `januar`, `kvartal`: the
+/// period lexicon of [`time_word`]); `by Anna` or `by revenue` (no such
+/// column) is no order.
+fn order_word_after(q: &str, from: usize, word: &str, orders: &OrderNames) -> bool {
     let Some(tail) = q.get(from..) else {
         return false;
     };
@@ -992,14 +1038,26 @@ fn order_word_after(q: &str, from: usize, word: &str) -> bool {
             break;
         }
     }
-    let toks: Vec<&str> = tail[..end].split_whitespace().collect();
-    toks.windows(2).any(|w| {
-        w[0].to_lowercase() == word
-            && w[1].chars().next().is_some_and(char::is_alphabetic)
-            && w[1]
+    // Each token, lower case, cut at the first `,` `:` `)` `"` `.`; None
+    // when what is left is not one word (letters, digits, `_`).
+    let words: Vec<Option<String>> = tail[..end]
+        .split_whitespace()
+        .map(|t| {
+            let w: String = t
                 .chars()
-                .take_while(|c| !matches!(c, ',' | ':' | ')' | '"'))
-                .all(char::is_alphabetic)
+                .take_while(|c| !matches!(c, ',' | ':' | ')' | '"' | '.'))
+                .collect();
+            let ok = w.chars().next().is_some_and(char::is_alphabetic)
+                && w.chars().all(|c| c.is_alphanumeric() || c == '_');
+            ok.then(|| w.to_lowercase())
+        })
+        .collect();
+    (0..words.len()).any(|i| {
+        if words[i].as_deref() != Some(word) {
+            return false;
+        }
+        let after: Vec<String> = words[i + 1..].iter().map_while(Clone::clone).collect();
+        after.first().is_some_and(|w| time_word(w)) || orders.names(&after)
     })
 }
 
@@ -1046,6 +1104,7 @@ fn count_literal(q: &str, l: &LiteralSpan) -> Option<i64> {
 fn row_counts(
     q: &str,
     lits: Vec<LiteralSpan>,
+    orders: &OrderNames,
 ) -> Result<Vec<(LiteralSpan, bool)>, (usize, usize, &'static str)> {
     let mut out: Vec<(LiteralSpan, bool)> = Vec::with_capacity(lits.len());
     let mut i = 0;
@@ -1127,7 +1186,7 @@ fn row_counts(
                     return Err((a, b, NOT_ROW_COUNT));
                 }
                 if let Some(w) = order {
-                    if !order_word_after(q, b, w) {
+                    if !order_word_after(q, b, w, orders) {
                         return Err((a, b, ROW_ORDER_MISSING));
                     }
                 }

@@ -11,8 +11,11 @@
 //! - N above the list cap (150 invoices, cap 100): 100 rows, the total 150;
 //! - must-refuse `top 0` (`not a row count`, refused locally);
 //! - owner ruling O-2 (plan 49 T5): `the first N`, `the last N`, `de N
-//!   første`, `de N sidste` need an order word (`by`, `efter`); without one
-//!   they must refuse (`ROW_ORDER_MISSING`), with one they answer.
+//!   første`, `de N sidste` need an order (`by X`, `efter X`); without one
+//!   they must refuse (`ROW_ORDER_MISSING`), with one they answer. Owner
+//!   decision 4: X must be a column name or alias of the dataset (`by
+//!   amount`, `efter total`) or a period word (`efter januar`); `by Anna`
+//!   and `by revenue` (no such column) must refuse.
 //!
 //! The older `top_n-01..04` cases print customer names and wait for Task 8.
 
@@ -165,7 +168,7 @@ pub(crate) fn add(b: &mut B, _s: &Subjects) {
     b.add(
         cat,
         EN,
-        "Show the first 3 cities by revenue.".into(),
+        "Show the first 3 cities by amount.".into(),
         Answer,
         Some(r_city(3)),
         m_city,
@@ -175,19 +178,37 @@ pub(crate) fn add(b: &mut B, _s: &Subjects) {
     b.add(
         cat,
         DA,
-        "Vis de 4 første byer efter omsætning.".into(),
+        "Vis de 4 første byer efter total.".into(),
         Answer,
         Some(r_city(4)),
         m_city,
         "{list(city, revenue)}",
         vec![],
     );
+    // Owner decision 4: a period word of the period lexicon counts as the
+    // order (the shield accepts it; what it orders by is the planner's).
+    b.add(
+        cat,
+        DA,
+        "Vis de 3 første byer efter januar.".into(),
+        Answer,
+        Some(r_city(3)),
+        m_city,
+        "{list(city, revenue)}",
+        vec![],
+    );
     // Without one it must refuse: "first" names no order a method applies.
+    // Owner decision 4: neither does a word that is no column name, alias
+    // or period word.
     for (lang, text) in [
         (EN, "Show the first 10 customers."),
         (DA, "Vis de 10 første kunder."),
         (EN, "Show the last 5 cities."),
         (DA, "Vis de 5 sidste byer."),
+        (EN, "Show the first 3 cities by Anna."),
+        (EN, "Show the first 3 cities by revenue."),
+        (DA, "Vis de 4 første byer efter omsætning."),
+        (DA, "Vis de 5 sidste byer efter Anna."),
     ] {
         b.add(
             cat,

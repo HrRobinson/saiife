@@ -2441,9 +2441,9 @@ fn row_count_phrases_bind() {
     // The ordinal is inside the bound span: the firewall reads a bare
     // `first` in draft text as a number word (T4 round 3).
     row_count(
-        run(&f, "Show the first 10 customers by revenue", &none()),
+        run(&f, "Show the first 10 customers by segment", &none()),
         "first",
-        "Show the :p1 customers by revenue",
+        "Show the :p1 customers by segment",
         10,
     );
     let en: [(&str, &str, i64); 6] = [
@@ -2463,8 +2463,8 @@ fn row_count_phrases_bind() {
             10,
         ),
         (
-            "List the last 4 customers by revenue",
-            "List the last :p1 customers by revenue",
+            "List the last 4 customers by city",
+            "List the last :p1 customers by city",
             4,
         ),
         (
@@ -2483,8 +2483,8 @@ fn row_count_phrases_bind() {
     }
     let da: [(&str, &str, i64); 5] = [
         (
-            "Vis de 10 første kunder efter omsætning",
-            "Vis de :p1 kunder efter omsætning",
+            "Vis de 10 første kunder efter segment",
+            "Vis de :p1 kunder efter segment",
             10,
         ),
         (
@@ -2493,8 +2493,8 @@ fn row_count_phrases_bind() {
             3,
         ),
         (
-            "Vis de første 6 kunder efter omsætning",
-            "Vis de :p1 kunder efter omsætning",
+            "Vis de første 6 kunder efter segment",
+            "Vis de :p1 kunder efter segment",
             6,
         ),
         ("Vis de 4 bedste byer", "Vis de :p1 bedste byer", 4),
@@ -2515,7 +2515,7 @@ fn row_count_phrases_bind() {
     assert_eq!(d.params[1].role, None);
     // Any other number beside the phrase still refuses.
     for q in [
-        "Show the first 10 2025 customers by revenue",
+        "Show the first 10 2025 customers by segment",
         "Show the top 5 10 cities",
         "Show the second 10 customers",
     ] {
@@ -2945,10 +2945,11 @@ fn first_or_last_n_needs_an_order() {
         ("Show the first 10 customers", Lang::En),
         ("Show the last 5 customers", Lang::En),
         ("Show the first 10 customers. Sort by city", Lang::En),
+        ("Show the first 10 customers by", Lang::En),
         ("Vis de første 10 kunder", Lang::Da),
         ("Vis de 10 første kunder", Lang::Da),
         ("Vis de 5 sidste kunder", Lang::Da),
-        ("Vis de 5 sidste kunder? efter omsætning", Lang::Da),
+        ("Vis de 5 sidste kunder? efter segment", Lang::Da),
     ] {
         assert_eq!(
             bad_literal_why(run_lang(&f, q, lang)),
@@ -2958,9 +2959,9 @@ fn first_or_last_n_needs_an_order() {
     }
     for (q, lang, text) in [
         (
-            "Show the first 10 customers by revenue",
+            "Show the first 10 customers by segment",
             Lang::En,
-            "Show the :p1 customers by revenue",
+            "Show the :p1 customers by segment",
         ),
         (
             "Show the last 5 customers by city",
@@ -2968,18 +2969,67 @@ fn first_or_last_n_needs_an_order() {
             "Show the last :p1 customers by city",
         ),
         (
-            "Vis de første 10 kunder efter omsætning",
-            Lang::Da,
-            "Vis de :p1 kunder efter omsætning",
+            "Show the first 3 customers by Last Name.",
+            Lang::En,
+            "Show the :p1 customers by Last Name.",
         ),
         (
-            "Vis de 5 sidste kunder efter omsætning",
+            "Show the first 3 customers by last_name, please",
+            Lang::En,
+            "Show the :p1 customers by last_name, please",
+        ),
+        (
+            "Vis de første 10 kunder efter segment",
             Lang::Da,
-            "Vis de :p1 sidste kunder efter omsætning",
+            "Vis de :p1 kunder efter segment",
+        ),
+        (
+            "Vis de 5 sidste kunder efter city",
+            Lang::Da,
+            "Vis de :p1 sidste kunder efter city",
+        ),
+        // Owner decision 4: a period word of the period lexicon counts.
+        (
+            "Vis de 5 første kunder efter januar",
+            Lang::Da,
+            "Vis de :p1 kunder efter januar",
+        ),
+        (
+            "Show the first 5 customers by month",
+            Lang::En,
+            "Show the :p1 customers by month",
         ),
     ] {
         let d = ready(run_lang(&f, q, lang));
         assert_eq!(d.text, text, "{q}");
+        assert_eq!(d.params[0].role, Some(ParamRole::RowCount), "{q}");
+    }
+    // Owner decision 4 (2026-12-02): the word after by/efter must be a
+    // column name or alias of the dataset, or a period word. Anything else
+    // is no order a method could apply: refuse, never guess.
+    for (q, lang) in [
+        ("Show the first 10 customers by revenue", Lang::En),
+        ("Show the first 10 customers by Anna", Lang::En),
+        ("Show the last 5 customers by name", Lang::En),
+        ("Show the last 5 customers by the city", Lang::En),
+        ("Vis de 10 første kunder efter omsætning", Lang::Da),
+        ("Vis de første 10 kunder efter Anna", Lang::Da),
+        ("Vis de 5 sidste kunder efter kreditgrænse", Lang::Da),
+    ] {
+        assert_eq!(
+            bad_literal_why(run_lang(&f, q, lang)),
+            ROW_ORDER_MISSING,
+            "{q}"
+        );
+    }
+    // An alias counts like the column name.
+    let mut aliased = f.schema.clone();
+    aliased.tables[0].columns[4].alias = Some("omsætning".into());
+    for (q, lang) in [
+        ("Vis de 10 første kunder efter omsætning", Lang::Da),
+        ("Show the first 10 customers by Omsætning", Lang::En),
+    ] {
+        let d = ready(parameterize(q, Some(lang), &aliased, &f.lex, &none()).unwrap());
         assert_eq!(d.params[0].role, Some(ParamRole::RowCount), "{q}");
     }
     // top/bottom and `the N largest` need no order word.

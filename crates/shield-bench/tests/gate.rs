@@ -434,8 +434,9 @@ fn t5_number_cases_are_correct_or_refused() {
             vec!["number_reading"],
         ),
         ("How many invoices are over 1.500?", vec!["number_reading"]),
-        ("Show the first 3 cities by revenue.", vec![]),
-        ("Vis de 4 første byer efter omsætning.", vec![]),
+        ("Show the first 3 cities by amount.", vec![]),
+        ("Vis de 4 første byer efter total.", vec![]),
+        ("Vis de 3 første byer efter januar.", vec![]),
     ] {
         let o = by_text(t);
         assert_eq!(o.res, Res::Correct, "{} {t}: {:?}", o.id, o.reason);
@@ -474,6 +475,23 @@ fn t5_number_cases_are_correct_or_refused() {
         ),
         (
             "Vis de 5 sidste byer.",
+            saiife_shield::question::ROW_ORDER_MISSING,
+        ),
+        // Owner decision 4: no column name, alias or period word.
+        (
+            "Show the first 3 cities by Anna.",
+            saiife_shield::question::ROW_ORDER_MISSING,
+        ),
+        (
+            "Show the first 3 cities by revenue.",
+            saiife_shield::question::ROW_ORDER_MISSING,
+        ),
+        (
+            "Vis de 4 første byer efter omsætning.",
+            saiife_shield::question::ROW_ORDER_MISSING,
+        ),
+        (
+            "Vis de 5 sidste byer efter Anna.",
             saiife_shield::question::ROW_ORDER_MISSING,
         ),
     ] {
