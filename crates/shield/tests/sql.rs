@@ -4951,3 +4951,82 @@ fn literals_in_child_follow_k_floor() {
     prepares(&v.sql);
     assert!(v.balance.is_some());
 }
+
+// ---- plan 51 T3: the existence-backed parent zero (R51-5, D51-3) ----
+
+/// `BAL` with the left operand wrapped in `COALESCE(…, 0)`.
+const BAL_ZERO_ITEM: &str = "COALESCE(SUM(i.amount), 0) - COALESCE(SUM(pd.paid), 0) AS owed";
+
+#[test]
+fn parent_zero_under_linked_pin() {
+    let v = ok(&bal(BAL_CTE, BAL_ZERO_ITEM, BAL_REST));
+    prepares(&v.sql);
+    assert!(v.balance.as_ref().unwrap().parent_zero);
+    assert_eq!(v.aggregates_nullable, Vec::<usize>::new());
+    assert!(
+        v.sql.contains(
+            "COALESCE(SUM(\"_p_i\".\"amount\"), 0) - COALESCE(SUM(\"_p_pd\".\"paid\"), 0)"
+        ),
+        "{}",
+        v.sql
+    );
+    // The existence check covers the parent, never the child.
+    assert_eq!(
+        v.entity_filters[0].linked,
+        vec![("invoices".to_string(), "customer_id".to_string())]
+    );
+    // The plain form is unchanged: nullable, no parent zero.
+    let plain = ok(BAL);
+    assert!(!plain.balance.unwrap().parent_zero);
+    assert_eq!(plain.aggregates_nullable, vec![0]);
+}
+
+#[test]
+fn parent_zero_needs_parent_rows() {
+    use ErrorClass::*;
+    // No pin.
+    let no_pin = "FROM invoices i JOIN customers c ON c.id = i.customer_id \
+        LEFT JOIN pd ON pd.invoice_id = i.id WHERE i.status = 'open'";
+    let sql = bal(BAL_CTE, BAL_ZERO_ITEM, no_pin);
+    assert_eq!(refused(&sql), ConstructNotAllowed, "{sql}");
+    // p is the pinned entity table itself.
+    let sql = "WITH pd AS (SELECT p.customer_id AS customer_id, SUM(p.amount) AS paid \
+        FROM payments p GROUP BY p.customer_id) \
+        SELECT COALESCE(SUM(c.credit_limit), 0) - COALESCE(SUM(pd.paid), 0) AS x \
+        FROM customers c LEFT JOIN pd ON pd.customer_id = c.id WHERE c.id = :p1";
+    assert_eq!(refused(sql), ConstructNotAllowed, "{sql}");
+    let without = sql.replace("COALESCE(SUM(c.credit_limit), 0)", "SUM(c.credit_limit)");
+    prepares(&ok(&without).sql);
+    // The left COALESCE with a wrong shape.
+    for item in [
+        "COALESCE(SUM(i.amount), 1) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(SUM(i.amount), 0.0) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(SUM(i.amount), :p2) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(SUM(DISTINCT i.amount), 0) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(i.amount, 0) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(COALESCE(SUM(i.amount), 0), 0) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(SUM(i.amount), 0, 0) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(SUM(pd.paid), 0) - COALESCE(SUM(pd.paid), 0) AS owed",
+    ] {
+        let sql = bal(BAL_CTE, item, BAL_REST);
+        let c = class_of(&sql, &schema(), &ps_for(&sql));
+        assert!(
+            matches!(c, ConstructNotAllowed | LiteralNotAllowed | ParamMisuse),
+            "{sql}: {c:?}"
+        );
+    }
+    // P reached through another table: the pin sits two joins away.
+    let via = "FROM invoices i JOIN customers c ON c.id = i.customer_id \
+        JOIN payments q ON q.invoice_id = i.id LEFT JOIN pd ON pd.invoice_id = i.id \
+        WHERE c.id = :p1";
+    let sql = bal(
+        BAL_CTE,
+        "COALESCE(SUM(q.amount), 0) - COALESCE(SUM(pd.paid), 0) AS owed",
+        via,
+    );
+    let c = refused(&sql);
+    assert!(
+        matches!(c, ConstructNotAllowed | LiteralNotAllowed),
+        "{sql}: {c:?}"
+    );
+}

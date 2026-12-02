@@ -89,7 +89,15 @@
 //!   written out, a second balance, or a balance join without the item is
 //!   `construct_not_allowed`. Both halves of a `DateRange` stand in one
 //!   block against one column. [`Validated::balance`] lists it with
-//!   saiife's NULL-guard queries (R51-4).
+//!   saiife's NULL-guard queries (R51-4). Plan 51 Task 3 (D51-3): the left
+//!   operand may also be exactly `COALESCE(SUM(p.<pamt>), 0)`, but only when
+//!   the outermost block pins an entity E (`key = :pN`) and an edge of the
+//!   block's own join graph joins E, the key side, directly to p (checked
+//!   on the edges, not through `EntityFilter::linked`); the existence check
+//!   then refuses an entity with no p rows, so the zero means "has rows,
+//!   none match". The item leaves `aggregates_nullable` and
+//!   `Balance::parent_zero` is set; any other left `COALESCE` of a balance
+//!   item is `construct_not_allowed`.
 //! - Plan 50 R50-4 (`sql/subquery.rs`): in the WHERE or HAVING of any block,
 //!   one side of a `< <= > >=` conjunct may be an uncorrelated scalar
 //!   `(SELECT <agg> FROM S [a] [WHERE <conjuncts>])` (either side; `=` and
@@ -492,7 +500,7 @@ pub struct Balance {
     /// (`SELECT 1 FROM "<T>" WHERE "<col>" IS NULL LIMIT 1`).
     pub guards: [String; 2],
     /// D51-3 (plan 51 Task 3): the left operand is the existence-backed
-    /// `COALESCE(SUM(p.<pamt>), 0)`. Always false until then.
+    /// `COALESCE(SUM(p.<pamt>), 0)`, allowed only under a pin that links p.
     pub parent_zero: bool,
 }
 
@@ -820,7 +828,7 @@ fn validate_cols(
                 child: (child.table, child.amt),
                 child_fk: child.fk,
                 cte: cte.name.clone(),
-                parent_zero: false,
+                parent_zero: b.parent_zero,
             })
         }
         _ => return construct(),
@@ -1765,7 +1773,7 @@ impl<'a> Walk<'a> {
         }
 
         if outer {
-            let names = sc
+            let names: Vec<String> = sc
                 .sources
                 .iter()
                 .map(|x| match &x.cols {
@@ -1776,6 +1784,18 @@ impl<'a> Walk<'a> {
             let mut pins = pinned.clone();
             pins.sort_unstable();
             pins.dedup();
+            // D51-3: the parent zero stands only under the pin condition;
+            // then the balance item is a number, not a possible NULL.
+            if let (Some(b), Some(at)) = (&self.bal, self.bal_out) {
+                if b.parent_zero {
+                    if !self.parent_zero_pinned(&view_edges, &pins, &names, b.p_src) {
+                        return construct();
+                    }
+                    if let Some((_, it)) = items.get_mut(at) {
+                        it.nullable = false;
+                    }
+                }
+            }
             self.outer_view = Some((names, view_edges, pins));
         }
 

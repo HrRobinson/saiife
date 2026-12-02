@@ -996,3 +996,40 @@ fn scalar_ratio_over_cte_guarded() {
     let got = real_of(&run(&mut db, &val, &[], &ps, &caps()).unwrap());
     assert!(got > 0.0 && got < 1.0, "{got}");
 }
+
+/// Plan 51 T3 (D51-3): the existence-backed parent zero.
+#[test]
+fn parent_zero_answers_zero() {
+    let mut db = balance_fixture();
+    let sql = "WITH pd AS (SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid \
+        FROM payments p GROUP BY p.invoice_id) \
+        SELECT COALESCE(SUM(i.amount), 0) - COALESCE(SUM(pd.paid), 0) AS owed \
+        FROM invoices i JOIN customers c ON c.id = i.customer_id \
+        LEFT JOIN pd ON pd.invoice_id = i.id WHERE c.id = :p1 AND i.status = 'open'";
+    // Customer 4: has an invoice, none open: a computed 0.
+    let ps = vec![entity(4)];
+    let val = v(sql, &ps);
+    assert!(val.balance.as_ref().unwrap().parent_zero);
+    assert!(val.aggregates_nullable.is_empty());
+    let rs = run(&mut db, &val, &[], &ps, &caps()).unwrap();
+    assert_eq!(rs.rows.len(), 1);
+    assert!(
+        matches!(rs.rows[0][0], CellValue::Int(0) | CellValue::Real(0.0)),
+        "{:?}",
+        rs.rows
+    );
+    // Customer 3 has no invoices at all: the existence check, never 0.
+    let ps = vec![entity(3)];
+    let f = fail(run(&mut db, &v(sql, &ps), &[], &ps, &caps()));
+    assert_eq!(
+        f,
+        CalcFailure {
+            class: ErrorClass::CheckFailed,
+            empty_for: Some("p1".into())
+        }
+    );
+    // Customer 1 still gets the real number (600 - 125).
+    let ps = vec![entity(1)];
+    let rs = run(&mut db, &v(sql, &ps), &[], &ps, &caps()).unwrap();
+    assert_eq!(rs.rows, vec![vec![CellValue::Real(475.0)]]);
+}

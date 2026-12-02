@@ -27,11 +27,21 @@
 //!   a `coalesce` call. It checks both operands, renders the canonical
 //!   `SUM(…) - COALESCE(SUM(…), 0)` and gives an `Arith` item with no C-CAP
 //!   leaves (`norm: None`), nullable, fingerprint `bal(<left>|<right>)`.
+//!   Plan 51 Task 3 (D51-3, R51-5): the left operand may also be exactly
+//!   `COALESCE(SUM(p.<pamt>), 0)` (any other left `COALESCE` is
+//!   `construct_not_allowed`), the existence-backed parent zero. It stands
+//!   only when the outermost block pins an entity E and p is joined
+//!   directly to E by a declared entity pair, E the key side
+//!   ([`Walk::parent_zero_pinned`], on the block's own join edges). The
+//!   existence check then refuses an entity with no p rows at all, so the
+//!   zero means "has rows, none match the filters". The item then leaves
+//!   `aggregates_nullable` and `Balance::parent_zero` is set. Without the
+//!   pin the method is refused, never downgraded.
 
 use super::subquery::{bare_expr, conjuncts_ref, eq_ci, fn_args, ref_name, ref_used_elsewhere};
 use super::{
-    construct, fail, is_num, num_ty, Cols, ErrorClass, Item, Kind, OutCol, Scope, Walk, FUNCTIONS,
-    R,
+    construct, fail, is_num, num_ty, Cols, ErrorClass, Item, JoinEdge, Kind, OutCol, Scope, Walk,
+    FUNCTIONS, R,
 };
 use sqlparser::ast::{
     BinaryOperator, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -68,6 +78,10 @@ pub(super) struct BalJoin {
     pub(super) p_src: usize,
     /// The parent's summed column `(P, pamt)` (set by `balance_item`).
     pub(super) parent: Option<(String, String)>,
+    /// D51-3: the left operand is `COALESCE(SUM(p.<pamt>), 0)`; the pin
+    /// condition is checked once the block's pins are known
+    /// ([`Walk::parent_zero_pinned`]).
+    pub(super) parent_zero: bool,
 }
 
 /// A plain, unquoted one-part function name, lower-cased.
@@ -78,6 +92,11 @@ fn fname(f: &Function) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// A `coalesce` function (see [`is_coalesce`]).
+fn is_coalesce_fn(f: &Function) -> bool {
+    fname(f).as_deref() == Some("coalesce")
 }
 
 /// A `coalesce(…)` call (any case), the right operand the hook looks for.
@@ -348,6 +367,7 @@ impl Walk<'_> {
             x_src: 0,
             p_src: 0,
             parent: None,
+            parent_zero: false,
         });
         Ok(Some(k))
     }
@@ -371,40 +391,84 @@ impl Walk<'_> {
         let Some(child) = self.ctes.get(b.cte).and_then(|c| c.child_sum.clone()) else {
             return construct();
         };
-        let (a, parent) = self.balance_left(left, sc, b.p_src)?;
+        let (a, parent, zero) = self.balance_left(left, sc, b.p_src)?;
         let c = self.balance_right(right, sc, &b, &child)?;
         let Some(ty) = num_ty(a.ty, c.ty) else {
             return construct();
         };
         let mut it = Item::new(Kind::Arith, Some(ty), format!("bal({}|{})", a.fp, c.fp));
-        // NULL when no parent row matches (R51-5 without D51-3).
-        it.nullable = true;
+        // NULL when no parent row matches (R51-5 without D51-3). The
+        // existence-backed zero is a number; whether the pin backs it is
+        // decided once the pins are known, which clears `nullable`.
+        it.nullable = !zero;
         // R45-13: a sum over an Identifier (directly or through x's sum)
         // stays `identifier_output`.
         it.ident = a.ident || c.ident;
         if let Some(x) = self.bal.as_mut() {
             x.parent = Some(parent);
+            x.parent_zero = zero;
         }
         self.bal_hit = true;
         Ok(it)
     }
 
     /// The left operand: `SUM(p.<pamt>)` without DISTINCT, over a number
-    /// column of source p that is not structural. Returns the aggregate
-    /// and `(P, pamt)`.
-    ///
-    /// Plan 51 Task 3 (D51-3) adds the parent-zero form
-    /// `COALESCE(SUM(p.<pamt>), 0)` here; until then a `coalesce` call is
-    /// `function_not_allowed` as everywhere else.
+    /// column of source p that is not structural, or (D51-3, R51-5) exactly
+    /// `COALESCE(SUM(p.<pamt>), 0)`. Returns the aggregate, `(P, pamt)` and
+    /// whether the zero form was written. The zero form stands only under
+    /// the pin condition [`Walk::parent_zero_pinned`], checked once the
+    /// block's pins are known (the WHERE is walked after the projection).
     fn balance_left(
         &mut self,
         left: &mut Expr,
         sc: &Scope,
         p_src: usize,
-    ) -> R<(Item, (String, String))> {
+    ) -> R<(Item, (String, String), bool)> {
         let Expr::Function(f) = left else {
             return construct();
         };
+        if is_coalesce_fn(f) {
+            let Some((false, args)) = plain_call(f) else {
+                return construct();
+            };
+            let [FunctionArg::Unnamed(FunctionArgExpr::Expr(_)), FunctionArg::Unnamed(FunctionArgExpr::Expr(zero))] =
+                args
+            else {
+                return construct();
+            };
+            // The zero: the integer literal `0`, nothing else.
+            match zero {
+                Expr::Value(v) if matches!(&v.value, Value::Number(n, false) if n == "0") => {}
+                _ => return construct(),
+            }
+            let FunctionArguments::List(l) = &mut f.args else {
+                return construct();
+            };
+            let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(g)))) =
+                l.args.first_mut()
+            else {
+                return construct();
+            };
+            let (mut it, origin) = self.balance_sum(g, sc, p_src)?;
+            f.name = ObjectName::from(vec![Ident::new("COALESCE")]);
+            it.fp = format!("coalesce({},0)", it.fp);
+            return Ok((it, origin, true));
+        }
+        let (it, origin) = self.balance_sum(f, sc, p_src)?;
+        Ok((it, origin, false))
+    }
+
+    /// `SUM(p.<pamt>)`: no DISTINCT, a number column of source p, a base
+    /// table, not structural.
+    fn balance_sum(
+        &mut self,
+        f: &mut Function,
+        sc: &Scope,
+        p_src: usize,
+    ) -> R<(Item, (String, String))> {
+        if is_coalesce_fn(f) {
+            return construct();
+        }
         if fname(f).as_deref() != Some("sum") {
             return wrong_fn(f);
         }
@@ -434,6 +498,32 @@ impl Walk<'_> {
             return construct();
         }
         Ok((it, origin))
+    }
+
+    /// D51-3 / R51-5: the pin condition of the parent zero, on the outer
+    /// block's own join edges (never `EntityFilter::linked`, which merges
+    /// links from CTEs): a pinned source (`key = :pN`) is the key side of an
+    /// edge that joins p, the FK side, directly; p itself is not the pinned
+    /// source. The existence check then covers `(P, fk)`, so an entity with
+    /// no P rows at all is refused before the zero can be printed.
+    pub(super) fn parent_zero_pinned(
+        &self,
+        edges: &[JoinEdge],
+        pins: &[usize],
+        sources: &[String],
+        p_src: usize,
+    ) -> bool {
+        edges.iter().any(|e| {
+            e.fk == p_src
+                && e.key != p_src
+                && pins.contains(&e.key)
+                && !pins.contains(&p_src)
+                && sources.get(e.key).is_some_and(|k| {
+                    self.links
+                        .iter()
+                        .any(|l| &l.entity == k && Some(&l.table) == sources.get(p_src))
+                })
+        })
     }
 
     /// The right operand: exactly `COALESCE(SUM(x.<s>), 0)`, rendered with
