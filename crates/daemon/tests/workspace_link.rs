@@ -1801,6 +1801,7 @@ fn new_connector(touch_class: Option<&str>) -> saiife_daemon::approvals::NewRequ
         // As the daemon stores a request whose display masking left alone.
         send: saiife_daemon::approvals::SendDisplay {
             faithful: true,
+            target: Some("POST https://api.stripe.com/v1/refunds".into()),
             ..Default::default()
         },
     }

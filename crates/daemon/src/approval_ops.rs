@@ -1931,10 +1931,11 @@ async fn finish(ctx: &Arc<Ctx>, r: &ApprovalRequest, to: State, result: Option<V
 }
 
 /// The sealed call `stored` is the one request `r`'s approver signed
-/// (WYSIWYS): the same uid and service, and the body hash the touch's
-/// action record bound (`body_sha256`). The send then sends only bytes
-/// that hash to it (`pipeline::send_approved`), so a body changed after
-/// the approval is refused, never sent.
+/// (WYSIWYS): the same uid and service, the body hash the touch's action
+/// record bound (`body_sha256`) and the target it showed. The send then
+/// sends only bytes that hash to it, only to that target
+/// (`pipeline::send_approved`), so a body or target changed after the
+/// approval is refused, never sent.
 fn stored_matches(
     r: &ApprovalRequest,
     stored: &StoredCall,
@@ -1955,6 +1956,27 @@ fn stored_matches(
         return Err((
             "body_changed",
             "the stored body is not the one the approver was shown",
+        ));
+    }
+    // A display the approver read as the request itself is the sealed
+    // call's: operation, params, headers, project and environment.
+    if r.display_faithful
+        && (r.operation.as_deref() != Some(stored.operation.as_str())
+            || r.params != stored.params
+            || r.headers != stored.headers
+            || r.project != stored.project
+            || r.env != stored.env)
+    {
+        return Err((
+            "stored_request_invalid",
+            "the stored request is not the one the approver was shown",
+        ));
+    }
+    // A shown target is the sealed one; the send then goes only there.
+    if r.target.is_some() && stored.target != r.target {
+        return Err((
+            "target_changed",
+            "the stored target is not the one the approver was shown",
         ));
     }
     Ok(())
@@ -2572,6 +2594,33 @@ mod tests {
             stored_matches(&r, &other).unwrap_err().0,
             "stored_request_invalid"
         );
+        // A faithful display is the sealed call itself.
+        r.display_faithful = true;
+        r.params = p.stored.params.clone();
+        assert_eq!(stored_matches(&r, &p.stored), Ok(()));
+        let mut edited = p.stored.clone();
+        edited.params.insert("key".into(), "other.png".into());
+        assert_eq!(
+            stored_matches(&r, &edited).unwrap_err().0,
+            "stored_request_invalid"
+        );
+        edited = p.stored.clone();
+        edited.headers.push(("x-a".into(), "1".into()));
+        assert_eq!(
+            stored_matches(&r, &edited).unwrap_err().0,
+            "stored_request_invalid"
+        );
+        // The shown target is the sealed one.
+        let t = "PUT https://reports.s3.eu-west-1.amazonaws.com/{key}";
+        r.target = Some(t.into());
+        let mut sealed = p.stored.clone();
+        sealed.target = Some(t.into());
+        assert_eq!(stored_matches(&r, &sealed), Ok(()));
+        sealed.target = Some("PUT https://evil.example/{key}".into());
+        assert_eq!(stored_matches(&r, &sealed).unwrap_err().0, "target_changed");
+        sealed.target = None;
+        assert_eq!(stored_matches(&r, &sealed).unwrap_err().0, "target_changed");
+        r.target = None;
         r.body_sha256 = None;
         assert_eq!(stored_matches(&r, &p.stored).unwrap_err().0, "body_changed");
     }

@@ -154,9 +154,10 @@ pub struct Request {
     /// environment), as recorded at the ask: shown as `env base`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub env_base: bool,
-    /// Where a connector request goes, masked: `{METHOD} {base_url}{path}`
-    /// as the manifest templates them (the params fill them). Absent for an
-    /// mcp, mail or command request, and one stored before it existed.
+    /// Where a connector request goes (`saiife_broker::pipeline::target_of`:
+    /// `{METHOD} {base_url}{path}` with the real host, or `mail <id>`).
+    /// Absent for an mcp or command request, one whose target masking
+    /// would change, and one stored before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// Masking changed nothing the approver is shown of this request (its
@@ -457,7 +458,11 @@ pub fn action_record(
             if let Some(t) = &r.target {
                 f.insert("target".into(), t.clone());
             }
-            let mut whole = r.display_faithful;
+            // A connector request always has its target (`mail <id>` for
+            // mail) unless masking changed it or it was stored before
+            // targets existed: then it is shown in part.
+            let mut whole =
+                r.display_faithful && (r.kind == ApprovalType::Mcp || r.target.is_some());
             for (k, v) in &r.headers {
                 let key = format!("header.{}", k.to_ascii_lowercase());
                 // A repeated header cannot be one field: shown in part.
@@ -1376,7 +1381,8 @@ mod tests {
         base["target"] = serde_json::Value::Null;
         let f = rec(&from_json(base)).fields;
         assert_eq!(f["env_base"], "true");
-        assert_eq!(f["shown"], "all");
+        // No target (a request stored before targets): shown in part.
+        assert_eq!(f["shown"], "part");
         for k in [
             "env",
             "body_sha256",
@@ -1444,6 +1450,7 @@ mod tests {
             ("cut", "body_truncated", true.into()),
             ("hash only", "body_display", serde_json::Value::Null),
             ("masked", "display_faithful", false.into()),
+            ("no target", "target", serde_json::Value::Null),
             (
                 "repeated header",
                 "headers",
@@ -1474,6 +1481,65 @@ mod tests {
         // A command request is as before: no body fields, no `shown`.
         let c = rec(&from_json(command_json()));
         assert!(!c.fields.contains_key("shown"));
+    }
+
+    /// The guard approval vectors the phone app is pinned to
+    /// (`crates/wire/tests/vectors/app-touch-v1.json`) are what this
+    /// daemon builds for the matching requests, byte for byte.
+    #[test]
+    fn action_record_matches_the_app_vectors() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../wire/tests/vectors/app-touch-v1.json"))
+                .unwrap();
+        let body = r#"{"amount":1250,"charge":"ch_1"}"#;
+        let big = format!(r#"{{"memo":"{}"}}"#, "x".repeat(600));
+        let sha = |b: &str| {
+            use sha2::Digest as _;
+            let d: [u8; 32] = sha2::Sha256::digest(b.as_bytes()).into();
+            crate::grants::hex(&d)
+        };
+        let base = |id: u64, body: &str| {
+            serde_json::json!({
+                "id": id, "created": "c", "expires": "e", "uid": 1000, "user": "agent",
+                "session": null, "agent": "claude", "project": "/home/dev/shop",
+                "type": "connector", "service": "stripe", "operation": "refunds.create",
+                "capability": null, "params": {}, "input": null, "grant_key": null,
+                "body_display": body, "body_sha256": sha(body), "body_truncated": false,
+                "headers": [], "target": "POST https://api.stripe.com/v1/refunds",
+                "display_faithful": true, "request_sealed": null, "state": "pending",
+                "decided_by": null, "note": null
+            })
+        };
+        let mut a = base(7, body);
+        a["capability"] = "refunds:write".into();
+        a["env"] = "prod".into();
+        a["amount"] = serde_json::json!({"minor": 1250, "currency": "EUR"});
+        a["params"] = serde_json::json!({"charge": "ch_1"});
+        a["headers"] = serde_json::json!([["Idempotency-Key", "k-7"]]);
+        for (entry, req, nonce) in [
+            ("approval", a, [0xc0; 32]),
+            ("approval_unsignable", base(8, &big), [0xd0; 32]),
+        ] {
+            let r = from_json(req);
+            let rec = action_record(
+                &r,
+                saiife_touch::TouchClass::Deploy,
+                std::array::from_fn(|i| i as u8),
+                nonce,
+                1_800_000_000,
+            );
+            assert_eq!(
+                v[entry]["canonical"].as_str().unwrap(),
+                rec.canonical_action(),
+                "{entry}"
+            );
+            assert_eq!(v[entry]["app_signable"], rec.signable(), "{entry}");
+            assert_eq!(
+                v[entry]["signed_action"],
+                serde_json::to_value(rec.signed_action()).unwrap(),
+                "{entry}"
+            );
+        }
     }
 
     #[test]

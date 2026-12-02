@@ -496,19 +496,6 @@ fn generate() {
         "signable_text": texts.iter().map(|(t, ok, n)| json!({"text": t, "ok": ok, "note": n})).collect::<Vec<_>>(),
         "signable_name": names.iter().map(|(t, ok, n)| json!({"name": t, "ok": ok, "note": n})).collect::<Vec<_>>(),
     });
-    // Pure printable ASCII: every char outside U+0020..U+007E (DEL and
-    // non-ASCII) is escaped; the only raw newlines are the layout's.
-    let mut out = String::new();
-    for c in serde_json::to_string_pretty(&v).unwrap().chars() {
-        if c == '\n' || (' '..='~').contains(&c) {
-            out.push(c);
-        } else {
-            let mut b = [0u16; 2];
-            for u in c.encode_utf16(&mut b) {
-                out.push_str(&format!("\\u{u:04x}"));
-            }
-        }
-    }
     println!("{}", ascii_json(&v));
 }
 
