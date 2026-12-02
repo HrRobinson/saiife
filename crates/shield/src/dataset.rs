@@ -302,7 +302,8 @@ const STAGE_INFO_NEXT: &str = "stage.json.next";
 const MAX_JSON_BYTES: u64 = 64 << 20;
 const PUBLIC_REFUSED: &str = "a public column holds names, IDs or amounts";
 const RESERVED: &str = "names starting with _p_ are reserved; rename it";
-const BAD_JOIN: &str = "a join must link an entity key to an INTEGER column of another table";
+const BAD_JOIN: &str =
+    "a join must link an entity key or a declared key to an INTEGER column of another table";
 const ROW_KEY_ON_ENTITY: &str = "a declared key may not be on an entity table";
 const BAD_ROW_KEY: &str = "a declared key is not an INTEGER column of the snapshot";
 const MISMATCH: &str = "a dataset file does not match its manifest";

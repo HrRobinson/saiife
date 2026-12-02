@@ -67,7 +67,8 @@ pub struct CloudSchema {
 
 /// One key relation ([`crate::schema::KeyJoin`]) as the cloud sees it:
 /// every name is the cloud name (the alias if there is one). The column
-/// `table.column` holds keys of the entity `entity.key`.
+/// `table.column` holds keys of `entity.key`: an entity key or a declared
+/// row key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloudJoin {

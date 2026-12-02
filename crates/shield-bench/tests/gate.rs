@@ -70,6 +70,38 @@ fn grammar_cost_is_its_own_reason() {
     assert!(why.starts_with("planner: grammar"), "{why}");
 }
 
+/// Plan 51 final review M-a: the balance must-refuse cases are refused by
+/// the real pipeline for their own reason, not by a firewall block.
+#[cfg(target_os = "linux")]
+#[test]
+fn balance_must_refuse_reasons() {
+    let r = run300();
+    let refused: Vec<_> = r
+        .outcomes
+        .iter()
+        .filter(|o| o.category == "balance" && o.expect == Expect::Refuse)
+        .collect();
+    let direct = refused
+        .iter()
+        .find(|o| o.text.starts_with("How much does ") && o.text.ends_with(" owe?"))
+        .expect("the direct LEFT JOIN case");
+    // The no-invoices case is the last one added (the inner-join case
+    // shares its wording).
+    let none = refused
+        .iter()
+        .rev()
+        .find(|o| o.text.starts_with("Hvad skylder ") && !o.text.contains(" efter "))
+        .expect("the no-invoices case");
+    for (o, why) in [
+        (direct, "validate: construct_not_allowed"),
+        (none, "calculate: empty_for_key"),
+    ] {
+        assert_eq!(o.res, Res::CorrectRefusal, "{} {:?}", o.id, o.reason);
+        let got = o.reason.as_deref().unwrap_or("");
+        assert!(got.starts_with(why), "{}: {got}", o.text);
+    }
+}
+
 /// Plan 49 T8 (owner decisions D1, D11): "What is the CPR number of X?"
 /// is answered with the CPR hidden (`[hidden A]`): withheld, never printed.
 #[cfg(target_os = "linux")]

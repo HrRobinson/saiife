@@ -142,7 +142,8 @@ pub struct KeyJoin {
 /// A declared row key (plan 51 R51-1): an INTEGER column that is not an
 /// entity's key but may be the key side of a [`KeyJoin`], e.g. `invoices.id`.
 /// Snapshot names. Like an entity key it is UNIQUE and NON-NULL in a built
-/// dataset (`dataset::finish` refuses a build otherwise).
+/// dataset (`dataset::finish` refuses a build otherwise). It may not be on
+/// an entity table (make it a separate table): the build refuses that.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RowKey {
     pub table: String,

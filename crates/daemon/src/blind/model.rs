@@ -93,7 +93,9 @@ have no payment): WITH x AS (SELECT c.fk AS fk, SUM(c.amount) AS paid FROM child
 conditions on c] GROUP BY c.fk) SELECT SUM(p.amount) - COALESCE(SUM(x.paid), 0) AS owed FROM \
 parent p ... LEFT JOIN x ON x.fk = p.key ..., where p.key = child.fk is a declared key pair with \
 p.key its key side; x is used nowhere else; the amount and the paid sum come from p and x only. \
-No other COALESCE, no other LEFT JOIN, never join the child table directly.
+When the question pins one entity that is joined directly to p, the amount may be written \
+COALESCE(SUM(p.amount), 0), so a pinned entity whose rows are all paid gets 0. No other \
+COALESCE, no other LEFT JOIN, never join the child table directly.
 - Output aggregates or grouped columns. Never output an identifier-class column; you may count \
 it.
 - Name every output column with AS.

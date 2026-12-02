@@ -100,9 +100,10 @@ pub struct BlindDataset {
     /// `keys = [{ table = "invoices", column = "id" }]` together with a
     /// `joins` entry `{ entity = "invoices", key = "id", table = "payments",
     /// column = "invoice_id" }` lets the planner join payments to invoices.
-    /// Declaring a join says the other table is the full record of that
-    /// relation: a missing row there counts as none. Left out of the serialised form while empty (policy
-    /// hash).
+    /// A declared key may not be on an entity table (make it a separate
+    /// table). Declaring a join says the other table is the full record of
+    /// that relation: a missing row there counts as none. Left out of the
+    /// serialised form while empty (policy hash).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<KeyCfg>,
     /// Plan 49 R49-5: how an ambiguous grouping (`10.000`, `10,000`) in a
@@ -125,7 +126,8 @@ pub struct KeyCfg {
 
 /// One declared key relation: the INTEGER column `table.column` holds keys
 /// of the entity whose table is `entity` and key column is `key`, or of a
-/// declared row key ([`KeyCfg`]) named the same way (plan 51 R51-1).
+/// declared row key ([`KeyCfg`]) named the same way (plan 51 R51-1). A row
+/// key may not be on an entity table.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JoinCfg {

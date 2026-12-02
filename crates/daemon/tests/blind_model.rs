@@ -553,7 +553,7 @@ fn pin_envelope() -> Envelope {
 
 /// The SYSTEM_PROMPT is pinned by its hash; the body around it by bytes.
 const PROMPT_SHA256: &str =
-    "sha256:aa988ccea71bf268e166a49424bbbf50ccd50be020915e8259684074bd2beaea";
+    "sha256:f7122fd797f5d77ad5de31ad6bbab3988952154240fa7b90f070ad1a7a1596ac";
 
 const PINNED_BODY: &str = concat!(
     r#"{"model":"claude-opus-5-5","max_tokens":16000,"system":<SYSTEM>,"#,

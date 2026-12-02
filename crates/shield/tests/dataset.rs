@@ -1040,7 +1040,7 @@ fn declared_joins_are_checked() {
         let e = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap_err();
         assert!(
             e.to_string()
-                .ends_with("a join must link an entity key to an INTEGER column of another table"),
+                .ends_with("a join must link an entity key or a declared key to an INTEGER column of another table"),
             "{table}.{column}: {e}"
         );
     }
@@ -1429,7 +1429,7 @@ fn row_key_join_checked() {
     let e = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap_err();
     assert!(
         e.to_string()
-            .ends_with("a join must link an entity key to an INTEGER column of another table"),
+            .ends_with("a join must link an entity key or a declared key to an INTEGER column of another table"),
         "{e}"
     );
     // A row key on a TEXT column and on a missing column.
