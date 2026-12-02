@@ -1325,8 +1325,9 @@ async fn advance(
                     }),
                     AskAnswer::DidYouMean(yes),
                 ) => {
-                    // The wire still offers one suggestion (the first); the
-                    // several-suggestion step is plan 49 T6.
+                    // The wire offers exactly one suggestion: several, or
+                    // `more`, refuse in `pending_step` (final review I2);
+                    // the several-suggestion step is plan 49 T6.
                     if let (true, Some(s)) = (yes, suggestions.first()) {
                         st.chosen.push((param.clone(), s.clone()));
                     }
@@ -1458,15 +1459,21 @@ fn pending_step(counts: &mut Counts, d: &Draft, schema: &Schema) -> Option<Step>
             word,
             written,
             suggestions,
+            more,
             ..
         } => {
+            // Final review I2: the wire offers one suggestion with (y/N).
+            // Several, or `more` equally close names, need plan 49 T6's
+            // multi-choice step: until then it stops locally, nothing sent,
+            // rather than offer only the first (maybe someone else).
+            let [one] = suggestions.as_slice() else {
+                return Some(several_suggestions(d.lang, word, written));
+            };
+            if *more {
+                return Some(several_suggestions(d.lang, word, written));
+            }
             counts.did_you_mean += 1;
-            Some(did_you_mean_step(
-                word,
-                written,
-                suggestions.first()?,
-                schema,
-            ))
+            Some(did_you_mean_step(word, written, one, schema))
         }
         Pending::KeepName { name, .. } => Some(Step::KeepName { name: name.clone() }),
         // The wire has no step for a year-less period yet (plan 49 T6): it
@@ -1490,6 +1497,23 @@ fn pending_step(counts: &mut Counts, d: &Draft, schema: &Schema) -> Option<Step>
             question::ONE_SCALE_TWO_NUMBERS.to_string(),
         )),
     }
+}
+
+/// Final review I2: a did-you-mean with several equally close names, which
+/// the wire cannot offer yet, as a local `no_match` refusal.
+fn several_suggestions(lang: Lang, word: &str, written: &str) -> Step {
+    Step::refused(
+        code::NO_MATCH,
+        head_nothing_sent(lang),
+        match lang {
+            Lang::En => format!(
+                "no {word} named \"{written}\" (more names are as close; type the name in full)"
+            ),
+            Lang::Da => format!(
+                "ingen {word} ved navn \"{written}\" (flere navne er lige tæt på; skriv hele navnet)"
+            ),
+        },
+    )
 }
 
 /// A resolution refusal as the user sees it (nothing was sent).

@@ -786,6 +786,34 @@ async fn yearless_period_refuses_without_sending() {
 }
 
 #[tokio::test]
+async fn several_suggestions_refuse_without_sending() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    // Final review I2: "Emia Jensen" is equally close to several customers'
+    // names (`Emma`, `Emil`). The wire offers one suggestion only (the
+    // several-suggestion step is plan 49 T6), so it refuses locally instead
+    // of offering just the first.
+    f.ctx
+        .blind
+        .set_test_detector(Some(Arc::new(ListDetector::new(&[(
+            "Emia Jensen",
+            SpanLabel::Person,
+        )]))));
+    let (_, step) = ask_q(&f, "What is the balance of Emia Jensen?").await;
+    assert_refused(
+        &step,
+        "no_match",
+        "no customer named \"Emia Jensen\" (more names are as close; type the name in full)",
+    );
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    // One suggestion keeps the (y/N) step.
+    f.ctx.blind.set_test_detector(Some(detector()));
+    let (_, step) = ask_q(&f, Q_TYPO).await;
+    assert_eq!(step["kind"], "did_you_mean", "{step}");
+}
+
+#[tokio::test]
 async fn ambiguous_number_refuses_without_sending() {
     let t = scratch();
     let f = fx(t.path(), &[balance()]).await;
