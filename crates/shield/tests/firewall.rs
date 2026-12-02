@@ -2054,7 +2054,7 @@ fn t4_drafts_pass_the_form_check() {
 }
 
 /// Review round 4 (H3): invisible non-Cf characters, look-alike letters
-/// outside the Latin blocks and combining marks are TEXT_FORM hits;
+/// outside the signable charset and combining marks are TEXT_FORM hits;
 /// composed Latin letters are not. The firewall and the parameterizer use
 /// one predicate.
 #[test]
@@ -2077,18 +2077,21 @@ fn invisible_and_look_alike_letters_block() {
         "Hvad skylder kunden 5 kΩ?",
         "Hvad skylder kunden…",
         "Hvad\u{a0}skylder kunden?",
-        // Owner ruling O-1 (R13): only a-z, A-Z and the Latin-1 letters
-        // (not × ÷) leave; Latin Extended-A/-B and Additional are refused.
+        // Owner ruling O-1, widened by owner decision 5 (2026-12-02): the
+        // letters of the signable charset leave (Latin-1, Latin
+        // Extended-A), except the look-alikes ı and ĸ; Latin Extended-B and
+        // Additional, Greek and Cyrillic are refused.
         "Hvad skylder café é ü ß Œ Łódź ẞ?",
-        "Hvad skylder Œuvre?",
-        "Hvad skylder œ kunde?",
-        "Hvad skylder Ÿ kunde?",
         "Hvad skylder ẞ kunde?",
-        "Hvad skylder Łódź?",
-        "Hvad skylder ł kunde?",
-        "Hvad skylder İstanbul?",
         "What does the fırst customer owe?",
         "What does the fıve customer owe?",
+        "Hvad var omsætningen i andet ĸvartal?",
+        "Hvad skylder \u{430}nden kunde?",
+        "Hvad skylder Ołga \u{410}nna?",
+        // NFKC folds these: never sent as written.
+        "Hvad skylder ſøren?",
+        "Hvad skylder Ĳsselmeer?",
+        "Hvad skylder ŉ kunde?",
         "Hvad skylder \u{1c0} kunde?",
         "Hvad skylder \u{1bc} kunde?",
         "Hvad skylder \u{1bd} kunde?",
@@ -2110,6 +2113,14 @@ fn invisible_and_look_alike_letters_block() {
         "Hvad skylder Søren Ærø i Århus?",
         "Hvad skylder café é ü ß ÿ Ø þ ð?",
         "Hvad\tskylder kunden?",
+        // Owner decision 5: Latin Extended-A letters leave.
+        "Hvad skylder Œuvre?",
+        "Hvad skylder œ kunde?",
+        "Hvad skylder Ÿ kunde?",
+        "Hvad skylder Łukasz i Łódź?",
+        "Hvad skylder ł kunde?",
+        "Hvad skylder İstanbul?",
+        "Hvad skylder Dvořák, Šťastný og Ćosić?",
     ] {
         let d = draft(Lang::Da, text, vec![]);
         assert!(
@@ -2180,4 +2191,44 @@ fn role_never_in_envelope() {
     let e = envelope(&f, &mut s, &d);
     let h = hits(w.check_outgoing(&e, Lang::En).unwrap());
     assert!(kinds(&h).contains(&"number"), "{:?}", kinds(&h));
+}
+
+/// Owner decision 5 (2026-12-02): the letter allowlist is exactly the
+/// letters of the app/daemon signable charset (`crates/touch/src/
+/// showable.rs`, saiife PR #53) less the look-alikes ı and ĸ. The ranges
+/// are a copy of `shown` there; this pins both the copy and the rule.
+#[test]
+fn signable_ranges_match_showable() {
+    use saiife_shield::lang::{char_form_ok, signable_char, SIGNABLE_RANGES};
+    // `shown` in crates/touch/src/showable.rs, verbatim.
+    fn shown(c: char) -> bool {
+        matches!(c, '\u{21}'..='\u{7E}' | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{17F}')
+    }
+    assert_eq!(
+        SIGNABLE_RANGES,
+        &[
+            ('\u{21}', '\u{7E}'),
+            ('\u{C0}', '\u{D6}'),
+            ('\u{D8}', '\u{F6}'),
+            ('\u{F8}', '\u{17F}'),
+        ]
+    );
+    for c in (0..=0x2FFFu32).filter_map(char::from_u32) {
+        assert_eq!(signable_char(c), shown(c), "{c:?}");
+        if c.is_alphabetic() {
+            let nfkc_same = unicode_normalization::UnicodeNormalization::nfkc(std::iter::once(c))
+                .eq(std::iter::once(c));
+            let want = shown(c)
+                && !matches!(c, '\u{131}' | '\u{138}')
+                && nfkc_same
+                && !unicode_normalization::char::is_combining_mark(c);
+            assert_eq!(char_form_ok(c), want, "{c:?} U+{:04X}", c as u32);
+        }
+    }
+    for c in ['Œ', 'œ', 'Ł', 'ł', 'Ÿ', 'Š', 'ő', 'İ'] {
+        assert!(char_form_ok(c), "{c}");
+    }
+    for c in ['ı', 'ĸ', 'ſ', '\u{430}', '\u{410}', 'ẞ', 'ƀ', 'ª', 'µ'] {
+        assert!(!char_form_ok(c), "{c}");
+    }
 }

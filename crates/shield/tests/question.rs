@@ -527,12 +527,16 @@ fn case_folding_never_shifts_offsets() {
     assert!(
         matches!(&d.pending[0], Pending::KeepName { name, .. } if name == "Ze\u{301}lie Østby")
     );
-    // Owner ruling O-1: İ and ẞ are outside the outgoing letter set.
-    for (q, bad) in [
-        ("İİİ søren ærø", "İ"),
-        ("straße søren ærø? ẞ", "ẞ"),
-        ("Zélie İstanbul Anna Berg", "İ"),
-    ] {
+    // Owner decision 5: İ (Latin Extended-A) is in the outgoing letter
+    // set; it lowercases to two chars, and the spans still point into the
+    // original.
+    let q = "İİİ søren ærø";
+    let d = ready(run(&f, q, &none()));
+    assert_eq!(d.text, "İİİ :p1");
+    assert_eq!(&q[d.param_spans[0].1..d.param_spans[0].2], "søren ærø");
+    // Owner ruling O-1: ẞ (Latin Extended Additional) and the look-alike
+    // ı are outside it.
+    for (q, bad) in [("straße søren ærø? ẞ", "ẞ"), ("İİİ søren ærø ı", "ı")] {
         match refusal(run(&f, q, &none())) {
             Refusal::BadLiteral { span, why } => {
                 assert_eq!(why, TEXT_FORM_LOCAL, "{q}");
@@ -2091,21 +2095,30 @@ fn odd_characters_refuse_locally() {
         let d = ready(run(&f, q, &none()));
         assert_eq!(text_form_bad(&d.text), None, "{q}");
     }
-    // Owner ruling O-1 (R13): Latin Extended-A/-B and Additional letters
-    // are refused locally, like the firewall would.
+    // Owner decision 5 (2026-12-02): Latin Extended-A letters pass (the
+    // signable charset), the look-alikes ı and ĸ do not.
+    for q in [
+        "what does Søren Ærø owe in café Müller, Straße Œuvre",
+        "what does Søren Ærø owe in œuvre",
+        "what does Łukasz owe in Łódź",
+        "what does Søren Ærø owe in łódź",
+    ] {
+        let d = ready(run(&f, q, &none()));
+        assert_eq!(text_form_bad(&d.text), None, "{q}");
+    }
+    // Owner ruling O-1 (R13): look-alikes, Latin Extended-B and Additional
+    // letters and other scripts are refused locally, like the firewall
+    // would.
     for (q, bad) in [
-        ("what does Søren Ærø owe in café Müller, Straße Œuvre", "Œ"),
-        ("what does Søren Ærø owe in œuvre", "œ"),
-        ("what does Søren Ærø owe in Łódź", "Ł"),
-        ("what does Søren Ærø owe in łódź", "ł"),
         ("what does the fırst customer owe", "ı"),
+        ("what was the revenue in the third ĸvartal", "ĸ"),
+        ("what does Søren Ærø owe in \u{430}rhus", "\u{430}"),
         ("what does the fıve customer owe", "ı"),
         ("what does Søren Ærø owe in \u{1c0}x", "\u{1c0}"),
         ("what does Søren Ærø owe in \u{1bc}x", "\u{1bc}"),
         ("what does Søren Ærø owe in \u{1bd}x", "\u{1bd}"),
         ("what does Søren Ærø owe in \u{1b7}x", "\u{1b7}"),
         ("what does Søren Ærø owe in \u{222}x", "\u{222}"),
-        ("what does Søren Ærø owe in Ÿ", "Ÿ"),
         ("what does Søren Ærø owe in ẞ", "ẞ"),
     ] {
         match run_on(&f, q, "2026-11-18") {

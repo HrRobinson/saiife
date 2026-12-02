@@ -2076,24 +2076,47 @@ fn is_ignorable(c: char) -> bool {
     )
 }
 
-/// The letters outgoing free text may hold (owner ruling O-1, R13; was
-/// review round 4): `a`-`z`, `A`-`Z` and the Latin-1 Supplement letters
-/// U+00C0..U+00FF except `×` (U+D7) and `÷` (U+F7). Nothing else: not
-/// `ª` `µ` `º`, and no letter of Latin Extended-A/-B (U+0100..U+024F: `Œ`
-/// `œ` `Ÿ` `ł` `İ` `ı` `ǀ` `Ƽ` `ƽ` `Ʒ` `Ȣ`) or Latin Extended Additional
-/// (U+1E00..U+1EFF: `ẞ`). A wider set only adds look-alikes (`fırst`).
+/// The app/daemon signable charset (owner decision 5, 2026-12-02): the
+/// exact ranges of `shown` in `crates/touch/src/showable.rs` (branch
+/// `daemon-app-approvals`, saiife PR #53): Basic Latin printable, the
+/// Latin-1 letters U+00C0..U+00FF except `×` (U+D7) and `÷` (U+F7), and
+/// Latin Extended-A U+0100..U+017F. Duplicated here until #53 merges;
+/// keep the two in step (`signable_ranges_match_showable` pins them).
+pub const SIGNABLE_RANGES: &[(char, char)] = &[
+    ('\u{21}', '\u{7E}'),
+    ('\u{C0}', '\u{D6}'),
+    ('\u{D8}', '\u{F6}'),
+    ('\u{F8}', '\u{17F}'),
+];
+
+/// Letters inside [`SIGNABLE_RANGES`] that still never leave: plain
+/// look-alikes of an ASCII letter that NFKC keeps (`ı` U+0131 in `fırst`,
+/// `ĸ` U+0138 in `ĸvartal`). They would hide a number or period word from
+/// every lexical check. (`ſ`, `Ĳ`, `ŉ`, `Ŀ` are refused by the NFKC rule
+/// of [`char_form_ok`].)
+const LOOK_ALIKES: &[char] = &['\u{131}', '\u{138}'];
+
+/// In the signable charset ([`SIGNABLE_RANGES`]).
+pub fn signable_char(c: char) -> bool {
+    SIGNABLE_RANGES.iter().any(|&(a, b)| (a..=b).contains(&c))
+}
+
+/// The letters outgoing free text may hold (owner ruling O-1, widened by
+/// owner decision 5 on 2026-12-02): the letters of the app/daemon signable
+/// charset ([`SIGNABLE_RANGES`]: `a`-`z`, `A`-`Z`, the Latin-1 letters
+/// without `×` `÷`, Latin Extended-A, so `Œ` `œ` `Ÿ` `Ł` `ł` `İ` leave)
+/// less the [`LOOK_ALIKES`]. Nothing else: not `ª` `µ` `º`, no Latin
+/// Extended-B (`ǀ` `Ƽ` `Ʒ` `Ȣ`), no Latin Extended Additional (`ẞ`), no
+/// Greek or Cyrillic.
 fn is_latin_letter(c: char) -> bool {
-    matches!(
-        c,
-        'a'..='z' | 'A'..='Z' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{ff}'
-    )
+    c.is_alphabetic() && signable_char(c) && !LOOK_ALIKES.contains(&c)
 }
 
 /// Review round 4: one character of outgoing free text is in form: not a
 /// format, control (whitespace aside), default-ignorable or combining
-/// character, a letter only from the set of [`is_latin_letter`] (a-z,
-/// A-Z, the Latin-1 letters),
-/// and NFKC on its own.
+/// character, a letter only from the set of [`is_latin_letter`] (the
+/// letters of the signable charset less the look-alikes), and NFKC on its
+/// own.
 pub fn char_form_ok(c: char) -> bool {
     !is_format_char(c)
         && !(c.is_control() && !c.is_whitespace())
