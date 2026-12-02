@@ -360,14 +360,19 @@ mod locked {
         r
     }
 
+    /// The fixed clock of these tests (inside `F`'s month): the writer's own
+    /// bookkeeping records (`key_rotate`) never read the wall clock.
+    const NOW: time::OffsetDateTime = datetime!(2026-11-02 09:30:00 UTC);
+
     fn writer(dir: &Path, key: Option<AuditKey>) -> ChainWriter {
-        ChainWriter::open(
+        ChainWriter::open_at(
             dir,
             WriterOptions {
                 mode: "locked".into(),
                 saiife: "0.2.0".into(),
                 key,
             },
+            NOW,
         )
         .unwrap()
     }
@@ -509,7 +514,7 @@ mod locked {
             .as_str()
             .unwrap()
             .to_string();
-        assert_eq!(w.rotate_key(b).unwrap(), 27);
+        assert_eq!(w.rotate_key_at(b, NOW).unwrap(), 27);
         for n in 26..=28 {
             w.append(guard(n)).unwrap();
         }
@@ -537,7 +542,7 @@ mod locked {
     fn key_rotate_signed_by_wrong_key() {
         let dir = tempfile::tempdir().unwrap();
         let mut w = build_keyed(dir.path(), AuditKey::generate().unwrap());
-        w.rotate_key(AuditKey::generate().unwrap()).unwrap();
+        w.rotate_key_at(AuditKey::generate().unwrap(), NOW).unwrap();
         drop(w);
         let mut l = lines(dir.path(), F);
         let k = value(&l[27]);
