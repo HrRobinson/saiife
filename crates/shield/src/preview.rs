@@ -20,6 +20,13 @@
 //! comparison with a scalar sub-query reads `where <c> is above <noun>`, and
 //! a `HAVING` holding one is phrased per conjunct (any other `HAVING` stays
 //! one fragment).
+//!
+//! Plan 51 (`preview/balance.rs`): the balance output (`Validated::balance`)
+//! reads `summing all <P> (<col>) less the <C> (<col>) linked to them, with
+//! 0 for <P> that have no <C>`, then the child filter ` (only <C> where …)`
+//! and, for a parent zero, `, or 0 if none match`. The `LEFT JOIN` to the
+//! child CTE and the CTE itself are not phrased again. An unphrasable
+//! balance stays a counted fragment.
 
 use crate::schema::{Bound, Lang, Param, ParamType, Schema};
 use crate::sql::{ScalarSub, SubQuery, Validated};
@@ -30,6 +37,7 @@ use sqlparser::ast::{
     SetExpr, TableFactor, TableWithJoins, UnaryOperator, Value, With,
 };
 
+mod balance;
 mod subquery;
 
 /// The reserved prefix of planner-chosen reference names (see `sql.rs`).
@@ -909,7 +917,12 @@ fn group_phrase(cx: &mut Cx, g: &GroupByExpr) -> Option<String> {
 /// parameter pins is implicit; a parent join and a child join have a phrase;
 /// a join without a matching edge is shown as a counted fragment, never
 /// dropped.
-fn join_phrases(cx: &mut Cx, sel: &Select, v: &Validated) -> Vec<String> {
+fn join_phrases(
+    cx: &mut Cx,
+    sel: &Select,
+    v: &Validated,
+    balance_cte: Option<&str>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for twj in &sel.from {
         for (k, j) in twj.joins.iter().enumerate() {
@@ -930,6 +943,10 @@ fn join_phrases(cx: &mut Cx, sel: &Select, v: &Validated) -> Vec<String> {
                     && v.sources.get(e.key) == Some(&e.key_table)
                     && v.sources.get(e.fk) == Some(&e.fk_table)
             });
+            // The balance's LEFT edge is said by the balance phrase.
+            if balance_cte.is_some_and(|c| balance::same_name(&joined, c)) && edge.is_some() {
+                continue;
+            }
             let phrase = edge.and_then(|e| {
                 if e.key == e.joined {
                     if v.pinned_sources.contains(&e.joined) {
@@ -983,7 +1000,10 @@ fn describe(cx: &mut Cx, v: &Validated) -> String {
 
     let mut phrases: Vec<String> = Vec::new();
     let mut extras: Vec<String> = Vec::new();
-    for item in &sel.projection {
+    // Plan 51 T5: the balance output, phrased by `balance`; its LEFT edge and
+    // its CTE are then said by that phrase.
+    let mut balance_cte: Option<String> = None;
+    for (idx, item) in sel.projection.iter().enumerate() {
         let e = match item {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
             other => {
@@ -999,7 +1019,20 @@ fn describe(cx: &mut Cx, v: &Validated) -> String {
             }
         };
         let target = |phrases: &Vec<String>| phrases.is_empty();
-        if let Some(p) = subquery::ratio_output(cx, e) {
+        let bal = match (&v.balance, &q.with) {
+            (Some(b), Some(w)) if b.output == idx => {
+                balance::balance_phrase(cx, e, b, w).map(|p| (p, b))
+            }
+            _ => None,
+        };
+        if let Some((p, b)) = bal {
+            balance_cte = Some(b.cte.clone());
+            if target(&phrases) {
+                phrases.push(p);
+            } else {
+                extras.push(p);
+            }
+        } else if let Some(p) = subquery::ratio_output(cx, e) {
             if target(&phrases) {
                 phrases.push(p);
             } else {
@@ -1055,7 +1088,7 @@ fn describe(cx: &mut Cx, v: &Validated) -> String {
         head.push(' ');
         head.push_str(&cx.t("without duplicate rows", "uden dublerede rækker"));
     }
-    for p in join_phrases(cx, sel, v) {
+    for p in join_phrases(cx, sel, v, balance_cte.as_deref()) {
         head.push(' ');
         head.push_str(&p);
     }
@@ -1094,6 +1127,12 @@ fn describe(cx: &mut Cx, v: &Validated) -> String {
     }
     if let Some(w) = &q.with {
         for cte in &w.cte_tables {
+            if balance_cte
+                .as_deref()
+                .is_some_and(|c| balance::same_name(&cte.alias.name.value, c))
+            {
+                continue;
+            }
             let (cte_aliases, _) = match cte.query.body.as_ref() {
                 SetExpr::Select(s) => block_tables(s),
                 _ => (Vec::new(), Vec::new()),

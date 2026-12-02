@@ -1306,3 +1306,38 @@ fn checker_ties_masked_outputs_to_the_template() {
     let f = fill(&t, &rs, &[], Lang::En).unwrap();
     assert!(check(&strict, &t, &[], &f, "Which cities?", Lang::En, &[]).is_err());
 }
+
+// ---- plan 51 Task 5: a credit (negative) balance passes the checker ----
+
+#[test]
+fn credit_balance_checks() {
+    let cols = vec!["owed".to_string()];
+    let rs = ResultSet {
+        columns: cols.clone(),
+        rows: vec![vec![CellValue::Real(-250.0)]],
+        truncated: false,
+        total_rows: None,
+        ms: 0,
+        row_band: "1".into(),
+        tie_at_cut: None,
+    };
+    for (lang, shown) in [(Lang::En, "-250.00"), (Lang::Da, "-250,00")] {
+        let t = parse_template("The balance is {money(owed)}.", &cols, &[], 100).unwrap();
+        let f = fill(&t, &rs, &[], lang).unwrap();
+        assert!(f.text.contains(shown), "{}", f.text);
+        let r = check_text(&f, "What is the balance?", lang).unwrap();
+        assert_eq!((r.numbers, r.from_calc), (1, 1), "{}", f.text);
+    }
+    // Through `check` too, with a validated balance method.
+    let bal = common::v(
+        "WITH pd AS (SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid \
+         FROM payments p GROUP BY p.invoice_id) \
+         SELECT SUM(i.amount) - COALESCE(SUM(pd.paid), 0) AS owed FROM invoices i \
+         LEFT JOIN pd ON pd.invoice_id = i.id",
+        &[],
+    );
+    assert!(bal.balance.is_some());
+    let t = parse_template("The balance is {money(owed)}.", &cols, &[], 100).unwrap();
+    let f = fill(&t, &rs, &[], Lang::En).unwrap();
+    check(&bal, &t, &[], &f, "What is the balance?", Lang::En, &[]).unwrap();
+}
