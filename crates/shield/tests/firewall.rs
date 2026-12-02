@@ -2088,6 +2088,15 @@ fn invisible_and_look_alike_letters_block() {
         "Hvad var omsætningen i andet ĸvartal?",
         "Hvad skylder \u{430}nden kunde?",
         "Hvad skylder Ołga \u{410}nna?",
+        // Review of decision 5 (I1): letters that fold a number, period
+        // or keyword word out of sight of the lexical checks.
+        "What does the customer owe ŧwo million?",
+        "What does the customer owe fíve hundred?",
+        "What does the customer owe FİVE thousand?",
+        "What did the customer pay over the łast months?",
+        "Hvad skylder kunden ħundred?",
+        "Hvad skylder kunden i đecember?",
+        "Hvad skylder kunden førty?",
         // NFKC folds these: never sent as written.
         "Hvad skylder ſøren?",
         "Hvad skylder Ĳsselmeer?",

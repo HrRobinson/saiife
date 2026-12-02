@@ -41,10 +41,10 @@
 
 use crate::error::ShieldError;
 use crate::lang::{
-    canonical_number, char_form_ok, default_year, detect_lang, find_ambiguous, find_literals_read,
-    find_open_periods, is_format_char, number_words, parse_iso_date, relative_period,
-    relative_phrase_end, text_form_bad, unit_spans, Literal, LiteralSpan, NumberLocale, PeriodKind,
-    Readings, AMBIGUOUS_NUMBER, ORDINAL_WORDS,
+    canonical_number, char_form_ok, default_year, detect_lang, disguised_words, find_ambiguous,
+    find_literals_read, find_open_periods, is_format_char, number_words, parse_iso_date,
+    relative_period, relative_phrase_end, text_form_bad, unit_spans, Literal, LiteralSpan,
+    NumberLocale, PeriodKind, Readings, AMBIGUOUS_NUMBER, ORDINAL_WORDS,
 };
 use crate::lexicon::{Candidate, Lexicon, Resolve, SpanHit};
 use crate::ner::{DetectError, NameDetector, NameSpan, SpanLabel};
@@ -912,13 +912,13 @@ pub use crate::schema::MAX_ROW_COUNT;
 /// `the N <word>` (English) and `de N <word>` (Danish): the closed list of
 /// words after N. Danish `første` is read by the literal parser as an
 /// ordinal, so it is matched as a literal, not here.
-const ROW_COUNT_AFTER_EN: &[&str] = &["largest", "biggest", "smallest", "best", "worst"];
-const ROW_COUNT_AFTER_DA: &[&str] = &["største", "mindste", "sidste", "bedste"];
+pub(crate) const ROW_COUNT_AFTER_EN: &[&str] = &["largest", "biggest", "smallest", "best", "worst"];
+pub(crate) const ROW_COUNT_AFTER_DA: &[&str] = &["største", "mindste", "sidste", "bedste"];
 
 /// Words that turn a row-count shape into a period (`the last 3 months`,
 /// `top 3 months`, `de 3 sidste måneder`): never a row count then.
 #[rustfmt::skip]
-const ROW_COUNT_TIME: &[&str] = &[
+pub(crate) const ROW_COUNT_TIME: &[&str] = &[
     "year", "years", "år", "året", "årene", "quarter", "quarters", "kvartal", "kvartaler",
     "half", "halves", "halvår", "hour", "hours", "time", "timer", "minute", "minutes",
     "minut", "minutter", "weekend", "weekends",
@@ -1239,12 +1239,12 @@ pub const ONE_SCALE_TWO_NUMBERS: &str = "one scale word, unit or period for two 
 /// be 2 .. 1,000,000). It is never bound without the user confirming it,
 /// and the confirmation prompt (plan 49 T9) does not exist yet.
 pub const SCALE_ONE_READING: &str =
-    "one scale word for two numbers: write both numbers in full (e.g. 2 to 1,000,000)";
+    "one scale word for two numbers: write both numbers in full (e.g. 2 to 1000000)";
 
 /// The closed list, English and Danish, of words that change what a number
 /// beside them means. Lower case; compared with whole tokens.
 #[rustfmt::skip]
-const SPLIT_WORDS: &[&str] = &[
+pub(crate) const SPLIT_WORDS: &[&str] = &[
     // periods named by a number
     "quarter", "quarters", "kvartal", "kvartaler", "kvartalet", "kvartals", "kvt", "qtr",
     "qtrs", "half", "halves", "halvår", "halvåret", "halvårs", "halvdel", "halvdelen",
@@ -1268,24 +1268,24 @@ const SPLIT_WORDS: &[&str] = &[
 /// Units of time: split only beside an ordinal (`the 3rd month of`) or a
 /// date (`month of :p1`); `the last 3 months` binds.
 #[rustfmt::skip]
-const ORDINAL_UNITS: &[&str] = &[
+pub(crate) const ORDINAL_UNITS: &[&str] = &[
     "month", "months", "måned", "måneder", "week", "weeks", "uge", "uger", "day", "days",
     "dag", "dage",
 ];
 
 /// Period codes: left as text anywhere in a question with a literal, they
 /// may narrow it (`Q2 in :p1`, `H1 FY :p1`).
-const PERIOD_CODES: &[&str] = &["q1", "q2", "q3", "q4", "h1", "h2"];
+pub(crate) const PERIOD_CODES: &[&str] = &["q1", "q2", "q3", "q4", "h1", "h2"];
 
 /// Scale words: a literal holding one is scaled.
 #[rustfmt::skip]
-const SCALE_WORDS: &[&str] = &[
+pub(crate) const SCALE_WORDS: &[&str] = &[
     "hundred", "thousand", "million", "billion", "hundrede", "tusind", "tusinde", "millioner",
     "milliard", "milliarder", "mio", "mia", "mill", "mln",
 ];
 
 /// The words that join the two ends of a range.
-const RANGE_JOINS: &[&str] = &["and", "og", "to", "til", "or", "eller"];
+pub(crate) const RANGE_JOINS: &[&str] = &["and", "og", "to", "til", "or", "eller"];
 
 /// Skipped when looking for the word beside a literal (`quarter of :p1`,
 /// `January to :p1`): `of`/`af`/`the` and the range joins.
@@ -1794,6 +1794,19 @@ fn build(
     }
     push_pieces(&mut text, &mut map, &original, &units, at, original.len())?;
     if let Some(span) = form_span(&original, &text, &map, (0, original.len())) {
+        return Ok(Err(Refusal::BadLiteral {
+            span,
+            why: TEXT_FORM_LOCAL,
+        }));
+    }
+    // Review of owner decision 5 (I1): a word whose letters fold to a
+    // number, period or keyword (`ŧwo`, `fíve`, `łast`) hides it from every
+    // lexical check; refused, like the firewall would.
+    if let Some(&(a, b)) = disguised_words(&text).first() {
+        let w = &text[a..b];
+        let span = original
+            .find(w)
+            .map_or((0, original.len()), |x| (x, x + w.len()));
         return Ok(Err(Refusal::BadLiteral {
             span,
             why: TEXT_FORM_LOCAL,

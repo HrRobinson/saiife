@@ -2127,6 +2127,113 @@ pub fn char_form_ok(c: char) -> bool {
             .eq(std::iter::once(c))
 }
 
+/// Words the question parser and the firewall read by spelling, besides
+/// the number words: relative periods, row-count and order words.
+#[rustfmt::skip]
+const KEYWORDS: &[&str] = &[
+    "this", "dette", "denne", "indeværende", "last", "sidste", "forrige", "next", "næste",
+    "previous", "first", "top", "bottom", "by", "efter", "percent", "procent", "kr", "kroner",
+];
+
+/// A letter folded to ASCII for the disguise check: marks dropped (NFKD),
+/// lower case, the stroke and ligature letters spelled out. With `da`
+/// false, `æ` `ø` `å` fold too.
+fn fold_word(w: &str, da: bool) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    let mut out = String::new();
+    for c in w.chars().flat_map(char::to_lowercase) {
+        if da && matches!(c, 'æ' | 'ø' | 'å') {
+            out.push(c);
+            continue;
+        }
+        let s = match c {
+            'ł' | 'ŀ' => "l",
+            'đ' | 'ð' => "d",
+            'ħ' => "h",
+            'ŧ' => "t",
+            'ŋ' => "n",
+            'ı' => "i",
+            'ĸ' => "k",
+            'œ' => "oe",
+            'ĳ' => "ij",
+            'ſ' => "s",
+            'ø' => "o",
+            'æ' => "ae",
+            'ß' => "ss",
+            'þ' => "th",
+            _ => {
+                out.extend(
+                    std::iter::once(c)
+                        .nfkd()
+                        .filter(|d| !unicode_normalization::char::is_combining_mark(*d)),
+                );
+                continue;
+            }
+        };
+        out.push_str(s);
+    }
+    out
+}
+
+/// A word the parsers read by spelling: a number or ordinal word (English
+/// or Danish), a period, scale, unit or keyword.
+fn lexical_word(w: &str) -> bool {
+    use crate::question::{
+        ORDINAL_UNITS, PERIOD_CODES, RANGE_JOINS, ROW_COUNT_AFTER_DA, ROW_COUNT_AFTER_EN,
+        ROW_COUNT_TIME, SCALE_WORDS, SPLIT_WORDS,
+    };
+    number_words(Lang::En).is_number_word(w)
+        || number_words(Lang::Da).is_number_word(w)
+        || [
+            KEYWORDS,
+            ORDINAL_WORDS,
+            ORDINAL_UNITS,
+            PERIOD_CODES,
+            RANGE_JOINS,
+            ROW_COUNT_AFTER_DA,
+            ROW_COUNT_AFTER_EN,
+            ROW_COUNT_TIME,
+            SCALE_WORDS,
+            SPLIT_WORDS,
+            UNIT_TOKENS,
+        ]
+        .iter()
+        .any(|l| l.contains(&w))
+}
+
+/// Review of owner decision 5 (I1): the words of `s` (runs of letters)
+/// that are no lexical word as written but whose non-ASCII letters fold
+/// to one (`ŧwo`, `fíve`, `łast`, `FİVE`, `ħundred`): each would read to
+/// the planner as the word it hides from every lexical check. Byte spans.
+pub fn disguised_words(s: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, c) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
+        match (c.is_alphabetic(), start) {
+            (true, None) => start = Some(i),
+            (false, Some(a)) => {
+                start = None;
+                let w = &s[a..i];
+                if w.is_ascii() {
+                    continue;
+                }
+                let lw = w.to_lowercase();
+                if lexical_word(&lw) {
+                    continue;
+                }
+                if [fold_word(w, true), fold_word(w, false)]
+                    .iter()
+                    .any(|f| *f != lw && lexical_word(f))
+                {
+                    out.push((a, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Review round 4: THE text-form rule, shared by the outgoing firewall
 /// (`text_form` hits) and the parameterizer (which refuses a draft locally
 /// rather than send one the firewall blocks). `None` when the text is in
@@ -2135,6 +2242,9 @@ pub fn char_form_ok(c: char) -> bool {
 pub fn text_form_bad(s: &str) -> Option<(usize, usize)> {
     if let Some((i, c)) = s.char_indices().find(|&(_, c)| !char_form_ok(c)) {
         return Some((i, i + c.len_utf8()));
+    }
+    if let Some(&w) = disguised_words(s).first() {
+        return Some(w);
     }
     (!unicode_normalization::is_nfkc(s)).then_some((0, s.len()))
 }

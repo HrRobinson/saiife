@@ -2112,6 +2112,10 @@ fn odd_characters_refuse_locally() {
     for (q, bad) in [
         ("what does the fırst customer owe", "ı"),
         ("what was the revenue in the third ĸvartal", "ĸ"),
+        // Review of decision 5 (I1): a disguised number or period word.
+        ("what does Søren Ærø owe in ŧwo", "ŧwo"),
+        ("what does Søren Ærø owe in fíve", "fíve"),
+        ("what does Søren Ærø owe in the łast months", "łast"),
         ("what does Søren Ærø owe in \u{430}rhus", "\u{430}"),
         ("what does the fıve customer owe", "ı"),
         ("what does Søren Ærø owe in \u{1c0}x", "\u{1c0}"),

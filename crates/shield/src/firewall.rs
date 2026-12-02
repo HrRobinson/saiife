@@ -36,11 +36,14 @@
 //!    [`crate::lang::text_form_bad`] that the parameterizer shares): a
 //!    format character (category Cf), a control character other than
 //!    whitespace, a default-ignorable character or the braille blank, a
-//!    combining mark, a letter other than `a`-`z`, `A`-`Z` and the Latin-1
-//!    letters U+00C0..U+00FF (owner ruling O-1: Latin Extended-A/-B and
-//!    Latin Extended Additional are hits), or text that is not NFKC is a
-//!    hit, so no lexical check can be dodged by a hidden or
-//!    look-alike character.
+//!    combining mark, a letter outside the app/daemon signable charset
+//!    ([`crate::lang::SIGNABLE_RANGES`]: a-z, A-Z, Latin-1, Latin
+//!    Extended-A; owner ruling O-1 widened by owner decision 5) or one of
+//!    its look-alikes `ı` `ĸ` (Latin Extended-B and Additional, Greek and
+//!    Cyrillic are hits), a word whose letters fold to a number, period or
+//!    keyword word ([`crate::lang::disguised_words`]: `ŧwo`, `fíve`), or
+//!    text that is not NFKC is a hit, so no lexical check can be dodged by
+//!    a hidden or look-alike character.
 //! 4. **Patterns** over every string: email (except the two exact stand-in
 //!    forms of ruling P-19), phone, IBAN (mod 97), CPR (`DDMMYY-?SSSS` with
 //!    a real day and month); in free text also a date before today minus 15
@@ -115,8 +118,10 @@ pub const KNOWN_PHRASE: &str = "known_phrase";
 pub const NUMBER: &str = "number";
 /// Review round 3: a format character, a control character other than
 /// whitespace, text that is not NFKC, or a word that mixes scripts; owner
-/// ruling O-1: also any letter but `a`-`z`, `A`-`Z` and the Latin-1 letters
-/// U+00C0..U+00FF (so `Œ`, `ł`, `ı`, `ẞ` are hits).
+/// ruling O-1 (widened by owner decision 5): also any letter outside the
+/// signable charset or one of its look-alikes (so `ı`, `ĸ`, `ẞ`, Cyrillic
+/// `а` are hits; `Œ`, `ł` are not), and a word whose letters fold to a
+/// number, period or keyword word (`ŧwo`, `fíve`).
 pub const TEXT_FORM: &str = "text_form";
 pub const EMAIL: &str = "pattern:email";
 pub const PHONE: &str = "pattern:phone";
@@ -1213,6 +1218,11 @@ fn form_hits(t: &Text, hits: &mut Vec<Hit>) {
         if !char_form_ok(c) {
             hit(hits, TEXT_FORM, &t.part, Some((i, i + c.len_utf8())));
         }
+    }
+    // Review of owner decision 5 (I1): a word whose letters fold to a
+    // number, period or keyword word (`ŧwo`, `fíve`, `łast`).
+    for (a, b) in crate::lang::disguised_words(s) {
+        hit(hits, TEXT_FORM, &t.part, Some((a, b)));
     }
     if !unicode_normalization::is_nfkc(s) {
         hit(hits, TEXT_FORM, &t.part, None);
