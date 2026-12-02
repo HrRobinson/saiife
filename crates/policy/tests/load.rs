@@ -1529,3 +1529,45 @@ fn policy_number_locale() {
         blind_hash(&format!("version = 2\n{BLIND_CRM}number_locale = \"da\"\n"))
     );
 }
+
+/// Plan 51 T1 (R51-1): `keys = [{ table, column }]` declares row keys; an
+/// empty field is refused, an unknown field fails to parse, and absent keys
+/// leave the hash where it was.
+#[test]
+fn blind_keys_parse() {
+    let with =
+        format!("version = 2\n{BLIND_CRM}keys = [{{ table = \"invoices\", column = \"id\" }}]\n");
+    let (_d, cfg) = etc(&with, &[]);
+    let p = load_system(&cfg).unwrap();
+    let k = &p.config.blind.dataset[0].keys;
+    assert_eq!(k.len(), 1);
+    assert_eq!(
+        (k[0].table.as_str(), k[0].column.as_str()),
+        ("invoices", "id")
+    );
+    for bad in [
+        "keys = [{ table = \"\", column = \"id\" }]",
+        "keys = [{ table = \"invoices\", column = \"\" }]",
+    ] {
+        let e = blind_err(&format!("version = 2\n{BLIND_CRM}{bad}\n"), &[]);
+        assert!(e.contains("a key needs table and column"), "{e}");
+    }
+    let e = blind_err(
+        &format!(
+            "version = 2\n{BLIND_CRM}keys = [{{ table = \"invoices\", column = \"id\", x = 1 }}]\n"
+        ),
+        &[],
+    );
+    assert!(e.contains("unknown field"), "{e}");
+    // Absent: out of the serialised form, so the hash is the old one.
+    let (_d, cfg) = etc(&format!("version = 2\n{BLIND_CRM}"), &[]);
+    let p = load_system(&cfg).unwrap();
+    assert!(p.config.blind.dataset[0].keys.is_empty());
+    let v = saiife_policy::effective_policy(&p.config, &[], None, None);
+    let ds = serde_json::to_string(&v["system"]["blind"]).unwrap();
+    assert!(!ds.contains("keys"), "{ds}");
+    assert_ne!(
+        blind_hash(&format!("version = 2\n{BLIND_CRM}")),
+        blind_hash(&with)
+    );
+}

@@ -673,6 +673,7 @@ mod tests {
                 word_da: "kunde".into(),
             }],
             joins: vec![],
+            row_keys: vec![],
         };
         let ent = |n: &str, keys: Vec<i64>| Param {
             name: n.into(),

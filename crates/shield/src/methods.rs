@@ -345,6 +345,7 @@ mod tests {
                 word_da: "kunde".into(),
             }],
             joins: vec![],
+            row_keys: vec![],
         }
     }
 

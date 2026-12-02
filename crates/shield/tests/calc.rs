@@ -461,6 +461,7 @@ fn int_schema() -> saiife_shield::schema::Schema {
         }],
         entities: vec![],
         joins: vec![],
+        row_keys: vec![],
     }
 }
 

@@ -112,6 +112,7 @@ pub fn build(source: &Path, root: &Path) -> Result<Built, String> {
         tables,
         entities,
         joins: vec![],
+        row_keys: vec![],
     };
     let mut timeline: Vec<BuildPhase> = Vec::new();
     let mut cur: Option<(Phase, Instant)> = None;

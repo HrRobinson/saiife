@@ -17,7 +17,12 @@
 //!   each on a declared key pair, checked by column origin through CTE
 //!   provenance; at most 4 joins in all. The pairs are the schema's joins
 //!   (`Schema::joins`: the policy's declared ones and the ruling C-G1 ones),
-//!   or the C-G1 ones when a schema stores none (plan 47 Task 45j).
+//!   or the C-G1 ones when a schema stores none (plan 47 Task 45j). Plan 51
+//!   R51-1: a pair's key side may also be a declared row key
+//!   (`Schema::row_keys`, e.g. `invoices.id` with the FK `payments.invoice_id`),
+//!   which is then structural (G1) like an entity key; row keys get no
+//!   naming convention and no entity link ([`EntityFilter::linked`] lists
+//!   entity tables only). `dataset::finish` checks every key side unique.
 //! - `WHERE`: an AND of `col op (:pN | literal)`, `col IN (items)` and
 //!   (ruling F-k) `t.c IS [NOT] NULL` over a plain non-key column, where
 //!   `col` is a plain column or a date expression over one.
@@ -1921,11 +1926,9 @@ impl<'a> Walk<'a> {
             return None;
         }
         let (j, a_is_key) = self.schema.key_join((&a.0, &a.1), (&b.0, &b.1))?;
-        let is_entity = self
-            .schema
-            .entity_for(&j.entity)
-            .is_some_and(|e| e.key == j.key);
-        if !is_entity || j.table == j.entity {
+        // The key side is an entity key or a declared row key (plan 51
+        // R51-1), never the FK's own table.
+        if !self.schema.is_key_side(&j.entity, &j.key) || j.table == j.entity {
             return None;
         }
         let link = Link {
@@ -1936,7 +1939,8 @@ impl<'a> Walk<'a> {
         Some((link, a_is_key))
     }
 
-    /// An entity key or the FK column of an effective join.
+    /// An entity key, a declared row key or the FK column of an effective
+    /// join.
     fn is_key_col(&self, x: &(String, String)) -> bool {
         self.is_int(x)
             && (self
@@ -1948,7 +1952,12 @@ impl<'a> Walk<'a> {
                     .schema
                     .joins
                     .iter()
-                    .any(|j| x.0 == j.table && x.1 == j.column))
+                    .any(|j| x.0 == j.table && x.1 == j.column)
+                || self
+                    .schema
+                    .row_keys
+                    .iter()
+                    .any(|k| x.0 == k.table && x.1 == k.column))
     }
 
     /// G1: a plain column whose origin (through CTEs) is an entity key or a

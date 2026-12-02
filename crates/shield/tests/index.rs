@@ -58,6 +58,7 @@ fn one_table(name: &str, cols: Vec<ColumnInfo>, rows: u64, entity: bool) -> Sche
             vec![]
         },
         joins: vec![],
+        row_keys: vec![],
     }
 }
 

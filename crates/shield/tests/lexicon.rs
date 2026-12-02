@@ -49,6 +49,7 @@ fn schema(rows: u64) -> Schema {
             word_da: "kunde".into(),
         }],
         joins: vec![],
+        row_keys: vec![],
     }
 }
 

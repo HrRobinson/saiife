@@ -481,6 +481,11 @@ mod imp {
                     .as_ref()
                     .map(|b| b.joins.clone())
                     .unwrap_or_default(),
+                keys: self
+                    .base
+                    .as_ref()
+                    .map(|b| b.keys.clone())
+                    .unwrap_or_default(),
                 number_locale: self.base.as_ref().and_then(|b| b.number_locale.clone()),
             }
         }
@@ -762,6 +767,7 @@ mod imp {
                     columns: BTreeMap::new(),
                     entity: Vec::new(),
                     joins: Vec::new(),
+                    keys: Vec::new(),
                     number_locale: None,
                 },
             };

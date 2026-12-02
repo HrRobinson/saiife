@@ -297,6 +297,7 @@ fn classified(src: &Connection) -> Result<Schema, String> {
         tables,
         entities: crate::shield::entities(),
         joins: vec![],
+        row_keys: vec![],
     };
     s.joins = s.conventional_joins();
     Ok(s)

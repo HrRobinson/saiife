@@ -98,6 +98,7 @@ fn schema() -> Schema {
             },
         ],
         joins: vec![],
+        row_keys: vec![],
     }
 }
 
@@ -4113,4 +4114,123 @@ fn masked_needs_key_grouping() {
     let list = "SELECT c.first_name, c.last_name FROM customers c WHERE c.city = :p4 \
         AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)";
     assert_eq!(masked_ok(list, &schema()).masked, vec![0, 1]);
+}
+
+// ---- plan 51 T1: declared row keys as key sides (R51-1) ----
+
+/// `schema()` without the `invoices` entity, `invoices.id` a declared row
+/// key, and its key pair with `payments.invoice_id` declared by hand (row
+/// keys have no naming convention).
+fn row_key_schema() -> Schema {
+    use saiife_shield::schema::RowKey;
+    let mut s = schema();
+    s.entities.retain(|e| e.table != "invoices");
+    s.row_keys = vec![RowKey {
+        table: "invoices".into(),
+        column: "id".into(),
+    }];
+    s.joins = s.conventional_joins();
+    s.joins.push(KeyJoin {
+        entity: "invoices".into(),
+        key: "id".into(),
+        table: "payments".into(),
+        column: "invoice_id".into(),
+    });
+    s.joins.sort();
+    s
+}
+
+fn row_key_ok(sql: &str, s: &Schema) -> saiife_shield::sql::Validated {
+    match validate(sql, s, &public(), &ps_for(sql)) {
+        Ok(v) => v,
+        Err(e) => panic!("{sql}: refused {e:?}"),
+    }
+}
+
+const ROW_KEY_PAID: &str = "SELECT SUM(p.amount) AS paid FROM payments p \
+    JOIN invoices i ON i.id = p.invoice_id \
+    JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1";
+
+#[test]
+fn row_key_pairs_join() {
+    let s = row_key_schema();
+    let v = row_key_ok(ROW_KEY_PAID, &s);
+    assert_eq!(v.entity_filters.len(), 1);
+    assert_eq!(
+        v.entity_filters[0].linked,
+        vec![("invoices".to_string(), "customer_id".to_string())],
+        "a row-key link never enters `linked`"
+    );
+    // The same method without the declared payments pair.
+    let mut s2 = row_key_schema();
+    s2.joins
+        .retain(|j| j.table != "payments" || j.entity != "invoices");
+    assert_eq!(
+        class_of(ROW_KEY_PAID, &s2, &ps_for(ROW_KEY_PAID)),
+        ErrorClass::ConstructNotAllowed
+    );
+}
+
+#[test]
+fn row_key_column_is_structural() {
+    let s = row_key_schema();
+    let q = |item: &str, wh: &str| {
+        format!(
+            "SELECT {item} AS n FROM invoices i JOIN customers c ON c.id = i.customer_id \
+             WHERE c.id = :p1{wh}"
+        )
+    };
+    let c = |sql: &str| class_of(sql, &s, &ps_for(sql));
+    assert_eq!(
+        c(&q("COUNT(*)", " AND i.id > 5")),
+        ErrorClass::LiteralNotAllowed
+    );
+    assert_eq!(c(&q("COUNT(i.id)", "")), ErrorClass::ConstructNotAllowed);
+    row_key_ok(&q("COUNT(DISTINCT i.id)", ""), &s);
+}
+
+#[test]
+fn row_key_correlation() {
+    let s = row_key_schema();
+    let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE NOT EXISTS \
+               (SELECT 1 FROM payments p WHERE p.invoice_id = i.id)";
+    let v = row_key_ok(sql, &s);
+    assert!(
+        matches!(
+            v.subqueries.as_slice(),
+            [SubQuery {
+                negated: true,
+                parent: false,
+                ..
+            }]
+        ),
+        "{:?}",
+        v.subqueries
+    );
+    // Without the row key and its pair the correlation is refused.
+    let mut none = row_key_schema();
+    none.row_keys.clear();
+    assert_eq!(
+        class_of(sql, &none, &ps_for(sql)),
+        ErrorClass::ConstructNotAllowed
+    );
+}
+
+/// `key_pair` itself refuses a declared join whose key side is neither an
+/// entity key nor a row key, even when it is in `schema.joins`.
+#[test]
+fn undeclared_key_side_refused() {
+    let mut s = row_key_schema();
+    s.row_keys.clear();
+    assert!(!s.is_key_side("invoices", "id"));
+    assert_eq!(
+        class_of(ROW_KEY_PAID, &s, &ps_for(ROW_KEY_PAID)),
+        ErrorClass::ConstructNotAllowed
+    );
+    let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE NOT EXISTS \
+               (SELECT 1 FROM payments p WHERE p.invoice_id = i.id)";
+    assert_eq!(
+        class_of(sql, &s, &ps_for(sql)),
+        ErrorClass::ConstructNotAllowed
+    );
 }

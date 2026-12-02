@@ -146,6 +146,7 @@ fn index(root: &Path) -> KnownIndex {
             word_da: "kunde".into(),
         }],
         joins: vec![],
+        row_keys: vec![],
     };
     build_index(&info.path, &schema, 10, &key(), &ds, &mut |_| {}).unwrap();
     KnownIndex::open(&ds, key()).unwrap()

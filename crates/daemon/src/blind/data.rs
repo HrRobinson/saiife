@@ -39,7 +39,7 @@ use saiife_shield::methods::MethodStore;
 use saiife_shield::ner::{DetectError, NameDetector, SpanLabel};
 use saiife_shield::public::{PublicValues, NO_IDENTIFIER};
 use saiife_shield::schema::{
-    rows_band, ColType, ColumnClass, ColumnInfo, DatasetName, EntitySpec, KeyJoin, Schema,
+    rows_band, ColType, ColumnClass, ColumnInfo, DatasetName, EntitySpec, KeyJoin, RowKey, Schema,
     TableInfo,
 };
 use saiife_shield::source::{CsvSource, RowSource, SqliteSource, XlsxSource, MAX_FILE_BYTES};
@@ -224,11 +224,22 @@ fn schema_for(
         .collect();
     joins.sort();
     joins.dedup();
+    let mut row_keys: Vec<RowKey> = cfg
+        .keys
+        .iter()
+        .map(|k| RowKey {
+            table: k.table.clone(),
+            column: k.column.clone(),
+        })
+        .collect();
+    row_keys.sort();
+    row_keys.dedup();
     let schema = Schema {
         dataset: name.clone(),
         tables,
         entities,
         joins,
+        row_keys,
     };
     (schema, warnings, applied)
 }

@@ -118,7 +118,9 @@ pub struct EntitySpec {
 }
 
 /// One declared key relation (plan 45 ruling C-G1): the INTEGER column
-/// `table.column` holds keys of the entity `entity.key`. Snapshot names
+/// `table.column` holds keys of the key side `entity.key`, an entity's key or
+/// a declared row key ([`RowKey`], plan 51 R51-1; the field names stay for
+/// compatibility). Snapshot names
 /// throughout (never aliases).
 ///
 /// **Invariant (plan 48 C5, owner ruling D51-4):** in a built dataset the
@@ -137,6 +139,16 @@ pub struct KeyJoin {
     pub column: String,
 }
 
+/// A declared row key (plan 51 R51-1): an INTEGER column that is not an
+/// entity's key but may be the key side of a [`KeyJoin`], e.g. `invoices.id`.
+/// Snapshot names. Like an entity key it is UNIQUE and NON-NULL in a built
+/// dataset (`dataset::finish` refuses a build otherwise).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RowKey {
+    pub table: String,
+    pub column: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schema {
     pub dataset: DatasetName,
@@ -148,6 +160,10 @@ pub struct Schema {
     /// stored and gets the conventional ones on load.
     #[serde(default)]
     pub joins: Vec<KeyJoin>,
+    /// Plan 51 R51-1: declared row keys, sorted and without duplicates.
+    /// Absent from a manifest that has none, so its hash is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_keys: Vec<RowKey>,
 }
 
 /// Plan 45 (S1) names its own CTEs and aliases `_p_...`: no snapshot table
@@ -203,6 +219,13 @@ impl Schema {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// The column `t.c` is a key side: an entity's key or a declared row key
+    /// (plan 51 R51-1). Snapshot names.
+    pub fn is_key_side(&self, t: &str, c: &str) -> bool {
+        self.entities.iter().any(|e| e.table == t && e.key == c)
+            || self.row_keys.iter().any(|k| k.table == t && k.column == c)
     }
 
     /// The declared join between two snapshot columns `(table, column)`, in
@@ -669,6 +692,7 @@ mod tests {
             }],
             entities: vec![],
             joins: vec![],
+            row_keys: vec![],
         };
         assert_eq!(s.cloud_name("customers", None), "t1");
         assert_eq!(s.cloud_name("customers", Some("city")), "city");
@@ -732,6 +756,7 @@ mod tests {
                 word_da: "kunde".into(),
             }],
             joins: vec![],
+            row_keys: vec![],
         };
         let j = |c: &str| KeyJoin {
             entity: "customers".into(),

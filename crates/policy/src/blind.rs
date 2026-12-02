@@ -92,6 +92,14 @@ pub struct BlindDataset {
     /// follow-up): checked when the dataset is built.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joins: Vec<JoinCfg>,
+    /// Plan 51 R51-1: declared row keys, INTEGER columns that are not an
+    /// entity's key but may be the key side of a `joins` entry (e.g.
+    /// `invoices.id`). Checked unique and non-empty when the dataset is
+    /// built. Declaring a join asserts that its FK table is the record of
+    /// that relation. Left out of the serialised form while empty (policy
+    /// hash).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<KeyCfg>,
     /// Plan 49 R49-5: how an ambiguous grouping (`10.000`, `10,000`) in a
     /// question reads: `"da"` or `"en"`. Absent (the default), the user is
     /// asked. Left out of the serialised form while absent (policy hash).
@@ -102,8 +110,17 @@ pub struct BlindDataset {
 /// The values `number_locale` may take.
 pub const NUMBER_LOCALES: [&str; 2] = ["da", "en"];
 
+/// One declared row key (plan 51 R51-1): the INTEGER column `table.column`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyCfg {
+    pub table: String,
+    pub column: String,
+}
+
 /// One declared key relation: the INTEGER column `table.column` holds keys
-/// of the entity whose table is `entity` and key column is `key`.
+/// of the entity whose table is `entity` and key column is `key`, or of a
+/// declared row key ([`KeyCfg`]) named the same way (plan 51 R51-1).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JoinCfg {
@@ -333,6 +350,13 @@ impl BlindDataset {
             {
                 return Err(format!(
                     "[[blind.dataset]] {n}: a join needs entity, key, table and column"
+                ));
+            }
+        }
+        for k in &self.keys {
+            if k.table.is_empty() || k.column.is_empty() {
+                return Err(format!(
+                    "[[blind.dataset]] {n}: a key needs table and column"
                 ));
             }
         }

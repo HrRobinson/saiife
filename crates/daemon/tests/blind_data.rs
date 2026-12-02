@@ -667,6 +667,37 @@ fn loosen_without_grant_is_ignored() {
     );
 }
 
+/// Plan 51 T1 (R51-1): a dataset's `keys` reach `Schema.row_keys`, sorted
+/// and without duplicates.
+#[test]
+fn row_keys_reach_schema() {
+    let text = format!(
+        "{}\n",
+        policy_text(&[]).replacen(
+            "[[blind.dataset]]\n",
+            "[[blind.dataset]]\nkeys = [{ table = \"payments\", column = \"id\" }, \
+             { table = \"invoices\", column = \"id\" }, \
+             { table = \"invoices\", column = \"id\" }]\n",
+            1
+        )
+    );
+    let cfg: saiife_policy::SystemConfig = toml::from_str(&text).unwrap();
+    assert_eq!(cfg.blind.dataset[0].keys.len(), 3);
+    let t = scratch();
+    let m = manifest_of(t.path());
+    let (s, _) = data::effective_schema(&cfg.blind.dataset[0], &m, &Classes::default(), &[]);
+    let got: Vec<(&str, &str)> = s
+        .row_keys
+        .iter()
+        .map(|k| (k.table.as_str(), k.column.as_str()))
+        .collect();
+    assert_eq!(got, [("invoices", "id"), ("payments", "id")]);
+    // No keys: none.
+    let cfg: saiife_policy::SystemConfig = toml::from_str(&policy_text(&[])).unwrap();
+    let (s, _) = data::effective_schema(&cfg.blind.dataset[0], &m, &Classes::default(), &[]);
+    assert!(s.row_keys.is_empty());
+}
+
 /// A manifest of the fixture built straight with the shield (no daemon).
 fn manifest_of(root: &Path) -> saiife_shield::dataset::Manifest {
     let csv = root.join("csv");

@@ -54,6 +54,7 @@ fn schema(rows: u64) -> Schema {
             word_da: "kunde".into(),
         }],
         joins: vec![],
+        row_keys: vec![],
     }
 }
 
@@ -2789,6 +2790,7 @@ fn display_shows_reading() {
         }],
         entities: vec![],
         joins: vec![],
+        row_keys: vec![],
     };
     let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE i.total > :p1";
     let v = validate(sql, &schema, &[], &two.params).unwrap();

@@ -86,6 +86,7 @@ fn schema() -> Schema {
             },
         ],
         joins: vec![],
+        row_keys: vec![],
     }
 }
 
