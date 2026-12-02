@@ -26,8 +26,8 @@
 
 use crate::schema::{rows_band, Bound, Lang, Param};
 use crate::sql::{
-    limit_value, split_placeholder, EntityFilter, ErrorClass, ScalarSub, Suffix, Validated,
-    ValidatedCheck,
+    limit_value, split_placeholder, Balance, EntityFilter, ErrorClass, ScalarSub, Suffix,
+    Validated, ValidatedCheck,
 };
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, ErrorCode, Statement};
@@ -286,6 +286,10 @@ fn run_one(
     for s in &v.scalars {
         scalar_guard(conn, s, ctx)?;
     }
+    // R51-4: a NULL amount in a balance's columns is "unknown", never 0.
+    if let Some(b) = &v.balance {
+        balance_guard(conn, b, ctx)?;
+    }
     let started = Instant::now();
     // R49-4: N + 1 for the fetch only; `v.sql` (with N) is the count's.
     let limit = limit_value(v, ctx.params).map_err(|e| class(e.class))?;
@@ -439,6 +443,24 @@ fn scalar_guard(conn: &Connection, s: &ScalarSub, ctx: &Ctx<'_>) -> Result<(), C
     }
     if null {
         return Err(class(ErrorClass::EmptyResult));
+    }
+    Ok(())
+}
+
+/// R51-4: saiife's own two NULL guards of a balance, built by the validator
+/// from the schema (no parameters), run under the connection's caps. Any row
+/// means a NULL amount in the parent's or the child's summed column: the
+/// balance would treat it as "paid 0", so the method is `check_failed` with
+/// no `empty_for`. Over-strict by design (any NULL in the column refuses).
+fn balance_guard(conn: &Connection, b: &Balance, ctx: &Ctx<'_>) -> Result<(), CalcFailure> {
+    for sql in &b.guards {
+        let mut stmt = conn.prepare(sql).map_err(|e| ctx.map_err(&e))?;
+        let mut q = stmt.raw_query();
+        match q.next() {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(class(ErrorClass::CheckFailed)),
+            Err(e) => return Err(ctx.map_err(&e)),
+        }
     }
     Ok(())
 }

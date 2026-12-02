@@ -1033,3 +1033,235 @@ fn parent_zero_answers_zero() {
     let rs = run(&mut db, &v(sql, &ps), &[], &ps, &caps()).unwrap();
     assert_eq!(rs.rows, vec![vec![CellValue::Real(475.0)]]);
 }
+
+// ---- plan 51 T4: the balance NULL guard, index use and caps (R51-4, R51-7) ----
+
+/// The canonical balance method (no parent COALESCE).
+const BAL: &str = "WITH pd AS (SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid \
+    FROM payments p GROUP BY p.invoice_id) \
+    SELECT SUM(i.amount) - COALESCE(SUM(pd.paid), 0) AS owed FROM invoices i \
+    JOIN customers c ON c.id = i.customer_id LEFT JOIN pd ON pd.invoice_id = i.id \
+    WHERE c.id = :p1 AND i.status = 'open'";
+const BAL_UNPINNED: &str = "WITH pd AS (SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid \
+    FROM payments p GROUP BY p.invoice_id) \
+    SELECT SUM(i.amount) - COALESCE(SUM(pd.paid), 0) AS owed FROM invoices i \
+    JOIN customers c ON c.id = i.customer_id LEFT JOIN pd ON pd.invoice_id = i.id \
+    WHERE i.status = 'open'";
+const BAL_GROUPED: &str = "WITH pd AS (SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid \
+    FROM payments p GROUP BY p.invoice_id) \
+    SELECT c.city, SUM(i.amount) - COALESCE(SUM(pd.paid), 0) AS owed FROM invoices i \
+    JOIN customers c ON c.id = i.customer_id LEFT JOIN pd ON pd.invoice_id = i.id \
+    WHERE i.status = 'open' GROUP BY c.city ORDER BY c.city";
+
+fn f64_of(db: &rusqlite::Connection, sql: &str) -> f64 {
+    db.query_row(sql, [], |r| r.get::<_, f64>(0)).unwrap()
+}
+
+fn cell_f64(c: &CellValue) -> f64 {
+    match c {
+        CellValue::Int(i) => *i as f64,
+        CellValue::Real(r) => *r,
+        other => panic!("not a number: {other:?}"),
+    }
+}
+
+fn check_failed(empty_for: Option<&str>) -> CalcFailure {
+    CalcFailure {
+        class: ErrorClass::CheckFailed,
+        empty_for: empty_for.map(String::from),
+    }
+}
+
+#[test]
+fn balance_matches_reference_with_two_payments() {
+    let mut db = balance_fixture();
+    let reference = "SELECT SUM(i.amount) - COALESCE((SELECT SUM(p.amount) FROM payments p \
+        WHERE p.invoice_id IN (SELECT id FROM invoices WHERE customer_id = 1 AND status = 'open')), 0) \
+        FROM invoices i WHERE i.customer_id = 1 AND i.status = 'open'";
+    assert_eq!(f64_of(&db, reference), 475.0);
+    // The direct join multiplies invoice 1 by its two payments: a different
+    // number, so the fixture discriminates.
+    let direct = "SELECT SUM(i.amount) - COALESCE(SUM(p.amount), 0) FROM invoices i \
+        LEFT JOIN payments p ON p.invoice_id = i.id \
+        WHERE i.customer_id = 1 AND i.status = 'open'";
+    assert_eq!(f64_of(&db, direct), 575.0);
+    let ps = vec![entity(1)];
+    let rs = run(&mut db, &v(BAL, &ps), &[], &ps, &caps()).unwrap();
+    assert_eq!(rs.rows, vec![vec![CellValue::Real(475.0)]]);
+    let ps = vec![entity(2)];
+    let rs = run(&mut db, &v(BAL, &ps), &[], &ps, &caps()).unwrap();
+    assert_eq!(rs.rows, vec![vec![CellValue::Real(70.0)]]);
+}
+
+#[test]
+fn balance_unpinned_and_grouped() {
+    let mut db = balance_fixture();
+    let total = "SELECT SUM(i.amount) - COALESCE((SELECT SUM(p.amount) FROM payments p \
+        WHERE p.invoice_id IN (SELECT id FROM invoices WHERE status = 'open')), 0) \
+        FROM invoices i WHERE i.status = 'open'";
+    let rs = run(&mut db, &v(BAL_UNPINNED, &[]), &[], &[], &caps()).unwrap();
+    assert!((cell_f64(&rs.rows[0][0]) - f64_of(&db, total)).abs() < 1e-6);
+    let rs = run(&mut db, &v(BAL_GROUPED, &[]), &[], &[], &caps()).unwrap();
+    let mut st = db
+        .prepare(
+            "SELECT c.city, SUM(i.amount) - COALESCE(SUM((SELECT SUM(p.amount) FROM payments p \
+             WHERE p.invoice_id = i.id)), 0) FROM invoices i JOIN customers c ON c.id = i.customer_id \
+             WHERE i.status = 'open' GROUP BY c.city ORDER BY c.city",
+        )
+        .unwrap();
+    let want: Vec<(String, f64)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|x| x.unwrap())
+        .collect();
+    assert_eq!(rs.rows.len(), want.len());
+    for (row, (city, owed)) in rs.rows.iter().zip(&want) {
+        assert_eq!(row[0], CellValue::Text(city.clone()));
+        assert!((cell_f64(&row[1]) - owed).abs() < 1e-6, "{city}");
+    }
+}
+
+#[test]
+fn no_parent_rows_is_empty_for_key() {
+    let mut db = balance_fixture();
+    // Customer 3 has no invoices: the existence check.
+    let ps = vec![entity(3)];
+    let f = fail(run(&mut db, &v(BAL, &ps), &[], &ps, &caps()));
+    assert_eq!(f, check_failed(Some("p1")));
+    // Customer 4 has an invoice, none open: R45-6, an empty sum.
+    let ps = vec![entity(4)];
+    let f = fail(run(&mut db, &v(BAL, &ps), &[], &ps, &caps()));
+    assert_eq!(
+        f,
+        CalcFailure {
+            class: ErrorClass::EmptyResult,
+            empty_for: Some("p1".into())
+        }
+    );
+}
+
+#[test]
+fn null_child_amount_refuses() {
+    let mut db = balance_fixture();
+    // Neither guard fires on the fixture, also with the NULL-FK invoice.
+    add_orphan_invoice(&db);
+    let ps = vec![entity(2)];
+    let rs = run(&mut db, &v(BAL, &ps), &[], &ps, &caps()).unwrap();
+    assert_eq!(rs.rows, vec![vec![CellValue::Real(70.0)]]);
+    // A payment of NULL is "unknown", never "paid 0".
+    let mut db = balance_fixture();
+    db.execute_batch("INSERT INTO payments VALUES (6,2,5,NULL,'2026-03-15');")
+        .unwrap();
+    let f = fail(run(&mut db, &v(BAL, &ps), &[], &ps, &caps()));
+    assert_eq!(f, check_failed(None));
+}
+
+#[test]
+fn null_parent_amount_refuses() {
+    let mut db = balance_fixture();
+    db.execute_batch("INSERT INTO invoices VALUES (9998,2,NULL,'open','2026-03-09',0);")
+        .unwrap();
+    let ps = vec![entity(1)];
+    let f = fail(run(&mut db, &v(BAL, &ps), &[], &ps, &caps()));
+    assert_eq!(f, check_failed(None));
+}
+
+#[test]
+fn balance_child_scan_uses_fk_index() {
+    let db = balance_fixture();
+    let mut sch = schema();
+    sch.joins = sch.conventional_joins();
+    for (i, (t, c)) in snapshot_index_columns(&sch).iter().enumerate() {
+        db.execute_batch(&format!("CREATE INDEX \"ix{i}\" ON \"{t}\"(\"{c}\")"))
+            .unwrap();
+    }
+    let val = validate(BAL, &sch, &public(), &[entity(1)]).unwrap();
+    let mut st = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", val.sql))
+        .unwrap();
+    let lines: Vec<String> = st
+        .query_map(rusqlite::named_params! {":p1": 1}, |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .map(|x| x.unwrap())
+        .collect();
+    let child = lines
+        .iter()
+        .find(|l| l.split_whitespace().nth(1) == Some("_p_p"))
+        .unwrap_or_else(|| panic!("no line for the child: {lines:?}"));
+    assert!(
+        child.contains("USING INDEX") || child.contains("USING COVERING INDEX"),
+        "{lines:?}"
+    );
+    // The index it names is the one on payments(invoice_id).
+    let ix = child
+        .split("INDEX ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let on: (String, String) = db
+        .query_row(
+            "SELECT i.tbl_name, c.name FROM sqlite_master i, pragma_index_info(i.name) c \
+             WHERE i.type = 'index' AND i.name = ?1",
+            [ix],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        on,
+        ("payments".to_string(), "invoice_id".to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("USE TEMP B-TREE FOR GROUP BY")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn balance_runs_under_caps() {
+    let mut db = balance_fixture();
+    heavy(&db, 200_000);
+    db.execute_batch(
+        "INSERT INTO payments SELECT id, customer_id, id, 1.0, '2026-04-02' \
+         FROM invoices WHERE id >= 100000;",
+    )
+    .unwrap();
+    let ps = vec![entity(1)];
+    let val = v(BAL, &ps);
+    // S: the VM steps of the method's own SQL.
+    let ops = Arc::new(AtomicU64::new(0));
+    let o = Arc::clone(&ops);
+    db.progress_handler(
+        1,
+        Some(move || {
+            o.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    {
+        let mut st = db.prepare(&val.sql).unwrap();
+        let mut q = st.query(rusqlite::named_params! {":p1": 1}).unwrap();
+        while q.next().unwrap().is_some() {}
+    }
+    db.progress_handler(0, None::<fn() -> bool>).unwrap();
+    let s = ops.load(Ordering::Relaxed);
+    assert!(s > 100_000, "{s}");
+    let roomy = Caps {
+        steps: 3 * s,
+        ..caps()
+    };
+    run(&mut db, &val, &[], &ps, &roomy).unwrap();
+    let tight = Caps {
+        steps: s / 2,
+        ..caps()
+    };
+    let f = fail(run(&mut db, &val, &[], &ps, &tight));
+    assert_eq!((f.class, f.empty_for), (ErrorClass::StepCap, None));
+}

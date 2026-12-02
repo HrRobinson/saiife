@@ -31,8 +31,11 @@ fn scratch() -> tempfile::TempDir {
 
 /// The shield executor fixture, written to a snapshot file.
 fn snapshot(dir: &Path) -> PathBuf {
+    snapshot_of(dir, common::fixture())
+}
+
+fn snapshot_of(dir: &Path, db: rusqlite::Connection) -> PathBuf {
     let path = dir.join("snapshot.sqlite");
-    let db = common::fixture();
     db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
         .unwrap();
     path
@@ -346,4 +349,28 @@ fn calc_answers_an_antijoin_job() {
         .unwrap();
     assert_eq!(expect, 1);
     assert_eq!(rs.rows, vec![vec![CellValue::Int(expect)]]);
+}
+
+/// Plan 51 T4: a balance (child sum per invoice, NULL guard) runs in the
+/// calculator process.
+#[test]
+fn calc_answers_a_balance_job() {
+    let d = scratch();
+    let snap = snapshot_of(d.path(), common::balance_fixture());
+    let a = run(
+        &job(
+            &snap,
+            "WITH pd AS (SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid \
+             FROM payments p GROUP BY p.invoice_id) \
+             SELECT SUM(i.amount) - COALESCE(SUM(pd.paid), 0) AS owed FROM invoices i \
+             JOIN customers c ON c.id = i.customer_id LEFT JOIN pd ON pd.invoice_id = i.id \
+             WHERE c.id = :p1 AND i.status = 'open'",
+        ),
+        d.path(),
+    );
+    if refused_without_landlock(&a, "calc_answers_a_balance_job") {
+        return;
+    }
+    let (rs, _) = ok(a);
+    assert_eq!(rs.rows, vec![vec![CellValue::Real(475.0)]]);
 }
