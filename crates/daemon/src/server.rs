@@ -420,6 +420,23 @@ mod tests {
         }
     }
 
+    /// [`closed`], allowing for copies that are not the daemon's: a process
+    /// another test spawns in parallel holds a copy of every descriptor the
+    /// test process has open from its fork until its exec (our receive end
+    /// is close-on-exec). That window is a few milliseconds, so a copy the
+    /// daemon really kept never closes, and this fails after the deadline.
+    fn wait_closed(far: &std::os::unix::net::UnixStream) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !closed(far) {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
     fn fds_req(id: u64, n: Value) -> Value {
         json!({"id": id, "op": OP_BOX_FDS, "n": n})
     }
@@ -450,7 +467,7 @@ mod tests {
         assert!(!closed(&far));
         let r = ask(&mut ours, json!({"id": 6, "op": "status"}), &[]).await;
         assert_eq!(r["ok"], true, "{r}");
-        assert!(closed(&far));
+        assert!(wait_closed(&far));
         let r = ask(&mut ours, json!({"id": 7, "op": ops::TEST_FDS_OP}), &[]).await;
         assert_eq!(r["texts"], json!([]), "{r}");
         drop(ours);
@@ -471,7 +488,7 @@ mod tests {
         assert!(!closed(&far), "the daemon keeps it");
         drop(ours);
         task.await.unwrap();
-        assert!(closed(&far), "closed with the connection");
+        assert!(wait_closed(&far), "closed with the connection");
     }
 
     #[tokio::test]
@@ -488,7 +505,7 @@ mod tests {
         let r = ask(&mut ours, fds_req(3, 1.into()), &[p2.as_fd()]).await;
         assert_eq!(r["error"], "bad_request", "{r}");
         drop((p1, p2));
-        assert!(closed(&f1) && closed(&f2), "both sets are closed");
+        assert!(wait_closed(&f1) && wait_closed(&f2), "both sets are closed");
         // Still in step: the connection answers on.
         let r = ask(&mut ours, json!({"id": 4, "op": ops::TEST_FDS_OP}), &[]).await;
         assert_eq!(r["texts"], json!([]), "{r}");
@@ -520,7 +537,7 @@ mod tests {
             assert_eq!(r["error"], "bad_request", "n {n}: {r}");
         }
         drop(pass);
-        assert!(closed(&far));
+        assert!(wait_closed(&far));
         let r = ask(&mut ours, json!({"id": 30, "op": "status"}), &[]).await;
         assert_eq!(r["ok"], true, "{r}");
         drop(ours);
@@ -545,7 +562,7 @@ mod tests {
         drop(fds);
         for (p, far) in pairs {
             drop(p);
-            assert!(closed(&far));
+            assert!(wait_closed(&far));
         }
         // A request where the byte should be.
         let (mut ours, task) = greeted(ctx).await;
@@ -574,7 +591,7 @@ mod tests {
         assert!(!closed(&far));
         let r = ask(&mut ours, json!({"id": 3, "op": 5}), &[]).await;
         assert_eq!(r["ok"], false, "{r}");
-        assert!(closed(&far), "the stash went with the malformed frame");
+        assert!(wait_closed(&far), "the stash went with the malformed frame");
         let r = ask(&mut ours, json!({"id": 4, "op": ops::TEST_FDS_OP}), &[]).await;
         assert_eq!(r["texts"], json!([]), "{r}");
         drop(ours);

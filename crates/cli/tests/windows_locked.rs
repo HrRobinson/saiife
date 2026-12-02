@@ -2,9 +2,10 @@
 //! (plan 19b, Task 10). A debug-build test pipe `\\.\pipe\saiife-test-<random>`, owned by
 //! the runner's SID, stands in for W11's, and `SAIIFE_TEST_TRUST_SID` makes the runner one
 //! of the trusted writers, since it owns its own temp dir, and `SAIIFE_TEST_TRUST_BELOW` keeps
-//! the walk off the folders above the tree: the runner's temp folder is on a work drive
-//! that Network Service owns. These run in CI's `test` job only: no Windows machine runs
-//! this file locally.
+//! the walk off the folders above the tree. Each tree sits in a folder that Users may
+//! write, so a test with no seams sees a planted tree on every runner; the runner's own
+//! temp folder can't be relied on for that. These run in CI's `test` job only: no Windows
+//! machine runs this file locally.
 #![cfg(windows)]
 
 use assert_cmd::Command;
@@ -42,17 +43,29 @@ struct Tree {
 }
 
 impl Tree {
-    /// What `SAIIFE_TEST_TRUST_BELOW` names: the tree's own top folder is still read.
+    /// What `SAIIFE_TEST_TRUST_BELOW` names, the folder Users can write: the tree's own top
+    /// folder is still read.
     fn below(&self) -> &Path {
         self.top.parent().unwrap()
     }
 }
 
+/// The folder above each test tree: Users may replace what is in it, so with no seam a file
+/// below is planted, whatever the runner's own drive says. The runner is the machine's
+/// built-in Administrator (`LA`), so a tree it alone can write is rightly trusted, and the
+/// folders above the runner's temp dir differ between runner VMs: a test that leans on them
+/// to make the tree "not ours" passes on some runners and fails on others.
+fn open_sddl(me: &str) -> String {
+    format!("O:{me}D:PAI(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BU)")
+}
+
 fn tree() -> Tree {
     let root = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
     let me = me();
+    let open = root.path().join("o");
+    acl::create_dir_with_sddl(&open, &open_sddl(&me)).unwrap();
     let sddl = format!("O:{me}D:PAI(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)");
-    let top = root.path().join("t");
+    let top = open.join("t");
     acl::create_dir_with_sddl(&top, &sddl).unwrap();
     let top = saiife_system::wintrust::plain_path(&std::fs::canonicalize(&top).unwrap());
     let state = top.join("state");
