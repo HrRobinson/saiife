@@ -737,6 +737,16 @@ impl ChainWriter {
     /// dir keeps its mode) and find the chain's tail with no read budget. A
     /// lock still held after `LOCK_WAIT` is an error (see `lock_within`).
     pub fn open(dir: &Path, opts: WriterOptions) -> io::Result<ChainWriter> {
+        Self::open_at(dir, opts, time::OffsetDateTime::now_utc())
+    }
+
+    /// `open` with the clock given: `now` stamps the `key_rotate` written
+    /// when the writer adopts its key (a clock seam for tests).
+    pub fn open_at(
+        dir: &Path,
+        opts: WriterOptions,
+        now: time::OffsetDateTime,
+    ) -> io::Result<ChainWriter> {
         create_writer_dir(dir)?;
         let lock = open_lock(dir)?;
         match lock_within(&lock, LOCK_WAIT) {
@@ -762,7 +772,7 @@ impl ChainWriter {
             stale: true,
         };
         w.load()?;
-        w.adopt_key()?;
+        w.adopt_key(now)?;
         Ok(w)
     }
 
@@ -771,7 +781,7 @@ impl ChainWriter {
     /// none (a chain started without one), write a `key_rotate` to it with
     /// `sig: null`: there is no old key to sign the change with. A new
     /// chain needs nothing: its genesis will carry the key.
-    fn adopt_key(&mut self) -> io::Result<()> {
+    fn adopt_key(&mut self, now: time::OffsetDateTime) -> io::Result<()> {
         let Some(spki) = self.opts.key.as_ref().map(AuditKey::spki) else {
             return Ok(());
         };
@@ -779,7 +789,7 @@ impl ChainWriter {
             return Ok(());
         }
         let old = self.key_in_force.as_deref().and_then(fingerprint_of);
-        let mut rec = self.bookkeeping("key_rotate", time::OffsetDateTime::now_utc());
+        let mut rec = self.bookkeeping("key_rotate", now);
         rec.reason = Some(if self.key_in_force.is_some() {
             "previous signing key missing".into()
         } else {
@@ -1028,13 +1038,18 @@ impl ChainWriter {
     /// (`new_key`, its SPKI), signed by the current key, and return its
     /// `seq`. The old key is dropped (and zeroized) once it is written.
     pub fn rotate_key(&mut self, new: AuditKey) -> io::Result<u64> {
+        self.rotate_key_at(new, time::OffsetDateTime::now_utc())
+    }
+
+    /// `rotate_key` with the clock given (`now` stamps the `key_rotate`).
+    pub fn rotate_key_at(&mut self, new: AuditKey, now: time::OffsetDateTime) -> io::Result<u64> {
         if self.opts.key.is_none() {
             return Err(io::Error::other(
                 "audit key rotation needs the current signing key, and this chain writer has none",
             ));
         }
         let new_spki = new.spki();
-        let rec = self.bookkeeping("key_rotate", time::OffsetDateTime::now_utc());
+        let rec = self.bookkeeping("key_rotate", now);
         let seq = self.append_with(rec, |r, h, key| {
             let key = key.expect("checked above");
             let head_seq = h.seq.saturating_sub(1);
