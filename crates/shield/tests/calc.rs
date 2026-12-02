@@ -974,3 +974,24 @@ fn scalar_ratio_guarded() {
     let e = saiife_shield::template::fill(&t, &rs, &ps, Lang::En).unwrap_err();
     assert_eq!(e.class, ErrorClass::CheckFailed);
 }
+
+/// Final review M4: a ratio over a CTE whose numerator reads no CTE rows is
+/// the guard's `empty_result`, never a 0 share.
+#[test]
+fn scalar_ratio_over_cte_guarded() {
+    let mut db = fixture();
+    let sql = "WITH t AS (SELECT i.issued AS d, i.amount AS a FROM invoices i) \
+        SELECT (SELECT SUM(u.a) FROM t u WHERE u.d >= :p2_from AND u.d < :p2_to) / \
+        (SELECT SUM(u.a) FROM t u) AS share";
+    let ps = vec![date_range("p2", "2099-01-01", "2100-01-01")];
+    let val = v(sql, &ps);
+    assert_eq!(val.scalars.len(), 2);
+    assert!(val.scalars.iter().all(|s| s.sql.starts_with("WITH")));
+    let f = fail(run(&mut db, &val, &[], &ps, &caps()));
+    assert_eq!((f.class, f.empty_for), (ErrorClass::EmptyResult, None));
+    // Over rows that exist it runs.
+    let ps = vec![date_range("p2", "2026-01-01", "2026-03-01")];
+    let val = v(sql, &ps);
+    let got = real_of(&run(&mut db, &val, &[], &ps, &caps()).unwrap());
+    assert!(got > 0.0 && got < 1.0, "{got}");
+}

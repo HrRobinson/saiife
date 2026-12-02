@@ -2857,14 +2857,17 @@ fn scale_reading_prompts() {
         }
         other => panic!("{other:?}"),
     }
-    let d = ask(run(
+    // Final review (p49 T5): an upside-down reading is dropped; the one
+    // left is the range, asked nothing.
+    let r = ready(run(
         &f,
         "Which customers owe from 500 to 2 million?",
         &none(),
     ));
-    let r = ready(answer(d, Answer::ScaleReading(2), &f.lex).unwrap());
+    assert!(r.pending.is_empty(), "{:?}", r.pending);
     assert_eq!(amount_of(&r, 0), dec("500"));
     assert_eq!(amount_of(&r, 1), dec("2000000"));
+    assert!(r.params.iter().all(|p| p.ty == ParamType::Amount));
     let d = ask(run(
         &f,
         "Hvilke kunder skylder mellem 1 og 2 millioner kr.?",
@@ -2962,5 +2965,36 @@ fn first_or_last_n_needs_an_order() {
     ] {
         let d = ready(run_lang(&f, q, lang));
         assert_eq!(d.params[0].role, Some(ParamRole::RowCount), "{q}");
+    }
+}
+
+/// Final review (p49 T5): no reading left (both upside down) refuses, and
+/// asks nothing.
+#[test]
+fn scale_reading_upside_down_refuses() {
+    let f = fx();
+    let q = "Which customers owe from 5000000 to 2 million?";
+    match refusal(run(&f, q, &none())) {
+        Refusal::BadLiteral { span, why } => {
+            assert_eq!(why, ONE_SCALE_TWO_NUMBERS);
+            assert_eq!(&q[span.0..span.1], "5000000 to 2 million");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Final review (p49 T5): a name claimed in the gap of a scale range is a
+/// refusal with its span, never an internal `Corrupt` error.
+#[test]
+fn scale_range_split_by_a_name_refuses() {
+    let f = fx();
+    let q = "Which customers owe between 1 and 2 million?";
+    let det = ListDetector::new(&[("and", SpanLabel::Person)]);
+    match refusal(parameterize(q, None, &f.schema, &f.lex, &det).unwrap()) {
+        Refusal::BadLiteral { span, why } => {
+            assert_eq!(why, ONE_SCALE_TWO_NUMBERS);
+            assert_eq!(&q[span.0..span.1], "1 and");
+        }
+        other => panic!("{other:?}"),
     }
 }

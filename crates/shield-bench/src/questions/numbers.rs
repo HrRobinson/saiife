@@ -6,9 +6,10 @@
 //!   the first answer decides the second (the same separator, R12).
 //! - A dataset locale (`number_locale` in the bench's policy copy, passed
 //!   as `ParamOptions::number_locale`) reads them with no prompt.
-//! - A range with one scale word (`from 500 to 2 million kr.`, `mellem 1 og
-//!   2 millioner`) asks `ScaleReading`: 1 the scale on both ends, 2 on the
-//!   second only.
+//! - A range with one scale word (`mellem 1 og 2 millioner`) asks
+//!   `ScaleReading`: 1 the scale on both ends, 2 on the second only. A
+//!   reading whose low end exceeds its high end is dropped (`from 500 to 2
+//!   million kr.` binds 500 .. 2,000,000 with no prompt).
 //! - Must refuse: a digit grouping that is no number (`10,0,0`) and a
 //!   percent shared by two numbers (`10 and 20 percent`).
 
@@ -98,7 +99,9 @@ pub(crate) fn add(b: &mut B, _s: &Subjects) {
         vec![],
     );
     b.locale(NumberLocale::En);
-    // One scale word for two numbers: the ScaleReading prompt.
+    // One scale word for two numbers. Here the reading with the scale on
+    // both ends is upside down (500 million .. 2 million), so it is dropped
+    // and the one left binds with no prompt (final review, p49 T5).
     b.add(
         cat,
         EN,
@@ -109,7 +112,7 @@ pub(crate) fn add(b: &mut B, _s: &Subjects) {
         T_RANGE_EN,
         vec![],
     );
-    b.reading(2);
+    // The ScaleReading prompt.
     b.add(
         cat,
         DA,

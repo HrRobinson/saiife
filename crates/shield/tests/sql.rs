@@ -2830,6 +2830,38 @@ fn subquery_filters_follow_where_grammar() {
                 .to_string(),
             ParamMisuse,
         ),
+        // Final review I1: an outer half never pairs with a pair held inside
+        // a sub-query ("since 1 July" is not "in Q3").
+        (
+            "SELECT COUNT(*) AS n FROM customers c JOIN invoices i ON i.customer_id = c.id \
+             WHERE i.issued >= :p3_from AND EXISTS \
+             (SELECT 1 FROM invoices k WHERE k.customer_id = c.id \
+             AND k.issued >= :p3_from AND k.issued < :p3_to)"
+                .to_string(),
+            ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM customers c JOIN invoices i ON i.customer_id = c.id \
+             WHERE i.issued < :p3_to AND EXISTS \
+             (SELECT 1 FROM invoices k WHERE k.customer_id = c.id \
+             AND k.issued >= :p3_from AND k.issued < :p3_to)"
+                .to_string(),
+            ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.issued >= :p3_from AND i.amount > \
+             (SELECT AVG(k.amount) FROM invoices k WHERE k.issued >= :p3_from \
+             AND k.issued < :p3_to)"
+                .to_string(),
+            ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.issued < :p3_to AND i.amount > \
+             (SELECT AVG(k.amount) FROM invoices k WHERE k.issued >= :p3_from \
+             AND k.issued < :p3_to)"
+                .to_string(),
+            ParamMisuse,
+        ),
         // A structural column outside the correlation stays structural.
         (has_invoices("i.id = 5"), LiteralNotAllowed),
         // Another reference to the enclosing block, in any case.
@@ -3502,6 +3534,35 @@ fn same_as(left: &str, not_exists: &str, s: &Schema) -> saiife_shield::sql::Vali
 }
 
 #[test]
+fn left_antijoin_names_ignore_case_and_on_parens() {
+    let s = schema();
+    // Final review M1: the rewrite matches the outer side of the key pair
+    // ignoring case, and the validator then refuses the case-changed
+    // qualifier exactly as it refuses the written NOT EXISTS form.
+    assert_eq!(
+        refused(
+            "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+             ON i.customer_id = C.id WHERE i.customer_id IS NULL"
+        ),
+        refused(&cust_where(
+            "NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = C.id)"
+        )),
+    );
+    // Final review M3: an ON written in parentheses gives the same SQL as
+    // the written NOT EXISTS form.
+    let v = same_as(
+        "SELECT COUNT(*) AS n FROM customers c LEFT JOIN invoices i \
+         ON (i.customer_id = c.id AND i.status = 'open') WHERE i.customer_id IS NULL",
+        &cust_where(
+            "NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id \
+             AND i.status = 'open')",
+        ),
+        &s,
+    );
+    prepares(&v.sql);
+}
+
+#[test]
 fn left_antijoin_is_not_exists() {
     let s = schema();
     let ne = cust_where("NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)");
@@ -3774,6 +3835,14 @@ fn scalar_ratio_output() {
     ] {
         assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
     }
+    // Final review (T8 M1): only the share `/` between two scalars.
+    for sql in [
+        format!("SELECT {PAID_K} - {ALL_K} AS d"),
+        format!("SELECT {PAID_K} + {ALL_K} AS d"),
+        format!("SELECT {PAID_K} * {ALL_K} AS d"),
+    ] {
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
     // Two outputs with one fingerprint.
     assert_eq!(
         refused(&format!(
@@ -3856,4 +3925,51 @@ fn scalar_ratio_output() {
         &schema(),
         &params(),
     );
+}
+
+/// Final review M4: the ratio of two scalars over a CTE; both guard SQLs
+/// carry the method's `WITH`.
+#[test]
+fn scalar_ratio_over_cte() {
+    let v = ok(
+        "WITH t AS (SELECT i.customer_id AS cid, SUM(i.amount) AS tot FROM invoices i \
+         GROUP BY i.customer_id) \
+         SELECT (SELECT COUNT(*) FROM t u WHERE u.tot > :p2) / (SELECT COUNT(*) FROM t u) \
+         AS share",
+    );
+    prepares(&v.sql);
+    assert_eq!(v.scalars.len(), 2, "{:?}", v.scalars);
+    for s in &v.scalars {
+        assert!(s.sql.starts_with("WITH"), "{}", s.sql);
+        prepares(&s.sql);
+    }
+    assert_eq!(v.output_columns(), vec!["share".to_string()]);
+}
+
+/// Final review M5: a scalar sub-query outside a WHERE / HAVING comparison
+/// or the FROM-less share is refused, so a later `term` arm cannot open
+/// these placements silently.
+#[test]
+fn scalar_placements_refused() {
+    for sql in [
+        // GROUP BY.
+        format!("SELECT i.status, COUNT(*) AS n FROM invoices i GROUP BY i.status, {AVG_K}"),
+        // ORDER BY.
+        format!(
+            "SELECT i.status, COUNT(*) AS n FROM invoices i GROUP BY i.status ORDER BY {AVG_K}"
+        ),
+        format!("SELECT i.id, i.amount FROM invoices i ORDER BY {AVG_K} LIMIT 5"),
+        // The SELECT list of a block with a FROM.
+        format!("SELECT {AVG_K} AS a FROM invoices i"),
+        format!("SELECT i.status, {AVG_K} AS a FROM invoices i"),
+        format!("SELECT COUNT(*) AS n, {AVG_K} AS a FROM invoices i"),
+        // A CTE projection.
+        format!("WITH t AS (SELECT {AVG_K} AS a) SELECT t.a FROM t"),
+        format!(
+            "WITH t AS (SELECT i.customer_id AS cid, {AVG_K} AS a FROM invoices i) \
+             SELECT COUNT(*) AS n FROM t"
+        ),
+    ] {
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
 }

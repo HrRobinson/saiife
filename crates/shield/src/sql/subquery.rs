@@ -250,6 +250,12 @@ impl Walk<'_> {
                 return construct();
             };
             f.relation = j.relation;
+            // `ON (a AND b)`: the outer parentheses are dropped, so the SQL
+            // equals the written `NOT EXISTS (… WHERE a AND b)` form.
+            let mut on = on;
+            while let Expr::Nested(inner) = on {
+                on = *inner;
+            }
             s.selection = Some(on);
             let Some(w) = sel.selection.as_mut() else {
                 return construct();
@@ -377,7 +383,7 @@ impl Walk<'_> {
                 (false, true) => (bc, aq),
                 _ => return construct(),
             };
-            if !earlier.contains(&eq.value) {
+            if !earlier.iter().any(|n| eq_ci(n, &eq.value)) {
                 return construct();
             }
             key_col = Some(rc.value.clone());

@@ -86,6 +86,11 @@ fn op_words(op: &BinaryOperator) -> Option<(&'static str, &'static str)> {
 /// The phrase of an outer `WHERE` conjunct that is a `[NOT] EXISTS` or a
 /// scalar comparison (a counted fragment when it has none), or `None` for
 /// any other conjunct.
+///
+/// An `EXISTS` is matched to `subqueries[n]` by its position `n` among the
+/// outermost block's `Expr::Exists` conjuncts (`cx.exists_at`), which holds
+/// only while CTE bodies preview as one fragment and never reach this
+/// function; if CTE bodies are ever phrased, match by fingerprint instead.
 pub(super) fn where_conjunct(cx: &mut Cx, e: &Expr) -> Option<String> {
     if let Expr::Exists { subquery, .. } = unnest(e) {
         let n = cx.exists_at;

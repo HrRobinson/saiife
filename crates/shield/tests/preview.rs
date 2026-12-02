@@ -1109,17 +1109,51 @@ fn scalar_ratio_preview_en_da() {
          og summen af amount for invoices i 2025, og beregner forholdet mellem antallet af \
          customers med segment 'a' og antallet af customers."
     );
-    // Another operator between scalars, or a scalar the validator did not
-    // list, is a counted fragment.
-    let sql = "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.status = 'paid') - \
-               (SELECT COUNT(*) FROM invoices k) AS d";
-    let p = en(sql);
-    assert_eq!(p.fragments, 1, "{}", p.text);
-    assert!(p.text.starts_with("I'm computing "), "{}", p.text);
+    // Another operator between scalars is refused by the validator (final
+    // review, T8 M1: tests/sql.rs `scalar_ratio_output`); a scalar the
+    // validator did not list is a counted fragment.
     let sql = "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.status = 'paid') / \
                (SELECT COUNT(*) FROM invoices k) AS share";
     let mut v = validated(sql, &drop_unused(sql, params()));
     v.scalars.truncate(1);
     let p = preview(&v, &[], &schema(), Lang::En);
     assert_eq!(p.fragments, 1, "{}", p.text);
+}
+
+/// Final review M4 (p50 T5 minor 1): a scalar comparison over a CTE; its
+/// listed SQL sits behind the method's `WITH`, and the preview matches it.
+#[test]
+fn scalar_over_cte_preview() {
+    let sql = "WITH t AS (SELECT i.customer_id AS cid, SUM(i.amount) AS total \
+               FROM invoices i GROUP BY i.customer_id) \
+               SELECT COUNT(*) AS n FROM t WHERE t.total > (SELECT AVG(u.total) FROM t u)";
+    let ps = drop_unused(sql, params());
+    let v = validated(sql, &ps);
+    assert!(v.scalars[0].sql.starts_with("WITH"), "{}", v.scalars[0].sql);
+    let using = "using `t AS (SELECT invoices.customer_id AS cid, SUM(invoices.amount) AS total \
+                 FROM invoices invoices GROUP BY invoices.customer_id)`.";
+    let p = preview(&v, &ps, &schema(), Lang::En);
+    assert_eq!(
+        p.text,
+        format!("I'm counting t where total is above the average total of t, {using}")
+    );
+    assert_eq!(p.fragments, 1);
+    let p = preview(&v, &ps, &schema(), Lang::Da);
+    assert_eq!(
+        p.text,
+        format!(
+            "Jeg tæller t hvor total er over gennemsnittet af total for t, ved hjælp af {}",
+            &using["using ".len()..]
+        )
+    );
+    // Unlisted, the comparison is a second counted fragment.
+    let mut d = v.clone();
+    d.scalars.clear();
+    let p = preview(&d, &ps, &schema(), Lang::En);
+    assert_eq!(p.fragments, 2, "{}", p.text);
+    assert!(
+        p.text.contains("`t.total > (SELECT AVG(t.total) FROM t)`"),
+        "{}",
+        p.text
+    );
 }

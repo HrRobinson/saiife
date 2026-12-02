@@ -29,7 +29,8 @@
 //!   EXISTS` with R the key side is refused in v1), the other conjuncts in
 //!   the WHERE grammar above against R alone (no entity or RowCount
 //!   parameter; a `DateRange` half needs its other half in the same
-//!   sub-query). R's reference name collides with no enclosing source, CTE
+//!   sub-query, and a half outside any sub-query needs its other half
+//!   outside one too). R's reference name collides with no enclosing source, CTE
 //!   or cloud table name; a bare inner name never binds to the enclosing
 //!   block. Depth 1 (a sub-query inside one is `too_deep`); each sub-query
 //!   counts as one join toward [`MAX_JOINS`]; two sub-queries of one block
@@ -70,8 +71,9 @@
 //!   listed in [`Validated::scalars`] with its standalone SQL (behind the
 //!   method's `WITH` when S is a CTE) for the calculator's null guard.
 //! - Plan 50 Task 8 (owner decision D50-1 (a)): the outermost block may have
-//!   no `FROM` when every item is `<scalar> op <scalar> AS alias`, one
-//!   `+ - * /` (ruling C-CAP) between two uncorrelated scalar sub-queries under
+//!   no `FROM` when every item is `<scalar> / <scalar> AS alias`, the one
+//!   C-CAP operator restricted to the share `/` (final review: `+ - *`
+//!   between scalars is refused), between two uncorrelated scalar sub-queries under
 //!   the R50-4 rules above (a numeric aggregate each), e.g. a share
 //!   `(SELECT COUNT(*) FROM t a WHERE …) / (SELECT COUNT(*) FROM t a)`. Such
 //!   a block has no `DISTINCT`, WHERE, GROUP BY, HAVING, ORDER BY or LIMIT.
@@ -627,6 +629,7 @@ fn validate_cols(
         params_used: Vec::new(),
         entity_params: Vec::new(),
         range_halves: Vec::new(),
+        outer_halves: Vec::new(),
         links: Vec::new(),
         agg_seen: false,
         outer: true,
@@ -647,6 +650,15 @@ fn validate_cols(
     // Either half needs the other, anywhere in the method.
     for (base, _) in &w.range_halves {
         let has = |s: Suffix| w.range_halves.iter().any(|(b, x)| b == base && *x == s);
+        if !(has(Suffix::From) && has(Suffix::To)) {
+            return fail(ErrorClass::ParamMisuse);
+        }
+    }
+    // Final review I1: a half outside any sub-query pairs outside one too
+    // (`i.issued >= :p3_from` with the whole range inside an EXISTS means
+    // "since 1 July", not "in Q3"). A CTE and the outer block stay one level.
+    for (base, _) in &w.outer_halves {
+        let has = |s: Suffix| w.outer_halves.iter().any(|(b, x)| b == base && *x == s);
         if !(has(Suffix::From) && has(Suffix::To)) {
             return fail(ErrorClass::ParamMisuse);
         }
@@ -1146,6 +1158,8 @@ struct Walk<'a> {
     entity_params: Vec<String>,
     /// The `DateRange` halves seen, as (`pN`, `_from` or `_to`).
     range_halves: Vec<(String, Suffix)>,
+    /// The `DateRange` halves seen outside any sub-query (final review I1).
+    outer_halves: Vec<(String, Suffix)>,
     links: Vec<Link>,
     /// An aggregate was seen in the block being walked.
     agg_seen: bool,
@@ -2073,6 +2087,11 @@ impl<'a> Walk<'a> {
                     _ => return construct(),
                 };
                 let divide = sym == "/";
+                // Final review (T8 M1): between two scalar sub-queries only
+                // the share `/` (D50-1); `+ - *` asks something else.
+                if self.scalar_block && !divide {
+                    return construct();
+                }
                 let a = self.operand_term(left, sc, alias_ok)?;
                 let b = self.operand_term(right, sc, alias_ok)?;
                 // Ruling C-CAP: one operator, in the outermost block, between
@@ -2627,6 +2646,9 @@ impl<'a> Walk<'a> {
                 // R50-1: a half inside a sub-query pairs inside it.
                 if self.depth > 0 && !self.sub_halves.iter().any(|(b, x)| b == base && *x == s) {
                     self.sub_halves.push((base.to_string(), s));
+                }
+                if self.depth == 0 && !self.outer_halves.iter().any(|(b, x)| b == base && *x == s) {
+                    self.outer_halves.push((base.to_string(), s));
                 }
                 true
             }

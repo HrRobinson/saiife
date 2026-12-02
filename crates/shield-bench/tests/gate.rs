@@ -420,10 +420,8 @@ fn t5_number_cases_are_correct_or_refused() {
         ),
         ("How many invoices are over 3.000?", vec![]),
         ("Hvor mange fakturaer er over 4,000 kr.?", vec![]),
-        (
-            "How many invoices are from 500 to 2 million kr.?",
-            vec!["scale_reading"],
-        ),
+        // The upside-down reading is dropped: no prompt (final review).
+        ("How many invoices are from 500 to 2 million kr.?", vec![]),
         (
             "Hvor mange fakturaer er på mellem 1 og 2 millioner?",
             vec!["scale_reading"],

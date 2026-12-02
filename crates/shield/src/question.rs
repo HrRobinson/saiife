@@ -547,6 +547,9 @@ fn scan(
             end: *b,
             lit: match f {
                 Found::Lit(l) | Found::Relative(l) | Found::Reading(l, _) => l.clone(),
+                // Never read, never bound: the scale ends are set only
+                // after these spans are built (the R49-5 loop below), so
+                // this arm is unreachable here; the 0 is a placeholder.
                 Found::Scale(..) => Literal::Integer(0),
                 Found::RowCount(n) => Literal::Integer(*n),
                 Found::Open(_) => Literal::DateRange {
@@ -576,8 +579,32 @@ fn scan(
             y.end,
             ONE_SCALE_TWO_NUMBERS,
         ))?;
-        out[i].2 = Found::Scale(r, false);
-        out[i + 1].2 = Found::Scale(r, true);
+        // Final review (p49 T5): a reading whose low end exceeds its high
+        // end is no range (`from 500 to 2 million` is never 500 million ..
+        // 2 million). Both left: ask. One left: it is the range, bound as
+        // written. None left: refuse.
+        let ok: Vec<[Decimal; 2]> = r.into_iter().filter(|[lo, hi]| lo <= hi).collect();
+        match ok.as_slice() {
+            [_, _] => {
+                out[i].2 = Found::Scale(r, false);
+                out[i + 1].2 = Found::Scale(r, true);
+            }
+            [[lo, hi]] => {
+                let cur = |l: &Literal| match l {
+                    Literal::Amount { currency, .. } => currency.clone(),
+                    _ => None,
+                };
+                out[i].2 = Found::Lit(Literal::Amount {
+                    value: *lo,
+                    currency: cur(&x.lit),
+                });
+                out[i + 1].2 = Found::Lit(Literal::Amount {
+                    value: *hi,
+                    currency: cur(&y.lit),
+                });
+            }
+            _ => return Err((x.start, y.end, ONE_SCALE_TWO_NUMBERS)),
+        }
     }
     // Review round 3: an ordinal word is a number. One left as text (a
     // language the question was not read in) refuses: never sent as text.
@@ -1600,9 +1627,17 @@ fn build(
     let mut scale_low: Option<(String, usize, [[Decimal; 2]; 2])> = None;
     let mut at = 0;
     for it in items {
-        // The two ends of a scale range are adjacent items.
-        if scale_low.is_some() && !matches!(it.state, State::ScaleAsk { hi: true, .. }) {
-            return Err(bad_span());
+        // The two ends of a scale range are adjacent items. A name or
+        // lexicon span claimed in the gap (`1 and 2 million` with a name
+        // `and`) is the user's question, not a corrupt draft: refuse it
+        // (final review, p49 T5).
+        if let Some((_, start, _)) = &scale_low {
+            if !matches!(it.state, State::ScaleAsk { hi: true, .. }) {
+                return Ok(Err(Refusal::BadLiteral {
+                    span: (*start, it.end.max(*start)),
+                    why: ONE_SCALE_TWO_NUMBERS,
+                }));
+            }
         }
         if it.start < at {
             return Err(bad_span());
