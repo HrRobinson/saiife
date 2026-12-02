@@ -1091,3 +1091,40 @@ fn danish_label() {
     let f = fill(&t, &r, &[], Lang::En).unwrap();
     assert_eq!(f.text, "- [hidden A] · 1,200");
 }
+
+/// Plan 49 T8 final review I1 / M1: `masked_cols` names masked outputs by
+/// the method's own output names and fails closed on an index or origin
+/// list that does not match.
+#[test]
+fn masked_cols_fail_closed() {
+    use saiife_shield::sql::{validate_opts, ValidateOpts};
+    use saiife_shield::template::masked_cols;
+    let sql = "SELECT c.first_name, c.last_name, SUM(i.amount) AS s FROM invoices i \
+        JOIN customers c ON c.id = i.customer_id GROUP BY c.id, c.first_name, c.last_name";
+    let o = ValidateOpts {
+        mask_identifiers: true,
+    };
+    let v = validate_opts(sql, &common::schema(), &common::public(), &[], o).unwrap();
+    assert_eq!(
+        masked_cols(&v).unwrap(),
+        vec![
+            mcol("first_name", "customers.first_name"),
+            mcol("last_name", "customers.last_name")
+        ]
+    );
+    // An index that names no output column.
+    let mut bad = v.clone();
+    bad.masked.push(9);
+    bad.masked_origins.push("customers.city".into());
+    assert_eq!(
+        masked_cols(&bad).unwrap_err().class,
+        ErrorClass::TemplateSlot
+    );
+    // Origins out of step with the indexes.
+    let mut bad = v.clone();
+    bad.masked_origins.pop();
+    assert_eq!(
+        masked_cols(&bad).unwrap_err().class,
+        ErrorClass::TemplateSlot
+    );
+}

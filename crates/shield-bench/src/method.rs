@@ -234,7 +234,7 @@ impl MethodEngine for RealEngine {
             sql::validate_check(c, ctx.schema, ctx.public, &d.params).map_err(Fail::method)?;
         }
         let cols = output_columns(ctx.snapshot_conn, &v)?;
-        let mcols = template::masked_cols(&v, &cols);
+        let mcols = template::masked_cols(&v).map_err(Fail::method)?;
         let t = template::parse_template_masked(
             &reply.template,
             &cols,

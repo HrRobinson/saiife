@@ -72,19 +72,26 @@ pub struct MaskedCol {
     pub column: String,
 }
 
-/// R49-6: the masked output columns of a validated method, named by
-/// `columns` (the method's output names in output order, as the template
-/// is parsed against). An index beyond `columns` names no column and is
-/// left out.
-pub fn masked_cols(v: &Validated, columns: &[String]) -> Vec<MaskedCol> {
+/// R49-6: the masked output columns of a validated method, named by its
+/// own output names ([`Validated::output_columns`]). Fails closed
+/// (`template_slot`): `masked` and `masked_origins` of different lengths,
+/// or an index that names no output column.
+pub fn masked_cols(v: &Validated) -> Result<Vec<MaskedCol>, MethodError> {
+    if v.masked.len() != v.masked_origins.len() {
+        return Err(slot_err("masked outputs"));
+    }
+    let names = v.output_columns();
     v.masked
         .iter()
         .zip(&v.masked_origins)
-        .filter_map(|(i, o)| {
-            columns.get(*i).map(|n| MaskedCol {
-                name: n.clone(),
-                column: o.clone(),
-            })
+        .map(|(i, o)| {
+            names
+                .get(*i)
+                .map(|n| MaskedCol {
+                    name: n.clone(),
+                    column: o.clone(),
+                })
+                .ok_or_else(|| slot_err("masked outputs"))
         })
         .collect()
 }

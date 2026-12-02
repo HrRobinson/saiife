@@ -35,7 +35,7 @@ use crate::lang::{
 use crate::schema::{Bound, Decimal, Lang, Param};
 use crate::sql::{ErrorClass, Validated};
 use crate::template::{
-    check_params_covered, entity_display_ok, is_label, Filled, Printed, Template,
+    check_params_covered, entity_display_ok, is_label, masked_cols, Filled, Printed, Template,
 };
 
 /// How many numbers and dates each source accounted for. A found number or
@@ -70,6 +70,18 @@ fn refuse(reason: String) -> CheckRefusal {
 
 const COVER_REASON: &str = "the method does not apply every part of your question";
 const ENTITY_REASON: &str = "the answer names a record by values from the data";
+const MASKED_REASON: &str = "the answer does not hide every identifier output";
+
+/// R49-6 (final review I1): every masked output of the method (its output
+/// name and origin) is masked in the template, and the template masks
+/// nothing else. Otherwise a list could print a masked column's values.
+fn masked_tied(method: &Validated, template: &Template) -> bool {
+    let Ok(want) = masked_cols(method) else {
+        return false;
+    };
+    let have = template.masked();
+    have.len() == want.len() && want.iter().all(|m| have.contains(m))
+}
 
 /// The checker's entry point for an answer (R45-10, ruling F-f): the method
 /// must apply every bound parameter of the question, filter or threshold
@@ -96,6 +108,9 @@ pub fn check(
     lang: Lang,
     spans: &[(String, usize, usize)],
 ) -> Result<CheckReport, CheckRefusal> {
+    if !masked_tied(method, template) {
+        return Err(refuse(MASKED_REASON.into()));
+    }
     if check_params_covered(method, template, params).is_err() {
         return Err(CheckRefusal {
             class: ErrorClass::ParamMisuse,

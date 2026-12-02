@@ -100,8 +100,11 @@
 //!   that aggregates (or is `DISTINCT`) groups by the entity key of its
 //!   table on the same source, or (outermost only) pins that entity by
 //!   `key = :pN`; so two namesakes are never merged into one row. A masked
-//!   output is no `ORDER BY` key (the labels' order would show the values'
-//!   order). Such outputs are listed in [`Validated::masked`]; the template
+//!   output is not itself an `ORDER BY` key. This does not hide the order:
+//!   the rows (and so the labels) can still follow the identifiers' rank,
+//!   through an ORDER BY on an aggregate of an identifier, on an identifier
+//!   that is not output, or SQLite's implicit GROUP BY order; order shows a
+//!   rank, never a value (owner residual, plan 49 T8 final review N1). Such outputs are listed in [`Validated::masked`]; the template
 //!   filler prints a label for each value, never the value. Everything else
 //!   R45-13 refuses stays `identifier_output`.
 //! - `GROUP BY` plain columns or date expressions; `HAVING` an AND of
@@ -1565,8 +1568,10 @@ impl<'a> Walk<'a> {
                     return construct();
                 }
                 let it = self.term(&mut o.expr, &sc, true)?;
-                // R49-6: a masked output orders nothing (the labels' order
-                // would show the values' order).
+                // R49-6: a masked output is not itself an ORDER BY key. The
+                // label order can still show the identifiers' rank (an
+                // aggregate of one, a non-output one, implicit GROUP BY
+                // order), never a value.
                 if items.iter().any(|(_, x)| x.masked && x.fp == it.fp) {
                     return fail(ErrorClass::IdentifierOutput);
                 }

@@ -1227,3 +1227,82 @@ fn labels_hold_no_digits_and_check_passes() {
     };
     assert!(check_text(&forged, "Total?", Lang::En).is_err());
 }
+
+/// Plan 49 T8 final review I1: the checker refuses an answer whose template
+/// does not mask every masked output of the method (a caller that parsed
+/// with plain `parse_template` would print the names).
+#[test]
+fn checker_ties_masked_outputs_to_the_template() {
+    use saiife_shield::sql::{validate_opts, ValidateOpts};
+    use saiife_shield::template::{masked_cols, parse_template_masked};
+    let sql = "SELECT c.first_name, c.last_name, SUM(i.amount) AS s FROM invoices i \
+        JOIN customers c ON c.id = i.customer_id GROUP BY c.id, c.first_name, c.last_name";
+    let o = ValidateOpts {
+        mask_identifiers: true,
+    };
+    let v = validate_opts(sql, &common::schema(), &common::public(), &[], o).unwrap();
+    let cols = v.output_columns();
+    let rs = ResultSet {
+        columns: cols.clone(),
+        rows: vec![vec![
+            CellValue::Text("Anna".into()),
+            CellValue::Text("Berg".into()),
+            CellValue::Real(1200.0),
+        ]],
+        truncated: false,
+        total_rows: None,
+        ms: 0,
+        row_band: "1-9".into(),
+        tie_at_cut: None,
+    };
+    let tpl = "{list(first_name, last_name, s)}";
+    let q = "Who are the customers?";
+    // Parsed without the masked columns: the names print, and the check
+    // refuses.
+    let plain = parse_template(tpl, &cols, &[], 100).unwrap();
+    let f = fill(&plain, &rs, &[], Lang::En).unwrap();
+    assert!(f.text.contains("Anna"));
+    let e = check(&v, &plain, &[], &f, q, Lang::En, &[]).unwrap_err();
+    assert_eq!(e.reason, "the answer does not hide every identifier output");
+    // Parsed with one masked column only: refused too.
+    let m = masked_cols(&v).unwrap();
+    let half = parse_template_masked(tpl, &cols, &m[..1], &[], 100).unwrap();
+    let f = fill(&half, &rs, &[], Lang::En).unwrap();
+    assert!(check(&v, &half, &[], &f, q, Lang::En, &[]).is_err());
+    // Parsed with the method's masked columns: labels, and the check passes.
+    let masked = parse_template_masked(tpl, &cols, &m, &[], 100).unwrap();
+    let f = fill(&masked, &rs, &[], Lang::En).unwrap();
+    assert_eq!(f.text, "- [hidden A] · [hidden B] · 1,200.00");
+    check(&v, &masked, &[], &f, q, Lang::En, &[]).unwrap();
+    // A strict method with a template that masks something: refused.
+    let strict = saiife_shield::sql::validate(
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city",
+        &common::schema(),
+        &common::public(),
+        &[],
+    )
+    .unwrap();
+    let scols = strict.output_columns();
+    let t = parse_template_masked(
+        "{list(city, n)}",
+        &scols,
+        &[saiife_shield::template::MaskedCol {
+            name: "city".into(),
+            column: "customers.city".into(),
+        }],
+        &[],
+        100,
+    )
+    .unwrap();
+    let rs = ResultSet {
+        columns: scols.clone(),
+        rows: vec![vec![CellValue::Text("Aarhus".into()), CellValue::Int(3)]],
+        truncated: false,
+        total_rows: None,
+        ms: 0,
+        row_band: "1-9".into(),
+        tie_at_cut: None,
+    };
+    let f = fill(&t, &rs, &[], Lang::En).unwrap();
+    assert!(check(&strict, &t, &[], &f, "Which cities?", Lang::En, &[]).is_err());
+}
