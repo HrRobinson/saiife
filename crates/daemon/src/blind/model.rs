@@ -81,11 +81,13 @@ CASE, no COALESCE, no CAST, no OFFSET.
 a WHERE condition [NOT] EXISTS (SELECT * FROM t WHERE t.a = o.b AND ...), where t.a = o.b is a \
 declared key pair between t and a table o of the enclosing query and the other conditions name \
 only t; for \"with no ...\", also LEFT JOIN t ON <declared key pair> [AND conditions on t] with \
-the WHERE condition t.<that column> IS NULL, and t used nowhere else; and a comparison col > \
-(SELECT AVG(t.c) FROM t WHERE ...) with <, <=, > or >=, one aggregate, no reference to the \
-enclosing query, in WHERE or HAVING. In that scalar subquery write the bare aggregate with no AS \
-alias. No other LEFT JOIN, no NOT EXISTS from a row to its parent table, no IN (SELECT ...), no \
-subquery in the SELECT list or in FROM.
+the WHERE condition t.<that column> IS NULL, qualified names (t.col) only, and t used nowhere \
+else; a comparison col > (SELECT AVG(t.c) FROM t WHERE ...) with <, <=, > or >=, one aggregate, \
+no reference to the enclosing query, in WHERE or HAVING; and for a share, a SELECT with no FROM \
+whose only outputs are ratios (SELECT COUNT(*) FROM t WHERE ...) / (SELECT COUNT(*) FROM t) AS \
+share, with / only. In a scalar subquery write the bare aggregate with no AS alias. No other \
+LEFT JOIN, no NOT EXISTS from a row to its parent table, no IN (SELECT ...), no other subquery \
+in the SELECT list, none in FROM.
 - Output aggregates or grouped columns. Never output an identifier-class column; you may count \
 it.
 - Name every output column with AS.
