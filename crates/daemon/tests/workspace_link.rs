@@ -3276,8 +3276,19 @@ async fn approval_approve_needs_touch_and_approver() {
     assert_eq!(field(rec, "workspace")["device"], d.device_id(), "{rec}");
     assert_eq!(field(rec, "workspace")["label"], "phone", "{rec}");
     assert_eq!(field(rec, "by_uid"), me(), "{rec}");
+    // An approved connector request is sent by a task spawned with the
+    // answer, which may already have moved it on to Sent or SendFailed
+    // (here: the test vault cannot seal its result). Both are reached only
+    // from Approved, so any of the three proves the approval took.
     let s = w.ctx.approvals.as_ref().unwrap().get(r.id).unwrap();
-    assert_eq!(s.state, saiife_daemon::approvals::State::Approved);
+    {
+        use saiife_daemon::approvals::State;
+        assert!(
+            matches!(s.state, State::Approved | State::Sent | State::SendFailed),
+            "{:?}",
+            s.state
+        );
+    }
     // Approved once: a second decision finds it decided.
     let a = send(
         &w,
