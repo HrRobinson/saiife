@@ -10,7 +10,7 @@
 //!    ruling P-20) and `retry.previous_method_sha256` is `sha256:` and 64
 //!    lowercase hex; every name of a schema join is a table or column of
 //!    the envelope's own schema (plan 48 C1; a key side that is no entity
-//!    must be an INTEGER column, plan 51's row key); every synthetic value has the exact shape the generator
+//!    must be one of the caller's declared row keys, plan 51); every synthetic value has the exact shape the generator
 //!    (`synth.rs`, R44-6) makes for its column. A part that fails is
 //!    `bad_part` (`oversize` for a size).
 //! 2. **Known values.** Every token and every 2-4-token window of every
@@ -107,7 +107,7 @@ use crate::lang::{
 };
 use crate::ner::{NameDetector, SpanLabel};
 use crate::norm::{normalize, token_spans};
-use crate::schema::{rows_band, ColType, ColumnClass, Decimal, Lang};
+use crate::schema::{rows_band, ColType, ColumnClass, Decimal, Lang, RowKey};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -251,6 +251,11 @@ pub struct Expected<'a> {
     /// [`crate::envelope::method_sha256`] of the previous method received from the planner,
     /// for a retry; `None` for a first request.
     pub previous_method_sha256: Option<&'a str>,
+    /// The dataset's declared row keys by cloud names
+    /// ([`crate::envelope::cloud_row_keys`] of the schema passed to
+    /// `build_envelope`; plan 51 R51-1): the only key sides of a schema
+    /// join that may be no entity. Empty for a dataset without row keys.
+    pub row_keys: &'a [RowKey],
 }
 
 impl fmt::Debug for Firewall<'_> {
@@ -690,17 +695,23 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
 
     // The joins (plan 48 C1): every name is one of the envelope's own
     // tables and columns (the key side: an entity table and its column, or
-    // plan 51's declared row key, an INTEGER column of a table that need
-    // not be an entity; the FK side: another table and its INTEGER
-    // column), from the allow list, no duplicates. Names only: the
-    // validator judges a join against the dataset's declared pairs.
+    // one of the caller's declared row keys, plan 51 R51-1, an INTEGER
+    // column; the FK side: another table and its INTEGER column), from the
+    // allow list, no duplicates.
     for (ji, j) in e.schema.joins.iter().enumerate() {
         let jp = format!("schema.joins[{ji}]");
         let table = |n: &str| e.schema.tables.iter().find(|t| t.name == n);
         let column =
             |t: &str, c: &str| table(t).and_then(|t| t.columns.iter().find(|x| x.name == c));
         let entity = table(&j.entity).is_some_and(|t| t.entity.is_some());
-        let ok = column(&j.entity, &j.key).is_some_and(|c| entity || c.ty == ColType::Integer)
+        let row_key = expect.is_some_and(|x| {
+            x.expected
+                .row_keys
+                .iter()
+                .any(|k| k.table == j.entity && k.column == j.key)
+        });
+        let ok = column(&j.entity, &j.key)
+            .is_some_and(|c| entity || (row_key && c.ty == ColType::Integer))
             && j.table != j.entity
             && column(&j.table, &j.column).is_some_and(|c| c.ty == ColType::Integer)
             && [&j.entity, &j.key, &j.table, &j.column]

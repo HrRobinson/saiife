@@ -33,8 +33,8 @@ use crate::ops::Ctx;
 use saiife_ipc::msg::ErrorCode;
 use saiife_ipc::peer::PeerCred;
 use saiife_shield::envelope::{
-    bind_context, build_envelope, cloud_schema, logged_question, method_sha256, schema_sha256,
-    synthetic_sha256, Retry, SentSummary,
+    bind_context, build_envelope, cloud_row_keys, cloud_schema, logged_question, method_sha256,
+    schema_sha256, synthetic_sha256, Retry, SentSummary,
 };
 use saiife_shield::firewall::{self, retry_error_class, Expected, Firewall, Hit};
 use saiife_shield::lexicon::{Candidate, Resolve, MAX_CANDIDATES};
@@ -1868,6 +1868,8 @@ async fn proceed(
         };
         released.extend(st.released.iter().cloned());
         st.planned_released.clone_from(&released);
+        // Plan 51 R51-1: the declared row keys, from the local schema.
+        let row_keys = cloud_row_keys(schema);
         let fw = Firewall {
             index,
             allow: &snap.open.allow,
@@ -1880,6 +1882,7 @@ async fn proceed(
                 synthetic_sha256: &synth_hash,
                 symbols: &symbols,
                 previous_method_sha256: prev_hash.as_deref(),
+                row_keys: &row_keys,
             },
         };
         let got = planner.plan(ctx, st.uid, id, &st.dataset, &env, &fw).await;

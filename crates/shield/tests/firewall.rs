@@ -7,8 +7,8 @@ mod fixtures;
 
 use saiife_shield::dataset::{finish, propose, stage_snapshot, DatasetDir, Manifest};
 use saiife_shield::envelope::{
-    build_envelope, cloud_schema, method_sha256, schema_sha256, sha256_hex, synthetic_sha256,
-    CloudJoin, CloudParam, CloudTurn, Envelope, Retry, SyntheticRows,
+    build_envelope, cloud_row_keys, cloud_schema, method_sha256, schema_sha256, sha256_hex,
+    synthetic_sha256, CloudJoin, CloudParam, CloudTurn, Envelope, Retry, SyntheticRows,
 };
 use saiife_shield::firewall::{Expected, Firewall, Hit, Verdict, MAX_FREE_TEXT_CHARS, TEXT_FORM};
 use saiife_shield::index::{read_allow, AllowList, KnownIndex, ALLOW_FILE};
@@ -187,6 +187,7 @@ impl Tw<'_> {
         let mh = e
             .and_then(|e| e.retry.as_ref())
             .map(|r| r.previous_method_sha256.clone());
+        let rk = cloud_row_keys(self.f.schema());
         let x = Expected {
             list_cap: LIST_CAP,
             lang,
@@ -194,6 +195,7 @@ impl Tw<'_> {
             synthetic_sha256: self.synth,
             symbols: &syms,
             previous_method_sha256: mh.as_deref(),
+            row_keys: &rk,
         };
         self.firewall(x, run)
     }
@@ -1044,6 +1046,7 @@ fn retry_hash_must_be_the_callers_and_well_formed() {
             synthetic_sha256: &f.hash,
             symbols: &issued,
             previous_method_sha256: mh,
+            row_keys: &[],
         };
         w.firewall(x, |fw| {
             let a = hits(fw.check_outgoing(e, e.lang).unwrap());
@@ -1583,7 +1586,18 @@ fn declared_joins_reach_the_planner_by_cloud_names() {
         ),
         ("unknown table", Box::new(|j| j.table = "orders".into())),
         ("unknown key", Box::new(|j| j.key = "nope".into())),
-        ("not an entity", Box::new(|j| j.entity = "invoices".into())),
+        // An INTEGER key side on a table that is no entity and has no
+        // declared row key (plan 51 R51-1): only the missing declaration
+        // fails.
+        (
+            "not an entity or a row key",
+            Box::new(|j| {
+                j.entity = "invoices".into();
+                j.key = "id".into();
+                j.table = "customers".into();
+                j.column = KEY_ALIAS.into();
+            }),
+        ),
         (
             "a column of another table",
             Box::new(|j| j.column = KEY_ALIAS.into()),
@@ -1639,6 +1653,7 @@ fn lang_symbols_and_retry_are_the_callers() {
                 synthetic_sha256: &f.hash,
                 symbols: syms,
                 previous_method_sha256: mh.as_deref(),
+                row_keys: &[],
             };
             w.firewall(x, |fw| run(fw));
         };
@@ -1771,6 +1786,7 @@ fn caller<R>(
             synthetic_sha256: &f.hash,
             symbols: issued,
             previous_method_sha256: None,
+            row_keys: &[],
         },
     };
     run(&w)
@@ -2244,8 +2260,10 @@ fn signable_ranges_match_showable() {
 
 /// Plan 51 R51-1/R51-6: a declared row-key relation reaches the planner in
 /// `schema.joins` with a key side that is no entity (`invoices.id` here),
-/// and the firewall passes it; a key side that is neither an entity's
-/// column nor an INTEGER column stays `bad_part`.
+/// and the firewall passes it, because the caller's `Expected::row_keys`
+/// (from its own schema) declares it. An INTEGER key side on a non-entity
+/// table that is no declared row key, a TEXT one, and the declared one
+/// when the caller holds no row keys are each `bad_part`.
 #[test]
 fn row_key_joins_pass_the_firewall() {
     use saiife_shield::schema::RowKey;
@@ -2256,6 +2274,13 @@ fn row_key_joins_pass_the_firewall() {
             column: "id".into(),
         }];
     });
+    assert_eq!(
+        cloud_row_keys(f.schema()),
+        vec![RowKey {
+            table: "invoices".into(),
+            column: "id".into(),
+        }]
+    );
     let mut s = session(&f);
     let mut base = envelope(&f, &mut s, &clean_draft(&f));
     assert!(base
@@ -2279,19 +2304,34 @@ fn row_key_joins_pass_the_firewall() {
         .iter()
         .position(|j| j.entity == "invoices")
         .unwrap();
+    let part = bad_part(&format!("schema.joins[{ji}]"));
     let nodet = none();
     let w = fw(&f, &nodet, &[]);
     let h = hits(w.check_outgoing(&base, base.lang).unwrap());
-    assert!(
-        !h.contains(&bad_part(&format!("schema.joins[{ji}]"))),
-        "{h:?}"
-    );
-    // A text key side on a non-entity table is refused.
+    assert!(!h.contains(&part), "{h:?}");
+    // An INTEGER column of the non-entity table that is no declared row key.
+    let mut e = base.clone();
+    e.schema.joins[ji].key = "customer_id".into();
+    let h = hits(w.check_outgoing(&e, e.lang).unwrap());
+    assert!(h.contains(&part), "{h:?}");
+    // A TEXT key side.
     let mut e = base.clone();
     e.schema.joins[ji].key = "status".into();
     let h = hits(w.check_outgoing(&e, e.lang).unwrap());
-    assert!(
-        h.contains(&bad_part(&format!("schema.joins[{ji}]"))),
-        "{h:?}"
+    assert!(h.contains(&part), "{h:?}");
+    // The declared row key, but the caller holds no row keys.
+    let x = Expected {
+        list_cap: LIST_CAP,
+        lang: base.lang,
+        schema_sha256: &f.schema_hash,
+        synthetic_sha256: &f.hash,
+        symbols: &symbols(&base),
+        previous_method_sha256: None,
+        row_keys: &[],
+    };
+    let h = hits(
+        w.firewall(x, |fw| fw.check_outgoing(&base, base.lang))
+            .unwrap(),
     );
+    assert!(h.contains(&part), "{h:?}");
 }

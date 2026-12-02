@@ -31,7 +31,9 @@ use crate::shield::Opened;
 use rusqlite::types::ValueRef;
 use rusqlite::Connection;
 use saiife_shield::calc::{CellValue, ResultSet};
-use saiife_shield::envelope::{build_envelope, cloud_schema, schema_sha256, synthetic_sha256};
+use saiife_shield::envelope::{
+    build_envelope, cloud_row_keys, cloud_schema, schema_sha256, synthetic_sha256,
+};
 use saiife_shield::firewall::{Expected, Firewall, Verdict};
 use saiife_shield::ner::NameDetector;
 use saiife_shield::question::{
@@ -444,6 +446,7 @@ impl Runner<'_> {
         let synth = synthetic_rows(schema, &m.formats, &m.public, 5, &mut rng);
         let synth_hash = synthetic_sha256(&synth);
         let schema_hash = schema_sha256(&cloud_schema(schema, &m.public));
+        let row_keys = cloud_row_keys(schema);
         let env = build_envelope(
             &draft,
             &mut session,
@@ -471,6 +474,7 @@ impl Runner<'_> {
                 synthetic_sha256: &synth_hash,
                 symbols: &issued,
                 previous_method_sha256: None,
+                row_keys: &row_keys,
             },
         };
         let v = fw
