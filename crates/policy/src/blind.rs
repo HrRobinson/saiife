@@ -95,8 +95,13 @@ pub struct BlindDataset {
     /// Plan 51 R51-1: declared row keys, INTEGER columns that are not an
     /// entity's key but may be the key side of a `joins` entry (e.g.
     /// `invoices.id`). Checked unique and non-empty when the dataset is
-    /// built. Declaring a join asserts that its FK table is the record of
-    /// that relation. Left out of the serialised form while empty (policy
+    /// built (a repeated or empty key is refused by the existing
+    /// `check_unique_keys` check, `ShieldError::RepeatedKey`). Example:
+    /// `keys = [{ table = "invoices", column = "id" }]` together with a
+    /// `joins` entry `{ entity = "invoices", key = "id", table = "payments",
+    /// column = "invoice_id" }` lets the planner join payments to invoices.
+    /// Declaring a join says the other table is the full record of that
+    /// relation: a missing row there counts as none. Left out of the serialised form while empty (policy
     /// hash).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<KeyCfg>,
