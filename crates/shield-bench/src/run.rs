@@ -421,6 +421,7 @@ impl Runner<'_> {
                 synthetic_sha256: &synth_hash,
                 symbols: &issued,
                 previous_method_sha256: None,
+                public: &m.public,
             },
         };
         let v = fw

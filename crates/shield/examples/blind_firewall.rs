@@ -145,6 +145,7 @@ fn main() {
                 synthetic_sha256: hash,
                 symbols: issued,
                 previous_method_sha256: None,
+                public: &m.public,
             },
         };
         let bytes = e.canonical();

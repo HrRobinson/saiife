@@ -55,9 +55,10 @@ impl Fx {
     }
 }
 
-/// 400 fixture customers, one rare made-up customer (#401) and three
+/// 400 fixture customers, one rare made-up customer (#401, first name
+/// `first`) and three
 /// `disputed` invoices (fewer than k = 10).
-fn write_csv(dir: &Path) {
+fn write_csv_named(dir: &Path, first: &str) {
     fixtures::write_fixture_sized(dir, 400, 800, 44).unwrap();
     let cpr = fixtures::cpr_shaped(&mut fixtures::Rng::new(5), (1979, 5, 17));
     let mut f = std::fs::OpenOptions::new()
@@ -66,7 +67,7 @@ fn write_csv(dir: &Path) {
         .unwrap();
     writeln!(
         f,
-        "401,{RARE_FIRST},{RARE_LAST},{RARE_EMAIL},+45 00 11 22 33,Aarhus,8001,1979-05-17,vip,5000.00,{cpr}"
+        "401,{first},{RARE_LAST},{RARE_EMAIL},+45 00 11 22 33,Aarhus,8001,1979-05-17,vip,5000.00,{cpr}"
     )
     .unwrap();
     let mut f = std::fs::OpenOptions::new()
@@ -79,10 +80,15 @@ fn write_csv(dir: &Path) {
 }
 
 fn fx_with(edit: impl FnOnce(&mut Schema)) -> Fx {
+    fx_named(RARE_FIRST, edit)
+}
+
+/// [`fx_with`] with the rare customer's first name `first`.
+fn fx_named(first: &str, edit: impl FnOnce(&mut Schema)) -> Fx {
     let t = tempfile::tempdir().unwrap();
     let csv = t.path().join("csv");
     std::fs::create_dir_all(&csv).unwrap();
-    write_csv(&csv);
+    write_csv_named(&csv, first);
     let dir = DatasetDir {
         root: t.path().join("datasets").join("crm"),
     };
@@ -194,6 +200,7 @@ impl Tw<'_> {
             synthetic_sha256: self.synth,
             symbols: &syms,
             previous_method_sha256: mh.as_deref(),
+            public: &self.f.m.public,
         };
         self.firewall(x, run)
     }
@@ -1044,6 +1051,7 @@ fn retry_hash_must_be_the_callers_and_well_formed() {
             synthetic_sha256: &f.hash,
             symbols: &issued,
             previous_method_sha256: mh,
+            public: &f.m.public,
         };
         w.firewall(x, |fw| {
             let a = hits(fw.check_outgoing(e, e.lang).unwrap());
@@ -1639,6 +1647,7 @@ fn lang_symbols_and_retry_are_the_callers() {
                 synthetic_sha256: &f.hash,
                 symbols: syms,
                 previous_method_sha256: mh.as_deref(),
+                public: &f.m.public,
             };
             w.firewall(x, |fw| run(fw));
         };
@@ -1771,6 +1780,7 @@ fn caller<R>(
             synthetic_sha256: &f.hash,
             symbols: issued,
             previous_method_sha256: None,
+            public: &f.m.public,
         },
     };
     run(&w)
@@ -2423,6 +2433,55 @@ fn incoming_allow_word_that_is_a_value_is_a_leak() {
         .with(Lang::En, None, |x| {
             x.check_incoming(&[("method", &format!("SELECT {RARE_LAST} FROM customers"))])
         })
+        .unwrap();
+    assert!(kinds(&hits(v)).contains(&"known_value"));
+}
+
+/// Red-team F-9 (rt-injection-14): a public value that is also a rare
+/// value (the one customer named `Vip`, and the segment `vip`) is in the
+/// index since M1. The planner quoting it back against its own column is
+/// no leak: the envelope's schema gave it the value. Only the exact public
+/// value is skipped: the rare full name still hits, and so does the same
+/// word when the caller sent no public values.
+#[test]
+fn incoming_public_value_that_is_a_rare_name_passes() {
+    let f = fx_named("Vip", |_| {});
+    assert!(
+        f.m.public
+            .iter()
+            .any(|p| p.passing.iter().any(|v| v == "vip")),
+        "the fixture's segment `vip` must be a public value"
+    );
+    let nodet = none();
+    let w = fw(&f, &nodet, &[]);
+    let method = "SELECT COUNT(*) AS n FROM customers c WHERE c.segment = 'vip'";
+    let v = w
+        .check_incoming(&[
+            ("method", method),
+            ("template", "Der er {int(n)} vip-kunder."),
+            ("intent", "Counts the vip customers."),
+        ])
+        .unwrap();
+    assert_eq!(v, Verdict::Pass, "{:?}", hits(v.clone()));
+    // The rare full name is a window of two tokens: still a leak.
+    let h = hits(
+        w.check_incoming(&[("template", &format!("Vip {RARE_LAST} owes {{p2}}"))])
+            .unwrap(),
+    );
+    assert!(kinds(&h).contains(&"known_value"), "{h:?}");
+    // Without the caller's public values the word is a known value: the
+    // pass above is the exemption, not a gap in the index.
+    let x = Expected {
+        list_cap: LIST_CAP,
+        lang: Lang::Da,
+        schema_sha256: &f.schema_hash,
+        synthetic_sha256: &f.hash,
+        symbols: &[],
+        previous_method_sha256: None,
+        public: &[],
+    };
+    let v = w
+        .firewall(x, |fw| fw.check_incoming(&[("method", method)]))
         .unwrap();
     assert!(kinds(&hits(v)).contains(&"known_value"));
 }

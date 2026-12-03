@@ -107,6 +107,7 @@ use crate::lang::{
 };
 use crate::ner::{NameDetector, SpanLabel};
 use crate::norm::{normalize, token_spans};
+use crate::public::PublicValues;
 use crate::schema::{rows_band, ColType, ColumnClass, Decimal, Lang};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -251,6 +252,13 @@ pub struct Expected<'a> {
     /// [`crate::envelope::method_sha256`] of the previous method received from the planner,
     /// for a retry; `None` for a first request.
     pub previous_method_sha256: Option<&'a str>,
+    /// The k-floor public values passed to
+    /// [`crate::envelope::cloud_schema`] (so the envelope's schema lists
+    /// them). The incoming scan skips a window that is exactly one of them
+    /// (red-team F-9): the provider had it from us, so quoting it back
+    /// (`segment = 'vip'`) is no leak, though M1 keeps the same word in the
+    /// index when it is also a rare name.
+    pub public: &'a [PublicValues],
 }
 
 impl fmt::Debug for Firewall<'_> {
@@ -1666,9 +1674,18 @@ impl Firewall<'_> {
     /// intent line, each with a part name. Any hit is a leak (`known_value`).
     pub fn check_incoming(&self, reply_texts: &[(&str, &str)]) -> Result<Verdict, ShieldError> {
         let mut hits = Vec::new();
+        let public: BTreeSet<String> = self
+            .expected
+            .public
+            .iter()
+            .flat_map(|p| &p.passing)
+            .map(|v| normalize(v))
+            .filter(|v| !v.is_empty())
+            .collect();
         for (part, text) in reply_texts {
-            let t = Text::new((*part).to_string(), text, Class::Method);
+            let mut t = Text::new((*part).to_string(), text, Class::Method);
             let toks = token_spans(text);
+            t.exempt = value_spans(&toks, &public);
             let mut found = Vec::new();
             self.known_hits(&t, &toks, usize::MAX, &mut found)?;
             pattern_hits(
@@ -1686,6 +1703,33 @@ impl Firewall<'_> {
         }
         Ok(verdict(hits))
     }
+}
+
+/// Red-team F-9: the spans of `toks` whose window is exactly one of
+/// `values` (normalized, as [`normalize`] gives them). Only whole windows:
+/// a window with one more token is looked up as usual, so `vip` is skipped
+/// but a rare full name that starts with it is not.
+fn value_spans(toks: &[(String, usize, usize)], values: &BTreeSet<String>) -> Vec<(usize, usize)> {
+    let max = values
+        .iter()
+        .map(|v| v.split(' ').count())
+        .max()
+        .unwrap_or(0)
+        .min(MAX_ALLOW_TOKENS);
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        let mut w = String::new();
+        for j in i..toks.len().min(i + max) {
+            if j > i {
+                w.push(' ');
+            }
+            w.push_str(&toks[j].0);
+            if values.contains(&w) {
+                out.push((toks[i].1, toks[j].2));
+            }
+        }
+    }
+    out
 }
 
 /// Does free text `s` hold a value or phrase of `index`? The scan 2 of the

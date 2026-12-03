@@ -478,6 +478,7 @@ impl Fx {
                 synthetic_sha256: &self.synth_hash,
                 symbols: &[],
                 previous_method_sha256: None,
+                public: &[],
             },
         }
     }

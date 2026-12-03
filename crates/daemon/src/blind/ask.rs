@@ -1880,6 +1880,7 @@ async fn proceed(
                 synthetic_sha256: &synth_hash,
                 symbols: &symbols,
                 previous_method_sha256: prev_hash.as_deref(),
+                public,
             },
         };
         let got = planner.plan(ctx, st.uid, id, &st.dataset, &env, &fw).await;
