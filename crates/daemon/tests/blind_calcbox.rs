@@ -23,7 +23,8 @@ use saiife_boxhost::image::{
 use saiife_boxhost::pins::sha256_file;
 use saiife_daemon::blind::calc::{self, HeldSnapshot, CALC_SEAM};
 use saiife_daemon::blind::calcbox::{
-    BoxError, BOX_UNAVAILABLE_TEXT, CH_SEAM, IDLE_SEAM, WAIT_SEAM,
+    BoxError, BOX_UNAVAILABLE_TEXT, BOX_UNSIGNED_LABEL, CH_SEAM, IDLE_SEAM, IMAGE_STALE_TEXT,
+    UNSIGNED_LOCKED_TEXT, WAIT_SEAM,
 };
 use saiife_daemon::box_images::ImagePaths;
 use saiife_daemon::ops::{Ctx, CtxInit, Mode, PolicyState};
@@ -44,6 +45,8 @@ const BALANCE: &str = "SELECT SUM(i.amount) AS owed, c.credit_limit FROM invoice
 
 /// The release key of these tests (plan 52's test seed).
 const SEED: [u8; 32] = [7u8; 32];
+/// A key nobody trusts.
+const OTHER_SEED: [u8; 32] = [9u8; 32];
 
 /// The env seams are process-wide: one test at a time.
 static SEAMS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -641,5 +644,320 @@ async fn leftover_dirs_swept_at_start() {
     assert!(!rec.exists());
     assert!(w.calc_run().join("keep").is_dir());
     std::fs::remove_dir(w.calc_run().join("keep")).unwrap();
+    w.done().await;
+}
+
+// ------------------------------------------------------------- verification
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locked_unsigned_refused() {
+    let _g = SEAMS.lock().await;
+    let w = world(Opts {
+        mode: Mode::Locked,
+        signer: None,
+        ..Opts::default()
+    });
+    let held = w.held("crm", "a", 0);
+    assert_eq!(
+        w.ctx.blind.calcboxes.usable(&w.ctx),
+        Err(UNSIGNED_LOCKED_TEXT)
+    );
+    let r = w.run(&held, job(10_000)).await;
+    assert_eq!(r.unwrap_err(), BoxError::Unavailable(UNSIGNED_LOCKED_TEXT));
+    let refused = w.actions("refused");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["reason"], UNSIGNED_LOCKED_TEXT);
+    assert!(w.actions("start").is_empty());
+    // before any VMM start: no id taken, no calc dir, no box dir
+    assert!(!w.state.join("blind/calc-ids").exists());
+    assert!(!w.root.join("lockroot/var/lib/saiife-box/calc").exists());
+    assert!(w.ctx.blind.calcboxes.status().is_empty());
+    w.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_key_refused_locked() {
+    let _g = SEAMS.lock().await;
+    let w = world(Opts {
+        mode: Mode::Locked,
+        signer: Some(OTHER_SEED),
+        ..Opts::default()
+    });
+    let held = w.held("crm", "a", 0);
+    let r = w.run(&held, job(10_000)).await;
+    assert_eq!(r.unwrap_err(), BoxError::Unavailable(UNSIGNED_LOCKED_TEXT));
+    assert_eq!(w.actions("refused")[0]["reason"], UNSIGNED_LOCKED_TEXT);
+    assert!(!w.state.join("blind/calc-ids").exists());
+    w.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsigned_runs_personal_labelled() {
+    need_landlock!("unsigned_runs_personal_labelled");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts {
+        calc: String::new(),
+        signer: None,
+        ..Opts::default()
+    });
+    assert_eq!(
+        w.ctx.blind.calcboxes.usable(&w.ctx),
+        Ok((w.image.clone(), false))
+    );
+    let held = w.held("crm", "a", 0);
+    let b = w.run(&held, job(10_000)).await.unwrap();
+    assert!(!b.signed);
+    assert_eq!(b.label(), BOX_UNSIGNED_LABEL);
+    assert!(matches!(b.answer, CalcAnswer::Ok { .. }), "{b:?}");
+    // also an image signed by an unknown key
+    let w2 = {
+        drop(held);
+        w.done().await;
+        world(Opts {
+            calc: String::new(),
+            signer: Some(OTHER_SEED),
+            ..Opts::default()
+        })
+    };
+    let held = w2.held("crm", "a", 0);
+    assert!(!w2.run(&held, job(10_000)).await.unwrap().signed);
+    w2.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_image_refused() {
+    need_landlock!("stale_image_refused");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    std::env::set_var("FAKE_CH_CALC_PONG_BUMP", "1");
+    let held = w.held("crm", "a", 0);
+    let r = w.run(&held, job(10_000)).await;
+    assert_eq!(r.unwrap_err(), BoxError::Stale);
+    let refused = w.actions("refused");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["reason"], IMAGE_STALE_TEXT);
+    assert!(w.actions("start").is_empty());
+    // the box was stopped and its dir removed
+    assert_eq!(w.box_dirs(), Vec::<String>::new());
+    assert!(w.ctx.blind.calcboxes.status().is_empty());
+    w.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hung_guest_restarts() {
+    need_landlock!("hung_guest_restarts");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    std::env::set_var("FAKE_CH_CALC_HANG_JOB", "1");
+    let held = w.held("crm", "a", 0);
+    let t0 = Instant::now();
+    let r = w.run(&held, job(200)).await;
+    let took = t0.elapsed();
+    assert_eq!(r.unwrap_err(), BoxError::TimeCap);
+    // wall + 5 s guest slack + 2 s vsock slack, on the daemon's timer
+    assert!(took >= Duration::from_millis(7_200), "{took:?}");
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    // the post-timeout ping failed: the box is stopped
+    wait_until("the box to stop", Duration::from_secs(15), || {
+        w.box_dirs().is_empty()
+    })
+    .await;
+    // the next run boots a new VMM
+    std::env::remove_var("FAKE_CH_CALC_HANG_JOB");
+    let b = w.run(&held, job(10_000)).await.unwrap();
+    assert!(matches!(b.answer, CalcAnswer::Ok { .. }), "{b:?}");
+    assert_eq!(w.box_dirs(), vec!["c2"]);
+    assert_eq!(w.actions("start").len(), 2);
+    w.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_disk_checked_each_boot() {
+    need_landlock!("data_disk_checked_each_boot");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    std::env::set_var(IDLE_SEAM, "800");
+    let held = w.held("crm", "a", 0);
+    let first = w.run(&held, job(10_000)).await.unwrap();
+    wait_until("the idle stop", Duration::from_secs(10), || {
+        w.box_dirs().is_empty()
+    })
+    .await;
+    std::env::remove_var(IDLE_SEAM);
+    // a changed data.img where the next box of the same key will be
+    let next = w.calc_run().join("c2");
+    std::fs::create_dir_all(&next).unwrap();
+    std::fs::write(next.join("data.img"), b"changed data, never booted").unwrap();
+    let again = w.run(&held, job(10_000)).await.unwrap();
+    assert_eq!(norm(&first.answer), norm(&again.answer));
+    // rebuilt from the held file
+    let want = sha256_file(held.path()).unwrap();
+    assert_eq!(sha256_file(&next.join("data.img")).unwrap(), want);
+    let starts = w.actions("start");
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[1]["data_sha256"], want.as_str());
+    w.done().await;
+}
+
+#[cfg(not(feature = "boxes"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calc_box_only_build_imports_images() {
+    use saiife_daemon::box_ops;
+    use saiife_daemon::ops::{dispatch, dispatch_conn, Conn};
+    use saiife_ipc::msg::Request;
+    use saiife_ipc::peer::PeerCred;
+    use serde_json::json;
+    use std::os::fd::OwnedFd;
+    let _g = SEAMS.lock().await;
+    let tmp = scratch();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    seams(&root);
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let audit = root.join("audit");
+    std::fs::create_dir_all(&audit).unwrap();
+    let envf = |k: &str| std::env::var_os(k);
+    // the image store is there in a calc-box-only build
+    let paths = box_ops::image_paths(&state, &Mode::Personal, &envf).expect("image paths");
+    // every agent box op: not enabled
+    let why = match box_ops::build_with(&state, &Mode::Personal, &root.join("c.toml"), &envf) {
+        Ok(Err(why)) => why,
+        _ => panic!("boxes came up in a calc-box-only build"),
+    };
+    assert!(why.contains(box_ops::NOT_ENABLED), "{why}");
+    let cw = ChainWriter::open(
+        &audit,
+        WriterOptions {
+            mode: "personal".into(),
+            saiife: "test".into(),
+            key: None,
+        },
+    )
+    .unwrap();
+    let cfg = WriterConfig {
+        checkpoint_every: 1000,
+        checkpoint_interval: Duration::from_secs(900),
+        fsync: Fsync::Always,
+    };
+    let (handle, _join) = writer::spawn(cw, cfg, None).unwrap();
+    let dirs: Arc<dyn Directory + Send + Sync> = Arc::new(FixedDirectory::from_text(
+        "me:x:1000:1000::/home/me:/bin/sh\n",
+        "",
+    ));
+    let me = rustix::process::getuid().as_raw();
+    let ctx = Arc::new(Ctx::new(CtxInit {
+        audit_dir: audit,
+        mode: Mode::Personal,
+        own_uid: me,
+        own_user: "me".into(),
+        box_images: Some(paths.clone()),
+        box_unavailable: Some(why.clone()),
+        ..CtxInit::minimal(handle, cfg, dirs, &state)
+    }));
+    let peer = PeerCred {
+        uid: me,
+        gid: me,
+        pid: std::process::id(),
+        sid: None,
+        group_sids: Vec::new(),
+    };
+    let raw = root.join("shield.raw");
+    std::fs::write(&raw, "shield image\n").unwrap();
+    let mut m = shield_manifest(&sha256_file(&raw).unwrap(), "2026-12-01T00:00:00Z");
+    sign::sign(&mut m, &SEED);
+    let conn = Conn::new(peer.clone(), None);
+    let fd: OwnedFd = std::fs::File::open(&raw).unwrap().into();
+    *conn.fds.lock().unwrap() = vec![fd];
+    let a = dispatch_conn(
+        &ctx,
+        &conn,
+        Request {
+            id: 1,
+            op: "box.image.import".into(),
+            args: json!({"manifest": serde_json::to_value(&m).unwrap(), "default": false})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        },
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert!(paths.records.join(format!("{}.json", m.id)).exists());
+    for op in ["box.list", "box.spawn"] {
+        let a = dispatch(
+            &ctx,
+            &peer,
+            Request {
+                id: 2,
+                op: op.into(),
+                args: json!({"template": "claude-code", "repo": "r", "task": "t"})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            },
+        )
+        .await;
+        assert_eq!(a["error"], "unavailable", "{op}: {a}");
+        assert!(
+            a["message"]
+                .as_str()
+                .unwrap()
+                .contains(box_ops::NOT_ENABLED),
+            "{op}: {a}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_reason_has_no_ch_log() {
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    const MARKER: &str = "p53-ch-log-marker-Østergård";
+    std::env::set_var("FAKE_CH_STDERR", MARKER);
+    std::env::set_var("FAKE_CH_EXIT_AT_START", "3");
+    let held = w.held("crm", "a", 0);
+    let r = w.run(&held, job(10_000)).await;
+    let e = r.unwrap_err();
+    assert_eq!(e, BoxError::Unavailable(BOX_UNAVAILABLE_TEXT));
+    assert!(!format!("{e:?}").contains(MARKER));
+    let all = serde_json::to_string(&w.records()).unwrap();
+    assert!(!all.contains(MARKER), "{all}");
+    assert_eq!(w.actions("refused")[0]["reason"], BOX_UNAVAILABLE_TEXT);
+    let st = serde_json::to_string(&w.ctx.blind.calcboxes.status()).unwrap();
+    assert!(!st.contains(MARKER), "{st}");
+    // the failed box left nothing, its ch.log included
+    assert_eq!(w.box_dirs(), Vec::<String>::new());
+    w.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn records_hold_no_paths_or_values() {
+    need_landlock!("records_hold_no_paths_or_values");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    let held = w.held("crm", "a", 0);
+    w.run(&held, job(10_000)).await.unwrap();
+    let dsdir = w.dataset_dir("crm").display().to_string();
+    let root = w.root.display().to_string();
+    w.ctx.blind.calcboxes.stop_all().await;
+    let recs = w.records();
+    assert_eq!(recs.len(), 2, "a start and a stop: {recs:?}");
+    for r in &recs {
+        let s = r.to_string();
+        for bad in [
+            dsdir.as_str(),
+            root.as_str(),
+            "snapshot.sqlite",
+            "Soren",
+            "Hansen",
+            "Aarhus",
+            "p53-t2-name",
+            BALANCE,
+        ] {
+            assert!(!s.contains(bad), "{bad} in {s}");
+        }
+        assert_eq!(r["dataset"], "crm");
+        assert_eq!(r["input"], "blind_calc_box crm");
+    }
     w.done().await;
 }
