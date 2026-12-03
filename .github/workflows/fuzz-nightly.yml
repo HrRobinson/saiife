@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      group:
+        description: "Targets to run (fuzz/targets.txt); auto = a on even days of the year, b on odd"
+        type: choice
+        options: [auto, a, b, all]
+        default: auto
 
 permissions:
   contents: read
@@ -11,7 +17,8 @@ permissions:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    # ~9 targets x 20 min plus the build.
+    timeout-minutes: 240
     env:
       # Beats rust-toolchain.toml (stable).
       RUSTUP_TOOLCHAIN: nightly-2026-10-01
@@ -35,12 +42,20 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
         run: cargo install cargo-fuzz --locked --version 0.12.0
-      - name: fuzz each target for 30 min
+      - name: fuzz each target of the group for 20 min
+        env:
+          # Empty on schedule runs; passed via env, never inlined into the script.
+          GROUP_INPUT: ${{ inputs.group }}
         run: |
           set -euo pipefail
-          for t in ipc_frame proxy_path params gateway_request; do
-            cargo fuzz run "$t" -- -max_total_time=1800
-          done
+          group="${GROUP_INPUT:-auto}"
+          if [ "$group" = auto ]; then
+            # 10# : day-of-year has leading zeros (e.g. 008), not octal.
+            if [ $(( 10#$(date -u +%j) % 2 )) -eq 0 ]; then group=a; else group=b; fi
+          fi
+          case "$group" in a|b|all) ;; *) echo "bad group: $group" >&2; exit 1 ;; esac
+          echo "fuzz group: $group"
+          fuzz/run.sh "$group" 1200
       - name: upload crashes
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
