@@ -69,6 +69,60 @@ pub struct ResolvedImage {
     /// `claude-code` (when its managed settings are baked in), plus `codex`,
     /// plus `gemini` (with its Node runtime).
     pub agents: Vec<String>,
+    /// The image is a Data Shield calculator image (capability
+    /// `shield-calc`, plan 52): it boots a calculator VM only.
+    pub shield_calc: bool,
+}
+
+/// A calculator VM (`VmSpec.data` set) on an image without `shield-calc`.
+pub const NOT_SHIELD_IMAGE: &str =
+    "this image is not a Data Shield calculator image (it lacks shield-calc)";
+/// An agent box on a `shield-calc` image.
+pub const SHIELD_IMAGE_FOR_AGENT: &str = "a Data Shield calculator image cannot run a coding agent";
+/// A calculator VM is never snapshotted.
+pub const CALC_NO_SNAPSHOT: &str = "a Data Shield calculator VM cannot be snapshotted";
+/// `data.img` is not the file the box was made with.
+pub const DATA_DISK_CHANGED: &str =
+    "the calculator's data disk is not the one this box was made with";
+
+/// `data.img` as `create` saw it: `(dev, ino, size, mtime s, mtime ns,
+/// ctime s, ctime ns, owner uid)`. ctime cannot be set from userspace, so
+/// restoring mtime after a rewrite does not restore the identity.
+type DataStat = [i64; 8];
+
+/// Opens a calculator VM's data disk without following a link: a plain
+/// file with one link only. Returns the open file and its identity.
+fn open_data_disk(p: &Path) -> Result<(std::fs::File, DataStat), String> {
+    use std::os::unix::fs::MetadataExt;
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(p)
+        .map_err(|e| format!("the calculator's data disk {}: {e}", p.display()))?;
+    let m = f
+        .metadata()
+        .map_err(|e| format!("the calculator's data disk {}: {e}", p.display()))?;
+    if !m.file_type().is_file() || m.nlink() != 1 {
+        return Err(format!(
+            "the calculator's data disk {} is not a plain file (a link or special file)",
+            p.display()
+        ));
+    }
+    let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    Ok((
+        f,
+        [
+            n(m.dev()),
+            n(m.ino()),
+            n(m.size()),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+            i64::from(m.uid()),
+        ],
+    ))
 }
 
 /// The refusal of a box whose image lacks its agent (plan 42 D10).
@@ -593,6 +647,17 @@ impl ChVmmInit {
                 resolved.id
             ));
         }
+        // the record says what the box is; the image must still agree
+        let data = v.get("data_sha256").is_some();
+        if data && !resolved.shield_calc {
+            return Err(NOT_SHIELD_IMAGE.into());
+        }
+        if !data && resolved.shield_calc {
+            return Err(SHIELD_IMAGE_FOR_AGENT.into());
+        }
+        if data && repo {
+            return Err("a calculator VM takes no repo disk".into());
+        }
         let spec = LaunchSpec {
             version: 1,
             id: h.id.clone(),
@@ -600,12 +665,30 @@ impl ChVmmInit {
             mem_mib,
             base: resolved.raw,
             repo,
+            data,
             boot: resolved.boot,
             landlock: self.landlock,
             restore: None,
         };
         launch::check_limits(&spec)?;
         Ok(spec)
+    }
+
+    /// R52-2: `data.img` is the file `create` hashed: same plain file, same
+    /// identity (device, inode, size, mtime, ctime, owner uid). The full sha256 ran in
+    /// `create`; the plan-53 daemon makes a fresh box on every start.
+    fn check_data_disk(&self, h: &VmHandle, paths: &BoxPaths) -> Result<(), String> {
+        let v: serde_json::Value = serde_json::from_str(&h.data).map_err(|e| e.to_string())?;
+        let want: Vec<i64> = v
+            .get("data_stat")
+            .and_then(|a| a.as_array())
+            .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
+            .unwrap_or_default();
+        let (_f, got) = open_data_disk(&paths.data_disk())?;
+        if want.len() != 8 || want != got {
+            return Err(DATA_DISK_CHANGED.into());
+        }
+        Ok(())
     }
 
     fn decide_restore(&self, id: &BoxId, paths: &BoxPaths, spec: &LaunchSpec) -> Option<PathBuf> {
@@ -709,6 +792,9 @@ impl ChVmm {
         if launch::check_plain("serial.log", &paths.serial()).is_err() {
             let _ = std::fs::remove_file(paths.serial());
         }
+        if spec.data {
+            inner.check_data_disk(h, paths).map_err(VmmError::Failed)?;
+        }
         let mut disks = vec![(crate::paths::ROOT_DISK, paths.root_disk())];
         if spec.repo {
             disks.push((crate::paths::REPO_DISK, paths.repo_disk()));
@@ -718,15 +804,20 @@ impl ChVmm {
         }
         // `ch_launch`: stale sockets of an earlier VMM (CH binds without unlink)
         remove_sockets(paths);
-        for (i, hook) in inner.hooks.iter().enumerate() {
+        // a calculator VM binds no host listener: no hook runs for it
+        let hooks: &[Arc<dyn VmHooks>] = if spec.data { &[] } else { &inner.hooks };
+        for (i, hook) in hooks.iter().enumerate() {
             if let Err(e) = hook.before_boot(id, paths) {
-                for earlier in &inner.hooks[..i] {
+                for earlier in &hooks[..i] {
                     earlier.after_off(id);
                 }
                 return Err(VmmError::Failed(e));
             }
         }
-        spec.restore = inner.decide_restore(id, paths, &spec);
+        // a calculator VM is never snapshotted, so never restored
+        if !spec.data {
+            spec.restore = inner.decide_restore(id, paths, &spec);
+        }
         if let Err(e) = write_spec(&spec, paths) {
             inner.unwind(id, paths, false);
             return Err(VmmError::Failed(e));
@@ -894,13 +985,50 @@ impl Vmm for ChVmm {
             .images
             .resolve(&spec.image)
             .map_err(VmmError::Failed)?;
-        if !image.agents.iter().any(|a| a == spec.agent.name()) {
-            if spec.agent == AgentKind::ClaudeCode {
-                return Err(VmmError::Failed(STALE_CLAUDE_IMAGE.into()));
+        // R52-1: a calculator VM needs a calculator image, an agent box
+        // must not have one. A data VM's `agent` is ignored.
+        match (&spec.data, image.shield_calc) {
+            (Some(_), false) => return Err(VmmError::Failed(NOT_SHIELD_IMAGE.into())),
+            (None, true) => return Err(VmmError::Failed(SHIELD_IMAGE_FOR_AGENT.into())),
+            (Some(_), true) => {}
+            (None, false) => {
+                if !image.agents.iter().any(|a| a == spec.agent.name()) {
+                    if spec.agent == AgentKind::ClaudeCode {
+                        return Err(VmmError::Failed(STALE_CLAUDE_IMAGE.into()));
+                    }
+                    return Err(VmmError::Failed(missing_agent(&image.id, spec.agent)));
+                }
             }
-            return Err(VmmError::Failed(missing_agent(&image.id, spec.agent)));
+        }
+        if let Some(d) = &spec.data {
+            if d.path != paths.data_disk() {
+                return Err(VmmError::Failed(format!(
+                    "the calculator's data disk must be {}",
+                    paths.data_disk().display()
+                )));
+            }
+            if !crate::image::is_sha256(&d.sha256) {
+                return Err(VmmError::Failed(
+                    "the calculator's data disk sha256 must be 64 lowercase hex".into(),
+                ));
+            }
         }
         inner.runtime_dir(&paths).map_err(VmmError::Failed)?;
+        // The data disk is hashed here, once, through the fd that gives the
+        // identity `boot` compares (R52-2). A runtime dir that already holds
+        // `data.img` is the daemon's own step before `create`.
+        let data_stat = match &spec.data {
+            Some(d) => {
+                let (f, stat) = open_data_disk(&d.path).map_err(VmmError::Failed)?;
+                let got = crate::pins::sha256_fd(&f)
+                    .map_err(|e| VmmError::Failed(format!("the calculator's data disk: {e}")))?;
+                if got != d.sha256 {
+                    return Err(VmmError::Failed(DATA_DISK_CHANGED.into()));
+                }
+                Some(stat)
+            }
+            None => None,
+        };
         if spec.size.disk_gib < image.virtual_gib {
             return Err(VmmError::Failed(format!(
                 "the box disk ({} GiB) is smaller than the base image ({} GiB)",
@@ -931,9 +1059,29 @@ impl Vmm for ChVmm {
                     spec.size.vcpus, spec.size.mem_mib
                 ))
             })?;
+        // The calculator unit is capped at tier m (`saiife-calc@.service`):
+        // a bigger calculator VM would be OOM-killed mid-job by the cgroup,
+        // so locked mode refuses it before any VMM starts.
+        if inner.layout.locked && spec.data.is_some() {
+            if let Some(m) = saiife_boxes::template::tier_named("m") {
+                if tier.vcpus > m.vcpus || tier.mem_mib > m.mem_mib {
+                    return Err(VmmError::Failed(format!(
+                        "a calculator VM is capped at tier m ({} vCPUs, {} MiB); {} vCPUs and {} MiB is too big",
+                        m.vcpus, m.mem_mib, spec.size.vcpus, spec.size.mem_mib
+                    )));
+                }
+            }
+        }
         let handover =
             crate::repo_handover::take_repo_disk(&spec.dir, &paths.dir, inner.layout.locked)
                 .map_err(VmmError::Failed)?;
+        // a calculator VM has no repo disk (R52-1)
+        if spec.data.is_some() && handover.moved() != crate::repo_handover::Moved::Nothing {
+            handover.undo();
+            return Err(VmmError::Failed(
+                "a calculator VM takes no repo disk".into(),
+            ));
+        }
         // `restore` is decided at boot, from the marker (S1).
         let ls = LaunchSpec {
             version: 1,
@@ -945,6 +1093,7 @@ impl Vmm for ChVmm {
             // runtime dir holds: a repo.img found there is not the box's
             // (boot then refuses it)
             repo: handover.moved() != crate::repo_handover::Moved::Nothing,
+            data: spec.data.is_some(),
             boot: image.boot.clone(),
             landlock: inner.landlock,
             restore: None,
@@ -958,7 +1107,7 @@ impl Vmm for ChVmm {
         // rebuilds the spec from: the image, the admitted sizes. mem_mib also
         // bounds the snapshot copy (`snapshot::seal`). The VMM-writable
         // vm.json is never asked for any of it.
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "launcher": inner.launcher.kind(),
             "image": image.id,
             "mem_mib": spec.size.mem_mib,
@@ -966,6 +1115,10 @@ impl Vmm for ChVmm {
             "repo": ls.repo,
             "tier": tier.name,
         });
+        if let (Some(d), Some(stat)) = (&spec.data, data_stat) {
+            data["data_sha256"] = d.sha256.clone().into();
+            data["data_stat"] = stat.to_vec().into();
+        }
         let h = VmHandle {
             id: spec.id.clone(),
             driver: format!("ch-{CH_VERSION}"),
@@ -1066,6 +1219,12 @@ impl Vmm for ChVmm {
     /// new snapshot is sealed into the vault (`snapshot::seal`) while the VM
     /// is still paused, so only a snapshot the daemon took is ever restored.
     fn snapshot(&self, h: &VmHandle, dest: &Path) -> Result<(), VmmError> {
+        // a calculator VM's memory holds real data: never sealed into the vault
+        if serde_json::from_str::<serde_json::Value>(&h.data)
+            .is_ok_and(|v| v.get("data_sha256").is_some())
+        {
+            return Err(VmmError::Failed(CALC_NO_SNAPSHOT.into()));
+        }
         let inner = &self.inner;
         let paths = inner.paths(&h.id);
         // the manager's dest (the record dir's) is checked, never written:

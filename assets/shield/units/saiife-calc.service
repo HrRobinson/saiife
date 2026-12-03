@@ -1,0 +1,19 @@
+[Unit]
+Description=saiife Data Shield calculator (guest server)
+Requires=data.mount
+After=data.mount
+
+[Service]
+Type=simple
+User=calc
+RuntimeDirectory=saiife-calc
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/bin/saiife __calc-guest
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

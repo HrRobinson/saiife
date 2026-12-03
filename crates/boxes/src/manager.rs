@@ -698,6 +698,7 @@ impl Manager {
                 image: t.map_or(ImageRef::Default, |t| t.image.clone()),
                 agent: t.map_or(AgentKind::ClaudeCode, |t| t.agent),
                 dir: g.store.box_dir(&r.id),
+                data: None,
             };
             let booted = self.vmm.create(&spec).and_then(|h| {
                 r.vm = Some(h.clone());
