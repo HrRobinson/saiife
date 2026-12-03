@@ -5,8 +5,10 @@ addresses are made up (emails use the reserved `mail.example` domain), and no
 row describes a real person. The file has 40 rows and one table, `customers`
 (`id`, `first_name`, `last_name`, `city`, `email`, `plan`, `orders`).
 
-Data Shield (`saiife blind`) runs on Linux and needs to be set up first: see
-`saiife blind status`.
+Data Shield (`saiife blind`) runs on Linux and needs a Data Shield setup
+first: loading a dataset needs root, and asking needs a cloud key. See
+`saiife blind status`. These files are in the saiife source repository; an
+installed binary does not ship them.
 
 ## Load it
 
@@ -16,10 +18,12 @@ From the saiife repository root:
 sudo saiife blind data add --dataset demo \
   --file examples/blind-demo/customers.csv \
   --accept-guesses \
+  --users "$(id -un)" \
   --entity customers:id:first_name+last_name:city:customer:kunde
 ```
 
-`--accept-guesses` keeps the classifier's guess for every column, and
+`--users` lists who may ask the dataset (here: you; root and admins are
+refused unless listed). `--accept-guesses` keeps the classifier's guess for every column, and
 `--entity` tells Data Shield that a customer is named by first and last name.
 
 ## Ask three questions

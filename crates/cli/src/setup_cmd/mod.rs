@@ -196,7 +196,7 @@ pub fn run(
     // only; `--json` carries steps and `next_step` only.
     #[cfg(target_os = "linux")]
     if !args.json && blind_ready(&ctx.exe) {
-        outln!("try Data Shield: see examples/blind-demo/README.md");
+        outln!("Data Shield runs here: try the demo dataset in the saiife repository, examples/blind-demo/README.md");
     }
 
     let next = next_line(&ctx, &steps);
@@ -213,9 +213,9 @@ pub fn run(
     }
 }
 
-/// `saiife blind status` exits 0: Data Shield is ready. Its output is
-/// discarded, and a status that does not exit within three seconds counts as
-/// not ready (the child is killed).
+/// `saiife blind status` exits 0 = the Data Shield daemon answers. Its output
+/// is discarded, and a status that does not exit within three seconds counts
+/// as not answering (the child is killed).
 #[cfg(target_os = "linux")]
 fn blind_ready(exe: &std::path::Path) -> bool {
     use std::process::{Command, Stdio};
