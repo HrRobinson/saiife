@@ -49,7 +49,7 @@ export const MESSAGES = Object.freeze({
   "overview.empty": "Ingen bokse endnu.",
   "overview.counts": "{running} kører · {queued} i kø · {free, plural, one {# ledig plads} other {# ledige pladser}}",
   "overview.load": "CPU {cpu} · RAM {used}/{total} GB",
-  "overview.percent": "{n} %",
+  "overview.percent": "{n}\u00a0%",
   "overview.doneLockdown": "Nødstop er slået til. Alle agenter er stoppet.",
   "overview.doneReorder": "Rækkefølgen i køen er gemt.",
   "overview.done": "Færdig.",
@@ -216,6 +216,7 @@ export const MESSAGES = Object.freeze({
   "errors.signInFirst": "Log ind på saiife først, og åbn så parringslinket igen",
   "errors.notTheMachine": "Forbindelsen til maskinen kunne ikke bekræftes",
   // ... og dæmonens koder
+  "errors.generic": "Det virkede ikke.",
   "errors.busy": "Maskinen har travlt. Prøv igen om lidt.",
   "errors.unreachable": "Maskinen kan ikke nås.",
   "errors.unknown_device": "Denne browser er ikke længere parret.",

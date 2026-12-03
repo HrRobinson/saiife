@@ -191,7 +191,7 @@ test("Intl helpers use the active locale", async () => {
   assert.equal(bytes(2048), "2,0 KiB");
   assert.equal(ago(180), "3 min.");
   assert.equal(timeLeft(1300, 1000).text, "5 min. tilbage");
-  assert.equal(loadLine({ load: { cpu_pct: 37, mem_used_mb: 6144, mem_total_mb: 16384 } }), "CPU 37 % · RAM 6,0/16,0 GB");
+  assert.equal(loadLine({ load: { cpu_pct: 37, mem_used_mb: 6144, mem_total_mb: 16384 } }), "CPU 37\u00a0% · RAM 6,0/16,0 GB");
   assert.equal(counter("é").text, "2 / 4096 byte");
   assert.equal(checkTask("a".repeat(8193)), "Opgaven må højst være på 8192 byte.");
   assert.match(unit(5, "minute"), /5/);
@@ -214,7 +214,7 @@ test("daemon codes map to errors.*; unknown codes keep the daemon's text", async
   assert.equal(errorText({ ok: false, error: "busy", message: "the box is busy right now" }), `${t("errors.busy")} the box is busy right now`);
   assert.equal(errorText({ ok: false, error: "busy" }), t("errors.busy"));
   assert.notEqual(t("errors.busy"), "errors.busy");
-  assert.equal(errorText({ ok: false, error: "forbidden", rule: "some_new_rule", message: "nope" }), "nope");
+  assert.equal(errorText({ ok: false, error: "forbidden", rule: "some_new_rule", message: "nope" }), "Det virkede ikke. nope");
   // The page's own sentences (wire.js) are found by their English text.
   assert.equal(errorText({ ok: false, error: "unreachable", message: "The saiife daemon is not reachable" }), t("errors.daemonUnreachable"));
   assert.equal(errorText({ ok: false }), "Det virkede ikke.");
@@ -275,9 +275,14 @@ test("errorNode: Danish keeps the daemon's reason, verbatim and marked English",
   // The same words as the code's English sentence: no detail.
   assert.deepEqual(errorNode({ ok: false, error: "busy", message: "The machine is busy. Try again in a moment." }), [t("errors.busy")]);
   // An unknown code: the daemon's text alone, marked English.
+  // An unknown code: the generic Danish sentence, then the daemon's text
+  // marked English.
   const u = errorNode({ ok: false, error: "forbidden", rule: "brand_new", message: "nope" });
-  assert.equal(u.length, 1);
-  assert.equal(u[0].attrs.lang, "en");
+  assert.equal(u.length, 3);
+  assert.equal(u[0], "Det virkede ikke.");
+  assert.equal(u[0], t("errors.generic"));
+  assert.equal(u[2].attrs.lang, "en");
+  assert.equal(all(u[2]), "nope");
   // The page's own sentence: Danish only.
   assert.deepEqual(errorNode({ ok: false, error: "unreachable", message: "The saiife daemon is not reachable" }), [t("errors.daemonUnreachable")]);
   // The machine prompt shows both too.
@@ -306,7 +311,7 @@ test("the CPU figure keeps every digit; a missing one is a dash", async () => {
   assert.equal(l(null), "CPU — · RAM 1.0/2.0 GB");
   assert.ok(!l(NaN).includes("NaN"));
   await setLocale("da");
-  assert.equal(l(37.25), "CPU 37,25 % · RAM 1,0/2,0 GB");
+  assert.equal(l(37.25), "CPU 37,25\u00a0% · RAM 1,0/2,0 GB");
   await reset();
 });
 
@@ -325,4 +330,24 @@ test("no re-render for a new locale during a pairing or an action in flight", as
   // A failing action settles too.
   await busyWhile(async () => { throw new Error("x"); }).catch(() => {});
   assert.equal(isBusy(), false);
+});
+
+test("mount marks the view with the locale it was rendered in", async () => {
+  const { mount, h } = await import("../js/dom.js");
+  const view = new El("main");
+  const prev = fakeDoc.getElementById;
+  fakeDoc.getElementById = (id) => (id === "view" ? view : null);
+  try {
+    await setLocale("da");
+    mount(h("p", {}, "x"));
+    assert.equal(view.attrs.lang, "da");
+    // A locale change that skips the re-render leaves the old marking.
+    await setLocale("en");
+    assert.equal(view.attrs.lang, "da");
+    mount(h("p", {}, "y"));
+    assert.equal(view.attrs.lang, "en");
+  } finally {
+    fakeDoc.getElementById = prev;
+    await reset();
+  }
 });

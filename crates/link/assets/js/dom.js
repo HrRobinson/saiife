@@ -61,6 +61,11 @@ export function mount(view, { title, focus = false } = {}) {
   const d = doc();
   const root = d.getElementById("view");
   root.replaceChildren(view);
+  // The language the screen was rendered in (i18n.js keeps <html lang> on
+  // the active locale): a screen not rendered again after a locale change
+  // stays marked with its own (WCAG 3.1.2).
+  const lang = d.documentElement && d.documentElement.lang;
+  if (lang && typeof root.setAttribute === "function") root.setAttribute("lang", lang);
   if (typeof title === "string" && title !== "") d.title = `${title} · ${APP_TITLE}`;
   if (!focus || !view || typeof view.querySelector !== "function") return;
   const h1 = view.querySelector("h1");

@@ -218,7 +218,8 @@ function sentenceKeys() {
 // code (`rule ?? error`) is errors.<code> outside the source locale, with
 // the daemon's text as detail when it says more than the code's English
 // sentence; in the source locale the daemon's text alone. Anything else:
-// the daemon's text, or `fallback` when there is none.
+// the daemon's text (after errors.generic outside the source locale), or
+// `fallback` when there is none.
 export function reason(a, fallback = "common.failed") {
   const msg = a && typeof a.message === "string" && a.message !== "" ? a.message : null;
   if (msg !== null && sentenceKeys().has(msg)) return { key: sentenceKeys().get(msg), detail: null };
@@ -228,7 +229,10 @@ export function reason(a, fallback = "common.failed") {
     if (msg === null) return { key, detail: null };
     if (current !== SOURCE) return { key, detail: msg === lookup(SOURCE, key) ? null : msg };
   }
-  return msg !== null ? { key: null, detail: msg } : { key: fallback, detail: null };
+  // Unknown: outside the source locale, a generic sentence in the reader's
+  // language before the daemon's own words.
+  if (msg !== null) return { key: current !== SOURCE ? "errors.generic" : null, detail: msg };
+  return { key: fallback, detail: null };
 }
 
 // reason() as one string, not yet escaped (the caller puts it through

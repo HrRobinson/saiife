@@ -37,7 +37,12 @@ function terminal(client, id) {
         // Stopped for good: a plain sentence. Busy: say so and keep trying.
         if (!failed) setText(note, t("steer.termBusy"));
         else if (!error.message) setText(note, t("term.unreadableBecause", { why: "" }).trim());
-        else setText(note, t("term.unreadableBecause", { why: errorText(error) }), withReason("term.unreadableBecause", error));
+        else {
+          // Trimmed as before; nodes only when the reason carries a lang span.
+          const text = t("term.unreadableBecause", { why: errorText(error) }).trim();
+          const plain = errorNode(error).every((x) => typeof x === "string");
+          setText(note, text, plain ? undefined : withReason("term.unreadableBecause", error));
+        }
         return;
       }
       const ls = termLines(screen);

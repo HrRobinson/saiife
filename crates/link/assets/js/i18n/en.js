@@ -217,6 +217,7 @@ export const MESSAGES = Object.freeze({
   "errors.signInFirst": "Sign in to saiife first, then open the pairing link again",
   "errors.notTheMachine": "The connection to the machine could not be verified",
   // ... and the daemon's codes (`rule ?? error`), used outside English.
+  "errors.generic": "That did not work.",
   "errors.busy": "The machine is busy. Try again in a moment.",
   "errors.unreachable": "The machine is not reachable.",
   "errors.unknown_device": "This browser is no longer paired.",
