@@ -5,15 +5,16 @@ use base64::Engine as _;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use saiife_org::recovery::{Applied, Chain, RECOVERY_DELAY};
-use saiife_org::verify::{verify_next, Head, RP_CLI};
+use saiife_org::verify::{verify_next, Head, RP_CLI, RP_WEB};
 use saiife_org::{Kind, Member, OrgError, OrgSig, OrgState, Role, SignedStatement, Statement};
 use saiife_touch::soft::SoftAuthenticator;
 use saiife_touch::Credential;
 
 const NOW: u64 = 1_800_000_000;
 const WEEK: u64 = 7 * 86_400;
+const ORIGIN: &str = "https://workspace.saiife.com";
 
-/// A CLI touch key and its roster credential.
+/// A touch key and its roster credential.
 struct Key {
     soft: SoftAuthenticator,
     cred: Credential,
@@ -22,6 +23,13 @@ struct Key {
 fn key() -> Key {
     let soft = SoftAuthenticator::new_es256();
     let cred = soft.credential(RP_CLI, 0, "k");
+    Key { soft, cred }
+}
+
+/// A Workspace (web rp) key.
+fn web_key() -> Key {
+    let soft = SoftAuthenticator::new_es256();
+    let cred = soft.web_credential(RP_WEB, ORIGIN, 0);
     Key { soft, cred }
 }
 
@@ -40,12 +48,12 @@ fn recovery_key() -> RecoveryKey {
     RecoveryKey { pair, public }
 }
 
-fn member(id: &str, role: Role, k: &Key) -> Member {
+fn member(id: &str, role: Role, keys: &[&Key]) -> Member {
     Member {
         id: id.into(),
         name: id.into(),
         role,
-        credentials: vec![k.cred.clone()],
+        credentials: keys.iter().map(|k| k.cred.clone()).collect(),
         device_keys: vec![format!("dk_{id}")],
     }
 }
@@ -68,9 +76,16 @@ fn touch(st: Statement, signers: &[(&str, &Key)]) -> SignedStatement {
     let ch = st.challenge();
     let sigs = signers
         .iter()
-        .map(|(m, k)| OrgSig::Touch {
-            member: (*m).into(),
-            assertion: k.soft.assert_ctap(&k.cred.rp_id, &ch),
+        .map(|(m, k)| {
+            let assertion = if k.cred.kind == "webauthn" {
+                k.soft.assert_webauthn(&k.cred.rp_id, ORIGIN, &ch)
+            } else {
+                k.soft.assert_ctap(&k.cred.rp_id, &ch)
+            };
+            OrgSig::Touch {
+                member: (*m).into(),
+                assertion,
+            }
         })
         .collect();
     SignedStatement {
@@ -97,29 +112,30 @@ struct Org {
     chain: Chain,
 }
 
-fn org() -> Org {
-    let o1 = key();
-    let rk = recovery_key();
+/// A chain whose head (seq 5) carries `state`.
+fn chain_at(state: OrgState) -> Chain {
     let st = Statement {
         org: "org_t".into(),
         seq: 5,
         prev: "sha256:prev".into(),
         kind: Kind::Root,
-        state: state(vec![member("o1", Role::Owner, &o1)], &rk.public),
+        state,
         issued_at: NOW - 100,
         valid_from: NOW - 100,
         valid_until: NOW + WEEK,
     };
-    let head = Head {
+    Chain::new(Head {
         org_id: "sha256:genesis".into(),
         hash: st.hash(),
         statement: st,
-    };
-    Org {
-        o1,
-        rk,
-        chain: Chain::new(head),
-    }
+    })
+}
+
+fn org() -> Org {
+    let o1 = key();
+    let rk = recovery_key();
+    let chain = chain_at(state(vec![member("o1", Role::Owner, &[&o1])], &rk.public));
+    Org { o1, rk, chain }
 }
 
 /// The recovery after `head`: owner n1 replaces the owners, with a new
@@ -130,10 +146,24 @@ fn recovery_statement(head: &Head, n1: &Key, new_recovery: &str) -> Statement {
         seq: head.statement.seq + 1,
         prev: head.hash.clone(),
         kind: Kind::Root,
-        state: state(vec![member("n1", Role::Owner, n1)], new_recovery),
+        state: state(vec![member("n1", Role::Owner, &[n1])], new_recovery),
         issued_at: NOW,
         valid_from: NOW + RECOVERY_DELAY,
         valid_until: NOW + RECOVERY_DELAY + WEEK,
+    }
+}
+
+/// The owner cancel: a root statement after `head` with the head's state.
+fn noop_root(head: &Head) -> Statement {
+    Statement {
+        org: head.statement.org.clone(),
+        seq: head.statement.seq + 1,
+        prev: head.hash.clone(),
+        kind: Kind::Root,
+        state: head.statement.state.clone(),
+        issued_at: NOW,
+        valid_from: NOW,
+        valid_until: head.statement.valid_until,
     }
 }
 
@@ -217,8 +247,13 @@ fn owner_statement_cancels_recovery() {
         Ok(Applied::PendingRecovery)
     );
 
-    // Within the 72 h the owner signs a root statement (rotating the code).
-    let cancel = touch(rotate_recovery(&before, &rk3.public), &[("o1", &o.o1)]);
+    // While pending, even an owner's state change is refused.
+    let rotate = touch(rotate_recovery(&before, &rk3.public), &[("o1", &o.o1)]);
+    assert_eq!(o.chain.apply(rotate, NOW + 3600), Err(OrgError::Chain));
+    assert_eq!(o.chain.head, before);
+
+    // Within the 72 h the owner signs a root statement with the same state.
+    let cancel = touch(noop_root(&before), &[("o1", &o.o1)]);
     assert_eq!(
         o.chain.apply(cancel.clone(), NOW + 3600),
         Ok(Applied::RecoveryCancelled)
@@ -230,20 +265,117 @@ fn owner_statement_cancels_recovery() {
 
     // The cancelled recovery no longer chains.
     assert_eq!(o.chain.apply(rec, NOW + 3600), Err(OrgError::Chain));
+
+    // Now nothing is pending, the owner retires the used code as usual.
+    let head = o.chain.head.clone();
+    let rotate = touch(rotate_recovery(&head, &rk3.public), &[("o1", &o.o1)]);
+    assert_eq!(o.chain.apply(rotate, NOW + 3600), Ok(Applied::Advanced));
+}
+
+#[test]
+fn admin_statement_while_pending_refused() {
+    let (o1, a1, n1) = (key(), key(), key());
+    let (rk, rk2) = (recovery_key(), recovery_key());
+    let mut chain = chain_at(state(
+        vec![
+            member("o1", Role::Owner, &[&o1]),
+            member("a1", Role::Admin, &[&a1]),
+        ],
+        &rk.public,
+    ));
+    let before = chain.head.clone();
+    let rec = recover(recovery_statement(&before, &n1, &rk2.public), &rk);
+    assert_eq!(chain.apply(rec.clone(), NOW), Ok(Applied::PendingRecovery));
+
+    // A roster statement, even one verify_next would take: refused.
+    let mut roster = noop_root(&before);
+    roster.kind = Kind::Roster;
+    assert_eq!(
+        chain.apply(touch(roster, &[("a1", &a1)]), NOW + 3600),
+        Err(OrgError::Chain)
+    );
+    // A state change signed by the admin and the owner: refused.
+    let mut st = noop_root(&before);
+    st.state.members.retain(|m| m.id != "a1");
+    assert_eq!(
+        chain.apply(touch(st, &[("a1", &a1), ("o1", &o1)]), NOW + 3600),
+        Err(OrgError::Chain)
+    );
+    // The cancel shape signed by the admin alone: no owner.
+    assert_eq!(
+        chain.apply(touch(noop_root(&before), &[("a1", &a1)]), NOW + 3600),
+        Err(OrgError::Threshold)
+    );
+    assert_eq!(chain.head, before);
+    assert_eq!(chain.pending_recovery, Some(rec));
+}
+
+#[test]
+fn single_owner_noop_root_cancels_recovery() {
+    let (o1, o2, n1) = (key(), key(), key());
+    let (rk, rk2) = (recovery_key(), recovery_key());
+    let mut s = state(
+        vec![
+            member("o1", Role::Owner, &[&o1]),
+            member("o2", Role::Owner, &[&o2]),
+        ],
+        &rk.public,
+    );
+    s.root_threshold = 2;
+    let mut chain = chain_at(s);
+    let before = chain.head.clone();
+    let rec = recover(recovery_statement(&before, &n1, &rk2.public), &rk);
+    assert_eq!(chain.apply(rec, NOW), Ok(Applied::PendingRecovery));
+
+    // One owner of two, renewing the window: enough to cancel.
+    let mut st = noop_root(&before);
+    st.valid_until = NOW + 2 * WEEK;
+    let cancel = touch(st, &[("o2", &o2)]);
+    assert_eq!(
+        chain.apply(cancel.clone(), NOW + 3600),
+        Ok(Applied::RecoveryCancelled)
+    );
+    assert_eq!(chain.head.statement, cancel.statement);
+    assert_eq!(chain.pending_recovery, None);
+}
+
+#[test]
+fn owner_cancel_from_web_refused() {
+    let (o1, w1, n1) = (key(), web_key(), key());
+    let (rk, rk2) = (recovery_key(), recovery_key());
+    let mut chain = chain_at(state(
+        vec![member("o1", Role::Owner, &[&o1, &w1])],
+        &rk.public,
+    ));
+    let before = chain.head.clone();
+    let rec = recover(recovery_statement(&before, &n1, &rk2.public), &rk);
+    assert_eq!(chain.apply(rec.clone(), NOW), Ok(Applied::PendingRecovery));
+
+    assert_eq!(
+        chain.apply(touch(noop_root(&before), &[("o1", &w1)]), NOW + 3600),
+        Err(OrgError::WebGrant)
+    );
+    assert_eq!(chain.head, before);
+    assert_eq!(chain.pending_recovery, Some(rec));
+    // The same owner through the CLI cancels.
+    assert_eq!(
+        chain.apply(touch(noop_root(&before), &[("o1", &o1)]), NOW + 3600),
+        Ok(Applied::RecoveryCancelled)
+    );
 }
 
 #[test]
 fn owner_statement_after_delay_does_not_cancel() {
     let mut o = org();
     let before = o.chain.head.clone();
-    let (n1, rk2, rk3) = (key(), recovery_key(), recovery_key());
+    let (n1, rk2) = (key(), recovery_key());
     let st = recovery_statement(&before, &n1, &rk2.public);
     assert_eq!(
         o.chain.apply(recover(st.clone(), &o.rk), NOW),
         Ok(Applied::PendingRecovery)
     );
     // Too late: apply activates the recovery first, so this no longer chains.
-    let late = touch(rotate_recovery(&before, &rk3.public), &[("o1", &o.o1)]);
+    let late = touch(noop_root(&before), &[("o1", &o.o1)]);
     assert_eq!(
         o.chain.apply(late, NOW + RECOVERY_DELAY),
         Err(OrgError::Chain)

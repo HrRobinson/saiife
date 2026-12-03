@@ -2,14 +2,15 @@
 //!
 //! The recovery key alone may sign one `root` statement. `verify_recovery`
 //! checks it; `Chain` then holds it as pending until its `valid_from`, at
-//! least `RECOVERY_DELAY` after `issued_at`. Any statement that passes
-//! `verify_next` against the current head in that window advances the head
-//! and so cancels the recovery (it no longer chains). `tick` makes the
-//! pending statement the head once its `valid_from` is reached.
+//! least `RECOVERY_DELAY` after `issued_at`. In that window the only
+//! statement accepted is an owner's cancel (`verify_cancel`): any other
+//! would let an admin stop the recovery, or break its `prev`, by advancing
+//! the chain. `tick` makes the pending statement the head once its
+//! `valid_from` is reached.
 
 use crate::error::OrgError;
 use crate::statement::{OrgSig, SignedStatement};
-use crate::verify::{verify_next, verify_recovery, Head};
+use crate::verify::{verify_cancel, verify_next, verify_recovery, Head};
 
 /// The least time from a recovery's `issued_at` to its `valid_from`: 72 h.
 pub const RECOVERY_DELAY: u64 = 72 * 3600;
@@ -55,9 +56,16 @@ impl Chain {
     /// - A statement with a recovery signature is checked by
     ///   `verify_recovery` and held as pending (`PendingRecovery`). A second
     ///   one while one is pending is refused (`Malformed`).
-    /// - Any other statement must pass `verify_next` against the head; it
-    ///   becomes the head (`Advanced`), and drops a pending recovery
-    ///   (`RecoveryCancelled`).
+    /// - While a recovery is pending (spec 6.4), the only other statement
+    ///   accepted is an owner cancel (`verify_cancel`): a `root` statement
+    ///   extending the head with the head's exact state (only the window may
+    ///   change), signed by at least one current owner through the app or
+    ///   CLI, whatever `root_threshold` is. It becomes the head and drops
+    ///   the recovery (`RecoveryCancelled`). Anything else is refused:
+    ///   `Chain` for another kind or state, `Threshold` without an owner
+    ///   signer, `WebGrant`/`HubRp` for a web or hub credential.
+    /// - With nothing pending, a statement must pass `verify_next` against
+    ///   the head and becomes the head (`Advanced`).
     ///
     /// On error nothing changes, apart from that activation.
     pub fn apply(&mut self, s: SignedStatement, now: u64) -> Result<Applied, OrgError> {
@@ -70,12 +78,13 @@ impl Chain {
             self.pending_recovery = Some(s);
             return Ok(Applied::PendingRecovery);
         }
-        self.head = verify_next(&self.head, &s, now)?;
-        if self.pending_recovery.take().is_some() {
-            Ok(Applied::RecoveryCancelled)
-        } else {
-            Ok(Applied::Advanced)
+        if self.pending_recovery.is_some() {
+            self.head = verify_cancel(&self.head, &s, now)?;
+            self.pending_recovery = None;
+            return Ok(Applied::RecoveryCancelled);
         }
+        self.head = verify_next(&self.head, &s, now)?;
+        Ok(Applied::Advanced)
     }
 
     /// Activates the pending recovery once `now >= valid_from`. It was fully

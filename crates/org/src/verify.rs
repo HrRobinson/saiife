@@ -301,3 +301,53 @@ pub fn verify_recovery(head: &Head, s: &SignedStatement, now: u64) -> Result<Hea
         hash: st.hash(),
     })
 }
+
+/// Verifies `s` as an owner's cancel of a pending recovery (spec 6.4) and
+/// returns the new head. The only statement accepted while a recovery is
+/// pending (see `recovery::Chain::apply`). Checks, stopping at the first
+/// failure:
+/// 0. a `root` statement carrying exactly the head's state, so only the
+///    window fields may change, a renewal (`Chain`: anything else would
+///    move the chain past the recovery);
+/// 1. shape, chain and window, as in `verify_next` (`Malformed`, `Chain`);
+/// 2. every signature is a touch from a head member through the app or CLI
+///    rp (`HubRp`, `WebGrant`, `Touch`; a recovery signature: `Threshold`);
+/// 3. at least one signer is a current owner (`Threshold`): one owner is
+///    enough, whatever `root_threshold` is;
+/// 4. freshness (`Expired`).
+pub fn verify_cancel(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
+    let st = &s.statement;
+    let prev = &head.statement;
+    if st.kind != Kind::Root || st.state != prev.state {
+        return Err(OrgError::Chain);
+    }
+    check_shape(st)?;
+    if st.org != prev.org || prev.seq.checked_add(1) != Some(st.seq) || st.prev != head.hash {
+        return Err(OrgError::Chain);
+    }
+    check_window(st, now)?;
+
+    let challenge = st.challenge();
+    let mut owner = false;
+    for sig in &s.sigs {
+        match sig {
+            OrgSig::Touch { member, assertion } => {
+                let m = verify_touch(&prev.state, member, assertion, &challenge, false)?;
+                owner |= m.role == Role::Owner;
+            }
+            OrgSig::Recovery { .. } => return Err(OrgError::Threshold),
+        }
+    }
+    if !owner {
+        return Err(OrgError::Threshold);
+    }
+
+    if now > st.valid_until {
+        return Err(OrgError::Expired);
+    }
+    Ok(Head {
+        org_id: head.org_id.clone(),
+        statement: st.clone(),
+        hash: st.hash(),
+    })
+}
