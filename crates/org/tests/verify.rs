@@ -893,3 +893,57 @@ fn unknown_rp_id_is_touch_mismatch() {
         Err(OrgError::Touch(TouchError::Mismatch))
     );
 }
+
+// ---- ruling: owners repair policy_threshold ----
+
+#[test]
+fn root_can_lower_policy_threshold_and_remove_admin() {
+    // Grant-capable admins and owners: o1, a1, a2, and policy_threshold 3.
+    let mut org = org();
+    let a2 = key(RP_APP);
+    let mut st = org.head.statement.clone();
+    st.state = with(&st.state, member("a2", Role::Admin, &[&a2]));
+    st.state.policy_threshold = 3;
+    org.head = head_of(st);
+
+    // a2 is compromised. Removing a2 alone leaves 2 signers for 3: refused.
+    let bad = next(
+        &org.head,
+        Kind::Root,
+        without(&org.head.statement.state, "a2"),
+    );
+    assert_eq!(
+        verify_next(&org.head, &sign(bad, &[("o1", &org.o1)]), NOW),
+        Err(OrgError::Malformed)
+    );
+    // The owner lowers policy_threshold and removes a2 in one root statement.
+    let mut s = without(&org.head.statement.state, "a2");
+    s.policy_threshold = 2;
+    let st = next(&org.head, Kind::Root, s);
+    let h = verify_next(&org.head, &sign(st.clone(), &[("o1", &org.o1)]), NOW).unwrap();
+    assert_eq!(h.statement, st);
+    // An admin can't: it touches root.
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("a1", &org.a1)]), NOW),
+        Err(OrgError::Threshold)
+    );
+
+    // A threshold-only root statement still needs root_threshold owners.
+    let mut s = org.head.statement.state.clone();
+    s.policy_threshold = 1;
+    let st = next(&org.head, Kind::Root, s);
+    assert_eq!(
+        verify_next(&org.head, &sign(st.clone(), &[("a1", &org.a1)]), NOW),
+        Err(OrgError::Threshold)
+    );
+    assert!(verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW).is_ok());
+
+    // A root statement that changes the policy body still needs policy_threshold admins.
+    let mut s = org.head.statement.state.clone();
+    s.policy_sha256 = Some("sha256:pol".into());
+    let st = next(&org.head, Kind::Root, s);
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW),
+        Err(OrgError::Threshold)
+    );
+}

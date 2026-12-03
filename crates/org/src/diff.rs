@@ -11,6 +11,8 @@ pub struct Diff {
     /// Any member added, removed or changed.
     pub touches_roster: bool,
     pub touches_policy: bool,
+    /// The policy body (`policy_sha256`) changed, not only `policy_threshold`.
+    pub touches_policy_body: bool,
     pub touches_audit: bool,
     pub self_removal_of: Option<String>,
 }
@@ -87,8 +89,8 @@ pub fn diff(prev: &OrgState, next: &OrgState, prev_until: u64, next_until: u64) 
         || next.recovery_pub != prev.recovery_pub;
     let mut touches_root =
         next.root_threshold != prev.root_threshold || next.recovery_pub != prev.recovery_pub;
-    let touches_policy =
-        next.policy_sha256 != prev.policy_sha256 || next.policy_threshold != prev.policy_threshold;
+    let touches_policy_body = next.policy_sha256 != prev.policy_sha256;
+    let touches_policy = touches_policy_body || next.policy_threshold != prev.policy_threshold;
     let touches_audit = next.audit_key != prev.audit_key;
 
     let mut touches_roster = false;
@@ -135,6 +137,7 @@ pub fn diff(prev: &OrgState, next: &OrgState, prev_until: u64, next_until: u64) 
         touches_root,
         touches_roster,
         touches_policy,
+        touches_policy_body,
         touches_audit,
         self_removal_of,
     }
@@ -143,6 +146,10 @@ pub fn diff(prev: &OrgState, next: &OrgState, prev_until: u64, next_until: u64) 
 /// Whether a statement of this kind may carry this change. A member's own
 /// removal fits `Roster` even when it touches root (spec 6.3: leaving needs
 /// only their own signature); the verifier keeps owners >= root_threshold.
+/// `Root` carries any change, a `policy_threshold` repair included (owners
+/// lowering it while removing a compromised admin); the verifier still asks
+/// for `policy_threshold` admins when a root statement changes the policy
+/// body itself.
 pub fn kind_matches(kind: Kind, d: &Diff) -> bool {
     match kind {
         Kind::Root => true,
@@ -349,7 +356,7 @@ mod tests {
         let mut n = base();
         n.policy_sha256 = Some("p2".into());
         let r = d(&p, &n);
-        assert!(r.touches_policy && r.grants && !r.touches_root);
+        assert!(r.touches_policy && r.touches_policy_body && r.grants && !r.touches_root);
         assert!(!kind_matches(Kind::Roster, &r));
         assert!(kind_matches(Kind::Policy, &r));
         assert!(kind_matches(Kind::Root, &r));
@@ -357,7 +364,8 @@ mod tests {
         let mut n = base();
         n.policy_threshold = 1;
         let r = d(&p, &n);
-        assert!(r.touches_policy && r.grants);
+        assert!(r.touches_policy && !r.touches_policy_body && r.grants);
+        assert!(kind_matches(Kind::Root, &r));
         let mut n = base();
         n.audit_key = None;
         let r = d(&p, &n);

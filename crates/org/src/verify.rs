@@ -109,10 +109,20 @@ fn verify_touch<'a>(
     Ok(m)
 }
 
-/// Whether the distinct `signers` (id -> role in the head) cover `d`.
-/// `same_window`: the statement keeps the head's `valid_from`/`valid_until`,
-/// which the self-removal shortcut needs.
-fn enough(head: &OrgState, d: &Diff, same_window: bool, signers: &BTreeMap<&str, Role>) -> bool {
+/// Whether the distinct `signers` (id -> role in the head) cover `d` in a
+/// statement of `kind`. `same_window`: the statement keeps the head's
+/// `valid_from`/`valid_until`, which the self-removal shortcut needs. A root
+/// statement that changes only `policy_threshold` (not the policy body) is
+/// covered by `root_threshold` owners in place of `policy_threshold` admins,
+/// so owners can remove a compromised admin even when the threshold equals
+/// the grant-capable admins and owners.
+fn enough(
+    head: &OrgState,
+    kind: Kind,
+    d: &Diff,
+    same_window: bool,
+    signers: &BTreeMap<&str, Role>,
+) -> bool {
     if let (Some(who), true) = (&d.self_removal_of, same_window) {
         if signers.contains_key(who.as_str()) {
             return true;
@@ -123,9 +133,12 @@ fn enough(head: &OrgState, d: &Diff, same_window: bool, signers: &BTreeMap<&str,
         .values()
         .filter(|r| matches!(r, Role::Owner | Role::Admin))
         .count();
-    admins >= 1
-        && (!d.touches_root || owners >= usize::from(head.root_threshold))
-        && (!d.touches_policy || admins >= usize::from(head.policy_threshold))
+    let root_ok = owners >= usize::from(head.root_threshold);
+    // Root-threshold owners stand in for policy admins on a threshold repair.
+    let policy_ok = !d.touches_policy
+        || admins >= usize::from(head.policy_threshold)
+        || (kind == Kind::Root && !d.touches_policy_body && root_ok);
+    admins >= 1 && (!d.touches_root || root_ok) && policy_ok
 }
 
 /// Verifies the genesis statement (`seq` 0): only and every owner it lists
@@ -208,7 +221,7 @@ pub fn verify_next(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, O
         }
     }
     let same_window = st.valid_from == prev.valid_from && st.valid_until == prev.valid_until;
-    if !enough(&prev.state, &d, same_window, &signers) {
+    if !enough(&prev.state, st.kind, &d, same_window, &signers) {
         return Err(OrgError::Threshold);
     }
 
