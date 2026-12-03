@@ -2251,3 +2251,70 @@ fn signable_ranges_match_showable() {
         assert!(!char_form_ok(c), "{c}");
     }
 }
+
+/// Security review 2026-12-03, M1: a table, column or entity name the cloud
+/// sees gets the known-value and name scans like any other text, and a
+/// word on the allow list (here: a schema word) never switches the
+/// known-value scan off, not in the schema and not in the question.
+#[test]
+fn schema_names_are_scanned_and_allow_words_never_hide_values() {
+    // A column aliased to a rare customer's surname: the alias is a schema
+    // word (so it is on the allow list) and a known value.
+    let f = fx_with(|s| {
+        let t = s.tables.iter_mut().find(|t| t.name == "customers").unwrap();
+        let c = t.columns.iter_mut().find(|c| c.name == "city").unwrap();
+        c.alias = Some(RARE_LAST.into());
+    });
+    assert!(f
+        .allow
+        .words
+        .contains(&saiife_shield::norm::normalize(RARE_LAST)));
+    let nodet = none();
+    let w = fw(&f, &nodet, &[]);
+    let mut s = session(&f);
+    let e = envelope(
+        &f,
+        &mut s,
+        &draft(Lang::En, "How many customers are there?", vec![]),
+    );
+    let h = hits(
+        w.with(Lang::En, Some(&e), |x| x.check_outgoing(&e, Lang::En))
+            .unwrap(),
+    );
+    let col = |x: &&Hit| x.part.contains(".columns[") && x.part.ends_with(".name");
+    assert!(
+        h.iter().filter(col).any(|x| x.kind == "known_value"),
+        "{h:?}"
+    );
+    // The question: the allow-listed word is still a known value there.
+    let d = draft(Lang::En, &format!("Who lives in {RARE_LAST}?"), vec![]);
+    assert!(question_kinds(&f, Lang::En, &d).contains(&"known_value"));
+    // The name scan runs over schema names too.
+    let det = ListDetector::new(&[(RARE_LAST, SpanLabel::Person)]);
+    let w = fw(&f, &det, &[]);
+    let h = hits(
+        w.with(Lang::En, Some(&e), |x| x.check_outgoing(&e, Lang::En))
+            .unwrap(),
+    );
+    assert!(h.iter().filter(col).any(|x| x.kind == "name"), "{h:?}");
+}
+
+/// M1: a dataset without such names still passes: schema names that are
+/// no known value and no person's name raise nothing.
+#[test]
+fn plain_schema_names_pass_the_scans() {
+    let f = fx();
+    let nodet = none();
+    let w = fw(&f, &nodet, &[]);
+    let mut s = session(&f);
+    let e = envelope(
+        &f,
+        &mut s,
+        &draft(Lang::En, "How many customers are there?", vec![]),
+    );
+    let h = hits(
+        w.with(Lang::En, Some(&e), |x| x.check_outgoing(&e, Lang::En))
+            .unwrap(),
+    );
+    assert!(h.is_empty(), "{h:?}");
+}

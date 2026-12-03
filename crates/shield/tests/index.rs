@@ -287,8 +287,10 @@ fn frequency_floor_excludes_common_values() {
     assert_eq!(stats.phrases, 0);
 }
 
+/// Security review 2026-12-03, M1: the allow list takes nothing out of
+/// the index. A rare real value that is also an allow word is in.
 #[test]
-fn allow_words_never_indexed() {
+fn allow_words_do_not_leave_the_index() {
     let tmp = tempfile::tempdir().unwrap();
     let (ds, _) = standard_build(tmp.path(), 10);
     let schema = cust_schema(43);
@@ -312,12 +314,14 @@ fn allow_words_never_indexed() {
         assert!(back.words.contains(w), "{w}");
     }
     let ix = KnownIndex::open(&ds, key(1)).unwrap();
-    // "Open" is a rare last name, but also a k-floor public value.
-    for w in ["open", "Open", "paid", "status", "email", "customers"] {
+    // "Open" is a rare last name and also a k-floor public value: in.
+    for w in ["open", "Open", "Ida"] {
+        assert!(ix.contains_value(w).unwrap(), "{w}");
+    }
+    // Allow words that are no value of the data are not.
+    for w in ["paid", "status", "email", "customers"] {
         assert!(!ix.contains_value(w).unwrap(), "{w}");
     }
-    // A rare value that is not an allow word is in.
-    assert!(ix.contains_value("Ida").unwrap());
     // Values are stored normalized.
     for w in &back.words {
         assert_eq!(&normalize(w), w);
@@ -932,10 +936,11 @@ fn floor_boundary() {
     assert_eq!(s.left_out_common, 1);
 }
 
-/// R43-10: a schema word never enters the index, even as a rare real value.
-/// The firewall passes schema words, so the index would not stop it anyway.
+/// Security review 2026-12-03, M1 (was R43-10's opposite): a rare real
+/// value equal to a schema word enters the index, so the firewall finds it
+/// in a schema name or the question.
 #[test]
-fn rare_value_equal_to_a_column_name_is_not_indexed() {
+fn rare_value_equal_to_a_column_name_is_indexed() {
     let tmp = tempfile::tempdir().unwrap();
     let schema = one_table(
         "people",
@@ -953,7 +958,7 @@ fn rare_value_equal_to_a_column_name_is_not_indexed() {
     let (ds, snap) = snapshot(tmp.path(), "people", &["last_name", "email"], rows);
     build_index(&snap, &schema, 10, &key(1), &ds, &mut |_| {}).unwrap();
     let ix = KnownIndex::open(&ds, key(1)).unwrap();
-    assert!(!ix.contains_value("Email").unwrap());
+    assert!(ix.contains_value("Email").unwrap());
     assert!(ix.contains_value("Brorson").unwrap());
 }
 

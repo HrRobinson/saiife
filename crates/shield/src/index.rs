@@ -32,8 +32,11 @@
 //! `. ! ? ; \n`) of 3 to 40 tokens enters whole, however often it occurs
 //! (a common phrase like `paid by card` enters too); a piece of more than 40
 //! tokens does not enter and is counted in `BuildStats::phrases_too_long`
-//! (R-19). Single words of free text never enter. Allow words (schema words, aliases, the k-floor public
-//! values, and `allow.json` if the dataset dir has one) never enter.
+//! (R-19). Single words of free text never enter. The allow list (schema
+//! words, aliases, the k-floor public values, `allow.json`) takes nothing
+//! out of the index (security review 2026-12-03, M1): a schema word that
+//! is also a rare value enters like any value, so the firewall still finds
+//! it in a schema name or the question.
 //!
 //! A value enters in every form of [`value_forms`], and a lookup tries the
 //! same forms, so the two sides always agree: the normalized text, its
@@ -545,7 +548,6 @@ fn merge(paths: &[PathBuf], w: &mut impl Write) -> Result<u64, ShieldError> {
 
 struct Sorter<'a> {
     key: hmac::Key,
-    allow: BTreeSet<String>,
     buf: Vec<Entry>,
     cap: usize,
     runs: Runs<'a>,
@@ -555,7 +557,7 @@ struct Sorter<'a> {
 
 impl Sorter<'_> {
     fn push(&mut self, domain: u8, norm: &str) -> Result<(), ShieldError> {
-        if norm.is_empty() || self.allow.contains(norm) {
+        if norm.is_empty() {
             return Ok(());
         }
         self.buf.push(entry_of(&self.key, domain, norm));
@@ -693,31 +695,24 @@ pub fn build_index_with_run_bytes(
         .collect::<Result<_, _>>()?;
     let snap = open_ro(snapshot)?;
 
-    let mut allow = schema_words(schema);
+    // Every public column's k-floor values must read (a column that cannot
+    // be a public column refuses the build), though none of them is taken
+    // out of the index (M1).
     for (t, count) in schema.tables.iter().zip(&counts) {
         for c in t.columns.iter().filter(|c| c.class == ColumnClass::Public) {
-            let pv = public_values(&snap, &t.name, &c.name, k, count).map_err(|_| {
-                ShieldError::Source {
-                    file: "snapshot".into(),
-                    table: Some(t.name.clone()),
-                    column: Some(c.name.clone()),
-                    row: None,
-                    why: "the public column's values could not be read",
-                }
+            public_values(&snap, &t.name, &c.name, k, count).map_err(|_| ShieldError::Source {
+                file: "snapshot".into(),
+                table: Some(t.name.clone()),
+                column: Some(c.name.clone()),
+                row: None,
+                why: "the public column's values could not be read",
             })?;
-            allow.extend(pv.passing.iter().map(|v| normalize(v)));
         }
     }
-    let allow_path = out_dir.join(ALLOW_FILE);
-    if std::fs::symlink_metadata(&allow_path).is_ok() {
-        allow.extend(read_allow(&allow_path)?.words);
-    }
-    allow.remove("");
 
     let mut stats = BuildStats::default();
     let mut sorter = Sorter {
         key: hmac_key(key),
-        allow,
         buf: Vec::new(),
         cap: (run_bytes / ENTRY).max(1),
         runs: Runs {

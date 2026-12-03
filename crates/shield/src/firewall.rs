@@ -14,9 +14,11 @@
 //!    `bad_part` (`oversize` for a size).
 //! 2. **Known values.** Every token and every 2-4-token window of every
 //!    free-text string (the question, the context questions, synthetic text
-//!    values) goes through
-//!    [`KnownIndex::contains_value`], except windows whose every token is
-//!    covered by an allow-list word; every whole sentence (split as
+//!    values) and of every table, column, entity and join name (all-digit
+//!    windows aside) goes through [`KnownIndex::contains_value`]. The
+//!    allow list never switches this off (security review 2026-12-03, M1:
+//!    a schema word can be a person's name, and the index keeps allow
+//!    words); every whole sentence (split as
 //!    [`crate::index::split_phrases`] splits) and the whole text go through
 //!    [`KnownIndex::contains_phrase`].
 //! 3. **Numbers** (R44-8, ruling P-4) over the question, the context
@@ -46,7 +48,8 @@
 //!    forms of ruling P-19), phone, IBAN (mod 97), CPR (`DDMMYY-?SSSS` with
 //!    a real day and month); in free text also a date before today minus 15
 //!    years (`pattern:birth_date`).
-//! 5. **Names.** The detector over free text; a `Person` span that is not a
+//! 5. **Names.** The detector over free text and over the table, column,
+//!    entity and join names (M1); a `Person` span that is not a
 //!    released name (`blind:name`) or a stand-in of this envelope is `name`.
 //!
 //! The firewall is a strict schema allowlist (rulings P-22, P-25, P-26):
@@ -275,6 +278,11 @@ enum Class {
     Method,
     /// Typed parts: patterns only (part 1 checked their form).
     Typed,
+    /// Table, column and entity names the cloud sees (security review
+    /// 2026-12-03, M1): known values (all-digit windows aside), patterns
+    /// and names, so a header row of people's names or a sheet named
+    /// after a client never leaves unscanned.
+    Name,
 }
 
 struct Text {
@@ -652,7 +660,7 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
         {
             hit(hits, BAD_PART, &format!("{tp}.name"), None);
         }
-        texts.push(Text::new(format!("{tp}.name"), &t.name, Class::Typed));
+        texts.push(Text::new(format!("{tp}.name"), &t.name, Class::Name));
         if !band_ok(&t.rows) {
             hit(hits, BAD_PART, &format!("{tp}.rows"), None);
         }
@@ -661,7 +669,7 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
             if !allowed(allow, w) {
                 hit(hits, BAD_PART, &format!("{tp}.entity"), None);
             }
-            texts.push(Text::new(format!("{tp}.entity"), w, Class::Typed));
+            texts.push(Text::new(format!("{tp}.entity"), w, Class::Name));
         }
         for (ci, c) in t.columns.iter().enumerate() {
             let cp = format!("{tp}.columns[{ci}]");
@@ -669,7 +677,7 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
             {
                 hit(hits, BAD_PART, &format!("{cp}.name"), None);
             }
-            texts.push(Text::new(format!("{cp}.name"), &c.name, Class::Typed));
+            texts.push(Text::new(format!("{cp}.name"), &c.name, Class::Name));
             if let Some(vals) = &c.values {
                 if c.class != ColumnClass::Public {
                     hit(hits, BAD_PART, &format!("{cp}.values"), None);
@@ -710,7 +718,7 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
             ("table", &j.table),
             ("column", &j.column),
         ] {
-            texts.push(Text::new(format!("{jp}.{k}"), n, Class::Typed));
+            texts.push(Text::new(format!("{jp}.{k}"), n, Class::Name));
         }
     }
 
@@ -732,7 +740,7 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
         if table.is_none() || rows.len() > MAX_SYNTHETIC_ROWS {
             hit(hits, BAD_PART, &tp, None);
         }
-        texts.push(Text::new(format!("{tp}#name"), tname, Class::Typed));
+        texts.push(Text::new(format!("{tp}#name"), tname, Class::Name));
         let cols: BTreeSet<&str> = table
             .map(|t| t.columns.iter().map(|c| c.name.as_str()).collect())
             .unwrap_or_default();
@@ -749,7 +757,7 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
                 );
                 if col.is_none() {
                     hit(hits, BAD_PART, &vp, None);
-                    texts.push(Text::new(format!("{vp}#name"), cname, Class::Typed));
+                    texts.push(Text::new(format!("{vp}#name"), cname, Class::Name));
                 }
                 let shape = col.map_or(Err(()), |c| synthetic_shape(c, v, allow));
                 if shape.is_err() {
@@ -1357,12 +1365,13 @@ impl Firewall<'_> {
             .clamp(1, MAX_ALLOW_TOKENS)
     }
 
-    /// Scan 2: token windows and whole sentences.
+    /// Scan 2: token windows and whole sentences. Every window not
+    /// exempt is looked up: an allow-list word is never skipped (security
+    /// review 2026-12-03, M1), since a schema word can be a person's name.
     fn known_hits(
         &self,
         t: &Text,
         toks: &[(String, usize, usize)],
-        marks: &[bool],
         skip_numeric: bool,
         hits: &mut Vec<Hit>,
     ) -> Result<(), ShieldError> {
@@ -1370,8 +1379,7 @@ impl Firewall<'_> {
         let n = toks.len();
         let free: Vec<bool> = toks
             .iter()
-            .enumerate()
-            .map(|(k, (_, a, b))| !(marks[k] || inside(&t.exempt, *a, *b)))
+            .map(|(_, a, b)| !inside(&t.exempt, *a, *b))
             .collect();
         let numeric: Vec<bool> = toks
             .iter()
@@ -1497,9 +1505,10 @@ impl Firewall<'_> {
                 form_hits(t, hits);
             }
         }
-        for (t, toks, marks) in &prepared {
+        // M1: the allow list never switches this scan off (no marks).
+        for (t, toks, _) in &prepared {
             if t.class != Class::Typed {
-                self.known_hits(t, toks, marks, false, hits)?;
+                self.known_hits(t, toks, t.class == Class::Name, hits)?;
             }
         }
         for (t, toks, marks) in &prepared {
@@ -1572,13 +1581,11 @@ impl Firewall<'_> {
     /// intent line, each with a part name. Any hit is a leak (`known_value`).
     pub fn check_incoming(&self, reply_texts: &[(&str, &str)]) -> Result<Verdict, ShieldError> {
         let mut hits = Vec::new();
-        let max_words = self.max_allow_tokens();
         for (part, text) in reply_texts {
             let t = Text::new((*part).to_string(), text, Class::Method);
             let toks = token_spans(text);
-            let marks = self.allowed_marks(&toks, max_words);
             let mut found = Vec::new();
-            self.known_hits(&t, &toks, &marks, true, &mut found)?;
+            self.known_hits(&t, &toks, true, &mut found)?;
             pattern_hits(
                 &t,
                 Patterns {
