@@ -306,9 +306,11 @@ pub fn verify_recovery(head: &Head, s: &SignedStatement, now: u64) -> Result<Hea
 /// returns the new head. The only statement accepted while a recovery is
 /// pending (see `recovery::Chain::apply`). Checks, stopping at the first
 /// failure:
-/// 0. a `root` statement carrying exactly the head's state, so only the
-///    window fields may change, a renewal (`Chain`: anything else would
-///    move the chain past the recovery);
+/// 0. a `root` statement carrying the head's state, except that it may set
+///    a new `recovery_pub`: cancel and retire the leaked code in one step, so
+///    the same code can't freeze the org again. Window fields may change too,
+///    a renewal (`Chain`: anything else would move the chain past the
+///    recovery);
 /// 1. shape, chain and window, as in `verify_next` (`Malformed`, `Chain`);
 /// 2. every signature is a touch from a head member through the app or CLI
 ///    rp (`HubRp`, `WebGrant`, `Touch`; a recovery signature: `Threshold`);
@@ -318,7 +320,10 @@ pub fn verify_recovery(head: &Head, s: &SignedStatement, now: u64) -> Result<Hea
 pub fn verify_cancel(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
     let st = &s.statement;
     let prev = &head.statement;
-    if st.kind != Kind::Root || st.state != prev.state {
+    // Only recovery_pub may differ (a new value, or the same one kept).
+    let mut kept = st.state.clone();
+    kept.recovery_pub.clone_from(&prev.state.recovery_pub);
+    if st.kind != Kind::Root || kept != prev.state {
         return Err(OrgError::Chain);
     }
     check_shape(st)?;

@@ -63,8 +63,9 @@ impl Chain {
     ///   one while one is pending is refused (`Malformed`).
     /// - While a recovery is pending (spec 6.4), the only other statement
     ///   accepted is an owner cancel (`verify_cancel`): a `root` statement
-    ///   extending the head with the head's exact state (only the window may
-    ///   change), signed by at least one current owner through the app or
+    ///   extending the head with the head's state, where only the window and
+    ///   `recovery_pub` may change (cancel and retire the code in one step),
+    ///   signed by at least one current owner through the app or
     ///   CLI, whatever `root_threshold` is. It becomes the head and drops
     ///   the recovery (`RecoveryCancelled`). Anything else is refused:
     ///   `Chain` for another kind or state, `Threshold` without an owner

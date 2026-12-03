@@ -247,11 +247,6 @@ fn owner_statement_cancels_recovery() {
         Ok(Applied::PendingRecovery)
     );
 
-    // While pending, even an owner's state change is refused.
-    let rotate = touch(rotate_recovery(&before, &rk3.public), &[("o1", &o.o1)]);
-    assert_eq!(o.chain.apply(rotate, NOW + 3600), Err(OrgError::Chain));
-    assert_eq!(o.chain.head, before);
-
     // Within the 72 h the owner signs a root statement with the same state.
     let cancel = touch(noop_root(&before), &[("o1", &o.o1)]);
     assert_eq!(
@@ -266,7 +261,7 @@ fn owner_statement_cancels_recovery() {
     // The cancelled recovery no longer chains.
     assert_eq!(o.chain.apply(rec, NOW + 3600), Err(OrgError::Chain));
 
-    // Now nothing is pending, the owner retires the used code as usual.
+    // Now nothing is pending, the owner can also retire the code later.
     let head = o.chain.head.clone();
     let rotate = touch(rotate_recovery(&head, &rk3.public), &[("o1", &o.o1)]);
     assert_eq!(o.chain.apply(rotate, NOW + 3600), Ok(Applied::Advanced));
@@ -548,4 +543,89 @@ fn expired_pending_recovery_is_dropped() {
     assert_eq!(o.chain.head, before);
     assert_eq!(o.chain.tick(st.valid_until + 2), None);
     assert_eq!(o.chain.head, before);
+}
+
+#[test]
+fn owner_cancel_can_rotate_recovery_pub() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2, rk3) = (key(), recovery_key(), recovery_key());
+    let rec = recover(recovery_statement(&before, &n1, &rk2.public), &o.rk);
+    assert_eq!(o.chain.apply(rec, NOW), Ok(Applied::PendingRecovery));
+
+    // Cancel and retire the leaked code in one step.
+    let cancel = touch(rotate_recovery(&before, &rk3.public), &[("o1", &o.o1)]);
+    assert_eq!(
+        o.chain.apply(cancel.clone(), NOW + 3600),
+        Ok(Applied::RecoveryCancelled)
+    );
+    assert_eq!(o.chain.head.statement, cancel.statement);
+    assert_eq!(o.chain.head.statement.state.recovery_pub, rk3.public);
+    assert_eq!(o.chain.pending_recovery, None);
+}
+
+#[test]
+fn cancel_changing_other_fields_refused() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2, rk3) = (key(), recovery_key(), recovery_key());
+    let rec = recover(recovery_statement(&before, &n1, &rk2.public), &o.rk);
+    assert_eq!(
+        o.chain.apply(rec.clone(), NOW),
+        Ok(Applied::PendingRecovery)
+    );
+
+    // The policy body.
+    let mut st = noop_root(&before);
+    st.state.policy_sha256 = Some("sha256:pol".into());
+    assert_eq!(
+        o.chain.apply(touch(st, &[("o1", &o.o1)]), NOW + 3600),
+        Err(OrgError::Chain)
+    );
+    // A member field.
+    let mut st = noop_root(&before);
+    st.state.members[0].name = "other".into();
+    assert_eq!(
+        o.chain.apply(touch(st, &[("o1", &o.o1)]), NOW + 3600),
+        Err(OrgError::Chain)
+    );
+    // A new recovery key plus another change.
+    let mut st = rotate_recovery(&before, &rk3.public);
+    st.state.audit_key = Some("audit".into());
+    assert_eq!(
+        o.chain.apply(touch(st, &[("o1", &o.o1)]), NOW + 3600),
+        Err(OrgError::Chain)
+    );
+    assert_eq!(o.chain.head, before);
+    assert_eq!(o.chain.pending_recovery, Some(rec));
+}
+
+#[test]
+fn old_recovery_code_after_rotating_cancel_threshold() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2, rk3) = (key(), recovery_key(), recovery_key());
+    let rec = recover(recovery_statement(&before, &n1, &rk2.public), &o.rk);
+    assert_eq!(o.chain.apply(rec, NOW), Ok(Applied::PendingRecovery));
+    let cancel = touch(rotate_recovery(&before, &rk3.public), &[("o1", &o.o1)]);
+    let at = NOW + 3600;
+    assert_eq!(o.chain.apply(cancel, at), Ok(Applied::RecoveryCancelled));
+
+    // The attacker resubmits on the new head with the old code.
+    let head = o.chain.head.clone();
+    let mut st = recovery_statement(&head, &n1, &rk2.public);
+    st.issued_at = at;
+    st.valid_from = at + RECOVERY_DELAY;
+    st.valid_until = at + RECOVERY_DELAY + WEEK;
+    assert_eq!(
+        o.chain.apply(recover(st.clone(), &o.rk), at),
+        Err(OrgError::Threshold)
+    );
+    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.head, head);
+    // The new code still works.
+    assert_eq!(
+        o.chain.apply(recover(st, &rk3), at),
+        Ok(Applied::PendingRecovery)
+    );
 }
