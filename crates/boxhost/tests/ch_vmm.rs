@@ -19,7 +19,7 @@ use saiife_boxhost::tools::Tools;
 use saiife_boxhost::vmm::{
     missing_agent, ChVmm, ChVmmInit, ImageResolver, ResolvedImage, StopTimes, VmHooks,
     CALC_NO_SNAPSHOT, DATA_DISK_CHANGED, NOT_SHIELD_IMAGE, SHIELD_IMAGE_FOR_AGENT,
-    STALE_CLAUDE_IMAGE,
+    STALE_CLAUDE_IMAGE, UNTRUSTED_CALC_IMAGE,
 };
 use saiife_wire::source::BoxId;
 use std::os::unix::fs::OpenOptionsExt;
@@ -125,6 +125,7 @@ impl World {
             },
             agents: vec!["claude-code".into()],
             shield_calc: false,
+            calc_key: None,
         };
         World {
             records: root.join("r"),
@@ -2246,6 +2247,7 @@ impl World {
     fn shield() -> World {
         let mut w = World::new();
         w.image.shield_calc = true;
+        w.image.calc_key = Some("0123456789abcdef".into());
         w.image.agents.clear();
         w
     }
@@ -2256,6 +2258,7 @@ impl World {
         let mut s = self.spec(id);
         let p = self.paths(id).data_disk();
         std::fs::write(&p, bytes).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
         s.data = Some(DataDisk {
             sha256: sha256_file(&p).unwrap(),
             path: p,
@@ -2298,6 +2301,60 @@ fn data_vm_skips_agent_check() {
     let data: serde_json::Value = serde_json::from_str(&h.data).unwrap();
     assert_eq!(data["data_sha256"], s.data.unwrap().sha256);
     assert_eq!(data["repo"], false);
+}
+
+/// M2: a `shield-calc` image no resolver verified (no `calc_key`) boots
+/// no calculator VM, at create and again at boot.
+#[test]
+fn unverified_shield_image_is_refused() {
+    let mut w = World::shield();
+    w.image.calc_key = None;
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    assert_eq!(failed(v.create(&s)), UNTRUSTED_CALC_IMAGE);
+    assert!(!w.paths("c1").dir.join("fake-ch.argv").exists());
+    // made while verified, booted after the image stopped verifying
+    let mut w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c2", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    w.image.calc_key = None;
+    let (v2, _l2) = w.vmm(&[]);
+    assert_eq!(failed(v2.boot(&h)), UNTRUSTED_CALC_IMAGE);
+    assert!(!w.paths("c2").dir.join("fake-ch.argv").exists());
+}
+
+/// Low (PR #54): a locked calculator VM's runtime dir is sticky (3770), so
+/// the VMM group cannot swap the daemon's `data.img` between the check and
+/// the VMM's open; agent boxes keep 2770.
+#[test]
+fn locked_calc_runtime_dir_is_sticky() {
+    let mut w = World::shield();
+    w.layout.locked = true;
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    assert_eq!(mode_of(&w.paths("c1").dir), 0o3770);
+}
+
+/// The sticky bit guards only a file the VMM group does not own or write:
+/// locked, a `data.img` that is group- or world-writable (or not the
+/// daemon's own) is refused (at create here; boot compares the identity,
+/// whose ctime a chmod moves).
+#[test]
+fn locked_calc_refuses_a_writable_data_disk() {
+    let mut w = World::shield();
+    w.layout.locked = true;
+    let (v, _l) = w.vmm(&[]);
+    for (id, mode) in [("c1", 0o660), ("c2", 0o646)] {
+        let s = w.data_spec(id, b"snapshot");
+        let p = w.paths(id).data_disk();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(failed(v.create(&s)), DATA_DISK_CHANGED, "{mode:o}");
+        assert!(!w.paths(id).dir.join("fake-ch.argv").exists());
+    }
 }
 
 #[test]

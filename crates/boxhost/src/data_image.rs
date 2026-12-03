@@ -101,6 +101,7 @@ fn build_in(
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(&part)
         .map_err(|e| format!("data image: {PART}: {e}"))?;
+    let made = identity(&f)?;
     match imager {
         Imager::Mke2fs => {
             let blocks = image_blocks(snap_bytes).to_string();
@@ -137,24 +138,38 @@ fn build_in(
     drop(f);
     // The tool wrote through its own descriptor: reopen the part file (a
     // plain file only) for the final mode and fsync.
+    // It must still be the file made above (review Low, PR #54): the box
+    // dir is group-writable, and the hash is what `create` checks against.
     let f = open_plain(&part).map_err(|e| format!("data image: {PART}: {e}"))?;
+    if identity(&f)? != made {
+        return Err(format!(
+            "data image: {PART} was replaced while it was built"
+        ));
+    }
     f.set_permissions(std::fs::Permissions::from_mode(0o640))
         .map_err(|e| format!("data image: {e}"))?;
     f.sync_all().map_err(|e| format!("data image: {e}"))?;
+    // hashed through this descriptor, never by re-opening a path
+    let bytes = f.metadata().map_err(|e| e.to_string())?.len();
+    let sha256 = pins::sha256_fd(&f).map_err(|e| format!("data image: hash: {e}"))?;
     drop(f);
     let target = box_dir.join(crate::paths::DATA_DISK);
     std::fs::rename(&part, &target).map_err(|e| format!("data image: rename: {e}"))?;
     if let Ok(d) = File::open(box_dir) {
         let _ = d.sync_all();
     }
-    let f = open_plain(&target).map_err(|e| format!("data image: {e}"))?;
-    let bytes = f.metadata().map_err(|e| e.to_string())?.len();
-    let sha256 = pins::sha256_fd(&f).map_err(|e| format!("data image: hash: {e}"))?;
     Ok(DataImage {
         path: target,
         sha256,
         bytes,
     })
+}
+
+/// `(dev, ino)` of an open file.
+fn identity(f: &File) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = f.metadata().map_err(|e| format!("data image: {e}"))?;
+    Ok((m.dev(), m.ino()))
 }
 
 /// A plain file opened through `O_NOFOLLOW`.

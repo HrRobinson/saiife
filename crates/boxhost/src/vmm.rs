@@ -72,11 +72,18 @@ pub struct ResolvedImage {
     /// The image is a Data Shield calculator image (capability
     /// `shield-calc`, plan 52): it boots a calculator VM only.
     pub shield_calc: bool,
+    /// The id of the pinned key a `shield-calc` image's manifest verified
+    /// against (M2). Set only by a resolver that verified the signature;
+    /// the driver boots no calculator VM without it.
+    pub calc_key: Option<String>,
 }
 
 /// A calculator VM (`VmSpec.data` set) on an image without `shield-calc`.
 pub const NOT_SHIELD_IMAGE: &str =
     "this image is not a Data Shield calculator image (it lacks shield-calc)";
+/// A `shield-calc` image whose manifest is unsigned, malformed, tampered
+/// or signed by a key that is not pinned (M2). One text for every case.
+pub const UNTRUSTED_CALC_IMAGE: &str = "the calculator image is not signed by a trusted key";
 /// An agent box on a `shield-calc` image.
 pub const SHIELD_IMAGE_FOR_AGENT: &str = "a Data Shield calculator image cannot run a coding agent";
 /// A calculator VM is never snapshotted.
@@ -92,7 +99,10 @@ type DataStat = [i64; 8];
 
 /// Opens a calculator VM's data disk without following a link: a plain
 /// file with one link only. Returns the open file and its identity.
-fn open_data_disk(p: &Path) -> Result<(std::fs::File, DataStat), String> {
+/// `locked`: it must also be the daemon's own and not group- or
+/// world-writable, so the sticky runtime dir keeps the VMM group from
+/// swapping or rewriting it (review Low, PR #54).
+fn open_data_disk(p: &Path, locked: bool) -> Result<(std::fs::File, DataStat), String> {
     use std::os::unix::fs::MetadataExt;
     let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
     let f = std::fs::OpenOptions::new()
@@ -108,6 +118,9 @@ fn open_data_disk(p: &Path) -> Result<(std::fs::File, DataStat), String> {
             "the calculator's data disk {} is not a plain file (a link or special file)",
             p.display()
         ));
+    }
+    if locked && (m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o022 != 0) {
+        return Err(DATA_DISK_CHANGED.into());
     }
     let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     Ok((
@@ -414,7 +427,10 @@ impl ChVmmInit {
     /// locked 2770 so the VMM user's group gets in; setgid keeps the group);
     /// an existing one must be a real dir of this uid. Its root is made
     /// 0700 in personal mode; locked, `system install --boxes` made it.
-    fn runtime_dir(&self, paths: &BoxPaths) -> Result<(), String> {
+    /// Locked: 2770, and 3770 for a calculator VM (`data`): with the sticky
+    /// bit the VMM group cannot rename or unlink the daemon's `data.img`
+    /// between `check_data_disk` and the VMM's open by name (PR #54 Low).
+    fn runtime_dir(&self, paths: &BoxPaths, data: bool) -> Result<(), String> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         let dir = &paths.dir;
         let me = rustix::process::geteuid().as_raw();
@@ -445,7 +461,8 @@ impl ChVmmInit {
             Err(e) => return Err(format!("box runtime dir {}: {e}", dir.display())),
         }
         if self.layout.locked {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o2770))
+            let mode = if data { 0o3770 } else { 0o2770 };
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
                 .map_err(|e| format!("box runtime dir {}: {e}", dir.display()))?;
         }
         Ok(())
@@ -652,6 +669,9 @@ impl ChVmmInit {
         if data && !resolved.shield_calc {
             return Err(NOT_SHIELD_IMAGE.into());
         }
+        if resolved.shield_calc && resolved.calc_key.is_none() {
+            return Err(UNTRUSTED_CALC_IMAGE.into());
+        }
         if !data && resolved.shield_calc {
             return Err(SHIELD_IMAGE_FOR_AGENT.into());
         }
@@ -684,7 +704,7 @@ impl ChVmmInit {
             .and_then(|a| a.as_array())
             .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
             .unwrap_or_default();
-        let (_f, got) = open_data_disk(&paths.data_disk())?;
+        let (_f, got) = open_data_disk(&paths.data_disk(), self.layout.locked)?;
         if want.len() != 8 || want != got {
             return Err(DATA_DISK_CHANGED.into());
         }
@@ -990,7 +1010,12 @@ impl Vmm for ChVmm {
         match (&spec.data, image.shield_calc) {
             (Some(_), false) => return Err(VmmError::Failed(NOT_SHIELD_IMAGE.into())),
             (None, true) => return Err(VmmError::Failed(SHIELD_IMAGE_FOR_AGENT.into())),
-            (Some(_), true) => {}
+            (Some(_), true) => {
+                // M2: only an image a pinned key signed (the resolver checked)
+                if image.calc_key.is_none() {
+                    return Err(VmmError::Failed(UNTRUSTED_CALC_IMAGE.into()));
+                }
+            }
             (None, false) => {
                 if !image.agents.iter().any(|a| a == spec.agent.name()) {
                     if spec.agent == AgentKind::ClaudeCode {
@@ -1013,13 +1038,16 @@ impl Vmm for ChVmm {
                 ));
             }
         }
-        inner.runtime_dir(&paths).map_err(VmmError::Failed)?;
+        inner
+            .runtime_dir(&paths, spec.data.is_some())
+            .map_err(VmmError::Failed)?;
         // The data disk is hashed here, once, through the fd that gives the
         // identity `boot` compares (R52-2). A runtime dir that already holds
         // `data.img` is the daemon's own step before `create`.
         let data_stat = match &spec.data {
             Some(d) => {
-                let (f, stat) = open_data_disk(&d.path).map_err(VmmError::Failed)?;
+                let (f, stat) =
+                    open_data_disk(&d.path, inner.layout.locked).map_err(VmmError::Failed)?;
                 let got = crate::pins::sha256_fd(&f)
                     .map_err(|e| VmmError::Failed(format!("the calculator's data disk: {e}")))?;
                 if got != d.sha256 {
