@@ -344,7 +344,10 @@ mod tests {
     fn block_reason_skips_a_leading_warning_line() {
         let err = "saiife: WARNING: installed.toml is unreadable\n\
                    saiife: BLOCKED by core.filesystem: wipes home\n";
-        assert_eq!(block_reason(err).as_deref(), Some("core.filesystem: wipes home"));
+        assert_eq!(
+            block_reason(err).as_deref(),
+            Some("core.filesystem: wipes home")
+        );
     }
 
     #[test]
@@ -394,7 +397,10 @@ mod tests {
 
     #[test]
     fn locked_mode_judges_in_process_and_says_no_record() {
-        let c = ctx(true, Box::new(|_| Some("core.filesystem: wipes home".to_string())));
+        let c = ctx(
+            true,
+            Box::new(|_| Some("core.filesystem: wipes home".to_string())),
+        );
         let r = locked(&c, "rm -rf ~");
         assert_eq!(r.status, StepStatus::Done);
         assert!(
@@ -403,7 +409,8 @@ mod tests {
             r.line
         );
         assert!(
-            r.line.ends_with("(locked mode: records come only from the daemon)"),
+            r.line
+                .ends_with("(locked mode: records come only from the daemon)"),
             "{}",
             r.line
         );
@@ -455,10 +462,12 @@ mod tests {
              echo 'saiife: BLOCKED by core.filesystem: wipes home' >&2\n\
              exit 2\n",
         );
-        let (code, err) = hook(Path::new("sh"), dir.path(), "{}", HOOK_TIMEOUT)
-            .unwrap();
+        let (code, err) = hook(Path::new("sh"), dir.path(), "{}", HOOK_TIMEOUT).unwrap();
         assert_eq!(code, Some(2));
-        assert_eq!(block_reason(&err).as_deref(), Some("core.filesystem: wipes home"));
+        assert_eq!(
+            block_reason(&err).as_deref(),
+            Some("core.filesystem: wipes home")
+        );
     }
 
     #[cfg(unix)]
@@ -466,8 +475,13 @@ mod tests {
     fn a_guard_that_hangs_is_killed_after_the_timeout() {
         let dir = fake_guard("exec sleep 30\n");
         let started = Instant::now();
-        let e = hook(Path::new("sh"), dir.path(), "{}", Duration::from_millis(300))
-            .unwrap_err();
+        let e = hook(
+            Path::new("sh"),
+            dir.path(),
+            "{}",
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(5));
     }

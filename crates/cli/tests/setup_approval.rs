@@ -124,7 +124,10 @@ mod with_daemon {
             .env("SAIIFE_DATA_DIR", w.path().join("data"))
             .env("SAIIFE_AUDIT_DIR", w.path().join("audit"))
             .env("SAIIFE_TEST_PKTTYAGENT", w.path().join("no-pkttyagent"))
-            .env("SAIIFE_TEST_SYSTEM_CONFIG", w.path().join("etc/config.toml"))
+            .env(
+                "SAIIFE_TEST_SYSTEM_CONFIG",
+                w.path().join("etc/config.toml"),
+            )
             .env("SAIIFE_TEST_TOUCH_SOFT", key)
             .stdin(Stdio::null())
             .args(["setup", "--yes", "--no-demo"])

@@ -28,11 +28,8 @@ fn setup_in(env: &Env, dir: &Path, tmp: &Path, extra: &[(&str, &str)]) -> Output
 /// `saiife audit --agent demo --blocked` against the test's audit log.
 fn demo_audit(env: &Env) -> String {
     let mut cmd = env.command_in(env.root(), &[]);
-    let _sandbox = common::hermetic_audit(
-        &mut cmd,
-        env.audit.path(),
-        ["--agent", "demo", "--blocked"],
-    );
+    let _sandbox =
+        common::hermetic_audit(&mut cmd, env.audit.path(), ["--agent", "demo", "--blocked"]);
     let out = cmd.output().unwrap();
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
     stdout(&out)
@@ -65,7 +62,11 @@ fn setup_demo_blocks_and_records() {
     assert!(line.contains("saiife audit --agent demo"), "{line}");
     let audit = demo_audit(&env);
     assert_eq!(audit.matches("rm -rf ~").count(), 1, "{audit}");
-    assert!(leftovers(tmp.path()).is_empty(), "{:?}", leftovers(tmp.path()));
+    assert!(
+        leftovers(tmp.path()).is_empty(),
+        "{:?}",
+        leftovers(tmp.path())
+    );
 }
 
 /// Review Focus 4: a guard that lets the demo command through is a broken
@@ -97,7 +98,11 @@ fn setup_demo_fails_loudly_when_not_blocked() {
         .find(|l| !l.trim().is_empty())
         .unwrap_or("");
     assert_eq!(last, "Next: saiife doctor", "{text}");
-    assert!(leftovers(tmp.path()).is_empty(), "{:?}", leftovers(tmp.path()));
+    assert!(
+        leftovers(tmp.path()).is_empty(),
+        "{:?}",
+        leftovers(tmp.path())
+    );
 }
 
 /// An empty TMPDIR must not put the sandbox inside the project.
@@ -115,7 +120,11 @@ fn setup_demo_refuses_an_empty_temp_dir() {
         .find(|l| l.starts_with("  demo  "))
         .unwrap_or_else(|| panic!("{text}"));
     assert!(line.contains("set TMPDIR to an absolute"), "{line}");
-    assert!(leftovers(env.root()).is_empty(), "{:?}", leftovers(env.root()));
+    assert!(
+        leftovers(env.root()).is_empty(),
+        "{:?}",
+        leftovers(env.root())
+    );
 }
 
 /// Review Focus 5: a project path and a temp dir with a space and a

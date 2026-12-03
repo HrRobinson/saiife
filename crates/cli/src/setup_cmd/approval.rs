@@ -61,12 +61,7 @@ pub fn step(ctx: &Ctx, ask: &mut dyn Asker) -> StepResult {
 }
 
 /// The step for `row`; `test` runs `saiife touch test` and says whether it passed.
-fn step_for(
-    ctx: &Ctx,
-    ask: &mut dyn Asker,
-    row: u8,
-    test: &dyn Fn(&Ctx) -> bool,
-) -> StepResult {
+fn step_for(ctx: &Ctx, ask: &mut dyn Asker, row: u8, test: &dyn Fn(&Ctx) -> bool) -> StepResult {
     let (status, line) = match row {
         1 => (StepStatus::Done, LINE_APPROVER),
         2 if ctx.interactive && ask.yes_no(QUESTION, true) => {
@@ -198,12 +193,7 @@ mod tests {
 
     /// `step_for` with a touch test that passes when `passes`; the number
     /// of questions and of touch tests run.
-    fn run(
-        interactive: bool,
-        row: u8,
-        answer: bool,
-        passes: bool,
-    ) -> (StepResult, usize, usize) {
+    fn run(interactive: bool, row: u8, answer: bool, passes: bool) -> (StepResult, usize, usize) {
         let ran = Cell::new(0);
         let test = |_: &Ctx| {
             ran.set(ran.get() + 1);
