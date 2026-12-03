@@ -168,6 +168,28 @@ fn f10_schema_words_name_what_the_method_reads() {
     bound(c, "We have {int(n)} customers.").unwrap();
 }
 
+#[test]
+fn f10_grouped_key_reads_its_entity() {
+    // Bench scalar_cmp-05/06: grouped by the declared key
+    // `invoices.customer_id`, each row is one customer.
+    let m = "WITH t AS (SELECT i.customer_id AS cid, SUM(i.amount) AS total \
+             FROM invoices i GROUP BY i.customer_id) \
+             SELECT COUNT(*) AS n FROM t WHERE t.total > (SELECT AVG(u.total) FROM t u)";
+    bound(
+        m,
+        "{int(n)} customers have been invoiced more than the average customer.",
+    )
+    .unwrap();
+    bound(m, "{int(n)} kunder er faktureret for mere end gennemsnitskunden.").unwrap();
+    // The key read outside GROUP BY is no grain: still refused.
+    let o = "SELECT COUNT(DISTINCT i.customer_id) AS n FROM invoices i";
+    assert!(bound(o, "{int(n)} customers.").is_err());
+    // Grouped by a key of another entity: no customer word.
+    let g = "WITH t AS (SELECT i.status AS st, COUNT(*) AS k FROM invoices i \
+             GROUP BY i.status) SELECT COUNT(*) AS n FROM t";
+    assert!(bound(g, "{int(n)} customers.").is_err());
+}
+
 // ---- F-4: units and scale ----
 
 #[test]

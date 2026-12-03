@@ -53,7 +53,9 @@
 use crate::schema::{ColType, ColumnClass, Lang, Schema};
 use crate::sql::{ErrorClass, LimitSpec, MethodError, Output, Validated};
 use crate::template::{CellRef, Part, Slot, Template};
-use sqlparser::ast::{OrderByKind, OrderBySort, SetExpr};
+use sqlparser::ast::{
+    Expr, GroupByExpr, OrderByKind, OrderBySort, Query, SetExpr, TableFactor,
+};
 
 /// What a template is bound against besides the method.
 #[derive(Debug, Clone, Copy)]
@@ -168,6 +170,31 @@ fn names_read(v: &Validated, schema: &Schema) -> (Vec<String>, Vec<(String, Stri
             tables.push(t.to_ascii_lowercase());
         }
     }
+    // A declared key column the method groups by (`GROUP BY
+    // i.customer_id`) makes each row one entity: the entity's table is read
+    // by its key (bench scalar_cmp-05/06, "customers invoiced more than the
+    // average customer"). Only a GROUP BY key counts: a key read in a
+    // filter or an output says nothing about the rows' grain.
+    let keys = group_keys(&v.ast);
+    let joins: Vec<_> = schema
+        .joins
+        .iter()
+        .cloned()
+        .chain(schema.conventional_joins())
+        .collect();
+    for (t, c) in &v.columns_read {
+        if !keys.contains(&c.to_ascii_lowercase()) {
+            continue;
+        }
+        for j in &joins {
+            if j.table.eq_ignore_ascii_case(t)
+                && j.column.eq_ignore_ascii_case(c)
+                && schema.table(&j.entity).is_some()
+            {
+                tables.push(j.entity.to_ascii_lowercase());
+            }
+        }
+    }
     let srcs = v
         .sources
         .iter()
@@ -179,6 +206,62 @@ fn names_read(v: &Validated, schema: &Schema) -> (Vec<String>, Vec<(String, Stri
         }
     }
     (tables, cols)
+}
+
+/// The column names (last identifier part, lower case) of every GROUP BY
+/// key in `q`: its WITH blocks, its body and the derived tables of its
+/// FROM, recursively.
+fn group_keys(q: &Query) -> Vec<String> {
+    let mut out = Vec::new();
+    group_keys_into(q, &mut out);
+    out
+}
+
+fn group_keys_into(q: &Query, out: &mut Vec<String>) {
+    if let Some(w) = &q.with {
+        for cte in &w.cte_tables {
+            group_keys_into(&cte.query, out);
+        }
+    }
+    group_keys_set(&q.body, out);
+}
+
+fn group_keys_set(body: &SetExpr, out: &mut Vec<String>) {
+    match body {
+        SetExpr::Select(sel) => {
+            if let GroupByExpr::Expressions(es, _) = &sel.group_by {
+                for e in es {
+                    match e {
+                        Expr::Identifier(id) => out.push(id.value.to_ascii_lowercase()),
+                        Expr::CompoundIdentifier(ids) => {
+                            if let Some(id) = ids.last() {
+                                out.push(id.value.to_ascii_lowercase());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for f in &sel.from {
+                group_keys_factor(&f.relation, out);
+                for j in &f.joins {
+                    group_keys_factor(&j.relation, out);
+                }
+            }
+        }
+        SetExpr::Query(q) => group_keys_into(q, out),
+        SetExpr::SetOperation { left, right, .. } => {
+            group_keys_set(left, out);
+            group_keys_set(right, out);
+        }
+        _ => {}
+    }
+}
+
+fn group_keys_factor(f: &TableFactor, out: &mut Vec<String>) {
+    if let TableFactor::Derived { subquery, .. } = f {
+        group_keys_into(subquery, out);
+    }
 }
 
 /// The `_`-separated segments of the snapshot names read (`net_total` ->
