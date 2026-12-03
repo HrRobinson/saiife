@@ -42,6 +42,7 @@ use saiife_touch::{Assertion, TouchError};
 use crate::diff::{diff, kind_matches, Diff};
 use crate::error::OrgError;
 use crate::recovery::RECOVERY_DELAY;
+pub use crate::rp::{RP_APP, RP_CLI, RP_HUB, RP_WEB};
 use crate::state::{Kind, Member, OrgState, Role};
 use crate::statement::{OrgSig, SignedStatement, Statement};
 
@@ -54,14 +55,6 @@ pub struct Head {
     pub hash: String,
 }
 
-/// The app's touch key (grants allowed).
-pub const RP_APP: &str = "app.saiife.local";
-/// The CLI's FIDO2 key (grants allowed).
-pub const RP_CLI: &str = "org.saiife.local";
-/// The Workspace roster credential: power-removing statements only.
-pub const RP_WEB: &str = "workspace.saiife.com";
-/// Hub sign-in passkeys: never an org signature.
-pub const RP_HUB: &str = "saiife.com";
 /// The longest `valid_until - issued_at`.
 pub const MAX_VALIDITY: u64 = 30 * 86_400;
 /// How far `issued_at` may lie ahead of the verifier's clock.

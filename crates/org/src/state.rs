@@ -1,7 +1,7 @@
 //! The org's roster state: who holds which role and which keys.
 
 use crate::error::OrgError;
-use crate::verify::{RP_APP, RP_CLI};
+use crate::rp::{RP_APP, RP_CLI};
 use saiife_touch::Credential;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
