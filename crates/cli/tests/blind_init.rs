@@ -539,7 +539,7 @@ fn init_refuses_remote_postgres() {
     let (out, err) = text(&o);
     assert_eq!(code(&o), 2, "{out}\n{err}");
     assert!(
-        err.contains("saiife: remote Postgres needs TLS, which is a later stage"),
+        err.contains("saiife: a remote Postgres host needs tls.ca_file, which saiife blind init does not ask for: add [blind.dataset] tls to the policy by hand (see docs/data-shield.md)"),
         "{err}"
     );
     assert!(!w.dropin_dir().join("blind-crm.toml").exists());

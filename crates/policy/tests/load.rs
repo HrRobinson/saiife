@@ -1337,8 +1337,100 @@ fn blind_remote_postgres_refused() {
     }
     let e = blind_err(&pg("db.example.com"), &[]);
     assert!(
-        e.contains("remote Postgres needs TLS, which is a later stage"),
+        e.contains("[[blind.dataset]] pg: a remote Postgres host needs tls.ca_file"),
         "{e}"
+    );
+    assert!(!e.contains("db.example.com"), "{e}");
+}
+
+/// Plan 55 T1: a Postgres dataset policy with an optional `tls` table.
+fn pg_tls(host: &str, tls: &str) -> String {
+    format!(
+        "version = 2\n[[blind.dataset]]\nname = \"pg\"\nsource = {{ kind = \"postgres\", host = \"{host}\", dbname = \"d\", user = \"u\", password_secret = \"s\", tables = [\"t\"]{tls} }}\n"
+    )
+}
+
+#[test]
+fn remote_needs_tls() {
+    let e = blind_err(&pg_tls("db.example.internal", ""), &[]);
+    assert!(
+        e.contains("[[blind.dataset]] pg: a remote Postgres host needs tls.ca_file"),
+        "{e}"
+    );
+    assert!(!e.contains("db.example.internal"), "{e}");
+}
+
+#[test]
+fn remote_with_tls_loads() {
+    let (_d, cfg) = etc(
+        &pg_tls(
+            "db.example.internal",
+            ", tls = { ca_file = \"/etc/saiife/pg-ca.pem\", server_name = \"db.corp\" }",
+        ),
+        &[],
+    );
+    let p = load_system(&cfg).unwrap();
+    let saiife_policy::blind::BlindSource::Postgres { tls, .. } = &p.config.blind.dataset[0].source
+    else {
+        panic!("not postgres")
+    };
+    let t = tls.as_ref().unwrap();
+    assert_eq!(t.ca_file, "/etc/saiife/pg-ca.pem");
+    assert_eq!(t.server_name.as_deref(), Some("db.corp"));
+    // a loopback host may also have tls
+    let (_d, cfg) = etc(
+        &pg_tls(
+            "127.0.0.1",
+            ", tls = { ca_file = \"/etc/saiife/pg-ca.pem\" }",
+        ),
+        &[],
+    );
+    load_system(&cfg).unwrap();
+}
+
+#[test]
+fn ca_file_must_be_absolute() {
+    let e = blind_err(
+        &pg_tls("db.example.internal", ", tls = { ca_file = \"pg-ca.pem\" }"),
+        &[],
+    );
+    assert!(
+        e.contains("[[blind.dataset]] pg: tls.ca_file must be an absolute path"),
+        "{e}"
+    );
+    assert!(!e.contains("db.example.internal"), "{e}");
+    let e = blind_err(
+        &pg_tls(
+            "db.example.internal",
+            ", tls = { ca_file = \"/ca.pem\", server_name = \"\" }",
+        ),
+        &[],
+    );
+    assert!(
+        e.contains("[[blind.dataset]] pg: tls.server_name must not be empty"),
+        "{e}"
+    );
+}
+
+#[test]
+fn tls_unknown_key_refused() {
+    let e = blind_err(
+        &pg_tls(
+            "db.example.internal",
+            ", tls = { ca_file = \"/ca.pem\", verify = false }",
+        ),
+        &[],
+    );
+    assert!(e.contains("verify"), "{e}");
+}
+
+#[test]
+fn local_without_tls_unchanged() {
+    // The hash of a stage-1 local Postgres policy, computed before `tls`
+    // existed: `skip_serializing_if` keeps the serialized form the same.
+    assert_eq!(
+        blind_hash(&pg_tls("/run/postgresql", "")),
+        "sha256:057c845ac1644b25e44043a6d40b478fe7d5ad59a026f8664550d3b87fbd0cdd"
     );
 }
 

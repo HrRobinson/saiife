@@ -331,9 +331,17 @@ struct Plan {
     kinds: Vec<ColKind>,
 }
 
-/// [`pg_source_with`] without TLS settings: a socket dir or a loopback host.
+/// [`pg_source_with`] with the policy's `tls` (R55-1); without it only a socket
+/// dir or a loopback host connects.
 pub async fn pg_source(ctx: &Ctx, src: &BlindSource) -> Result<PgSource, String> {
-    pg_source_with(ctx, src, None).await
+    let opts = match src {
+        BlindSource::Postgres { tls: Some(t), .. } => Some(PgTlsOpts {
+            ca_file: std::path::PathBuf::from(&t.ca_file),
+            server_name: t.server_name.clone(),
+        }),
+        _ => None,
+    };
+    pg_source_with(ctx, src, opts.as_ref()).await
 }
 
 /// Connects to the policy's database and reads each table's columns; the
@@ -354,6 +362,7 @@ pub async fn pg_source_with(
         user,
         password_secret,
         tables,
+        ..
     } = src
     else {
         return Err("not a Postgres source".to_string());

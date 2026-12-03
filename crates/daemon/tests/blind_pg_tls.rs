@@ -110,6 +110,7 @@ fn src(host: &str, port: u16) -> BlindSource {
         user: "me".into(),
         password_secret: "pg".into(),
         tables: vec!["customers".into()],
+        tls: None,
     }
 }
 

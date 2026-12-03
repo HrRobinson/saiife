@@ -166,8 +166,9 @@ mod imp {
         "saiife blind data add writes policy: run it as root (sudo saiife blind data add)";
     /// R-C8: no detector without a pin.
     pub(crate) const NO_PIN: &str = "no name detector is pinned yet: pass --ner-model-url and --ner-model-sha256 (and vocab, labels); see docs/data-shield.md";
-    /// R-C8: Postgres is local only (the daemon's and the policy's text).
-    pub(crate) const REMOTE_PG: &str = "remote Postgres needs TLS, which is a later stage";
+    /// R-C3 (plan 55): a remote host needs `tls.ca_file` in policy, which
+    /// the wizard does not ask for.
+    pub(crate) const REMOTE_PG: &str = "a remote Postgres host needs tls.ca_file, which saiife blind init does not ask for: add [blind.dataset] tls to the policy by hand (see docs/data-shield.md)";
     /// The vault service the planner's key must allow.
     const MODEL_SERVICE: &str = "blind-model";
     /// The secret name the Cloud step suggests when none is known.
@@ -746,6 +747,7 @@ mod imp {
                 user,
                 password_secret: secret,
                 tables: a.postgres_tables.clone(),
+                tls: None,
             };
             // The source only, so the daemon can read it; Rules writes the
             // rest. A dataset in policy keeps everything else meanwhile.

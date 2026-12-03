@@ -1085,6 +1085,7 @@ async fn pg_live() {
         user: var("SAIIFE_TEST_PG_USER"),
         password_secret: "pg".into(),
         tables: vec![var("SAIIFE_TEST_PG_TABLE")],
+        tls: None,
     };
     let mut s = pg::pg_source(&f.ctx, &src).await.unwrap();
     let table = s.tables()[0].name.clone();
@@ -1648,6 +1649,7 @@ fn pg_src(port: u16) -> saiife_policy::blind::BlindSource {
         user: "me".into(),
         password_secret: "pg".into(),
         tables: vec!["customers".into()],
+        tls: None,
     }
 }
 

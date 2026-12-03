@@ -281,7 +281,21 @@ pub enum BlindSource {
         user: String,
         password_secret: String,
         tables: Vec<String>,
+        /// Plan 55: the CA a remote host's certificate must verify to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls: Option<PgTlsCfg>,
     },
+}
+
+/// Plan 55 R55-1: TLS for a remote Postgres source. The server verifies to
+/// `ca_file` only (no system roots); `server_name` overrides the host name
+/// checked against the certificate.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PgTlsCfg {
+    pub ca_file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -501,13 +515,31 @@ impl BlindDataset {
                 ));
             }
         }
-        if let BlindSource::Postgres { host, .. } = &self.source {
+        if let BlindSource::Postgres { host, tls, .. } = &self.source {
             let local =
                 host.starts_with('/') || matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
-            if !local {
-                return Err(format!(
-                    "[[blind.dataset]] {n}: remote Postgres needs TLS, which is a later stage"
-                ));
+            match tls {
+                None if !local => {
+                    return Err(format!(
+                        "[[blind.dataset]] {n}: a remote Postgres host needs tls.ca_file"
+                    ));
+                }
+                None => {}
+                Some(t) => {
+                    if !t.ca_file.starts_with('/') {
+                        return Err(format!(
+                            "[[blind.dataset]] {n}: tls.ca_file must be an absolute path"
+                        ));
+                    }
+                    if t.server_name
+                        .as_deref()
+                        .is_some_and(|s| s.trim().is_empty())
+                    {
+                        return Err(format!(
+                            "[[blind.dataset]] {n}: tls.server_name must not be empty"
+                        ));
+                    }
+                }
             }
         }
         Ok(())
