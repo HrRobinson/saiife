@@ -149,6 +149,14 @@ fn step_with(ctx: &Ctx, ask: &mut dyn Asker, on_path: impl Fn(&str) -> bool) -> 
         );
     }
     let mut line = format!("added {}", chosen.join(", "));
+    let declined: Vec<String> = ids
+        .iter()
+        .filter(|i| !chosen.contains(i))
+        .map(|i| format!("`saiife init --pack {i}`"))
+        .collect();
+    if !declined.is_empty() {
+        line = format!("{line}; not added, add later with {}", declined.join(", "));
+    }
     if ctx.json {
         line = format!("{preview}; {line}");
     }
@@ -164,7 +172,7 @@ mod tests {
         let (packs, _) = saiifeguard::builtins::builtin_packs();
         for (tool, id) in TOOL_PACKS {
             assert!(
-                packs.iter().any(|p| &p.id == id && !p.default_on),
+                packs.iter().any(|p| p.id == *id && !p.default_on),
                 "{tool} -> {id} is not an opt-in built-in pack"
             );
         }
