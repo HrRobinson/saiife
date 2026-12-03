@@ -2258,6 +2258,7 @@ impl World {
         let mut s = self.spec(id);
         let p = self.paths(id).data_disk();
         std::fs::write(&p, bytes).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
         s.data = Some(DataDisk {
             sha256: sha256_file(&p).unwrap(),
             path: p,
@@ -2336,6 +2337,24 @@ fn locked_calc_runtime_dir_is_sticky() {
     let h = v.create(&s).unwrap();
     w.track(&v, &h);
     assert_eq!(mode_of(&w.paths("c1").dir), 0o3770);
+}
+
+/// The sticky bit guards only a file the VMM group does not own or write:
+/// locked, a `data.img` that is group- or world-writable (or not the
+/// daemon's own) is refused (at create here; boot compares the identity,
+/// whose ctime a chmod moves).
+#[test]
+fn locked_calc_refuses_a_writable_data_disk() {
+    let mut w = World::shield();
+    w.layout.locked = true;
+    let (v, _l) = w.vmm(&[]);
+    for (id, mode) in [("c1", 0o660), ("c2", 0o646)] {
+        let s = w.data_spec(id, b"snapshot");
+        let p = w.paths(id).data_disk();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(failed(v.create(&s)), DATA_DISK_CHANGED, "{mode:o}");
+        assert!(!w.paths(id).dir.join("fake-ch.argv").exists());
+    }
 }
 
 #[test]

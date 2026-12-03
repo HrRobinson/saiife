@@ -99,7 +99,10 @@ type DataStat = [i64; 8];
 
 /// Opens a calculator VM's data disk without following a link: a plain
 /// file with one link only. Returns the open file and its identity.
-fn open_data_disk(p: &Path) -> Result<(std::fs::File, DataStat), String> {
+/// `locked`: it must also be the daemon's own and not group- or
+/// world-writable, so the sticky runtime dir keeps the VMM group from
+/// swapping or rewriting it (review Low, PR #54).
+fn open_data_disk(p: &Path, locked: bool) -> Result<(std::fs::File, DataStat), String> {
     use std::os::unix::fs::MetadataExt;
     let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
     let f = std::fs::OpenOptions::new()
@@ -115,6 +118,9 @@ fn open_data_disk(p: &Path) -> Result<(std::fs::File, DataStat), String> {
             "the calculator's data disk {} is not a plain file (a link or special file)",
             p.display()
         ));
+    }
+    if locked && (m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o022 != 0) {
+        return Err(DATA_DISK_CHANGED.into());
     }
     let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     Ok((
@@ -698,7 +704,7 @@ impl ChVmmInit {
             .and_then(|a| a.as_array())
             .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
             .unwrap_or_default();
-        let (_f, got) = open_data_disk(&paths.data_disk())?;
+        let (_f, got) = open_data_disk(&paths.data_disk(), self.layout.locked)?;
         if want.len() != 8 || want != got {
             return Err(DATA_DISK_CHANGED.into());
         }
@@ -1040,7 +1046,8 @@ impl Vmm for ChVmm {
         // `data.img` is the daemon's own step before `create`.
         let data_stat = match &spec.data {
             Some(d) => {
-                let (f, stat) = open_data_disk(&d.path).map_err(VmmError::Failed)?;
+                let (f, stat) =
+                    open_data_disk(&d.path, inner.layout.locked).map_err(VmmError::Failed)?;
                 let got = crate::pins::sha256_fd(&f)
                     .map_err(|e| VmmError::Failed(format!("the calculator's data disk: {e}")))?;
                 if got != d.sha256 {
