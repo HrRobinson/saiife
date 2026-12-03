@@ -70,6 +70,7 @@ mod lockdown_cmd;
 mod mcp_cmd;
 #[cfg(target_os = "linux")]
 mod mcp_spawn;
+mod next_step;
 mod packs_cmd;
 mod paths;
 mod policy_cmd;

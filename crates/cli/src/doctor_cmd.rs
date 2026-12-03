@@ -10,6 +10,7 @@ use saiife_policy::{Directory, Getent};
 use saiife_system::doctor::{self, DoctorOptions, TouchSupport};
 use saiife_system::{host_for, Layout};
 
+use crate::next_step::{next_step, NextCtx, TouchState};
 use crate::text::sanitize;
 
 pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode {
@@ -63,13 +64,32 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
             boxes_enabled: cfg!(feature = "boxes"),
         },
     );
+    let locked = !matches!(
+        saiife_policy::installed::read_installed(&layout.at(saiife_system::layout::INSTALLED)),
+        Ok(None)
+    );
+    let touch = match crate::touch_cmd::support() {
+        crate::touch_cmd::KeySupport::None => TouchState::NoSupport,
+        _ => TouchState::Unreachable,
+    };
+    let guarded = std::env::current_dir()
+        .map(|d| crate::next_step::guarded(&d))
+        .unwrap_or(false);
+    let next = next_step(
+        Some(&report),
+        &NextCtx {
+            locked,
+            guarded,
+            touch,
+        },
+    );
     if json {
-        outln!(
-            "{}",
-            serde_json::to_string_pretty(&report.to_json()).unwrap_or_default()
-        );
+        let mut v = report.to_json();
+        v["next_step"] = serde_json::Value::String(next);
+        outln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else {
         out!("{}", report.to_text());
+        outln!("Next: {next}");
     }
     ExitCode::from(report.exit_code())
 }
