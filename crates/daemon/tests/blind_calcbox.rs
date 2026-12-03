@@ -15,6 +15,8 @@ mod bins;
 mod calcbox_fx;
 #[path = "../../shield/tests/common/mod.rs"]
 mod common;
+#[path = "../../shield/tests/fixtures.rs"]
+mod fixtures;
 
 use calcbox_fx::{add_image, public_hex, seams, shield_manifest, OTHER_SEED, SEED};
 use saiife_audit::{ChainWriter, WriterOptions};
@@ -135,6 +137,10 @@ fn world(o: Opts) -> World {
         own_uid,
         own_user: "saiife".into(),
         box_images: Some(paths.clone()),
+        vault: saiife_daemon::vault::open_with_key(
+            zeroize::Zeroizing::new([5; 32]),
+            &state.join("vault/vault.bin"),
+        ),
         ..CtxInit::minimal(handle, cfg, dirs, &state)
     }));
     let conf = root.join("config.toml");
@@ -918,5 +924,284 @@ async fn records_hold_no_paths_or_values() {
         assert_eq!(r["dataset"], "crm");
         assert_eq!(r["input"], "blind_calc_box crm");
     }
+    w.done().await;
+}
+
+// ------------------------------------------------- data rm and refresh (T4)
+
+/// Plan 43's fixture (made-up people) as one SQLite file, as the CLI
+/// passes it to `blind.data.stage` / `blind.data.refresh`.
+fn fixture_sqlite(root: &std::path::Path, seed: u64) -> PathBuf {
+    use saiife_shield::dataset::{stage_snapshot, DatasetDir};
+    use std::os::unix::fs::PermissionsExt;
+    let csv = root.join(format!("csv-{seed}"));
+    std::fs::create_dir_all(&csv).unwrap();
+    fixtures::write_fixture(&csv, 300, seed).unwrap();
+    let mut src = fixtures::MultiSource::csv_dir(&csv).unwrap();
+    let dir = DatasetDir {
+        root: root.join(format!("make-{seed}")).join("crm"),
+    };
+    let info = stage_snapshot(&dir, &mut src, &mut |_| {}).unwrap();
+    let out = root.join(format!("crm-{seed}.sqlite"));
+    std::fs::copy(&info.path, &out).unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+    out
+}
+
+/// `crm`'s policy entry (SQLite source, every column classed).
+const CRM_POLICY: &str = "\n[[blind.dataset]]\nname = \"crm\"\n\
+    source = { kind = \"sqlite\", file_name = \"crm.sqlite\" }\n\n\
+    [blind.dataset.columns]\n\
+    \"customers.id\" = { class = \"identifier\" }\n\
+    \"customers.first_name\" = { class = \"identifier\" }\n\
+    \"customers.last_name\" = { class = \"identifier\" }\n\
+    \"customers.email\" = { class = \"identifier\" }\n\
+    \"customers.phone\" = { class = \"identifier\" }\n\
+    \"customers.city\" = { class = \"quasi\" }\n\
+    \"customers.postcode\" = { class = \"quasi\" }\n\
+    \"customers.birth_date\" = { class = \"quasi\" }\n\
+    \"customers.segment\" = { class = \"quasi\" }\n\
+    \"customers.credit_limit\" = { class = \"sensitive\" }\n\
+    \"customers.ref_code\" = { class = \"identifier\" }\n\
+    \"invoices.id\" = { class = \"identifier\" }\n\
+    \"invoices.customer_id\" = { class = \"identifier\" }\n\
+    \"invoices.amount\" = { class = \"sensitive\" }\n\
+    \"invoices.status\" = { class = \"quasi\" }\n\
+    \"invoices.issued\" = { class = \"quasi\" }\n\
+    \"invoices.notes\" = { class = \"free_text\" }\n\n\
+    [[blind.dataset.entity]]\ntable = \"customers\"\nkey = \"id\"\n\
+    names = [\"first_name\", \"last_name\"]\n";
+
+fn own_peer() -> saiife_ipc::peer::PeerCred {
+    let uid = rustix::process::getuid().as_raw();
+    saiife_ipc::peer::PeerCred {
+        uid,
+        gid: uid,
+        pid: std::process::id(),
+        sid: None,
+        group_sids: Vec::new(),
+    }
+}
+
+fn ok(v: &Value) {
+    assert!(v.get("error").is_none(), "{v}");
+}
+
+impl World {
+    async fn call(&self, op: &str, args: Value, fds: Vec<std::os::fd::OwnedFd>) -> Value {
+        let conn = saiife_daemon::ops::Conn::new(own_peer(), None);
+        conn.fds.lock().unwrap().extend(fds);
+        let Value::Object(args) = args else {
+            panic!("args")
+        };
+        let req = saiife_ipc::msg::Request {
+            id: 7,
+            op: op.into(),
+            args,
+        };
+        // Boxed: the op's future is large in a debug build (as blind_ask).
+        Box::pin(saiife_daemon::blind::ops::handle(&self.ctx, &conn, req)).await
+    }
+
+    /// Stage, the policy (box calculator and `crm`), commit: `crm` live.
+    async fn build_live(&self) {
+        use saiife_ipc::msg::{OP_BLIND_DATA_COMMIT, OP_BLIND_DATA_STAGE};
+        let file = fixture_sqlite(&self.root, 11);
+        ok(&self
+            .call(
+                OP_BLIND_DATA_STAGE,
+                serde_json::json!({"dataset": "crm", "kind": "sqlite", "file_name": "crm.sqlite"}),
+                vec![std::fs::File::open(&file).unwrap().into()],
+            )
+            .await);
+        self.set_calc(&format!("{}{CRM_POLICY}", calcbox_fx::trust_seed()));
+        ok(&self
+            .call(
+                OP_BLIND_DATA_COMMIT,
+                serde_json::json!({"dataset": "crm"}),
+                vec![],
+            )
+            .await);
+    }
+
+    /// A refresh from `file`, waited out.
+    async fn refresh(&self, file: &std::path::Path) {
+        ok(&self
+            .call(
+                saiife_ipc::msg::OP_BLIND_DATA_REFRESH,
+                serde_json::json!({"dataset": "crm"}),
+                vec![std::fs::File::open(file).unwrap().into()],
+            )
+            .await);
+        self.ctx.blind.test_wait_builds().await;
+        assert_eq!(self.ctx.blind.last_build_error(&self.ds), None);
+    }
+
+    /// `saiife blind data rm` as the CLI runs it: the `data_rm` touch. The
+    /// commit's answer.
+    async fn rm_touched(&self) -> Value {
+        use saiife_ipc::msg::{OP_BLIND_TOUCH_BEGIN, OP_BLIND_TOUCH_COMMIT};
+        use saiife_touch::soft::SoftAuthenticator;
+        use saiife_touch::{TouchRequest, LOCAL_RP_ID};
+        let s = SoftAuthenticator::new_es256();
+        self.ctx
+            .touch
+            .add(s.credential(LOCAL_RP_ID, own_peer().uid, "soft"))
+            .unwrap();
+        let b = self
+            .call(
+                OP_BLIND_TOUCH_BEGIN,
+                serde_json::json!({"purpose": "data_rm", "dataset": "crm"}),
+                vec![],
+            )
+            .await;
+        ok(&b);
+        let tr: TouchRequest = serde_json::from_value(b["touch"].clone()).unwrap();
+        let asr = serde_json::to_value(s.assert_ctap(LOCAL_RP_ID, &tr.challenge)).unwrap();
+        self.call(
+            OP_BLIND_TOUCH_COMMIT,
+            serde_json::json!({"request_id": b["request_id"], "assertion": asr}),
+            vec![],
+        )
+        .await
+    }
+
+    /// The live build of `crm`, as an ask holds it.
+    fn live(&self) -> Arc<saiife_daemon::blind::data::LiveSnapshot> {
+        saiife_daemon::blind::data::live_snapshot(&self.ctx, &self.ds).unwrap()
+    }
+
+    async fn prewarm(&self, held: &HeldSnapshot) {
+        self.ctx
+            .blind
+            .calcboxes
+            .prewarm(&self.ctx, &self.ds, held)
+            .await;
+    }
+
+    /// The pid record of box `id`'s VMM.
+    fn vmm_pid(&self, id: &str) -> saiife_boxhost::vault::PidRecord {
+        let raw = std::fs::read(self.state.join(format!("box-vault/{id}.pid"))).unwrap();
+        serde_json::from_slice(&raw).unwrap()
+    }
+}
+
+/// Whether the process of `rec` is gone (not running, or reaped).
+fn vmm_gone(rec: &saiife_boxhost::vault::PidRecord) -> bool {
+    saiife_boxhost::vault::proc_starttime(rec.pid).unwrap() != Some(rec.starttime)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rm_deletes_data_images() {
+    need_landlock!("rm_deletes_data_images");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    w.build_live().await;
+    let snap = w.live();
+    w.prewarm(snap.held()).await;
+    assert_eq!(w.box_dirs(), vec!["c1"]);
+    assert!(w.calc_run().join("c1/data.img").exists());
+    assert_eq!(w.ctx.blind.calcboxes.status()[0].state, "running");
+    let pid = w.vmm_pid("c1");
+    assert!(!vmm_gone(&pid));
+    drop(snap);
+    ok(&w.rm_touched().await);
+    // when `data rm` answers: the VMM has exited, the data image and the
+    // box's dirs are gone, no box of crm is left
+    assert!(vmm_gone(&pid), "the VMM still runs");
+    assert_eq!(w.box_dirs(), Vec::<String>::new());
+    assert!(!w.state.join("blind/calc-records/c1").exists());
+    assert!(w.ctx.blind.calcboxes.status().is_empty());
+    // `removed`; or `superseded` when the reaper took the box first (the
+    // old build's held name goes before the forget): forget waits for that
+    // stop as well
+    let stops = w.actions("stop");
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    let why = stops[0]["reason"].as_str().unwrap();
+    assert!(why == "removed" || why == "superseded", "{why}");
+    w.done().await;
+}
+
+/// An ask that held the snapshot across `data rm` starts no box after it
+/// (the start checks its held name under the map lock).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rm_leaves_no_late_box() {
+    need_landlock!("rm_leaves_no_late_box");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    w.build_live().await;
+    let snap = w.live();
+    ok(&w.rm_touched().await);
+    let r = w.run(snap.held(), job(10_000)).await;
+    assert_eq!(r.unwrap_err(), BoxError::Unavailable(BOX_UNAVAILABLE_TEXT));
+    assert_eq!(w.box_dirs(), Vec::<String>::new());
+    assert!(w.ctx.blind.calcboxes.status().is_empty());
+    assert!(w.actions("start").is_empty());
+    drop(snap);
+    w.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_prewarms() {
+    need_landlock!("refresh_prewarms");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    w.build_live().await;
+    let a = w.live();
+    w.prewarm(a.held()).await;
+    assert_eq!(w.actions("start").len(), 1);
+    w.refresh(&fixture_sqlite(&w.root, 12)).await;
+    let b = w.live();
+    assert_ne!(b.manifest.snapshot_sha256, a.manifest.snapshot_sha256);
+    // the refresh started B's box without an ask
+    wait_until("B's box", Duration::from_secs(5), || {
+        w.ctx.blind.calcboxes.status().len() == 2
+    })
+    .await;
+    wait_until("B's box to run", Duration::from_secs(30), || {
+        w.ctx
+            .blind
+            .calcboxes
+            .status()
+            .iter()
+            .all(|s| s.state == "running")
+    })
+    .await;
+    let starts = w.actions("start");
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert_eq!(
+        starts[1]["data_sha256"],
+        sha256_file(b.held().path()).unwrap().as_str()
+    );
+    // B's box answers the first ask: no second start
+    w.run(b.held(), job(10_000)).await.unwrap();
+    assert_eq!(w.actions("start").len(), 2);
+    // A's box stops once the last ask on A lets go
+    drop(a);
+    wait_until("A's box to stop", Duration::from_secs(10), || {
+        w.box_dirs() == vec!["c2"]
+    })
+    .await;
+    wait_until("the stop record", Duration::from_secs(5), || {
+        !w.actions("stop").is_empty()
+    })
+    .await;
+    assert_eq!(w.actions("stop")[0]["reason"], "superseded");
+    drop(b);
+    w.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_without_box_starts_none() {
+    need_landlock!("refresh_without_box_starts_none");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    w.build_live().await;
+    w.refresh(&fixture_sqlite(&w.root, 12)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(w.ctx.blind.calcboxes.status().is_empty());
+    assert!(w.actions("start").is_empty());
+    assert!(w.actions("refused").is_empty());
+    assert_eq!(w.box_dirs(), Vec::<String>::new());
     w.done().await;
 }

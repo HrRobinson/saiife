@@ -1461,6 +1461,13 @@ pub async fn refresh(
         first: !guard.had_live(),
         started,
     };
+    // Plan 53 T4: a dataset with a running box gets one for the new build.
+    let warm = ctx
+        .blind
+        .calcboxes
+        .status()
+        .iter()
+        .any(|b| b.dataset == name.as_str() && b.state == "running");
     let task_ctx = Arc::clone(ctx);
     let h = tokio::spawn(async move {
         let ctx = task_ctx;
@@ -1484,12 +1491,28 @@ pub async fn refresh(
             ctx.blind.set_build_error(&name, Some(r.text.clone()));
         }
         let why = end_build(guard, &name, res).err().map(|r| r.text);
+        if warm && why.is_none() {
+            prewarm(&ctx, &name);
+        }
         ctx.blind.set_build_error(&name, why);
     });
     ctx.blind.track_build(h);
     let mut a = Map::new();
     a.insert("started".into(), Value::Bool(true));
     Ok(Value::Object(a))
+}
+
+/// Starts the calculator box of `name`'s live build in the background
+/// (plan 53 T4): never awaited; a failure leaves only the box records.
+fn prewarm(ctx: &Arc<Ctx>, name: &DatasetName) {
+    let Ok(snap) = live_snapshot(ctx, name) else {
+        return;
+    };
+    let ctx = Arc::clone(ctx);
+    tokio::spawn(async move {
+        let boxes = &ctx.blind.calcboxes;
+        boxes.prewarm(&ctx, &snap.dataset, snap.held()).await;
+    });
 }
 
 /// The snapshot from `input`, then the build (blocking).
@@ -1599,16 +1622,20 @@ pub(crate) async fn rm_as(
     )));
     keys::shred(ctx, &name).map_err(|e| e.refusal(&name))?;
     let root = dir.root.clone();
-    tokio::task::spawn_blocking(move || {
+    let removed = tokio::task::spawn_blocking(move || {
         remove_entry(&root)?;
         match root.parent() {
             Some(p) => crate::fsx::sync_dir(p),
             None => Ok(()),
         }
     })
-    .await
-    .map_err(join_err)?
-    .map_err(|e| unavailable(format!("could not remove {name}: {e}")))?;
+    .await;
+    // Plan 53 T4: the calculator boxes stop and their data images go
+    // before the answer, whether or not the dir went.
+    ctx.blind.calcboxes.forget(ctx, &name).await;
+    removed
+        .map_err(join_err)?
+        .map_err(|e| unavailable(format!("could not remove {name}: {e}")))?;
     guard.done(DatasetState::Absent);
     ctx.blind.set_build_error(&name, None);
     a.insert("removed".into(), Value::Bool(true));

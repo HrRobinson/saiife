@@ -478,6 +478,14 @@ struct Inner {
     reaper: Mutex<Option<tokio::task::JoinHandle<()>>>,
     freed: Notify,
     ids: Mutex<()>,
+    /// Per dataset, how often [`CalcBoxes::forget`] ran: a start that read
+    /// another count than the map lock sees inserts nothing (taken after
+    /// `boxes`, never before).
+    forgets: Mutex<BTreeMap<String, u64>>,
+    /// Boxes taken out of the map whose [`stop_box`] has not ended (put in
+    /// under the map lock, taken out by `stop_box`): `forget` waits for
+    /// a stop another path began.
+    stopping: Mutex<Vec<Arc<CalcBox>>>,
 }
 
 /// The daemon's calculator boxes (`Blind::calcboxes`).
@@ -510,6 +518,8 @@ impl CalcBoxes {
                 reaper: Mutex::new(None),
                 freed: Notify::new(),
                 ids: Mutex::new(()),
+                forgets: Mutex::new(BTreeMap::new()),
+                stopping: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -593,19 +603,42 @@ impl CalcBoxes {
     }
 
     /// Stops every box of `dataset`, waits for each VMM to exit and removes
-    /// their dirs (`data rm`).
+    /// their dirs (`data rm`). A start of `dataset` already under way
+    /// inserts no box after this (the forget count, checked under the map
+    /// lock), and a stop of one of its boxes that another path began (the
+    /// reaper, a failed ping) has ended too, so none is left when it
+    /// returns.
     pub async fn forget(&self, ctx: &Ctx, dataset: &DatasetName) {
         let _ = ctx;
         let taken: Vec<Arc<CalcBox>> = {
             let mut m = lock(&self.inner.boxes);
+            *lock(&self.inner.forgets)
+                .entry(dataset.as_str().to_string())
+                .or_default() += 1;
             let keys: Vec<Key> = m
                 .keys()
                 .filter(|k| k.0 == dataset.as_str())
                 .cloned()
                 .collect();
-            keys.iter().filter_map(|k| m.remove(k)).collect()
+            let taken: Vec<Arc<CalcBox>> = keys.iter().filter_map(|k| m.remove(k)).collect();
+            for b in &taken {
+                mark_stopping(&self.inner, b);
+            }
+            taken
         };
         self.stop_each(taken, "removed").await;
+        loop {
+            let freed = self.inner.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            let busy = lock(&self.inner.stopping)
+                .iter()
+                .any(|b| b.key.0 == dataset.as_str());
+            if !busy {
+                return;
+            }
+            freed.await;
+        }
     }
 
     /// Stops every box (daemon shutdown).
@@ -690,10 +723,14 @@ impl CalcBoxes {
     fn discard(&self, b: &Arc<CalcBox>) {
         let taken = {
             let mut m = lock(&self.inner.boxes);
-            match m.get(&b.key) {
+            let taken = match m.get(&b.key) {
                 Some(x) if Arc::ptr_eq(x, b) => m.remove(&b.key),
                 _ => None,
+            };
+            if let Some(t) = &taken {
+                mark_stopping(&self.inner, t);
             }
+            taken
         };
         if let Some(b) = taken {
             tokio::spawn(stop_box(Arc::clone(&self.inner), b, "failed"));
@@ -717,7 +754,7 @@ impl CalcBoxes {
             let found = lock(&self.inner.boxes).get(&key).map(Active::new);
             let active = match found {
                 Some(a) => a,
-                None => match self.start(ctx, dataset, held, &key).await? {
+                None => match self.start(ctx, dataset, held, holder.as_ref(), &key).await? {
                     Some(a) => a,
                     None => {
                         // Over the limits: stop what can stop, then wait.
@@ -748,14 +785,23 @@ impl CalcBoxes {
     }
 
     /// A new box for `key`: verified image, driver, limits, id, then the
-    /// boot task. `Ok(None)` when the limits leave no room.
+    /// boot task. `Ok(None)` when the limits leave no room. Refused when
+    /// [`CalcBoxes::forget`] ran for the dataset since this start began, or
+    /// the held name is gone (`data rm` removed it): no box of a removed
+    /// dataset is inserted.
     async fn start(
         &self,
         ctx: &Ctx,
         dataset: &DatasetName,
         held: &HeldSnapshot,
+        holder: Option<&Holder>,
         key: &Key,
     ) -> Result<Option<Active>, BoxError> {
+        let forgets = || lock(&self.inner.forgets).get(&key.0).copied();
+        let forgot = {
+            let _m = lock(&self.inner.boxes);
+            forgets()
+        };
         let sink = Sink::of(ctx, dataset.as_str());
         let rsink = sink.clone();
         let refuse = move |why: &'static str| {
@@ -798,6 +844,7 @@ impl CalcBoxes {
             Found(Active),
             Full,
             Failed,
+            Removed,
             New(Active, OwnedMutexGuard<Phase>, Arc<CalcBox>),
         }
         let slot = {
@@ -805,6 +852,8 @@ impl CalcBoxes {
             if let Some(b) = m.get(key) {
                 // started meanwhile
                 Slot::Found(Active::new(b))
+            } else if forgets() != forgot || holder.is_some_and(|h| !h.alive()) {
+                Slot::Removed
             } else if m.keys().filter(|k| k.0 == key.0).count() >= MAX_BOXES_PER_DATASET
                 || m.len() >= cfg.max_boxes() as usize
             {
@@ -843,7 +892,7 @@ impl CalcBoxes {
         let (active, guard, b) = match slot {
             Slot::Found(a) => return Ok(Some(a)),
             Slot::Full => return Ok(None),
-            Slot::Failed => return refuse(BOX_UNAVAILABLE_TEXT).await,
+            Slot::Failed | Slot::Removed => return refuse(BOX_UNAVAILABLE_TEXT).await,
             Slot::New(a, g, b) => (a, g, b),
         };
         self.ensure_reaper();
@@ -1001,17 +1050,27 @@ fn reap(inner: &Arc<Inner>, superseded_only: bool) {
         };
         let taken = {
             let mut m = lock(&inner.boxes);
-            match m.get(&b.key) {
+            let taken = match m.get(&b.key) {
                 Some(x) if Arc::ptr_eq(x, &b) && b.active.load(Ordering::SeqCst) == 0 => {
                     m.remove(&b.key)
                 }
                 _ => None,
+            };
+            if let Some(t) = &taken {
+                mark_stopping(inner, t);
             }
+            taken
         };
         if let Some(b) = taken {
             tokio::spawn(stop_box(Arc::clone(inner), b, why));
         }
     }
+}
+
+/// Notes `b`, just taken out of the map (call under the map lock), as
+/// stopping until its [`stop_box`] ends.
+fn mark_stopping(inner: &Inner, b: &Arc<CalcBox>) {
+    lock(&inner.stopping).push(Arc::clone(b));
 }
 
 /// Stops a box taken out of the map: waits for its boot, stops the VMM,
@@ -1028,6 +1087,7 @@ async fn stop_box(inner: Arc<Inner>, b: Arc<CalcBox>, why: &'static str) {
             .await;
     }
     drop(p);
+    lock(&inner.stopping).retain(|x| !Arc::ptr_eq(x, &b));
     inner.freed.notify_waiters();
 }
 
