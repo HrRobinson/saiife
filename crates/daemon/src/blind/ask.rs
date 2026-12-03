@@ -1686,6 +1686,7 @@ fn check_reply(
     public: &[PublicValues],
     params: &[Param],
     list_cap: u32,
+    lang: Lang,
 ) -> Result<Validated, MethodError> {
     let v = validate(&r.method, schema, public, params)?;
     for c in &r.checks {
@@ -1701,6 +1702,7 @@ fn check_reply(
         &BindCtx {
             schema,
             currency: None,
+            lang,
         },
     )?;
     Ok(v)
@@ -1802,7 +1804,7 @@ async fn proceed(
     // A method that binds a context symbol (R44-5) is tied to the session
     // it was planned in: never reused.
     if let Some(m) = found.filter(|m| m.reply.context.is_empty()) {
-        if let Ok(v) = check_reply(&m.reply, schema, public, &d.params, list_cap) {
+        if let Ok(v) = check_reply(&m.reply, schema, public, &d.params, list_cap, d.lang) {
             if let Err(e) = record_ask(ctx, id, &st, &d, Some(m.id.clone())).await {
                 return (st, Err(e));
             }
@@ -1911,7 +1913,7 @@ async fn proceed(
         // R44-5: the reply's context references become parameters bound to
         // the keys of this session's earlier turns; then the usual checks.
         let bound = bind_context(&d, &reply.context, &known, schema).and_then(|d2| {
-            check_reply(&reply, schema, public, &d2.params, list_cap).map(|v| (d2, v))
+            check_reply(&reply, schema, public, &d2.params, list_cap, d2.lang).map(|v| (d2, v))
         });
         match bound {
             Ok((d, v)) => {

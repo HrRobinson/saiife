@@ -50,7 +50,7 @@
 //! `forfaldne`) are not judged here; the method preview shows the user what
 //! was computed (spec §1.4).
 
-use crate::schema::{ColType, ColumnClass, Schema};
+use crate::schema::{ColType, ColumnClass, Lang, Schema};
 use crate::sql::{ErrorClass, LimitSpec, MethodError, Output, Validated};
 use crate::template::{CellRef, Part, Slot, Template};
 use sqlparser::ast::{OrderByKind, OrderBySort, SetExpr};
@@ -63,6 +63,8 @@ pub struct BindCtx<'a> {
     /// this code may follow `money(x, ...)`, and only its words (`kr`,
     /// `kroner` for DKK) may stand in the fixed text.
     pub currency: Option<&'a str>,
+    /// The answer's language: Danish `min` (my) is no MIN word.
+    pub lang: Lang,
 }
 
 /// What an output column computes, from its structural fingerprint.
@@ -362,7 +364,7 @@ fn measure_word(w: &str) -> Option<&'static [Measure]> {
         "maximum" | "max" | "highest" | "largest" | "biggest" | "greatest" | "most" | "top"
         | "newest" | "latest" | "største" | "højeste" | "flest" | "mest" | "maksimum"
         | "maksimal" | "maksimale" | "nyeste" | "seneste" => MAX,
-        "minimum" | "lowest" | "smallest" | "least" | "fewest" | "oldest" | "earliest"
+        "minimum" | "min" | "lowest" | "smallest" | "least" | "fewest" | "oldest" | "earliest"
         | "mindste" | "laveste" | "færreste" | "minimal" | "minimale" | "ældste" | "tidligste" => {
             MIN
         }
@@ -463,9 +465,11 @@ enum Tok<'a> {
     Slot(&'a Slot, usize),
 }
 
-/// Words whose dot is an abbreviation's, not a sentence end.
+/// Words whose dot may be an abbreviation's, not a sentence end. No common
+/// word (`no`, `vs`, `etc`): a sentence must not stay open across a real
+/// end (security review).
 const ABBREVIATIONS: &[&str] = &[
-    "kr", "ekskl", "inkl", "excl", "incl", "ca", "fx", "dvs", "bl", "nr", "no", "vs", "etc",
+    "kr", "ekskl", "inkl", "excl", "incl", "ca", "fx", "dvs", "bl", "nr",
 ];
 
 fn tokens(t: &Template) -> Vec<Tok<'_>> {
@@ -476,17 +480,27 @@ fn tokens(t: &Template) -> Vec<Tok<'_>> {
             Part::Slot(s) => out.push(Tok::Slot(s, sentence)),
             Part::Text(text) => {
                 let mut cur = String::new();
-                for c in text.chars() {
+                for (i, c) in text.char_indices() {
                     if c.is_alphabetic() {
                         cur.extend(c.to_lowercase());
                         continue;
                     }
-                    if !cur.is_empty() {
+                    let word_before = !cur.is_empty();
+                    if word_before {
                         out.push(Tok::Word(std::mem::take(&mut cur), sentence));
                     }
-                    // An abbreviation's dot (`kr.`, `ekskl.`) ends no sentence.
+                    // An abbreviation's dot (`kr. i alt`, `ekskl. moms`) ends
+                    // no sentence: the word right before it is an
+                    // abbreviation, and the next text of this part starts in
+                    // lower case or with a digit. Before a capital, or at
+                    // the end of the part, the dot ends the sentence.
                     let abbrev = c == '.'
-                        && matches!(out.last(), Some(Tok::Word(w, _)) if ABBREVIATIONS.contains(&w.as_str()));
+                        && word_before
+                        && matches!(out.last(), Some(Tok::Word(w, _)) if ABBREVIATIONS.contains(&w.as_str()))
+                        && text
+                            .get(i + c.len_utf8()..)
+                            .and_then(|rest| rest.trim_start_matches(' ').chars().next())
+                            .is_some_and(|n| n.is_lowercase() || n.is_ascii_digit());
                     if matches!(c, '.' | '!' | '?' | ';' | '\n') && !abbrev {
                         sentence += 1;
                     }
@@ -711,7 +725,15 @@ pub fn bind(t: &Template, method: &Validated, ctx: &BindCtx) -> Result<(), Metho
                 }
             }
         }
-        if let Some(kinds) = measure_word(w) {
+        // Danish `min` is mostly the possessive ("min kunde"): it is judged
+        // as MIN only in English (security review). A Danish answer's real
+        // MIN words (`mindste`, `laveste`) are still judged.
+        let as_measure = if w == "min" && ctx.lang == Lang::Da {
+            None
+        } else {
+            measure_word(w)
+        };
+        if let Some(kinds) = as_measure {
             let in_sentence = sent_slots.iter().any(|(_, s)| {
                 slot_cells(s).iter().any(|c| kinds.contains(&measure_at(c)))
                     || matches!(s, Slot::List(cols) if cols.iter().any(|c| out_of(c).is_some_and(|o| kinds.contains(&o.1))))

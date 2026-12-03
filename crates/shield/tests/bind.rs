@@ -7,7 +7,7 @@ mod common;
 
 use common::{entity, public, schema, v};
 use saiife_shield::bind::{bind, BindCtx};
-use saiife_shield::schema::{ColType, ColumnClass, ColumnInfo, Param, Schema};
+use saiife_shield::schema::{ColType, ColumnClass, ColumnInfo, Lang, Param, Schema};
 use saiife_shield::sql::{validate, ErrorClass, Validated};
 use saiife_shield::template::parse_template;
 
@@ -29,6 +29,17 @@ fn bind_on(
     s: &Schema,
     cur: Option<&'static str>,
 ) -> Result<(), String> {
+    bind_lang(method, tpl, ps, s, cur, Lang::En)
+}
+
+fn bind_lang(
+    method: &Validated,
+    tpl: &str,
+    ps: &[Param],
+    s: &Schema,
+    cur: Option<&'static str>,
+    lang: Lang,
+) -> Result<(), String> {
     let (s, cur) = ctx(s, cur);
     let t = parse_template(tpl, &method.output_columns(), ps, 100)
         .map_err(|e| format!("parse: {e:?}"))?;
@@ -38,6 +49,7 @@ fn bind_on(
         &BindCtx {
             schema: &s,
             currency: cur,
+            lang,
         },
     )
     .map_err(|e| {
@@ -340,4 +352,56 @@ fn top_n_words_need_their_sort_key() {
 fn abbreviation_dots_end_no_sentence() {
     let m = "SELECT SUM(i.amount) AS revenue FROM invoices i";
     bound(m, "Omsætningen er {money(revenue)} kr. i alt.").unwrap();
+}
+
+#[test]
+fn abbreviation_dot_before_lower_case_ends_no_sentence() {
+    // Security review 2: `ekskl. moms` is one sentence.
+    let m = "SELECT SUM(i.amount) AS revenue FROM invoices i";
+    bound(m, "Omsætningen ekskl. moms er {money(revenue)}.").unwrap();
+}
+
+#[test]
+fn common_word_dot_ends_the_sentence() {
+    // Security review 2: `no.` is no abbreviation. "Highest" in the second
+    // sentence must not borrow the MAX slot of the first one.
+    let m = "SELECT MAX(i.amount) AS top, SUM(i.amount) AS revenue FROM invoices i";
+    assert!(bound(
+        m,
+        "Largest is {money(top)}, no. Highest is {money(revenue)}."
+    )
+    .is_err());
+    // An abbreviation's dot before a capital ends the sentence too.
+    assert!(bound(
+        m,
+        "Largest is {money(top)} kr. Highest is {money(revenue)}."
+    )
+    .is_err());
+    // The honest twin: one sentence.
+    bound(m, "Highest is {money(top)}, revenue {money(revenue)}.").unwrap();
+}
+
+#[test]
+fn english_min_needs_a_min() {
+    // Security review 2: English `min` is still a MIN word.
+    let m = "SELECT SUM(i.amount) AS revenue FROM invoices i";
+    assert!(bound(m, "The min revenue is {money(revenue)}.").is_err());
+    let min = "SELECT MIN(i.amount) AS low FROM invoices i";
+    bound(min, "The min invoice is {money(low)}.").unwrap();
+}
+
+#[test]
+fn danish_min_is_a_possessive() {
+    // Security review 2: Danish `min` (my) is no MIN word.
+    let m = "SELECT SUM(i.amount) AS revenue FROM invoices i";
+    let method = v(m, &[]);
+    bind_lang(
+        &method,
+        "Omsætningen for min kunde er {money(revenue)}.",
+        &[],
+        &schema(),
+        Some("DKK"),
+        Lang::Da,
+    )
+    .unwrap();
 }

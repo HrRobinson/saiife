@@ -921,6 +921,7 @@ fn bctx() -> BindCtx<'static> {
     BindCtx {
         schema: S.get_or_init(common::schema),
         currency: None,
+        lang: Lang::En,
     }
 }
 

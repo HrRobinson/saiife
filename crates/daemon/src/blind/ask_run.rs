@@ -296,6 +296,7 @@ fn check_answer(
     let bctx = BindCtx {
         schema,
         currency: None,
+        lang: d.lang,
     };
     match checker::check(v, &t, &ap, &f, &d.original, d.lang, &d.param_spans, &bctx) {
         Ok(rep) => Ok((f, rep)),

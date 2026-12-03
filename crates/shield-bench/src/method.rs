@@ -114,6 +114,7 @@ fn bind_ctx<'a>(ctx: &Ctx<'a>) -> BindCtx<'a> {
     BindCtx {
         schema: ctx.schema,
         currency: Some(BENCH_CURRENCY),
+        lang: ctx.draft.lang,
     }
 }
 
