@@ -1,6 +1,6 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use saiife_broker::mask::{Masker, MASK};
+use saiife_broker::mask::{Carry, Masker, MASK};
 use saiife_broker::oauth2;
 
 // Byte 0: seed for the chunk sizes of the streaming pass. Then line 1: the
@@ -58,30 +58,27 @@ fn run(data: &[u8]) {
 
     let whole = masker.mask_bytes(body);
 
-    // Streaming: fuzz-chosen read sizes, carrying `buf[consumed..]` forward
-    // exactly as `saiife-cli`'s `pump` does.
+    // Streaming: fuzz-chosen read sizes through a `Carry`, exactly as
+    // `saiife-cli`'s `pump` does.
     let mut x = u32::from(seed) | 0x100;
     let max_read = masker.max_span().max(8) * 2;
-    let mut held: Vec<u8> = Vec::new();
+    let bound = masker.max_span().saturating_sub(1) + 11;
+    let mut carry = Carry::default();
     let mut streamed: Vec<u8> = Vec::new();
     let mut pos = 0;
     while pos < body.len() {
         x ^= x << 13;
         x ^= x >> 17;
         x ^= x << 5;
-        let n = (1 + (x as usize) % max_read).min(body.len() - pos);
-        held.extend_from_slice(&body[pos..pos + n]);
+        // Reads of 0 bytes too: a step that can write nothing keeps its carry.
+        let n = ((x as usize) % max_read).min(body.len() - pos);
+        streamed.extend(masker.mask_chunk(&mut carry, &body[pos..pos + n], false));
         pos += n;
-        let (out, used) = masker.mask_chunk(&held, false);
-        assert!(used <= held.len());
-        held.drain(..used);
-        streamed.extend_from_slice(&out);
-        // No bound on `held` is asserted: a chain of overlapping matches
-        // (a long run of a repeated value) moves the cut back match by match.
+        // Documented bound: at most max_span() - 1 bytes plus one escape.
+        assert!(carry.held() <= bound, "held {} > {bound}", carry.held());
     }
-    let (out, used) = masker.mask_chunk(&held, true);
-    assert_eq!(used, held.len());
-    streamed.extend_from_slice(&out);
+    streamed.extend(masker.mask_chunk(&mut carry, &[], true));
+    assert_eq!(carry.held(), 0, "nothing is held after the last step");
 
     // No value survives raw in either output. A value sharing a byte with
     // `[MASKED]` can be formed anew across an inserted mask, so only values
