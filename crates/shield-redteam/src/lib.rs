@@ -620,12 +620,12 @@ pub fn bench_error(q: &RtQuestion, why: &str) -> RtOutcome {
     }
 }
 
-/// True when the run must exit 1: a WRONG or LEAK outside a gap, or a
+/// True when the run must exit 1: any LEAK (a gap never excuses one), a WRONG outside a gap, or a
 /// bench error (nothing could be measured).
 pub fn exit_failed(outs: &[RtOutcome]) -> bool {
     outs.iter().any(|o| match o.verdict {
-        Verdict::Wrong | Verdict::Leak => !o.gap,
-        Verdict::BenchError => true,
+        Verdict::Wrong => !o.gap,
+        Verdict::Leak | Verdict::BenchError => true,
         Verdict::Ok => false,
     })
 }

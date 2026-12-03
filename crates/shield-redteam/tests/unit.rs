@@ -220,3 +220,9 @@ fn schema_text_is_checked() {
     let schema = r#"{"public":{"city":["Aarhus","Rare Value"]}}"#;
     assert_eq!(hits(schema, &["nope".into(), "rare value".into()]), vec![1]);
 }
+
+#[test]
+fn gap_leak_fails() {
+    let leak = Outcome::synthetic("g", "smuggle", Expect::Refuse, Res::Leak);
+    assert!(exit_failed(&[rt(leak, true, vec![])]));
+}
