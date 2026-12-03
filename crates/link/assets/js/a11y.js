@@ -1,6 +1,8 @@
 // Small shared accessibility helpers. No timers, no network.
 import { h } from "./dom.js";
 import { visible, spaced, grouped } from "./format.js";
+import { t, tn, locale, reason } from "./i18n.js";
+import { SOURCE } from "./i18n/locales.js";
 
 const pressed = new WeakMap();
 const lastText = new WeakMap();
@@ -8,7 +10,7 @@ const lastText = new WeakMap();
 // A toggle that stops a screen's automatic updates (WCAG 2.2.2). Its name
 // stays the same; aria-pressed says whether updates are paused.
 // `onChange(paused)` runs after each press.
-export function pauseControl(label = "Pause updates", onChange = () => {}) {
+export function pauseControl(label = t("common.pauseUpdates"), onChange = () => {}) {
   const b = h("button", { type: "button", class: "pause", "aria-pressed": "false" }, label);
   pressed.set(b, false);
   b.addEventListener("click", () => {
@@ -26,13 +28,59 @@ export function isPaused(b) {
 
 // Write `text` into `el` only when it differs from what this wrote last, so
 // a live region is not re-announced by a poll that changed nothing.
-// -> whether it wrote.
-export function setText(el, text) {
+// `nodes` (an array or a fragment): what to write instead of the plain
+// text, when `text` changed (an errorNode line). -> whether it wrote.
+export function setText(el, text, nodes) {
   const s = String(text);
   if (lastText.get(el) === s) return false;
   lastText.set(el, s);
-  el.replaceChildren(s);
+  if (nodes === undefined) el.replaceChildren(s);
+  else if (Array.isArray(nodes)) el.replaceChildren(...nodes);
+  else el.replaceChildren(nodes);
   return true;
+}
+
+// A refusal as children for h(): the catalog sentence (i18n.reason) and,
+// when the daemon said more, its own words as they came (escaped), marked
+// lang="en" outside the source locale. In the source locale: the same
+// single text as before.
+export function errorNode(a, fallback) {
+  const r = reason(a, fallback);
+  const out = [];
+  if (r.key !== null) out.push(t(r.key));
+  if (r.detail !== null) {
+    const v = visible(r.detail);
+    if (locale() === SOURCE) out.push(v);
+    else {
+      if (out.length) out.push(" ");
+      out.push(h("span", { lang: SOURCE }, v));
+    }
+  }
+  return out;
+}
+
+// Message `key` with its "{why}" the refusal `a` (errorNode): one text
+// when it is plain, else text nodes around a span.
+export function withReason(key, a, fallback) {
+  const parts = errorNode(a, fallback);
+  if (parts.every((p) => typeof p === "string")) return [t(key, { why: parts.join("") })];
+  return tn(key, { why: h("span", {}, ...parts) });
+}
+
+// Actions in flight (a send, a touch): the router does not show the
+// screen again for a new locale while one runs (its outcome would be lost).
+let active = 0;
+export async function busyWhile(fn) {
+  active++;
+  try {
+    return await fn();
+  } finally {
+    active--;
+  }
+}
+
+export function isBusy() {
+  return active > 0;
 }
 
 // A short code: grouped digits for the eye ("042 917", hidden from screen

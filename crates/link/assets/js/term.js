@@ -6,6 +6,7 @@ import { visible } from "./format.js";
 import { outcome } from "./actions.js";
 
 export const POLL_MS = 1000; // at most one read per second
+// English source texts (term.ended / term.unreadable in the catalogs).
 export const ENDED = "The terminal has ended";
 export const UNREADABLE = "The terminal cannot be read here";
 // What one pane shows at most, whatever a frame claims (10 000 lines/s

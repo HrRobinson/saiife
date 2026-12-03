@@ -8,7 +8,8 @@ import { show } from "../touchprompt.js";
 import { leaveIfUnpaired } from "../unpaired.js";
 import { touch } from "../touch.js";
 import { announce } from "../announce.js";
-import { showResult } from "../a11y.js";
+import { showResult, errorNode, busyWhile } from "../a11y.js";
+import { t } from "../i18n.js";
 
 export function view(client) {
   const select = h("select", { id: "spawn-template", name: "template" });
@@ -20,8 +21,8 @@ export function view(client) {
   const count = h("p", { id: "spawn-count", class: "muted" }, taskCounter("").text);
   // A plain container: what goes in it carries its own role (one alert).
   const out = h("div", {});
-  const now = h("button", { type: "button", class: "primary", disabled: true }, "Start now");
-  const queue = h("button", { type: "button", disabled: true }, "Queue");
+  const now = h("button", { type: "button", class: "primary", disabled: true }, t("spawn.startNow"));
+  const queue = h("button", { type: "button", disabled: true }, t("spawn.queue"));
   let templates = [];
   let inFlight = false;
 
@@ -31,18 +32,18 @@ export function view(client) {
   };
 
   function describe() {
-    const t = templates.find((x) => x.name === select.value);
-    if (!t) return info.replaceChildren();
+    const tpl = templates.find((x) => x.name === select.value);
+    if (!tpl) return info.replaceChildren();
     info.replaceChildren(
-      visible(t.description),
-      needsTouchBadge(t) ? " " : "",
-      needsTouchBadge(t) ? h("span", { class: "badge" }, "needs a touch") : "",
-      t.beta ? " " : "",
-      t.beta ? h("span", { class: "badge" }, "beta") : "",
+      visible(tpl.description),
+      needsTouchBadge(tpl) ? " " : "",
+      needsTouchBadge(tpl) ? h("span", { class: "badge" }, t("spawn.needsTouch")) : "",
+      tpl.beta ? " " : "",
+      tpl.beta ? h("span", { class: "badge" }, t("spawn.beta")) : "",
       " ",
-      h("span", { class: "muted" }, credentialLabel(t)),
-      noticeText(t) ? " " : "",
-      noticeText(t) ? h("span", { class: "muted" }, noticeText(t)) : "",
+      h("span", { class: "muted" }, credentialLabel(tpl)),
+      noticeText(tpl) ? " " : "",
+      noticeText(tpl) ? h("span", { class: "muted" }, noticeText(tpl)) : "",
     );
   }
 
@@ -50,14 +51,14 @@ export function view(client) {
     const a = await client.send(ACTIONS.templates, {});
     if (await leaveIfUnpaired(a)) return;
     if (!a.ok || !Array.isArray(a.result)) {
-      out.replaceChildren(h("p", { class: "error", role: "alert" }, visible(a.message || "Could not load the templates.")));
+      out.replaceChildren(h("p", { class: "error", role: "alert" }, errorNode(a, "spawn.loadFailed")));
       return;
     }
     templates = a.result;
-    select.replaceChildren(...templates.map((t) => h("option", { value: t.name }, templateLabel(t))));
+    select.replaceChildren(...templates.map((tpl) => h("option", { value: tpl.name }, templateLabel(tpl))));
     describe();
     buttons(templates.length > 0);
-    if (templates.length === 0) out.replaceChildren(h("p", { class: "muted" }, "No templates are set up."));
+    if (templates.length === 0) out.replaceChildren(h("p", { class: "muted" }, t("spawn.noTemplates")));
   }
 
   // Mark the field a problem is about, tie the message to it, focus it
@@ -73,7 +74,12 @@ export function view(client) {
     field.focus();
   }
 
-  async function go(startNow) {
+  // A spawn in flight holds off a re-render for a new locale.
+  function go(startNow) {
+    return busyWhile(() => goNow(startNow));
+  }
+
+  async function goNow(startNow) {
     if (inFlight) return;
     const repoProblem = checkRepo(repo.value);
     const taskProblem = repoProblem ? null : checkTask(task.value);
@@ -82,7 +88,7 @@ export function view(client) {
     invalid(null);
     inFlight = true;
     buttons(false);
-    out.replaceChildren(h("p", { class: "muted" }, "Working…"));
+    out.replaceChildren(h("p", { class: "muted" }, t("common.working")));
     const args = spawnArgs(select.value, repo.value, task.value, startNow);
     // After a touch, focus goes to the outcome (the prompt it was on is gone).
     let touched = false;
@@ -108,9 +114,9 @@ export function view(client) {
       return;
     }
     if (o === "needs_touch" || a.rule === "touch_unavailable") {
-      return result(show(a, { action: ACTIONS.spawn, id: "", summary: `Start a box from ${visible(args.template)} for ${visible(args.repo)}` }));
+      return result(show(a, { action: ACTIONS.spawn, id: "", summary: t("spawn.summary", { template: visible(args.template), repo: visible(args.repo) }) }));
     }
-    result(h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")));
+    result(h("p", { class: "error", role: "alert" }, errorNode(a)));
   }
 
   select.addEventListener("change", describe);
@@ -119,7 +125,7 @@ export function view(client) {
     const c = taskCounter(task.value);
     count.replaceChildren(c.text);
     count.className = c.over ? "error" : "muted";
-    if (c.over && !over) announce(`The task is too long: ${c.text}.`);
+    if (c.over && !over) announce(t("spawn.tooLong", { count: c.text }));
     over = c.over;
   });
   now.addEventListener("click", () => go(true));
@@ -129,12 +135,12 @@ export function view(client) {
   return h(
     "section",
     { class: "spawn" },
-    h("h1", {}, "New box"),
+    h("h1", {}, t("spawn.title")),
     h("form", { on: { submit: (ev) => ev.preventDefault() } },
-      h("p", {}, h("label", { for: "spawn-template" }, "Template"), select),
+      h("p", {}, h("label", { for: "spawn-template" }, t("spawn.template")), select),
       info,
-      h("p", {}, h("label", { for: "spawn-repo" }, "Repo"), repo),
-      h("p", {}, h("label", { for: "spawn-task" }, "Task"), task),
+      h("p", {}, h("label", { for: "spawn-repo" }, t("spawn.repo")), repo),
+      h("p", {}, h("label", { for: "spawn-task" }, t("spawn.task")), task),
       count,
       h("p", {}, now, " ", queue),
     ),

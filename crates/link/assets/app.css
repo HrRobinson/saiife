@@ -10,6 +10,9 @@ a{color:var(--accent)}
 header{border-bottom:1px solid var(--line);padding:8px 0}
 nav{display:flex;gap:16px;flex-wrap:wrap}
 nav a{padding:8px 0;font-weight:600}
+.language{display:flex;align-items:center;gap:8px;margin-left:auto}
+.language label{margin:0}
+.language select{width:auto}
 main{padding-top:8px}
 button{font:inherit;min-height:44px;padding:8px 14px;border:1px solid var(--line);border-radius:6px;background:var(--head);color:var(--fg);cursor:pointer}
 button.primary{background:var(--accent);border-color:var(--accent);color:var(--bg)}

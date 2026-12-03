@@ -1,5 +1,6 @@
 // Pure text helpers. No DOM.
 import { isUnsafe } from "./unsafe.js";
+import { t, num } from "./i18n.js";
 
 // Show the characters the shared sanitizer refuses (`is_unsafe_char` in
 // crates/wire/src/text.rs: controls, bidi, zero-width, private use and the
@@ -18,12 +19,13 @@ export function visible(s) {
   return out;
 }
 
+// "5 s", "3 min", "2 h", "1 d" in the active locale (common.seconds ...).
 export function ago(seconds) {
   const s = Math.max(0, Math.floor(seconds));
-  if (s < 60) return `${s} s`;
-  if (s < 3600) return `${Math.floor(s / 60)} min`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h`;
-  return `${Math.floor(s / 86400)} d`;
+  if (s < 60) return t("common.seconds", { n: s });
+  if (s < 3600) return t("common.minutes", { n: Math.floor(s / 60) });
+  if (s < 86400) return t("common.hours", { n: Math.floor(s / 3600) });
+  return t("common.days", { n: Math.floor(s / 86400) });
 }
 
 export function runtime(started, now) {
@@ -34,16 +36,22 @@ export function short(hex, n = 8) {
   return String(hex).slice(0, n);
 }
 
-export function bytes(n) {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1048576).toFixed(1)} MiB`;
-  return `${(n / 1073741824).toFixed(1)} GiB`;
+// One decimal in the active locale ("2.0", "2,0").
+export function dec1(x) {
+  return num(x, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 }
 
-// "1 file", "2 files".
+export function bytes(n) {
+  if (n < 1024) return `${num(n)} B`;
+  if (n < 1024 * 1024) return `${dec1(n / 1024)} KiB`;
+  if (n < 1024 * 1024 * 1024) return `${dec1(n / 1048576)} MiB`;
+  return `${dec1(n / 1073741824)} GiB`;
+}
+
+// "1 file", "2 files": English words given by the caller (the screens use
+// catalog plurals instead); the number is in the active locale.
 export function plural(n, one, many = `${one}s`) {
-  return `${n} ${n === 1 ? one : many}`;
+  return `${num(n)} ${n === 1 ? one : many}`;
 }
 
 // A digit code as spaced digits ("042917" -> "0 4 2 9 1 7"), so a screen

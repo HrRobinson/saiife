@@ -9,9 +9,10 @@ import { counter } from "../overviewlogic.js";
 import { show } from "../touchprompt.js";
 import { leaveIfUnpaired } from "../unpaired.js";
 import { touch } from "../touch.js";
-import { poller, render as renderTerm, lines as termLines, ENDED, UNREADABLE } from "../term.js";
+import { poller, render as renderTerm, lines as termLines } from "../term.js";
 import { announce } from "../announce.js";
-import { pauseControl, isPaused, setText, showResult } from "../a11y.js";
+import { pauseControl, isPaused, setText, showResult, errorNode, withReason, busyWhile } from "../a11y.js";
+import { t, errorText } from "../i18n.js";
 
 // The pane: one <pre> of text, no controls. Polled while the page is
 // visible and not paused, at most once per second; stops when the box's
@@ -20,10 +21,10 @@ import { pauseControl, isPaused, setText, showResult } from "../a11y.js";
 // only its text changes, and only when the screen did.
 function terminal(client, id) {
   const pre = renderTerm(null, h, { tabindex: 0, role: "region", "aria-labelledby": "term-title" });
-  const note = h("p", { class: "muted", role: "status", "aria-live": "polite" }, "Loading the terminal…");
+  const note = h("p", { class: "muted", role: "status", "aria-live": "polite" }, t("term.loading"));
   let shown = null;
-  const pause = pauseControl("Pause updates", (paused) => {
-    setText(note, paused ? "Updates paused." : "Read only. Updated every second.");
+  const pause = pauseControl(t("common.pauseUpdates"), (paused) => {
+    setText(note, paused ? t("common.updatesPaused") : t("steer.readOnly"));
     if (!paused) p.tick();
   });
   const p = poller({
@@ -34,7 +35,14 @@ function terminal(client, id) {
       if (error) {
         if (await leaveIfUnpaired(error)) return p.stop();
         // Stopped for good: a plain sentence. Busy: say so and keep trying.
-        setText(note, failed ? `${UNREADABLE}. ${visible(error.message || "")}`.trim() : "The terminal is busy; trying again.");
+        if (!failed) setText(note, t("steer.termBusy"));
+        else if (!error.message) setText(note, t("term.unreadableBecause", { why: "" }).trim());
+        else {
+          // Trimmed as before; nodes only when the reason carries a lang span.
+          const text = t("term.unreadableBecause", { why: errorText(error) }).trim();
+          const plain = errorNode(error).every((x) => typeof x === "string");
+          setText(note, text, plain ? undefined : withReason("term.unreadableBecause", error));
+        }
         return;
       }
       const ls = termLines(screen);
@@ -44,13 +52,13 @@ function terminal(client, id) {
         pre.replaceChildren(...ls);
       }
       // The status line is a live region: written only when it changes.
-      setText(note, ended ? ENDED : isPaused(pause) ? "Updates paused." : "Read only. Updated every second.");
+      setText(note, ended ? t("term.ended") : isPaused(pause) ? t("common.updatesPaused") : t("steer.readOnly"));
     },
   });
   p.start();
   window.addEventListener("hashchange", () => p.stop(), { once: true });
   // The pause button sits after the pane: nothing inside the pane can act.
-  return [h("section", { class: "terminal" }, h("h2", { id: "term-title" }, "Terminal"), pre, note), h("p", {}, pause)];
+  return [h("section", { class: "terminal" }, h("h2", { id: "term-title" }, t("term.title")), pre, note), h("p", {}, pause)];
 }
 
 export function view(client, id) {
@@ -60,10 +68,15 @@ export function view(client, id) {
   const count = h("p", { id: "steer-count", class: "muted" }, counter("").text);
   // A plain container: what goes in it carries its own role (one alert).
   const out = h("div", {});
-  const send = h("button", { type: "submit", class: "primary" }, "Send message");
+  const send = h("button", { type: "submit", class: "primary" }, t("steer.send"));
 
-  async function run(action, args, summary, okText) {
-    out.replaceChildren(h("p", { class: "muted" }, "Working…"));
+  // An action in flight holds off a re-render for a new locale.
+  function run(...a) {
+    return busyWhile(() => runNow(...a));
+  }
+
+  async function runNow(action, args, summary, okText) {
+    out.replaceChildren(h("p", { class: "muted" }, t("common.working")));
     // After a touch, focus goes to the outcome (the prompt it was on is gone).
     let touched = false;
     const result = (node) => showResult(out, node, touched);
@@ -84,7 +97,7 @@ export function view(client, id) {
       announce(okText, { force: true });
       return;
     }
-    result(h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")));
+    result(h("p", { class: "error", role: "alert" }, errorNode(a)));
   }
 
   let over = false;
@@ -94,14 +107,14 @@ export function view(client, id) {
     count.className = c.over ? "error" : "muted";
     send.disabled = c.over;
     input.setAttribute("aria-invalid", String(c.over));
-    if (c.over && !over) announce(`The message is too long: ${c.text}.`);
+    if (c.over && !over) announce(t("steer.tooLong", { count: c.text }));
     over = c.over;
   });
   const submit = (ev) => {
     ev.preventDefault();
     const msg = input.value;
     if (msg === "" || counter(msg).over) return;
-    run(ACTIONS.steer, { id, msg }, "Send a message to the box", "Message sent.");
+    run(ACTIONS.steer, { id, msg }, t("touch.whatSteer"), t("steer.sent"));
   };
   const simple = (label, action, okText, cls, ask) =>
     h("button", {
@@ -118,15 +131,15 @@ export function view(client, id) {
   return h(
     "section",
     { class: "steer" },
-    h("h1", {}, `Steer ${visible(id)}`),
-    h("p", {}, h("a", { href: "#/overview" }, "Back to the overview")),
-    h("form", { on: { submit } }, h("label", { for: "steer-msg" }, "Message to the box"), input, count, h("p", {}, send)),
+    h("h1", {}, t("steer.title", { id: visible(id) })),
+    h("p", {}, h("a", { href: "#/overview" }, t("common.backToOverview"))),
+    h("form", { on: { submit } }, h("label", { for: "steer-msg" }, t("steer.messageLabel")), input, count, h("p", {}, send)),
     h(
       "div",
       { class: "actions" },
-      simple("Pause box", ACTIONS.pause, "Box paused.", ""),
-      simple("Resume box", ACTIONS.resume, "Box resumed.", ""),
-      simple("Stop box", ACTIONS.stop, "Box stopped.", "danger", "Stop this box?"),
+      simple(t("steer.pause"), ACTIONS.pause, t("steer.paused"), ""),
+      simple(t("steer.resume"), ACTIONS.resume, t("steer.resumed"), ""),
+      simple(t("steer.stop"), ACTIONS.stop, t("steer.stopped"), "danger", t("steer.confirmStop")),
     ),
     out,
     ...terminal(client, id),
