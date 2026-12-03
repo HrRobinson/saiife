@@ -94,9 +94,13 @@ zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
 # Data Shield (plan 47): the logic behind the `blind.*` ops (tokio-free).
 # The daemon only wires I/O. Linux only in this release.
 saiife-shield = { path = "../shield" }
-# The Postgres source (plan 47 R47-4): local only, no TLS crate (default
-# features: the tokio runtime glue). 0.7.18 is from 2026-06-12.
+# The Postgres source (plan 47 R47-4; default features: the tokio runtime
+# glue). No TLS crate of its own: a remote host uses the daemon's rustls
+# (plan 55, blind/pg_tls.rs). 0.7.18 is from 2026-06-12.
 tokio-postgres = "=0.7.18"
+# Reads the PEM CA file of a remote Postgres source (plan 55 R55-3); the
+# version rustls already locks (no new crate; rustls-pemfile is unmaintained).
+rustls-pki-types = { version = "=1.15.1", features = ["std"] }
 # Streams the Postgres rows (`RowStream` is a `Stream`); as in Cargo.lock.
 futures-util = { version = "=0.3.34", default-features = false }
 # The name-detector helper's file check (plan 47 Task 4, R47-11: F2 as for

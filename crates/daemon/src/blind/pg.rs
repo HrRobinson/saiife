@@ -1,5 +1,7 @@
-//! The Postgres source (R47-4): `tokio-postgres` without TLS, so a Unix
-//! socket dir or a loopback host only. The session is read only; each
+//! The Postgres source (R47-4): `tokio-postgres` without TLS for a Unix
+//! socket dir or a loopback host; a host on another machine only over TLS
+//! verified against the admin's CA file, with channel binding (plan 55
+//! R55-1, R55-2; [`super::pg_tls`]). The session is read only; each
 //! table is read inside `BEGIN READ ONLY` with `SELECT <listed columns>`
 //! through `query_raw`, and its rows stream into a bounded
 //! `std::sync::mpsc::sync_channel` that the blocking build thread drains
@@ -9,7 +11,8 @@
 //! Errors are fixed texts with the table name and at most a SQLSTATE code:
 //! a server message can quote a value.
 
-use crate::ops::Ctx;
+use super::pg_tls::{self, PgTls, PgTlsOpts, TlsOutcome};
+use crate::ops::{Ctx, Mode};
 use crate::vault::{Kind, VaultState};
 use futures_util::StreamExt;
 use saiife_policy::blind::BlindSource;
@@ -18,6 +21,7 @@ use saiife_shield::ShieldError;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_postgres::config::{ChannelBinding, SslMode};
 use tokio_postgres::types::Type;
 use zeroize::Zeroizing;
 
@@ -27,6 +31,9 @@ pub const CHANNEL_ROWS: usize = 4096;
 const FILE: &str = "postgres";
 const ENDED: &str = "the database connection ended early";
 const READ: &str = "could not read the table";
+const CONNECT: &str = "could not connect to the database";
+/// A host on another machine without `tls` (R55-1).
+pub const REMOTE_NEEDS_TLS: &str = "a remote Postgres host needs tls.ca_file";
 
 /// How long one session step may wait for the server (the read-only
 /// `SET`, each table's prepare, a read's `BEGIN` and `ROLLBACK`); the
@@ -280,6 +287,42 @@ fn password(ctx: &Ctx, name: &str) -> Result<Zeroizing<String>, String> {
     Ok(p)
 }
 
+/// A failed TLS connect as a fixed text (R55-4), by what the connector
+/// recorded and the error's kind and cause type, never its message. Before
+/// a handshake, a refusal with a cause that is not I/O is the library's
+/// "no TLS" ([`pg_tls::TLS_REFUSED`]); a certificate that did not verify is
+/// [`pg_tls::TLS_UNTRUSTED`]. After a verified handshake, a login the
+/// library refuses with a cause that is not I/O is its want of channel
+/// binding ([`pg_tls::CB_REFUSED`]): the only such refusal there (an
+/// unsupported method or SASL mechanism, or a server that does not bind).
+fn tls_err(outcome: TlsOutcome, e: &tokio_postgres::Error) -> String {
+    let source = std::error::Error::source(e);
+    let io_kind = source
+        .and_then(|s| s.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind);
+    let refused = source.is_some() && io_kind.is_none();
+    // The server hung up (with or without a TLS close).
+    let ended = e.is_closed()
+        || matches!(
+            io_kind,
+            Some(
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            )
+        );
+    match outcome {
+        TlsOutcome::NotStarted if refused => pg_tls::TLS_REFUSED.to_string(),
+        TlsOutcome::NotStarted => pg_err(CONNECT, e),
+        TlsOutcome::Untrusted => pg_tls::TLS_UNTRUSTED.to_string(),
+        TlsOutcome::Started => CONNECT.to_string(),
+        TlsOutcome::Verified if e.as_db_error().is_some() => pg_err(CONNECT, e),
+        TlsOutcome::Verified if ended => ENDED.to_string(),
+        TlsOutcome::Verified if refused => pg_tls::CB_REFUSED.to_string(),
+        TlsOutcome::Verified => CONNECT.to_string(),
+    }
+}
+
 /// One table's query, prepared at connect time.
 #[derive(Clone)]
 struct Plan {
@@ -288,10 +331,22 @@ struct Plan {
     kinds: Vec<ColKind>,
 }
 
-/// Connects to the policy's local database (a socket dir or a loopback
-/// host; a remote one is a later stage) and reads each table's columns.
-/// The rows are read later, by the build, one table at a time.
+/// [`pg_source_with`] without TLS settings: a socket dir or a loopback host.
 pub async fn pg_source(ctx: &Ctx, src: &BlindSource) -> Result<PgSource, String> {
+    pg_source_with(ctx, src, None).await
+}
+
+/// Connects to the policy's database and reads each table's columns; the
+/// rows are read later, by the build, one table at a time. A socket dir or
+/// a loopback host without `tls` connects in clear; any other host needs
+/// `tls` (R55-1). With `tls`, the CA file is read now (in locked mode it
+/// must be root's, R55-3), the server must accept TLS and verify to that
+/// file only, and the login must be channel bound (R55-2).
+pub async fn pg_source_with(
+    ctx: &Ctx,
+    src: &BlindSource,
+    tls: Option<&PgTlsOpts>,
+) -> Result<PgSource, String> {
     let BlindSource::Postgres {
         host,
         port,
@@ -304,9 +359,17 @@ pub async fn pg_source(ctx: &Ctx, src: &BlindSource) -> Result<PgSource, String>
         return Err("not a Postgres source".to_string());
     };
     let socket = host.starts_with('/');
-    if !socket && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
-        return Err("remote Postgres needs TLS, which is a later stage".to_string());
-    }
+    let local = socket || matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
+    let tls = match tls {
+        // Postgres never speaks TLS on a Unix socket.
+        Some(_) if socket => return Err(pg_tls::TLS_REFUSED.to_string()),
+        Some(o) => {
+            let roots = pg_tls::load_ca(&o.ca_file, ctx.mode == Mode::Locked)?;
+            Some(PgTls::new(roots, o.server_name.as_deref().unwrap_or(host))?)
+        }
+        None if !local => return Err(REMOTE_NEEDS_TLS.to_string()),
+        None => None,
+    };
     let pass = password(ctx, password_secret)?;
     let mut cfg = tokio_postgres::Config::new();
     if socket {
@@ -322,15 +385,34 @@ pub async fn pg_source(ctx: &Ctx, src: &BlindSource) -> Result<PgSource, String>
         .password(pass.as_bytes())
         .application_name("saiife-blind")
         .connect_timeout(Duration::from_secs(10));
-    let (client, conn) = cfg
-        .connect(tokio_postgres::NoTls)
-        .await
-        .map_err(|e| pg_err("could not connect to the database", &e))?;
+    // A connection's error is the session's end; each read reports its own.
+    let client = match tls {
+        Some(tls) => {
+            cfg.ssl_mode(SslMode::Require)
+                .channel_binding(ChannelBinding::Require);
+            // The connect timeout bounds the TCP connect only: the whole
+            // TLS connect is bounded too, so a stalled handshake is not a hang.
+            let (client, conn) = tokio::time::timeout(step_timeout(), cfg.connect(tls.clone()))
+                .await
+                .map_err(|_| NO_ANSWER.to_string())?
+                .map_err(|e| tls_err(tls.outcome(), &e))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            client
+        }
+        None => {
+            let (client, conn) = cfg
+                .connect(tokio_postgres::NoTls)
+                .await
+                .map_err(|e| pg_err(CONNECT, &e))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            client
+        }
+    };
     drop(pass);
-    tokio::spawn(async move {
-        // Its error is the session's end; each read reports its own.
-        let _ = conn.await;
-    });
     bounded(client.batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"))
         .await
         .map_err(|e| step_err("", "could not make the session read only", &e))?;

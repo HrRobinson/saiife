@@ -89,8 +89,9 @@ saiife blind init --dataset sales --file customers.csv \
   --cloud-secret anthropic --yes
 ```
 
-- **Data.** A csv, xlsx or sqlite file, or a Postgres on this machine (a unix
-  socket directory or loopback). A Postgres on another host is refused.
+- **Data.** A csv, xlsx or sqlite file, or a Postgres database: on this
+  machine (a unix socket directory or loopback), or on another host over
+  verified TLS (below).
 - **Columns.** The classifier proposes a class for every column (identifier,
   quasi, sensitive, free_text, public); you accept or change them
   (`--accept-guesses`, `--class table.column=class`, `--public`, `--alias`).
@@ -114,6 +115,50 @@ identify one record.
 refuse to loosen k, users or approvers. That change needs a hand edit of the
 policy file, then `saiife policy reload`. In locked mode `init` must run as root
 (`sudo saiife blind init`), because the policy drop-in directory is root-owned.
+
+### Postgres on another host
+
+A dataset can be read from a Postgres server on another machine, such as the
+company's database server. The snapshot is the real data, so it never crosses
+the network in clear or to a server saiife cannot verify:
+
+- **TLS is required.** Name the CA that signed the database server's
+  certificate in the dataset's source:
+
+  ```toml
+  [blind.dataset.source]
+  kind = "postgres"
+  host = "db.internal"
+  dbname = "crm"
+  user = "saiife_ro"
+  password_secret = "crm-db"
+  tables = ["customers"]
+  tls = { ca_file = "/etc/saiife/crm-db-ca.pem" }
+  ```
+
+  Without `tls`, a host that is not this machine is refused.
+- **Only that CA is trusted.** The server's certificate must be signed by a
+  certificate in `ca_file`; the system's public CAs are not used. The file is
+  PEM, at most 64 KiB and 32 certificates. In locked mode it must be owned by
+  root and writable by no one else (as the policy files are). It is read again
+  at every connect.
+- **The name must match.** The certificate must carry the host name. When the
+  host is an IP address, or the certificate uses another name, set it:
+  `tls = { ca_file = "…", server_name = "db.internal" }`.
+- **The login is bound to TLS.** saiife logs in with SCRAM-SHA-256-PLUS
+  (channel binding), so the password is useless to anyone in the middle, even
+  one holding another certificate from the same CA. The database user needs a
+  SCRAM password (`password_encryption = scram-sha-256`); a connection pooler
+  must support SCRAM-SHA-256-PLUS too.
+
+What the refusals mean:
+
+| Message | What to check |
+| --- | --- |
+| the database's TLS certificate is not trusted (check [blind.dataset] tls.ca_file and the host name) | `ca_file` holds the right CA; the host or `server_name` is a name on the certificate |
+| the database does not accept TLS | `ssl = on` in the server's `postgresql.conf` |
+| the database cannot bind the login to TLS (it needs SCRAM-SHA-256-PLUS) | the user's password is SCRAM; no pooler in between that lacks SCRAM-SHA-256-PLUS |
+| tls.ca_file is not a usable CA file | the path is absolute, the file is PEM certificates, and (locked mode) root's |
 
 ## Asking
 
@@ -237,7 +282,6 @@ kept name is recorded the same way, by keyed hash.
 - No touch-gated reveal of Identifier values (a later release).
 - No macOS or Windows host: those users ask the Linux server.
 - No subscription login for the planner: API keys only.
-- No Postgres on another host.
 
 ## Name detector
 

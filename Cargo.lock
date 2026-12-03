@@ -2595,6 +2595,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "rustls",
+ "rustls-pki-types",
  "saiife-audit",
  "saiife-boxes",
  "saiife-boxhost",

@@ -14,6 +14,7 @@ pub mod ner;
 pub mod ops;
 pub mod outbox;
 pub mod pg;
+pub mod pg_tls;
 pub mod touch;
 
 use saiife_ipc::msg::ErrorCode;
