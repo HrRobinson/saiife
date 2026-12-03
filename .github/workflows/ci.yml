@@ -93,6 +93,9 @@ jobs:
       - name: box manager and box.* ops (fake VM)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
+          # Its own temp base: the workspace test step that would make it may
+          # have been skipped (an earlier failure), and this step still runs.
+          mkdir -p "$SAIIFE_TEST_TMP"
           cargo test -p saiife-boxes --features fake --no-fail-fast
           cargo test -p saiife-boxhost --features fake --no-fail-fast
           cargo test -p saiife-daemon --features fake-vmm --test boxes
