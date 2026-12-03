@@ -13,6 +13,9 @@ pub const ROOT_DISK: &str = "root.qcow2";
 /// guest. Spawn places it in the record dir; `ChVmm::create` moves it here
 /// (`repo_handover`).
 pub const REPO_DISK: &str = "repo.img";
+/// VMM-shared runtime: a calculator VM's read-only data disk (plan 52),
+/// written by the daemon, attached `readonly=on`, hashed on every boot.
+pub const DATA_DISK: &str = "data.img";
 /// Daemon-trusted state: the box's terminal recording (plan 38, R15), in
 /// its record dir only (`layout::record_dir`).
 pub const TERM_CAST: &str = "term.cast";
@@ -67,6 +70,10 @@ impl BoxPaths {
     /// VMM-shared runtime ([`REPO_DISK`]): the VMM opens it read-write.
     pub fn repo_disk(&self) -> PathBuf {
         self.file(REPO_DISK)
+    }
+    /// VMM-shared runtime ([`DATA_DISK`]): the VMM opens it read-only.
+    pub fn data_disk(&self) -> PathBuf {
+        self.file(DATA_DISK)
     }
     pub fn snapshot_dir(&self) -> PathBuf {
         self.file("snapshot")

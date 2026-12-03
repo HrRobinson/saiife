@@ -98,6 +98,15 @@ fn spawn_starts_when_room() {
 }
 
 #[test]
+fn manager_specs_have_no_data() {
+    // Plan 52 R52-1: only the calculator host sets `VmSpec.data`; every
+    // box the manager makes is an agent box.
+    let w = world(2);
+    let a = w.spawn("do the thing");
+    assert_eq!(w.vmm.saw_data(&a.id), Some(None));
+}
+
+#[test]
 fn spawn_queues_when_full() {
     let w = world(1);
     w.spawn("a");

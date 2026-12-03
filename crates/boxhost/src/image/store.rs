@@ -447,6 +447,7 @@ impl ImageResolver for Store {
             }
         };
         let agents = m.agent_names();
+        let shield_calc = m.is_shield_calc();
         Ok(ResolvedImage {
             id,
             raw,
@@ -454,6 +455,7 @@ impl ImageResolver for Store {
             virtual_gib: m.virtual_gib,
             boot,
             agents,
+            shield_calc,
         })
     }
 }
@@ -728,6 +730,7 @@ mod tests {
                     fw: w.root.join("vmm/CLOUDHV.fd"),
                 },
                 agents: vec!["claude-code".into()],
+                shield_calc: false,
             }
         );
         assert_eq!(store.resolve(&ImageRef::Pinned(a.id.clone())).unwrap(), got);
@@ -854,6 +857,7 @@ mod tests {
                     cmdline: "console=ttyS0 root=/dev/vda1".into(),
                 },
                 agents: vec!["claude-code".into()],
+                shield_calc: false,
             }
         );
     }
