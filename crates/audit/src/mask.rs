@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn github_token_glued_to_another_token_masked_in_one_pass() {
+    fn github_token_glued_to_another_token_masked() {
         let glued = format!("ghp_{}github_pat_{}", "a".repeat(36), "B".repeat(40));
         let once = super::mask(&glued);
         assert!(!once.contains("aaaa") && !once.contains("BBBB"), "{once}");
@@ -160,11 +160,29 @@ mod tests {
     }
 
     #[test]
-    fn url_credential_behind_quoted_assignment_masked_in_one_pass() {
+    fn url_credential_behind_quoted_assignment_masked_by_a_later_pass() {
         assert_eq!(super::mask("x://TOKEN='a/b'@host"), "x://[MASKED]@host");
         let glued = format!("ghp_{}github_pat_{}", "a".repeat(36), "B".repeat(40));
         mask(&glued);
         mask("x://TOKEN='a/b'@host");
+    }
+
+    /// The `\w*` tail on its own, without the repeated passes: one pass
+    /// masks a GitHub token followed by a word character. With a trailing
+    /// `\b` the `ghp_` rule matched none of these, and only a second pass
+    /// (after the `github_pat_` rule) could catch the first.
+    #[test]
+    fn github_token_followed_by_a_word_char_masked_by_a_single_pass() {
+        for input in [
+            format!("ghp_{}github_pat_{}", "a".repeat(36), "B".repeat(40)),
+            format!("ghp_{}_suffix", "a".repeat(36)),
+            format!("ghp_{}é", "a".repeat(36)),
+            format!("github_pat_{}é", "B".repeat(40)),
+        ] {
+            let mut out = input.clone();
+            assert!(mask_pass(&mut out), "{input}");
+            assert_eq!(out, MASK, "{input}");
+        }
     }
 
     #[test]
