@@ -4071,3 +4071,31 @@ fn identifier_bisection_routes_refused() {
         prepares(&ok(sql).sql);
     }
 }
+
+/// Red-team F-2 follow-up (ruling, fail closed): ORDER BY an Identifier or
+/// a person's name column ranks people even without a LIMIT, so it is
+/// refused; ordering by an aggregate or a plain column stays.
+#[test]
+fn order_by_identifier_or_name_refused() {
+    for sql in [
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city, c.cpr ORDER BY c.cpr",
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city, c.email \
+         ORDER BY c.email",
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city, c.last_name \
+         ORDER BY c.last_name DESC",
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city, c.first_name \
+         ORDER BY c.first_name",
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city, c.phone \
+         ORDER BY c.phone LIMIT 1",
+        "WITH t AS (SELECT c.city AS city, c.cpr AS k FROM customers c) \
+         SELECT t.city, COUNT(*) AS n FROM t GROUP BY t.city, t.k ORDER BY t.k",
+    ] {
+        assert_eq!(refused(sql), ErrorClass::IdentifierOutput, "{sql}");
+    }
+    for sql in [
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city ORDER BY n DESC",
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city ORDER BY c.city",
+    ] {
+        prepares(&ok(sql).sql);
+    }
+}

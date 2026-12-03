@@ -99,7 +99,9 @@
 //!   `identifier_output` in WHERE and HAVING (BETWEEN and LIKE have no
 //!   route). Equality (`= :pN`, `<>`, `IN`) stays. An ISO-date literal is
 //!   accepted only against a DATE value that is not an Identifier
-//!   (`literal_not_allowed` otherwise).
+//!   (`literal_not_allowed` otherwise). `ORDER BY` an Identifier value or
+//!   a person's name column ([`crate::public::person_name_part`]) is
+//!   `identifier_output`, with or without a `LIMIT`.
 //! - `GROUP BY` plain columns or date expressions; `HAVING` an AND of
 //!   `aggregate op (:pN | literal)`; `ORDER BY` any item above, ASC/DESC;
 //!   `LIMIT n` with an integer literal `n >= 1`, or (plan 49 R49-4, the
@@ -1519,6 +1521,16 @@ impl<'a> Walk<'a> {
                 let it = self.term(&mut o.expr, &sc, true)?;
                 if self.structural(&it) {
                     return construct();
+                }
+                // Red-team F-2 follow-up (fail closed): an order on an
+                // Identifier or a person's name column ranks people, with
+                // or without a LIMIT.
+                let name_like = it
+                    .origin
+                    .as_ref()
+                    .is_some_and(|(_, c)| crate::public::person_name_part(c));
+                if it.ident || name_like {
+                    return fail(ErrorClass::IdentifierOutput);
                 }
                 // R49-4: under a LIMIT, every key is an output column (the
                 // executor compares the cut rows on them).

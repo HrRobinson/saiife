@@ -1157,7 +1157,15 @@ mod tests {
         assert_eq!(value_forms("12 34"), vec!["12 34", "1234"]);
         assert_eq!(
             value_forms("Søren Ærø"),
-            vec!["soeren aeroe", "aeroe soeren", "soren aero", "aero soren"]
+            vec![
+                "soeren aeroe",
+                "aeroe soeren",
+                "soren aero",
+                "aero soren",
+                // Red-team F-6: the look-alike skeleton.
+                "soren aro",
+                "aro soren"
+            ]
         );
         assert!(window_forms("a b c d").is_empty());
         // R-22: at most 64 windows per value.
