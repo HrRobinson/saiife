@@ -1,0 +1,207 @@
+//! Verify org heads: the genesis statement and each next statement (spec 6.1,
+//! 6.3, 6.5, 8.2). Pure: the caller stores the returned head.
+//!
+//! `verify_next` checks, stopping at the first failure:
+//! 0. shape: `Statement::check` and `OrgState::validate` on the incoming
+//!    state (`Malformed`), so untrusted input never reaches `preimage`;
+//! 1. chain: same org, `seq` = head + 1, `prev` = head hash (`Chain`); then
+//!    the validity window (`Malformed`);
+//! 2. the diff fits the kind (`Kind`);
+//! 3. every signature: the signer and credential are looked up in the
+//!    **head** state, so a key added by this statement can't sign it; rp id
+//!    `saiife.com` is always refused (`HubRp`), `workspace.saiife.com` only
+//!    signs statements that grant nothing (`WebGrant`), then the touch itself
+//!    with UV (`Touch`);
+//! 4. distinct signers by role reach what the diff needs (`Threshold`);
+//! 5. freshness (`Expired`).
+//!
+//! Self-removal: `Diff::self_removal_of` is set both when a member leaves and
+//! when a member only trims their own credentials or device keys. Either way
+//! that member's own signature is enough (spec 6.3), even for an admin or
+//! owner; `OrgState::validate` keeps the owners at or above `root_threshold`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use saiife_touch::verify::verify_parts;
+use saiife_touch::{Assertion, TouchError};
+
+use crate::diff::{diff, kind_matches, Diff};
+use crate::error::OrgError;
+use crate::state::{Kind, Member, OrgState, Role};
+use crate::statement::{OrgSig, SignedStatement, Statement};
+
+/// A verified head: the statement a machine holds and verifies forward from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head {
+    /// Hash of the genesis statement.
+    pub org_id: String,
+    pub statement: Statement,
+    pub hash: String,
+}
+
+/// The app's touch key (grants allowed).
+pub const RP_APP: &str = "app.saiife.local";
+/// The CLI's FIDO2 key (grants allowed).
+pub const RP_CLI: &str = "org.saiife.local";
+/// The Workspace roster credential: power-removing statements only.
+pub const RP_WEB: &str = "workspace.saiife.com";
+/// Hub sign-in passkeys: never an org signature.
+pub const RP_HUB: &str = "saiife.com";
+/// The longest `valid_until - issued_at`.
+pub const MAX_VALIDITY: u64 = 30 * 86_400;
+
+/// `check`, then `validate` on the carried state.
+fn check_shape(st: &Statement) -> Result<(), OrgError> {
+    st.check()?;
+    st.state.validate()
+}
+
+/// `valid_from <= valid_until` and `valid_until - issued_at <= MAX_VALIDITY`.
+fn check_window(st: &Statement) -> Result<(), OrgError> {
+    let span = st
+        .valid_until
+        .checked_sub(st.issued_at)
+        .ok_or(OrgError::Malformed)?;
+    if span > MAX_VALIDITY || st.valid_from > st.valid_until {
+        return Err(OrgError::Malformed);
+    }
+    Ok(())
+}
+
+/// Verifies one touch against `roster`: the named member must hold the
+/// asserting credential there. Returns the member.
+fn verify_touch<'a>(
+    roster: &'a OrgState,
+    member: &str,
+    asr: &Assertion,
+    challenge: &[u8; 32],
+    grants: bool,
+) -> Result<&'a Member, OrgError> {
+    let unknown = OrgError::Touch(TouchError::UnknownCredential);
+    let m = roster
+        .members
+        .iter()
+        .find(|m| m.id == member)
+        .ok_or(unknown)?;
+    let cred = m
+        .credentials
+        .iter()
+        .find(|c| c.id == asr.credential_id())
+        .ok_or(unknown)?;
+    match cred.rp_id.as_str() {
+        RP_HUB => return Err(OrgError::HubRp),
+        RP_WEB if grants => return Err(OrgError::WebGrant),
+        RP_APP | RP_CLI | RP_WEB => {}
+        _ => return Err(OrgError::Touch(TouchError::Mismatch)),
+    }
+    verify_parts(cred, asr, &cred.rp_id, challenge, true)?;
+    Ok(m)
+}
+
+/// Whether the distinct `signers` (id -> role in the head) cover `d`.
+fn enough(head: &OrgState, d: &Diff, signers: &BTreeMap<&str, Role>) -> bool {
+    if let Some(who) = &d.self_removal_of {
+        if signers.contains_key(who.as_str()) {
+            return true;
+        }
+    }
+    let owners = signers.values().filter(|r| **r == Role::Owner).count();
+    let admins = signers
+        .values()
+        .filter(|r| matches!(r, Role::Owner | Role::Admin))
+        .count();
+    admins >= 1
+        && (!d.touches_root || owners >= usize::from(head.root_threshold))
+        && (!d.touches_policy || admins >= usize::from(head.policy_threshold))
+}
+
+/// Verifies the genesis statement (`seq` 0): only and every owner it lists
+/// signs, at least `root_threshold` of them, through the app or CLI rp.
+pub fn verify_genesis(s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
+    let st = &s.statement;
+    check_shape(st)?;
+    if st.seq != 0 || !st.prev.is_empty() {
+        return Err(OrgError::Chain);
+    }
+    check_window(st)?;
+    if st.kind != Kind::Root {
+        return Err(OrgError::Kind);
+    }
+    let challenge = st.challenge();
+    let mut signed = BTreeSet::new();
+    for sig in &s.sigs {
+        match sig {
+            OrgSig::Touch { member, assertion } => {
+                // Genesis creates every grant: a web credential is refused.
+                let m = verify_touch(&st.state, member, assertion, &challenge, true)?;
+                if m.role != Role::Owner {
+                    return Err(OrgError::Threshold);
+                }
+                signed.insert(m.id.as_str());
+            }
+            OrgSig::Recovery { .. } => return Err(OrgError::Threshold),
+        }
+    }
+    let owners: BTreeSet<&str> = st
+        .state
+        .members
+        .iter()
+        .filter(|m| m.role == Role::Owner)
+        .map(|m| m.id.as_str())
+        .collect();
+    if signed != owners || signed.len() < usize::from(st.state.root_threshold) {
+        return Err(OrgError::Threshold);
+    }
+    if now > st.valid_until {
+        return Err(OrgError::Expired);
+    }
+    let hash = st.hash();
+    Ok(Head {
+        org_id: hash.clone(),
+        statement: st.clone(),
+        hash,
+    })
+}
+
+/// Verifies `s` as the statement after `head` (see the module doc for the
+/// order of checks) and returns the new head.
+pub fn verify_next(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
+    let st = &s.statement;
+    let prev = &head.statement;
+    check_shape(st)?;
+
+    if st.org != prev.org || prev.seq.checked_add(1) != Some(st.seq) || st.prev != head.hash {
+        return Err(OrgError::Chain);
+    }
+    check_window(st)?;
+
+    let d = diff(&prev.state, &st.state, prev.valid_until, st.valid_until);
+    if !kind_matches(st.kind, &d) {
+        return Err(OrgError::Kind);
+    }
+
+    let challenge = st.challenge();
+    let mut signers = BTreeMap::new();
+    for sig in &s.sigs {
+        match sig {
+            OrgSig::Touch { member, assertion } => {
+                let m = verify_touch(&prev.state, member, assertion, &challenge, d.grants)?;
+                signers.insert(m.id.as_str(), m.role);
+            }
+            // The recovery path is a later task; here it signs nothing.
+            OrgSig::Recovery { .. } => return Err(OrgError::Threshold),
+        }
+    }
+    if !enough(&prev.state, &d, &signers) {
+        return Err(OrgError::Threshold);
+    }
+
+    if now > st.valid_until {
+        return Err(OrgError::Expired);
+    }
+    Ok(Head {
+        org_id: head.org_id.clone(),
+        statement: st.clone(),
+        hash: st.hash(),
+    })
+}
