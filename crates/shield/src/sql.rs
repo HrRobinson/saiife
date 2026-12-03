@@ -467,7 +467,12 @@ pub struct Validated {
     /// WHERE, HAVING, joins, CTEs, sub-queries), first-seen order, no
     /// duplicates. Never an alias, a CTE name or a literal: the template's
     /// qualifier and schema words are derived from these only.
+    /// An empty column is a table read with no column named (the table of
+    /// a `COUNT(*)` scalar sub-query).
     pub columns_read: Vec<(String, String)>,
+    /// The outermost block returns exactly one row: it aggregates without
+    /// GROUP BY, or it has no FROM (red-team F-10).
+    pub one_row: bool,
 }
 
 /// One outermost output column as the validator walked it (snapshot
@@ -673,6 +678,7 @@ fn validate_cols(
         sub_halves: Vec::new(),
         scalar_block: false,
         read: RefCell::new(Vec::new()),
+        one_row: false,
     };
     let out = w.query(&mut q, true)?;
     // Plan 45 final review part 3 (ruling F-h): a date range applied by one
@@ -784,6 +790,7 @@ fn validate_cols(
                 }
                 read
             },
+            one_row: w.one_row,
         },
         out.len(),
     ))
@@ -1247,6 +1254,8 @@ struct Walk<'a> {
     scalar_block: bool,
     /// Every snapshot column a reference resolved to ([`Validated::columns_read`]).
     read: RefCell<Vec<(String, String)>>,
+    /// [`Validated::one_row`].
+    one_row: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -1589,6 +1598,11 @@ impl<'a> Walk<'a> {
         // Addendum (a): in an aggregating block a plain column is grouped,
         // or (outermost only) a column of the source a `key = :pN` pins.
         let aggregating = self.agg_seen || !groups.is_empty() || having.is_some();
+        if outer {
+            // Red-team F-10: an aggregating outermost block without GROUP
+            // BY, or one with no FROM, returns exactly one row.
+            self.one_row = (aggregating && groups.is_empty()) || sc.sources.is_empty();
+        }
         let mut out = Vec::with_capacity(items.len());
         for (name, it) in items {
             // M2: COUNT(DISTINCT key) is not a value a CTE passes on.

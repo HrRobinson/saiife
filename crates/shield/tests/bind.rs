@@ -288,3 +288,56 @@ fn pinned_fan_out_label_needs_list() {
     )
     .unwrap();
 }
+
+// ---- review fix wave ----
+
+/// Validate on the fixture; `None` when the validator refuses the shape
+/// (then the template never gets this far).
+fn try_v(sql: &str, ps: &[Param]) -> Option<Validated> {
+    validate(sql, &schema(), &public(), ps).ok()
+}
+
+#[test]
+fn cte_aggregate_does_not_license_a_measure_word() {
+    // Review A: an AVG over a CTE's SUM is an average, not a total.
+    let m = "WITH t AS (SELECT i.customer_id AS customer_id, SUM(i.amount) AS s \
+             FROM invoices i GROUP BY i.customer_id) SELECT AVG(t.s) AS x FROM t";
+    if let Some(m) = try_v(m, &[]) {
+        assert!(bind_on(&m, "Total: {money(x)}.", &[], &schema(), None).is_err());
+        bind_on(&m, "Average: {money(x)}.", &[], &schema(), None).unwrap();
+    }
+}
+
+#[test]
+fn many_rows_print_only_with_list() {
+    // Review B: row 0 of a multi-row result is not "the" value.
+    let m = "WITH t AS (SELECT c.city AS city, SUM(i.amount) AS s FROM invoices i \
+             JOIN customers c ON c.id = i.customer_id GROUP BY c.city) SELECT t.s AS s FROM t";
+    if let Some(m) = try_v(m, &[]) {
+        assert!(bind_on(&m, "Revenue: {money(s)}.", &[], &schema(), None).is_err());
+        bind_on(&m, "{list(s)}", &[], &schema(), None).unwrap();
+    }
+    let rows = "SELECT i.amount AS a FROM invoices i WHERE i.status = 'open'";
+    assert!(bound(rows, "Open: {money(a)}.").is_err());
+    bound(rows, "{list(a)}").unwrap();
+    // LIMIT 1 is one row.
+    let one = "SELECT i.amount AS a FROM invoices i ORDER BY i.amount DESC LIMIT 1";
+    bound(one, "The largest invoice is {money(a)}.").unwrap();
+}
+
+#[test]
+fn top_n_words_need_their_sort_key() {
+    // Review C: sorted by date, the rows are the newest, not the highest.
+    let by_date = "SELECT i.issued AS issued, i.amount AS amount FROM invoices i \
+                   ORDER BY i.issued DESC LIMIT 5";
+    assert!(bound(by_date, "The highest invoices.\n{list(issued, amount)}").is_err());
+    let by_amount = "SELECT i.issued AS issued, i.amount AS amount FROM invoices i \
+                     ORDER BY i.amount DESC LIMIT 5";
+    bound(by_amount, "The highest invoices: {list(issued, amount)}").unwrap();
+}
+
+#[test]
+fn abbreviation_dots_end_no_sentence() {
+    let m = "SELECT SUM(i.amount) AS revenue FROM invoices i";
+    bound(m, "Omsætningen er {money(revenue)} kr. i alt.").unwrap();
+}

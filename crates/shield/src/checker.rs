@@ -56,7 +56,7 @@ pub struct CheckRefusal {
 }
 
 const DATA_REASON: &str = "a number in the answer is not from the calculator";
-const DATE_REASON: &str = "a date in the answer is not from the calculator or your question";
+const DATE_REASON: &str = "a date in the answer is not from the calculator";
 const SPAN_REASON: &str = "the answer could not be verified";
 
 fn refuse(reason: String) -> CheckRefusal {

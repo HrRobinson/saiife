@@ -51,7 +51,7 @@
 //! was computed (spec §1.4).
 
 use crate::schema::{ColType, ColumnClass, Schema};
-use crate::sql::{ErrorClass, MethodError, Output, Validated};
+use crate::sql::{ErrorClass, LimitSpec, MethodError, Output, Validated};
 use crate::template::{CellRef, Part, Slot, Template};
 use sqlparser::ast::{OrderByKind, OrderBySort, SetExpr};
 
@@ -162,6 +162,8 @@ fn names_read(v: &Validated, schema: &Schema) -> (Vec<String>, Vec<(String, Stri
         if schema.column(t, c).is_some() {
             cols.push((t.to_ascii_lowercase(), c.to_ascii_lowercase()));
             tables.push(t.to_ascii_lowercase());
+        } else if c.is_empty() && schema.table(t).is_some() {
+            tables.push(t.to_ascii_lowercase());
         }
     }
     let srcs = v
@@ -189,24 +191,18 @@ fn name_segments(tables: &[String], cols: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
-/// The method's text outside its outermost outputs: the WITH blocks, the
-/// WHERE and HAVING (where a scalar sub-query sits), lower case.
-fn non_output_sql(v: &Validated) -> String {
-    let mut s = String::new();
-    if let Some(w) = &v.ast.with {
-        s.push_str(&w.to_string());
-        s.push(' ');
+/// The outermost WHERE, lower case: where a filter's aggregate stands
+/// ("above the average invoice"). Never the WITH blocks (an aggregate there
+/// feeds an output: `AVG` over a CTE's `SUM` is an average, review A) and
+/// never HAVING (a group filter's aggregate is not the printed one).
+fn where_sql(v: &Validated) -> String {
+    match v.ast.body.as_ref() {
+        SetExpr::Select(sel) => sel
+            .selection
+            .as_ref()
+            .map_or(String::new(), |e| e.to_string().to_ascii_lowercase()),
+        _ => String::new(),
     }
-    if let SetExpr::Select(sel) = v.ast.body.as_ref() {
-        if let Some(e) = &sel.selection {
-            s.push_str(&e.to_string());
-            s.push(' ');
-        }
-        if let Some(h) = &sel.having {
-            s.push_str(&h.to_string());
-        }
-    }
-    s.to_ascii_lowercase()
 }
 
 /// The outermost block groups its rows.
@@ -220,17 +216,18 @@ fn grouped(v: &Validated) -> bool {
     }
 }
 
-/// With a LIMIT, the sort direction of the first ORDER BY key: `Max` for
-/// DESC (the top rows), `Min` for ASC.
-fn top_n(v: &Validated) -> Option<Measure> {
+/// With a LIMIT, the sort direction of the first ORDER BY key and the
+/// output it sorts on: `Max` for DESC (the top rows), `Min` for ASC.
+fn top_n(v: &Validated) -> Option<(Measure, usize)> {
     v.limit.as_ref()?;
+    let key = *v.order_outputs.first()?;
     let ob = v.ast.order_by.as_ref()?;
     let OrderByKind::Expressions(es) = &ob.kind else {
         return None;
     };
     match es.first()?.options.sort {
-        Some(OrderBySort::Desc) => Some(Measure::Max),
-        None | Some(OrderBySort::Asc) => Some(Measure::Min),
+        Some(OrderBySort::Desc) => Some((Measure::Max, key)),
+        None | Some(OrderBySort::Asc) => Some((Measure::Min, key)),
         Some(OrderBySort::Using(_)) => None,
     }
 }
@@ -365,7 +362,7 @@ fn measure_word(w: &str) -> Option<&'static [Measure]> {
         "maximum" | "max" | "highest" | "largest" | "biggest" | "greatest" | "most" | "top"
         | "newest" | "latest" | "største" | "højeste" | "flest" | "mest" | "maksimum"
         | "maksimal" | "maksimale" | "nyeste" | "seneste" => MAX,
-        "minimum" | "min" | "lowest" | "smallest" | "least" | "fewest" | "oldest" | "earliest"
+        "minimum" | "lowest" | "smallest" | "least" | "fewest" | "oldest" | "earliest"
         | "mindste" | "laveste" | "færreste" | "minimal" | "minimale" | "ældste" | "tidligste" => {
             MIN
         }
@@ -466,6 +463,11 @@ enum Tok<'a> {
     Slot(&'a Slot, usize),
 }
 
+/// Words whose dot is an abbreviation's, not a sentence end.
+const ABBREVIATIONS: &[&str] = &[
+    "kr", "ekskl", "inkl", "excl", "incl", "ca", "fx", "dvs", "bl", "nr", "no", "vs", "etc",
+];
+
 fn tokens(t: &Template) -> Vec<Tok<'_>> {
     let mut out = Vec::new();
     let mut sentence = 0usize;
@@ -482,7 +484,10 @@ fn tokens(t: &Template) -> Vec<Tok<'_>> {
                     if !cur.is_empty() {
                         out.push(Tok::Word(std::mem::take(&mut cur), sentence));
                     }
-                    if matches!(c, '.' | '!' | '?' | ';' | '\n') {
+                    // An abbreviation's dot (`kr.`, `ekskl.`) ends no sentence.
+                    let abbrev = c == '.'
+                        && matches!(out.last(), Some(Tok::Word(w, _)) if ABBREVIATIONS.contains(&w.as_str()));
+                    if matches!(c, '.' | '!' | '?' | ';' | '\n') && !abbrev {
                         sentence += 1;
                     }
                 }
@@ -558,33 +563,29 @@ pub fn bind(t: &Template, method: &Validated, ctx: &BindCtx) -> Result<(), Metho
         return Err(err("every output of the method must be printed by a slot"));
     }
 
-    // F-10 row pairing.
-    let has_label = outputs.iter().any(|o| o.1 == Measure::Label);
-    // A label column next to a measure needs list(), unless an entity key
-    // pins the rows (one customer's city and total: one row).
-    // Exempt only a provably single-row method (security review): no GROUP
-    // BY, one entity pinned, every label a column of that entity's own
-    // table, and either no fan-out join or an aggregate output (an
-    // aggregating block without GROUP BY returns exactly one row).
+    // F-10 row pairing. A slot outside list() prints row 0 as "the"
+    // value, so the method must provably return one row: an aggregating
+    // outermost block without GROUP BY or with no FROM (`one_row`), a
+    // `LIMIT 1`, or one pinned entity with every output a column of its own
+    // table and no fan-out join. Otherwise only list() prints, which keeps
+    // every number on the row of its label (review B, security review).
     let ent_table = match method.entity_filters.as_slice() {
         [e] if !method.pinned_sources.is_empty() => Some(e.table.as_str()),
         _ => None,
     };
-    let own_labels = outputs.iter().all(|o| match o.1 {
-        Measure::Label => {
-            let cols = fp_columns(&o.3);
-            !cols.is_empty() && cols.iter().all(|(t, _)| Some(t.as_str()) == ent_table)
-        }
-        Measure::Unknown => false,
-        _ => true,
+    let own_labels = outputs.iter().all(|o| {
+        let cols = fp_columns(&o.3);
+        o.1 == Measure::Label
+            && !cols.is_empty()
+            && cols.iter().all(|(t, _)| Some(t.as_str()) == ent_table)
     });
-    let aggregate_out = outputs
-        .iter()
-        .any(|o| !matches!(o.1, Measure::Label | Measure::Unknown));
     let fan = method.joins.iter().any(|j| j.fan);
-    let single_row =
-        !grouped(method) && ent_table.is_some() && own_labels && (!fan || aggregate_out);
-    let needs_list = grouped(method) || (has_label && outputs.len() > 1 && !single_row);
+    let pinned_row = !grouped(method) && ent_table.is_some() && own_labels && !fan;
+    let limit_one = matches!(method.limit, Some(LimitSpec::Literal(1)));
+    let has_label = outputs.iter().any(|o| o.1 == Measure::Label);
+    let one_row =
+        (method.one_row && (!has_label || ent_table.is_some())) || pinned_row || limit_one;
+    let needs_list = !one_row;
     for p in &t.parts {
         let Part::Slot(s) = p else { continue };
         let cells = slot_cells(s);
@@ -651,10 +652,13 @@ pub fn bind(t: &Template, method: &Validated, ctx: &BindCtx) -> Result<(), Metho
     // Words.
     let toks = tokens(t);
     let negated = method.subqueries.iter().any(|q| q.negated);
-    let other_sql = non_output_sql(method);
+    let other_sql = where_sql(method);
     let (tables_read, cols_read) = names_read(method, ctx.schema);
     let segments = name_segments(&tables_read, &cols_read);
-    let top = top_n(method);
+    // A top-N sort licenses `highest`/`lowest` only in a sentence that
+    // prints its sort key (review C).
+    let top: Option<(Measure, &str)> =
+        top_n(method).and_then(|(m, k)| Some((m, outputs.get(k)?.0.as_str())));
     for (i, tok) in toks.iter().enumerate() {
         let Tok::Word(w, sent) = tok else { continue };
         let w = w.as_str();
@@ -721,7 +725,14 @@ pub fn bind(t: &Template, method: &Validated, ctx: &BindCtx) -> Result<(), Metho
                     Measure::Max => "max(",
                     _ => return false,
                 };
-                other_sql.contains(f) || top == Some(*k)
+                let by_sort = top.is_some_and(|(m, key)| {
+                    m == *k
+                        && sent_slots.iter().any(|(_, s)| match s {
+                            Slot::List(cols) => cols.iter().any(|c| c == key),
+                            s => slot_cells(s).iter().any(|c| c.col == key),
+                        })
+                });
+                other_sql.contains(f) || by_sort
             });
             if !(in_sentence || elsewhere) {
                 return Err(err("a word names an aggregate the method does not compute"));
@@ -735,7 +746,13 @@ pub fn bind(t: &Template, method: &Validated, ctx: &BindCtx) -> Result<(), Metho
                 ));
             }
         }
-        let named = schema_word(w, ctx.schema);
+        // A measure word is judged above, not as a column name ("in total"
+        // over a COUNT where `total` is also a column).
+        let named = if measure_word(w).is_some() {
+            Vec::new()
+        } else {
+            schema_word(w, ctx.schema)
+        };
         if !named.is_empty() {
             let read = named.iter().any(|(tb, col)| {
                 let tb = tb.to_ascii_lowercase();

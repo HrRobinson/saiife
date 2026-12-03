@@ -1559,7 +1559,9 @@ async fn key_in_template_refused_by_checker() {
     let t = scratch();
     let tpl = "{param(p1)} is customer 2 and owes {money(owed)} across {int(n)} \
                open invoices.";
-    let f = fx(t.path(), &[reply(M_SPEC, tpl, "x")]).await;
+    // M_BAL: every output is printed (red-team F-3), so the template
+    // reaches the run and the checker.
+    let f = fx(t.path(), &[reply(M_BAL, tpl, "x")]).await;
     if no_calc("key_in_template_refused_by_checker") {
         return;
     }
@@ -1569,7 +1571,7 @@ async fn key_in_template_refused_by_checker() {
         &f,
         &step,
         "check_failed",
-        "the number 2 is not from the calculator or your question",
+        "the number 2 is not from the calculator: only a slot prints it",
         &preview,
     );
     assert!(step.get("text").is_none(), "{step}");
@@ -1680,7 +1682,7 @@ async fn checker_refusal_end_to_end() {
         &f,
         &step,
         "check_failed",
-        "the number third is not from the calculator or your question",
+        "the number third is not from the calculator: only a slot prints it",
         &preview,
     );
     // The method ran; no answer was shown.
