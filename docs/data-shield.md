@@ -260,8 +260,9 @@ built without calculator boxes" and `"auto"` uses the process calculator.
   saiife box image import <dir>/base-<sha256>.raw
   ```
 
-  Without `[blind.calc] image`, the newest signed `shield-calc` image in the
-  store is used. An image whose calculator is older than this saiife is
+  Without `[blind.calc] image`, the newest `shield-calc` image in the store
+  is used (it must be signed by a key in `image_keys`; an older signed image
+  is not tried instead: no box runs). An image whose calculator is older than this saiife is
   refused ("build or pull a new shield image"); rebuild it for each release.
 - **Disk.** Each box keeps its own copy of the snapshot in an ext4 data image,
   so a dataset with a box uses about twice its snapshot's size (three times
@@ -275,7 +276,7 @@ Policy, with the defaults:
 ```toml
 [blind.calc]
 mode = "auto"            # "auto", "box" or "process"
-# image = "base-<64 hex>"  # a shield-calc image in the store; default: the newest signed one
+# image = "base-<64 hex>"  # default: the newest shield-calc image in the store (it must be signed by a key in image_keys)
 image_keys = ["<64 hex ed25519 public key>"]
 vcpus = 2                # 1..=2
 mem_mib = 2048           # 1024..=4096

@@ -22,9 +22,11 @@
 # so this smoke uses the debug build; the box, the image, the touch key, the
 # model and the planner are real.
 #
-# Needs: /dev/kvm and what `saiife box` needs on this host (Cloud Hypervisor
-# and the guest kernel assets, as for scripts/box-smoke.sh), python3 (sqlite3
-# module), a FIDO2 key, and these variables:
+# Needs: /dev/kvm; Cloud Hypervisor and its firmware in your own saiife data
+# dir (run `saiife box vmm fetch` first: it puts `cloud-hypervisor` and
+# `CLOUDHV.fd` in ${XDG_DATA_HOME:-~/.local/share}/saiife/vmm, which this
+# smoke links into its own data dir); python3 (sqlite3 module), a FIDO2 key,
+# and these variables:
 #   SAIIFE_BLIND_SMOKE_KEY_FILE            a file holding your Anthropic API key
 #   SAIIFE_BLIND_SMOKE_NER_{MODEL,VOCAB,LABELS}_{URL,SHA256}   as for `ner`
 #   SAIIFE_BLIND_SMOKE_CALC_IMAGE          the signed base-<sha256>.raw from
@@ -33,11 +35,15 @@
 #   SAIIFE_BLIND_SMOKE_CALC_KEY            the 64-hex ed25519 public key it is
 #                                          signed with
 # The key file is read by the vault import and never printed.
+# A full run (no --only) without the calc variables records a FAIL from the
+# first check ("KVM, the signed image, ...") and skips the rest.
 
 P53_WORK=""
 P53_PID=""
 P53_BIN=""
 P53_ME=""
+# The owner's real VMM dir (from `saiife box vmm fetch`), read before p53_env.
+P53_VMM=""
 
 p53_log() { printf '%s\n' "$*" >&2; }
 
@@ -64,6 +70,8 @@ p53_need() {
   [ -f "${SAIIFE_BLIND_SMOKE_CALC_IMAGE%.raw}.json" ] || { p53_log "no manifest beside the calculator image"; missing=1; }
   [[ "${SAIIFE_BLIND_SMOKE_CALC_KEY:-}" =~ ^[0-9a-f]{64}$ ]] || { p53_log "SAIIFE_BLIND_SMOKE_CALC_KEY is not 64 lowercase hex digits"; missing=1; }
   [ -r /dev/kvm ] && [ -w /dev/kvm ] || { p53_log "no usable /dev/kvm"; missing=1; }
+  [ -x "$P53_VMM/cloud-hypervisor" ] || { p53_log "no $P53_VMM/cloud-hypervisor: run saiife box vmm fetch"; missing=1; }
+  [ -f "$P53_VMM/CLOUDHV.fd" ] || { p53_log "no $P53_VMM/CLOUDHV.fd: run saiife box vmm fetch"; missing=1; }
   command -v python3 >/dev/null || { p53_log "python3 is needed"; missing=1; }
   [ "$missing" = 0 ]
 }
@@ -85,8 +93,10 @@ p53_env() {
   # Off the owner's login keyring; the touch key is a real hardware key.
   export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
   export SAIIFE_TEST_BLIND_STDIN=1
-  mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+  mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME/saiife" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
   chmod 700 "$XDG_RUNTIME_DIR"
+  # The VMM and its firmware: the owner's fetched copy, linked in.
+  ln -sfn "$P53_VMM" "$XDG_DATA_HOME/saiife/vmm"
 }
 
 # A small synthetic shop: 2,000 customers, 6,000 invoices; $1 is the file.
@@ -242,7 +252,8 @@ smoke_calcbox() {
   mkdir -p "$P53_WORK"
   chmod 700 "$P53_WORK"
   P53_ME="$(id -un)"
-  p53_step "calcbox: KVM, the signed image, its key and the name model are in place" p53_need || return 0
+  P53_VMM="${XDG_DATA_HOME:-$HOME/.local/share}/saiife/vmm"
+  p53_step "calcbox: KVM, the VMM, the signed image, its key and the name model are in place" p53_need || return 0
   p53_step "calcbox: build saiife with calc-box" p53_build || return 0
   p53_step "calcbox: the synthetic shop database" p53_sqlite "$P53_WORK/shop.sqlite" 0 || return 0
 
@@ -259,7 +270,9 @@ smoke_calcbox() {
     p53_log "the daemon, init or the box policy failed: see $P53_WORK/daemon.log"
   fi
   p53_daemon_stop
-  unset SAIIFE_TEST_BLIND_STDIN
+  # Everything p53_env set; then what was exported before comes back.
+  unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR \
+    DBUS_SESSION_BUS_ADDRESS SAIIFE_TEST_BLIND_STDIN
   eval "$saved_env"
 }
 

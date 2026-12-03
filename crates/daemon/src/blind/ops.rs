@@ -254,7 +254,7 @@ pub(crate) fn calculator_line(
 
 /// `status`'s calculator line for a caller who sees the datasets `seen`
 /// (only their boxes are listed); blocking (`usable` reads the image
-/// store).
+/// store, and is not asked in mode `"process"`).
 fn calc_status(ctx: &Ctx, seen: &BTreeSet<String>) -> Value {
     let mode = ctx
         .policy()
@@ -268,7 +268,12 @@ fn calc_status(ctx: &Ctx, seen: &BTreeSet<String>) -> Value {
         .into_iter()
         .filter(|b| seen.contains(&b.dataset))
         .collect();
-    calculator_line(mode, boxes.usable(ctx), shown, super::calc::strength())
+    // `calculator_line` ignores `usable` in mode "process" (box "off").
+    let usable = match mode {
+        CalcMode::Process => Err(""),
+        CalcMode::Auto | CalcMode::Box => boxes.usable(ctx),
+    };
+    calculator_line(mode, usable, shown, super::calc::strength())
 }
 
 /// The `ner` part of `status`: the detector's state, or while a fetch runs
