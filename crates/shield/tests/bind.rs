@@ -229,3 +229,62 @@ fn q2_free_text_never_printed() {
     let m = ok("SELECT COUNT(i.notes) AS n FROM invoices i").unwrap();
     bind_on(&m, "{int(n)} invoices.", &[], &s, None).unwrap();
 }
+
+// ---- security review of the bind commit ----
+
+#[test]
+fn qualifier_from_an_alias_does_not_pass() {
+    // The planner names its output `net`: an alias is no column.
+    let m = "SELECT SUM(i.amount) AS net FROM invoices i";
+    assert!(bound(m, "Net revenue: {money(net)}.").is_err());
+    let m = "SELECT SUM(i.amount) AS vat_total FROM invoices i";
+    assert!(bound(m, "VAT: {money(vat_total)}.").is_err());
+    // A substring is no segment: `discount` does not license `count`-like
+    // stems, and a column must hold the word as a whole segment.
+    let d = "SELECT SUM(i.discount) AS d FROM invoices i";
+    assert!(bound(d, "Revenue after tax: {money(d)}.").is_err());
+    bound(d, "Discount: {money(d)}.").unwrap();
+}
+
+#[test]
+fn only_a_proven_share_is_a_ratio() {
+    // SUM(a) / SUM(b) is arithmetic, not a share.
+    let m = "SELECT SUM(i.amount) / SUM(i.discount) AS r FROM invoices i";
+    assert!(bound(m, "{ratio_percent(r)} of the amount.").is_err());
+    // COUNT over another table, or a denominator with a condition the
+    // numerator lacks, is no share either.
+    let other = "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.status = 'open') / \
+                 (SELECT COUNT(*) FROM payments k) AS share";
+    assert!(bound(other, "{ratio_percent(share)} of the invoices are open.").is_err());
+    let inverted = "SELECT (SELECT COUNT(*) FROM invoices k) / \
+                    (SELECT COUNT(*) FROM invoices k WHERE k.status = 'open') AS share";
+    assert!(bound(inverted, "{ratio_percent(share)} of the invoices.").is_err());
+    let share = "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.status = 'open') / \
+                 (SELECT COUNT(*) FROM invoices k) AS share";
+    bound(share, "{ratio_percent(share)} of the invoices are open.").unwrap();
+}
+
+#[test]
+fn pinned_fan_out_label_needs_list() {
+    let ps = [entity(1)];
+    let fan = "SELECT c.credit_limit AS credit_limit, c.city AS city FROM customers c \
+               JOIN invoices i ON i.customer_id = c.id WHERE c.id = :p1";
+    let tpl = "Limit {money(credit_limit)}.\n{list(city)}";
+    assert!(bound_with(fan, tpl, &ps, None).is_err());
+    bound_with(fan, "{list(credit_limit, city)}", &ps, None).unwrap();
+    // Without the fan-out join the pinned row is one row.
+    let one = "SELECT c.credit_limit AS credit_limit, c.city AS city FROM customers c \
+               WHERE c.id = :p1";
+    bound_with(one, tpl, &ps, None).unwrap();
+    // An aggregate over the fan-out with the pinned entity's own column is
+    // one row (no GROUP BY).
+    let agg = "SELECT SUM(i.amount) AS total, c.credit_limit AS credit_limit FROM invoices i \
+               JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1";
+    bound_with(
+        agg,
+        "{param(p1)} owes {money(total)}, limit {money(credit_limit)}.",
+        &ps,
+        None,
+    )
+    .unwrap();
+}

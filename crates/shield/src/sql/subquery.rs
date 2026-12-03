@@ -476,6 +476,7 @@ impl Walk<'_> {
         let (None, Some(mut it)) = (b.corr, b.item) else {
             return construct();
         };
+        it.share = Some((b.source.clone(), it.fp.clone(), b.fps.clone()));
         it.fp = format!("scalar({}|{})", it.fp, b.fps.join(";"));
         self.scalar_qs.push((q.clone(), b.cte, it.fp.clone()));
         Ok(it)

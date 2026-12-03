@@ -15,12 +15,15 @@
 //!   `samtlige`, ...) is never derivable and refuses.
 //! * **Row pairing (F-10).** A grouped or multi-column result with a label
 //!   column (a group key) prints only through `list()`, which keeps every
-//!   number on the row of its label; an entity-pinned row (one customer's
-//!   total and credit limit) is one row and is exempt. A numbered row (`r1.x`) outside
+//!   number on the row of its label. Exempt is only a provably single-row
+//!   method: no GROUP BY, one pinned entity, every label a column of its
+//!   own table, and no fan-out join unless an output aggregates. A numbered row (`r1.x`) outside
 //!   `list()` refuses: the answer cannot show which row it is.
 //! * **Units and scale (F-4).** `percent()` refuses: no output is declared
-//!   in percent. `ratio_percent()` takes only a ratio (`a / b`), and a ratio
-//!   prints only through it. `money()` takes no COUNT and no ratio, and a
+//!   in percent. `ratio_percent()` takes only a share the validator proved
+//!   (`S(subset) / S(all)`: the same COUNT or SUM over the same table, the
+//!   numerator's conditions a superset), and a share prints only through
+//!   it; any other division is plain arithmetic. `money()` takes no COUNT and no ratio, and a
 //!   currency code or word is allowed only when it is the dataset's
 //!   declared currency ([`BindCtx::currency`]; none declared: none
 //!   allowed). Scale words (`thousand`, `mio`, `tkr`, ...) refuse anywhere
@@ -33,8 +36,10 @@
 //!   never read: `AVG(x) AS total` is an average.
 //! * **Qualifier words (F-10, Q1).** `net`, `gross`, `VAT`/`moms`,
 //!   `excl.`/`ekskl.`, `tax`, `discount`, `fee`, ... change what an amount
-//!   means. Each needs a column or table of the method whose snapshot name
-//!   holds its stem (`net_total`, `vat`); otherwise it refuses.
+//!   means. Each needs a column or table the method reads whose snapshot
+//!   name has it as a whole `_`-separated segment (`net_total`, `vat`),
+//!   as the validator resolved it (never an alias, CTE name or literal);
+//!   otherwise it refuses.
 //! * **Schema words (F-10, Q1).** A word that names a table, a column or an
 //!   entity of the dataset (`invoices`, `kunder`, `payments`) must name one
 //!   the method reads.
@@ -46,7 +51,7 @@
 //! was computed (spec §1.4).
 
 use crate::schema::{ColType, ColumnClass, Schema};
-use crate::sql::{ErrorClass, MethodError, Validated};
+use crate::sql::{ErrorClass, MethodError, Output, Validated};
 use crate::template::{CellRef, Part, Slot, Template};
 use sqlparser::ast::{OrderByKind, OrderBySort, SetExpr};
 
@@ -104,10 +109,14 @@ fn top_op(fp: &str) -> Option<char> {
     None
 }
 
-fn measure_of(fp: &str) -> Measure {
+fn measure_of(o: &Output) -> Measure {
+    let fp = o.fp.as_str();
     if fp.starts_with('(') {
         return match top_op(fp) {
-            Some('/') => Measure::Ratio,
+            // Only a share the validator proved (`Output::ratio`): the same
+            // COUNT or SUM over the same table, the numerator a filtered
+            // subset. Any other division is plain arithmetic.
+            Some('/') if o.ratio => Measure::Ratio,
             Some(_) => Measure::Arith,
             None => Measure::Unknown,
         };
@@ -141,12 +150,42 @@ fn fp_columns(fp: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Lower-case identifier tokens of the rendered (snapshot-name) SQL.
-fn sql_tokens(v: &Validated) -> Vec<String> {
-    v.sql
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|t| !t.is_empty())
-        .map(str::to_ascii_lowercase)
+/// The snapshot names the method reads, lower case, as the validator
+/// resolved them ([`Validated::columns_read`], its sources and sub-query
+/// tables that are schema tables): `(tables, (table, column) pairs)`. Never
+/// an alias, a CTE name or a literal (security review): the planner cannot
+/// name its way into a qualifier.
+fn names_read(v: &Validated, schema: &Schema) -> (Vec<String>, Vec<(String, String)>) {
+    let mut cols: Vec<(String, String)> = Vec::new();
+    let mut tables: Vec<String> = Vec::new();
+    for (t, c) in &v.columns_read {
+        if schema.column(t, c).is_some() {
+            cols.push((t.to_ascii_lowercase(), c.to_ascii_lowercase()));
+            tables.push(t.to_ascii_lowercase());
+        }
+    }
+    let srcs = v
+        .sources
+        .iter()
+        .chain(v.subqueries.iter().map(|q| &q.table))
+        .chain(v.entity_filters.iter().map(|e| &e.table));
+    for t in srcs {
+        if schema.table(t).is_some() {
+            tables.push(t.to_ascii_lowercase());
+        }
+    }
+    (tables, cols)
+}
+
+/// The `_`-separated segments of the snapshot names read (`net_total` ->
+/// `net`, `total`).
+fn name_segments(tables: &[String], cols: &[(String, String)]) -> Vec<String> {
+    tables
+        .iter()
+        .chain(cols.iter().map(|(_, c)| c))
+        .flat_map(|n| n.split('_'))
+        .filter(|seg| !seg.is_empty())
+        .map(str::to_string)
         .collect()
 }
 
@@ -338,28 +377,33 @@ fn measure_word(w: &str) -> Option<&'static [Measure]> {
     Some(m)
 }
 
-/// Qualifier words and the stems a column or table of the method must hold.
+/// Qualifier words and the words a `_`-separated segment of a column or
+/// table the method reads must equal (whole segments, not substrings).
 fn qualifier_stems(w: &str) -> Option<&'static [&'static str]> {
     let s: &[&str] = match w {
-        "net" | "netto" | "nett" => &["net"],
+        "net" | "netto" | "nett" => &["net", "netto"],
         "gross" | "brutto" => &["gross", "brutto"],
         "vat" | "moms" | "momsen" | "momsfri" => &["vat", "moms"],
         "excl" | "excluding" | "exclusive" | "ekskl" | "eksklusiv" | "eksklusive" | "ex" => {
-            &["excl", "ekskl"]
+            &["excl", "excluding", "ekskl", "eksklusive"]
         }
-        "incl" | "including" | "inclusive" | "inkl" | "inklusiv" | "inklusive" => &["incl", "inkl"],
+        "incl" | "including" | "inclusive" | "inkl" | "inklusiv" | "inklusive" => {
+            &["incl", "including", "inkl", "inklusive"]
+        }
         "tax" | "taxes" | "taxed" | "pretax" | "skat" | "skatter" | "skatten" | "afgift"
-        | "afgifter" => &["tax", "skat", "afgift"],
+        | "afgifter" => &["tax", "taxes", "skat", "afgift", "afgifter"],
         "discount" | "discounts" | "discounted" | "rabat" | "rabatter" | "rabatten" => {
-            &["discount", "rabat"]
+            &["discount", "discounts", "rabat"]
         }
-        "fee" | "fees" | "gebyr" | "gebyrer" => &["fee", "gebyr"],
+        "fee" | "fees" | "gebyr" | "gebyrer" => &["fee", "fees", "gebyr", "gebyrer"],
         "refund" | "refunds" | "refunded" | "refusion" => &["refund", "refusion"],
         "partial" | "part" | "afdrag" | "delbetaling" | "delbetalinger" => {
-            &["partial", "afdrag", "delbetal"]
+            &["partial", "part", "afdrag", "delbetaling"]
         }
-        "adjusted" | "justeret" | "corrected" | "korrigeret" => &["adjust", "juster", "korrig"],
-        _ if w.starts_with("netto") => &["net"],
+        "adjusted" | "justeret" | "corrected" | "korrigeret" => {
+            &["adjusted", "adjustment", "justeret", "korrigeret"]
+        }
+        _ if w.starts_with("netto") => &["net", "netto"],
         _ if w.starts_with("brutto") => &["brutto", "gross"],
         _ if w.starts_with("moms") => &["vat", "moms"],
         _ => return None,
@@ -479,7 +523,7 @@ pub fn bind(t: &Template, method: &Validated, ctx: &BindCtx) -> Result<(), Metho
         .filter_map(|o| {
             o.name
                 .clone()
-                .map(|n| (n, measure_of(&o.fp), o.ty, o.fp.clone()))
+                .map(|n| (n, measure_of(o), o.ty, o.fp.clone()))
         })
         .collect();
     if outputs.len() != method.outputs.len() {
@@ -518,8 +562,29 @@ pub fn bind(t: &Template, method: &Validated, ctx: &BindCtx) -> Result<(), Metho
     let has_label = outputs.iter().any(|o| o.1 == Measure::Label);
     // A label column next to a measure needs list(), unless an entity key
     // pins the rows (one customer's city and total: one row).
-    let pinned = !method.pinned_sources.is_empty() && method.entity_params.len() == 1;
-    let needs_list = grouped(method) || (has_label && outputs.len() > 1 && !pinned);
+    // Exempt only a provably single-row method (security review): no GROUP
+    // BY, one entity pinned, every label a column of that entity's own
+    // table, and either no fan-out join or an aggregate output (an
+    // aggregating block without GROUP BY returns exactly one row).
+    let ent_table = match method.entity_filters.as_slice() {
+        [e] if !method.pinned_sources.is_empty() => Some(e.table.as_str()),
+        _ => None,
+    };
+    let own_labels = outputs.iter().all(|o| match o.1 {
+        Measure::Label => {
+            let cols = fp_columns(&o.3);
+            !cols.is_empty() && cols.iter().all(|(t, _)| Some(t.as_str()) == ent_table)
+        }
+        Measure::Unknown => false,
+        _ => true,
+    });
+    let aggregate_out = outputs
+        .iter()
+        .any(|o| !matches!(o.1, Measure::Label | Measure::Unknown));
+    let fan = method.joins.iter().any(|j| j.fan);
+    let single_row =
+        !grouped(method) && ent_table.is_some() && own_labels && (!fan || aggregate_out);
+    let needs_list = grouped(method) || (has_label && outputs.len() > 1 && !single_row);
     for p in &t.parts {
         let Part::Slot(s) = p else { continue };
         let cells = slot_cells(s);
@@ -587,7 +652,8 @@ pub fn bind(t: &Template, method: &Validated, ctx: &BindCtx) -> Result<(), Metho
     let toks = tokens(t);
     let negated = method.subqueries.iter().any(|q| q.negated);
     let other_sql = non_output_sql(method);
-    let sql_toks = sql_tokens(method);
+    let (tables_read, cols_read) = names_read(method, ctx.schema);
+    let segments = name_segments(&tables_read, &cols_read);
     let top = top_n(method);
     for (i, tok) in toks.iter().enumerate() {
         let Tok::Word(w, sent) = tok else { continue };
@@ -662,7 +728,7 @@ pub fn bind(t: &Template, method: &Validated, ctx: &BindCtx) -> Result<(), Metho
             }
         }
         if let Some(stems) = qualifier_stems(w) {
-            let derived = sql_toks.iter().any(|t| stems.iter().any(|s| t.contains(s)));
+            let derived = segments.iter().any(|seg| stems.contains(&seg.as_str()));
             if !derived {
                 return Err(err(
                     "a word qualifies an amount the method does not compute",
@@ -672,10 +738,11 @@ pub fn bind(t: &Template, method: &Validated, ctx: &BindCtx) -> Result<(), Metho
         let named = schema_word(w, ctx.schema);
         if !named.is_empty() {
             let read = named.iter().any(|(tb, col)| {
-                sql_toks.iter().any(|t| t == &tb.to_ascii_lowercase())
-                    && col
-                        .as_ref()
-                        .is_none_or(|c| sql_toks.iter().any(|t| t == &c.to_ascii_lowercase()))
+                let tb = tb.to_ascii_lowercase();
+                match col {
+                    None => tables_read.contains(&tb),
+                    Some(c) => cols_read.contains(&(tb, c.to_ascii_lowercase())),
+                }
             });
             if !read {
                 return Err(err("a word names data the method does not read"));
