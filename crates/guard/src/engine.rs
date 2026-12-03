@@ -1068,6 +1068,27 @@ impl Engine {
                 }
             }
         }
+        // With git's environment unknown, a command word that expands may be
+        // git: judge it as `git` too, which fails closed.
+        if state.git_env.unknown {
+            if let Some(alt) = command_named_as(
+                seg,
+                cx.dialect == Dialect::Posix,
+                "git",
+                expands_in_command_position,
+            ) {
+                let effective = unwrap_transparent_prefix(&alt);
+                let mut alt_state = state.clone();
+                let mut alt_found = Findings::default();
+                if let Some(d) =
+                    self.judge_command(&alt, effective, cx, &mut alt_state, &mut alt_found)
+                {
+                    if d.is_deny() || is_timed_out(&d) {
+                        return Some(d);
+                    }
+                }
+            }
+        }
         if let Some(without) = &without {
             let effective = unwrap_transparent_prefix(without);
             if let Some(d) = self.judge_command(without, effective, cx, state, found) {
@@ -3389,6 +3410,24 @@ fn without_leading_empty_expansions(seg: &[Word]) -> Option<Vec<Word>> {
 /// (`$(true) env $(which saiife) init --off`). Bounded: each step consumes a
 /// word.
 fn saiife_named_command(seg: &[Word], posix: bool, vars: &SaiifeVars) -> Option<Vec<Word>> {
+    command_named_as(seg, posix, "saiife", |w| saiife_named_word(w, vars))
+}
+
+/// A command word that is an expansion (`$X`, `${X}`, `$(…)`, backticks): it
+/// may be git.
+fn expands_in_command_position(w: &Word) -> bool {
+    !w.redirect
+        && !w.assignment
+        && (w.has_substitution || (w.text.contains('$') && !w.literal_dollars))
+}
+
+/// `seg` with the command word `named` matches replaced by `name`.
+fn command_named_as(
+    seg: &[Word],
+    posix: bool,
+    name: &str,
+    named: impl Fn(&Word) -> bool,
+) -> Option<Vec<Word>> {
     let mut kept: Vec<Word> = Vec::new();
     let mut cursor = seg;
     loop {
@@ -3397,9 +3436,9 @@ fn saiife_named_command(seg: &[Word], posix: bool, vars: &SaiifeVars) -> Option<
         let rest = effective_command(cursor);
         kept.extend_from_slice(&cursor[..cursor.len() - rest.len()]);
         let (first, after) = rest.split_first()?;
-        if saiife_named_word(first, vars) {
+        if named(first) {
             kept.push(Word {
-                text: "saiife".to_string(),
+                text: name.to_string(),
                 behind_reserved: first.behind_reserved,
                 ..Word::default()
             });
