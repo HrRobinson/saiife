@@ -86,6 +86,10 @@ pub(crate) const UNRESOLVED_REASON: &str = "eval of a command substitution canno
 /// The deny for what the PowerShell or cmd reader could not read.
 const UNREADABLE_COMMAND_PATTERN: &str = "reader-could-not-judge";
 
+/// The pack label of the deny for a global option the tool's table does not
+/// know: the engine's own policy, no loaded pack's rule.
+const GLOBAL_OPTIONS_PACK: &str = "saiifeguard.globalopts";
+
 /// The pattern of the deny for a global option the tool's table does not
 /// know (`globalopts`): the subcommand cannot be told.
 const UNKNOWN_GLOBAL_OPTION_PATTERN: &str = "unknown-global-option";
@@ -1445,18 +1449,32 @@ impl Engine {
         if !globalopts::knows(program) {
             return Ok(None);
         }
-        let args = without_redirections(words, argv);
-        let stripped = match globalopts::strip(program, &args) {
-            Parsed::Plain => return Ok(None),
-            Parsed::Unknown(reason) if self.has_deny_for(program) => {
-                return Err(Decision::Deny {
-                    pack: SUBSTITUTION_GUARD_PACK.to_string(),
+        let fail_closed = |reason: String| {
+            if self.guards_tool(program, &view.matching_line) {
+                Err(Decision::Deny {
+                    pack: GLOBAL_OPTIONS_PACK.to_string(),
                     pattern: UNKNOWN_GLOBAL_OPTION_PATTERN.to_string(),
                     reason,
                     via_inline: None,
-                });
+                })
+            } else {
+                Ok(None)
             }
-            Parsed::Unknown(_) => return Ok(None),
+        };
+        // `GIT_CONFIG_PARAMETERS=… git …`: what `-c` would set, from the
+        // environment the segment gives the command.
+        let prefix = view.seg.len().saturating_sub(view.unresolved.len());
+        if let Some(reason) = view.seg[..prefix]
+            .iter()
+            .filter(|w| !w.redirect && is_env_assignment(&w.text))
+            .find_map(|w| globalopts::unsafe_env(program, &w.text))
+        {
+            return fail_closed(reason);
+        }
+        let args = without_redirections(words, argv);
+        let stripped = match globalopts::strip(program, &args) {
+            Parsed::Plain => return Ok(None),
+            Parsed::Unknown(reason) => return fail_closed(reason),
             Parsed::Stripped(s) => s,
         };
         let mut canon: Vec<String> = std::iter::once(program.clone()).chain(stripped).collect();
@@ -1488,12 +1506,14 @@ impl Engine {
         }
     }
 
-    /// An active pack has a deny rule and names `program` as a trigger.
-    fn has_deny_for(&self, program: &str) -> bool {
-        self.packs
-            .iter()
-            .filter(|p| p.has_deny())
-            .any(|p| p.triggers.iter().any(|t| t.eq_ignore_ascii_case(program)))
+    /// An active pack with a deny rule may judge `line`, the command of the
+    /// tool `program`: it names the tool as a trigger, or its pre-filter
+    /// lets the line through (a user pack's `git reset` or `(?i)git`).
+    fn guards_tool(&self, program: &str, line: &str) -> bool {
+        self.packs.iter().filter(|p| p.has_deny()).any(|p| {
+            p.triggers.iter().any(|t| t.eq_ignore_ascii_case(program))
+                || p.prefilter().might_match(line)
+        })
     }
 
     /// A destructive command's relative operands after a `cd` on the same

@@ -22,10 +22,13 @@ Yes. It is always on. It cannot be turned off in `.saiife/config.toml`: the
   in the project at once.
 
 These rules also apply with git's global options before the subcommand
-(`git -C dir reset --hard`, `git -c k=v --no-pager push --force`). A global
-option saiife does not know, or one written in a form git would not accept,
-is blocked, because saiife cannot tell which subcommand runs. So is an alias
-defined on the command line (`git -c alias.x=... x`).
+(`git -C dir reset --hard`, `git -c user.name=x --no-pager push --force`). A
+global option saiife does not know, or one written in a form git would not
+accept, is blocked, because saiife cannot tell which subcommand runs. So is a
+setting given with `-c` or `--config-env` that is not on a short list of
+harmless ones (`user.name`, `user.email`, `init.defaultBranch`, `color.*`,
+`advice.*`): many settings run a program (`core.pager`, `core.sshCommand`,
+`credential.helper`) or rename a subcommand (`alias.*`).
 
 ## Allowed on purpose
 
@@ -70,6 +73,8 @@ deny git -C dir reset --hard
 deny git -c user.name=x --no-pager push --force
 deny git --frobnicate status
 deny git -c alias.nuke=status nuke
+deny git -c core.pager=less log
+allow git -c color.ui=never log
 allow git -C dir status
 allow git -C dir reset --hard HEAD~1
 ```

@@ -129,6 +129,7 @@ const TOOLS: &[Tool] = &[
         ],
         long_flag: &[
             "help",
+            "version",
             "log-http",
             "no-log-http",
             "quiet",
@@ -164,9 +165,9 @@ const TOOLS: &[Tool] = &[
         name: "az",
         style: Style::Argparse,
         short_value: "o",
-        short_flag: "h",
+        short_flag: "hv",
         long_value: &["output", "query", "subscription"],
-        long_flag: &["debug", "verbose", "only-show-errors", "help"],
+        long_flag: &["debug", "verbose", "only-show-errors", "help", "version"],
         long_optional: &[],
         long_attached: &[],
     },
@@ -213,8 +214,8 @@ pub enum Parsed {
     /// removed: the subcommand first.
     Stripped(Vec<String>),
     /// The subcommand cannot be told: an option the tool's table does not
-    /// know, a malformed one, or one that redefines what a subcommand name
-    /// runs (`git -c alias.x=…`). The text says why.
+    /// know, a malformed one, or a git setting off the inert allowlist
+    /// (`git -c core.pager=…`, `git -c alias.x=…`). The text says why.
     Unknown(String),
 }
 
@@ -255,7 +256,7 @@ pub fn strip(program: &str, args: &[String]) -> Parsed {
         };
         match used {
             Ok((n, value)) => {
-                if let Some(why) = value.and_then(|v| redefines_subcommand(tool, word, v)) {
+                if let Some(why) = value.and_then(|v| unsafe_config(tool, word, v)) {
                     return Parsed::Unknown(why);
                 }
                 i += n;
@@ -278,19 +279,110 @@ fn unknown(tool: &Tool, word: &str) -> Parsed {
     ))
 }
 
-/// git's `-c alias.NAME=…` and `--config-env alias.NAME=…` make a
-/// subcommand name run whatever the alias says: the rules cannot judge it.
-fn redefines_subcommand(tool: &Tool, option: &str, value: &str) -> Option<String> {
+/// git configuration keys a `-c`/`--config-env` may set without the guard
+/// losing track of what runs: they only change text git prints or records.
+/// Many keys run a program (`core.pager`, `core.sshCommand`,
+/// `core.fsmonitor`, `diff.external`, `credential.helper`, …), pull in
+/// more configuration (`include.path`) or rename a subcommand (`alias.*`),
+/// so any key not named here fails closed. Left out on purpose, though
+/// they run nothing themselves: `safe.directory` (it lets a repository's own
+/// configuration, which may run programs, take effect) and the `http.*`
+/// checks. Compared in lower case: section and key names ignore case in git.
+const GIT_INERT_KEYS: &[&str] = &[
+    "user.name",
+    "user.email",
+    "init.defaultbranch",
+    "commit.gpgsign",
+    "tag.gpgsign",
+    "core.quotepath",
+    "core.autocrlf",
+    "core.safecrlf",
+    "core.longpaths",
+    "core.abbrev",
+    "pull.rebase",
+    "pull.ff",
+    "merge.ff",
+    "push.default",
+    "push.autosetupremote",
+    "fetch.prune",
+    "rebase.autosquash",
+    "rebase.autostash",
+    "protocol.version",
+    "gc.auto",
+    "maintenance.auto",
+    "diff.noprefix",
+    "diff.renames",
+];
+
+/// Sections all of whose keys are inert (`color.ui`, `color.diff.meta`,
+/// `advice.detachedHead`).
+const GIT_INERT_SECTIONS: &[&str] = &["color", "advice"];
+
+/// Environment variables that make git run a program, load configuration
+/// (which may run one or define an alias) or find its subcommands elsewhere:
+/// set in front of `git`, the subcommand alone no longer says what runs.
+const GIT_UNSAFE_ENV: &[&str] = &[
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_ASKPASS",
+    "GIT_PROXY_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+];
+
+/// Why `assignment` (`NAME=value`, in front of `program`) leaves the
+/// subcommand unjudgeable, if it does: a git variable from `GIT_UNSAFE_ENV`
+/// or a `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` pair.
+pub fn unsafe_env(program: &str, assignment: &str) -> Option<String> {
+    if program != "git" {
+        return None;
+    }
+    let name = assignment.split('=').next().unwrap_or(assignment);
+    let listed = GIT_UNSAFE_ENV.contains(&name)
+        || name.starts_with("GIT_CONFIG_KEY_")
+        || name.starts_with("GIT_CONFIG_VALUE_");
+    listed.then(|| {
+        format!(
+            "`{name}` set for git may run a program or change what the subcommand does; \
+             it fails safe and blocks"
+        )
+    })
+}
+
+/// git's `-c KEY[=VALUE]` and `--config-env KEY=ENVVAR` with a key off the
+/// inert allowlist: the setting may run a program, load more configuration
+/// or rename a subcommand, which the rules cannot judge.
+fn unsafe_config(tool: &Tool, option: &str, value: &str) -> Option<String> {
     if tool.style != Style::Git {
         return None;
     }
     let is_config =
         option == "-c" || option == "--config-env" || option.starts_with("--config-env=");
-    let key = value.split('=').next().unwrap_or(value);
-    (is_config && key.to_ascii_lowercase().starts_with("alias.")).then(|| {
+    if !is_config {
+        return None;
+    }
+    let key = value
+        .split('=')
+        .next()
+        .unwrap_or(value)
+        .to_ascii_lowercase();
+    let section = key.split('.').next().unwrap_or("");
+    let inert = GIT_INERT_KEYS.contains(&key.as_str())
+        || (GIT_INERT_SECTIONS.contains(&section) && key.len() > section.len() + 1);
+    (!inert).then(|| {
         format!(
-            "git `{option} {value}` defines an alias on the command line, so saiife cannot \
-             tell what the subcommand runs; it fails safe and blocks"
+            "git `{option}` sets `{key}`, which is not on saiife's list of inert settings: \
+             it may run a program or change what the subcommand does; it fails safe and \
+             blocks"
         )
     })
 }
@@ -385,11 +477,11 @@ fn short_option<'a>(
             return Err(());
         }
         let rest = &short[at + c.len_utf8()..];
-        // pflag and argparse read `-H=V` as the value `V`.
-        let rest = match tool.style {
-            Style::Pflag | Style::Argparse => rest.strip_prefix('=').unwrap_or(rest),
-            _ => rest,
-        };
+        // pflag and argparse read `-H=V` as the value `V`, and `-H=` as a
+        // value of its own (empty, or `=`): never the next word.
+        if let (Style::Pflag | Style::Argparse, Some(v)) = (tool.style, rest.strip_prefix('=')) {
+            return Ok((1, Some(v)));
+        }
         if !rest.is_empty() {
             return Ok((1, Some(rest)));
         }
@@ -422,13 +514,13 @@ mod tests {
         let want = Parsed::Stripped(args("reset --hard"));
         for line in [
             "-C dir reset --hard",
-            "-c a=b reset --hard",
+            "-c user.name=b reset --hard",
             "--git-dir=.git reset --hard",
             "--git-dir .git reset --hard",
             "--exec-path reset --hard",
             "--exec-path=/x reset --hard",
             "--list-cmds=main reset --hard",
-            "-C a -c b=c -P --bare reset --hard",
+            "-C a -c color.ui=never -P --bare reset --hard",
         ] {
             assert_eq!(stripped("git", line), want, "{line}");
         }
@@ -454,23 +546,102 @@ mod tests {
     }
 
     #[test]
-    fn git_alias_definitions_are_unknown() {
-        for line in [
-            "-c alias.x=reset x",
-            "-c ALIAS.x=reset x",
-            "--config-env=alias.x=V x",
-            "--config-env alias.x=V x",
+    fn git_settings_off_the_inert_list_are_unknown() {
+        for key in [
+            "alias.x",
+            "ALIAS.x",
+            "core.fsmonitor",
+            "core.pager",
+            "core.sshCommand",
+            "core.editor",
+            "core.hooksPath",
+            "diff.external",
+            "diff.foo.command",
+            "credential.helper",
+            "include.path",
+            "includeIf.gitdir:/x/.path",
+            "protocol.ext.allow",
+            "uploadpack.packObjectsHook",
+            "a",
+            "color",
+            "user.name.x",
+            "safe.directory",
+            "pager.log",
+            "gpg.program",
+            "sequence.editor",
+            "filter.x.clean",
+            "merge.x.driver",
+            "url.x.insteadOf",
         ] {
-            assert!(
-                matches!(stripped("git", line), Parsed::Unknown(_)),
+            for line in [
+                format!("-c {key}=x status"),
+                format!("-c {key} status"),
+                format!("--config-env={key}=V status"),
+                format!("--config-env {key}=V status"),
+            ] {
+                assert!(
+                    matches!(stripped("git", &line), Parsed::Unknown(_)),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn git_environment_that_runs_programs_is_named() {
+        for a in [
+            "GIT_CONFIG_PARAMETERS='core.pager'='x'",
+            "GIT_CONFIG_COUNT=1",
+            "GIT_CONFIG_KEY_0=alias.x",
+            "GIT_CONFIG_VALUE_0=reset",
+            "GIT_PAGER=x",
+            "GIT_SSH_COMMAND=x",
+            "GIT_EXEC_PATH=/x",
+        ] {
+            assert!(unsafe_env("git", a).is_some(), "{a}");
+        }
+        assert!(unsafe_env("git", "GIT_TRACE=1").is_none());
+        assert!(unsafe_env("docker", "GIT_PAGER=x").is_none());
+    }
+
+    #[test]
+    fn an_empty_attached_value_is_its_own_value() {
+        // pflag's `-H=` is the value `=`; never the next word.
+        assert_eq!(
+            stripped("docker", "-H= volume rm v"),
+            Parsed::Stripped(args("volume rm v"))
+        );
+        assert_eq!(
+            stripped("az", "-o= role list"),
+            Parsed::Stripped(args("role list"))
+        );
+    }
+
+    #[test]
+    fn git_inert_settings_are_removed() {
+        for line in [
+            "-c user.name=x status",
+            "-c User.Email=x status",
+            "-c init.defaultBranch=main status",
+            "-c color.ui=never status",
+            "-c color.diff.meta=blue status",
+            "-c advice.detachedHead=false status",
+            "-c commit.gpgsign=false status",
+            "-c core.quotepath=off status",
+            "-c pull.rebase=false status",
+            "-c protocol.version=2 status",
+            "-c color.ui status",
+            "--config-env=user.name=NAME status",
+            "--config-env user.email=EMAIL status",
+            // A value that only contains a dangerous key.
+            "-c user.name=alias.x status",
+        ] {
+            assert_eq!(
+                stripped("git", line),
+                Parsed::Stripped(args("status")),
                 "{line}"
             );
         }
-        // A value that only contains the word.
-        assert_eq!(
-            stripped("git", "-c user.name=alias.x status"),
-            Parsed::Stripped(args("status"))
-        );
     }
 
     #[test]

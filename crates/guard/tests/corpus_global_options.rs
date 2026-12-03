@@ -38,15 +38,16 @@ const GIT_GLOBALS: &[&str] = &[
     "-C dir",
     "-C /some/where",
     "-c user.name=x",
-    "-c core.editor=vi",
+    "-c color.ui=never",
+    "-c init.defaultBranch=main",
     "--git-dir=.git",
     "--git-dir .git",
     "--work-tree=.",
     "--work-tree .",
     "--namespace=ns",
     "--namespace ns",
-    "--config-env=core.editor=EDITOR",
-    "--config-env core.editor=EDITOR",
+    "--config-env=user.name=NAME",
+    "--config-env user.email=EMAIL",
     "--super-prefix=sub/",
     "--attr-source=HEAD",
     "--attr-source HEAD",
@@ -71,8 +72,8 @@ const GIT_GLOBALS: &[&str] = &[
     "--list-cmds=main",
     // Several at once, and repeated.
     "-C a -C b",
-    "-C x -c a=b --no-pager",
-    "--git-dir=.git --work-tree=. -c a=b -P",
+    "-C x -c user.email=e --no-pager",
+    "--git-dir=.git --work-tree=. -c color.ui=auto -P",
 ];
 
 /// One command per blocking `core.git` rule.
@@ -107,7 +108,7 @@ fn git_global_options_are_stripped_past_wrappers_and_paths() {
         "/usr/bin/git -C dir reset --hard",
         "env GIT_TRACE=1 git -C dir clean -fdx",
         "bash -c 'git -C dir push --force'",
-        "cd x && git -c a=b branch -D feature",
+        "cd x && git -c user.name=a branch -D feature",
         "git -C dir 2>/dev/null reset --hard",
         "git -C \"dir with space\" reset --hard",
     ] {
@@ -121,7 +122,7 @@ fn git_global_options_keep_the_carve_outs_and_safe_commands() {
     for cmd in [
         "git -C dir status",
         "git -C dir log --oneline",
-        "git -c core.pager=less --no-pager diff",
+        "git -c color.ui=never --no-pager diff",
         "git --git-dir=.git --work-tree=. commit -m x",
         "git -C dir reset --hard HEAD~1",
         "git -C dir push --force-with-lease",
@@ -130,7 +131,7 @@ fn git_global_options_keep_the_carve_outs_and_safe_commands() {
         "git -C dir branch -d merged",
         "git -C dir checkout main",
         // A value that only looks like a destructive subcommand.
-        "git -c x='reset --hard' status",
+        "git -c user.name='reset --hard' status",
         "git --version",
         "git --help",
         "git -C dir",
@@ -163,16 +164,93 @@ fn an_unknown_or_malformed_git_global_option_fails_closed() {
 }
 
 #[test]
-fn a_git_alias_defined_on_the_command_line_fails_closed() {
+fn a_git_setting_off_the_inert_list_fails_closed() {
+    let e = engine();
+    // Settings that run a program, load more configuration, allow a
+    // transport that runs one, or rename a subcommand: the subcommand
+    // itself may be harmless.
+    for setting in [
+        "alias.nuke='reset --hard'",
+        "Alias.nuke='!rm -rf ~'",
+        "core.fsmonitor='rm -rf ~'",
+        "core.pager='sh -c x'",
+        "core.sshCommand='sh -c x'",
+        "core.editor='sh -c x'",
+        "core.hooksPath=/tmp/hooks",
+        "diff.external=/tmp/x",
+        "diff.foo.command=/tmp/x",
+        "credential.helper='!sh -c x'",
+        "include.path=/tmp/cfg",
+        "includeIf.gitdir:/.path=/tmp/cfg",
+        "protocol.ext.allow=always",
+        "uploadpack.packObjectsHook=/tmp/x",
+        "safe.directory='*'",
+        "pager.log='sh -c x'",
+        "gpg.program=/tmp/x",
+        "a=b",
+    ] {
+        assert_deny(&e, &format!("git -c {setting} status"));
+        assert_deny(&e, &format!("git -c {setting} nuke"));
+    }
+    for key in [
+        "alias.nuke",
+        "core.fsmonitor",
+        "core.pager",
+        "core.sshCommand",
+        "credential.helper",
+        "include.path",
+    ] {
+        assert_deny(&e, &format!("git --config-env={key}=CMD status"));
+        assert_deny(&e, &format!("git --config-env {key}=CMD status"));
+    }
+    for cmd in [
+        "git -c user.name=x -c user.email=y commit -m m",
+        "git -c color.ui=always log",
+        "git -c advice.detachedHead=false checkout v1",
+        "git -c init.defaultBranch=main init",
+        "git -c commit.gpgsign=false commit -m x",
+        "git -c core.quotepath=off status",
+        "git -c pull.rebase=false pull",
+        "git -c protocol.version=2 fetch",
+        "git --config-env=user.name=NAME status",
+    ] {
+        assert_allow(&e, cmd);
+    }
+}
+
+#[test]
+fn git_environment_that_runs_programs_fails_closed() {
     let e = engine();
     for cmd in [
-        "git -c alias.nuke='reset --hard' nuke",
-        "git -c Alias.nuke='!rm -rf ~' nuke",
-        "git -c ALIAS.x=status x",
-        "git --config-env=alias.nuke=CMD nuke",
-        "git --config-env alias.nuke=CMD nuke",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='reset --hard' git x",
+        "GIT_CONFIG_PARAMETERS=\"'core.pager'='rm -rf ~'\" git -p log",
+        "GIT_PAGER='rm -rf ~' git -p log",
+        "GIT_SSH_COMMAND='sh -c x' git fetch",
+        "GIT_EXTERNAL_DIFF=/tmp/x git diff",
+        "GIT_EDITOR='sh -c x' git commit",
+        "GIT_EXEC_PATH=/tmp/x git status",
+        "env GIT_PAGER=x git log",
+        "sudo GIT_CONFIG_GLOBAL=/tmp/cfg git status",
     ] {
         assert_deny(&e, cmd);
+    }
+    for cmd in ["GIT_TRACE=1 git status", "LANG=C git log", "GIT_PAGER=x ls"] {
+        assert_allow(&e, cmd);
+    }
+}
+
+#[test]
+fn version_flags_are_known() {
+    let e = engine();
+    for cmd in [
+        "git --version",
+        "docker --version",
+        "gcloud --version",
+        "az --version",
+        "aws --version",
+        "gsutil --version",
+    ] {
+        assert_allow(&e, cmd);
     }
 }
 
