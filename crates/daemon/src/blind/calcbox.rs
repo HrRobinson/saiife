@@ -73,7 +73,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -486,6 +486,9 @@ struct Inner {
     /// under the map lock, taken out by `stop_box`): `forget` waits for
     /// a stop another path began.
     stopping: Mutex<Vec<Arc<CalcBox>>>,
+    /// Set by [`CalcBoxes::stop_all`] (under the map lock): no box and no
+    /// reaper starts after the shutdown.
+    closed: AtomicBool,
 }
 
 /// The daemon's calculator boxes (`Blind::calcboxes`).
@@ -520,6 +523,7 @@ impl CalcBoxes {
                 ids: Mutex::new(()),
                 forgets: Mutex::new(BTreeMap::new()),
                 stopping: Mutex::new(Vec::new()),
+                closed: AtomicBool::new(false),
             }),
         }
     }
@@ -562,12 +566,12 @@ impl CalcBoxes {
         match talk {
             Talk::Answer(a) => Ok(done(a)),
             Talk::NoConnect => {
-                self.discard(&active.0);
+                self.discard(&active.0, "failed");
                 Err(unavailable())
             }
             Talk::Broken => {
                 if !ping_ok(&ready).await {
-                    self.discard(&active.0);
+                    self.discard(&active.0, "failed");
                 }
                 Ok(done(CalcAnswer::Err {
                     class: super::calc::CLASS_RUNTIME_ERROR.into(),
@@ -580,7 +584,7 @@ impl CalcBoxes {
                     "saiifed: a calculator box job ran past its time; the connection was dropped"
                 );
                 if !ping_ok(&ready).await {
-                    self.discard(&active.0);
+                    self.discard(&active.0, "failed");
                 }
                 Err(BoxError::TimeCap)
             }
@@ -591,6 +595,9 @@ impl CalcBoxes {
     /// (a refresh's prewarm, plan 53 Task 4). Errors are recorded, not
     /// returned.
     pub async fn prewarm(&self, ctx: &Ctx, dataset: &DatasetName, held: &HeldSnapshot) {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return;
+        }
         let _ = self.acquire(ctx, dataset, held).await;
     }
 
@@ -641,14 +648,17 @@ impl CalcBoxes {
         }
     }
 
-    /// Stops every box (daemon shutdown).
+    /// Stops every box (daemon shutdown). Latches: a start after this (a
+    /// refresh's prewarm, a late run) is refused and starts no reaper.
     pub async fn stop_all(&self) {
+        let taken: Vec<Arc<CalcBox>> = {
+            let mut m = lock(&self.inner.boxes);
+            self.inner.closed.store(true, Ordering::SeqCst);
+            std::mem::take(&mut *m).into_values().collect()
+        };
         if let Some(r) = lock(&self.inner.reaper).take() {
             r.abort();
         }
-        let taken: Vec<Arc<CalcBox>> = std::mem::take(&mut *lock(&self.inner.boxes))
-            .into_values()
-            .collect();
         self.stop_each(taken, "shutdown").await;
     }
 
@@ -719,8 +729,9 @@ impl CalcBoxes {
     }
 
     /// Takes `b` out of the map (when it is still there) and stops it in
-    /// the background: a failed ping.
-    fn discard(&self, b: &Arc<CalcBox>) {
+    /// the background: a failed ping (`"failed"`), or a box whose key or
+    /// image is no longer trusted (`"untrusted"`).
+    fn discard(&self, b: &Arc<CalcBox>, why: &'static str) {
         let taken = {
             let mut m = lock(&self.inner.boxes);
             let taken = match m.get(&b.key) {
@@ -733,7 +744,7 @@ impl CalcBoxes {
             taken
         };
         if let Some(b) = taken {
-            tokio::spawn(stop_box(Arc::clone(&self.inner), b, "failed"));
+            tokio::spawn(stop_box(Arc::clone(&self.inner), b, why));
         }
     }
 
@@ -780,6 +791,15 @@ impl CalcBoxes {
                 Phase::Gone(e) => return Err(*e),
                 Phase::Booting => return Err(unavailable()),
             };
+            if !still_trusted(&calc_cfg(ctx), &ready) {
+                // The key that verified this box left `[blind.calc]
+                // image_keys`, or the `image` pin moved: stop it; the next
+                // pass starts a box through `usable_with` again.
+                let b = Arc::clone(&active.0);
+                drop(active);
+                self.discard(&b, "untrusted");
+                continue;
+            }
             return Ok((active, ready));
         }
     }
@@ -849,7 +869,10 @@ impl CalcBoxes {
         }
         let slot = {
             let mut m = lock(&self.inner.boxes);
-            if let Some(b) = m.get(key) {
+            if self.inner.closed.load(Ordering::SeqCst) {
+                // the daemon is shutting down (`stop_all`)
+                Slot::Removed
+            } else if let Some(b) = m.get(key) {
                 // started meanwhile
                 Slot::Found(Active::new(b))
             } else if forgets() != forgot || holder.is_some_and(|h| !h.alive()) {
@@ -968,7 +991,8 @@ impl CalcBoxes {
 
     fn ensure_reaper(&self) {
         let mut g = lock(&self.inner.reaper);
-        if g.as_ref().is_some_and(|h| !h.is_finished()) {
+        let closed = self.inner.closed.load(Ordering::SeqCst);
+        if closed || g.as_ref().is_some_and(|h| !h.is_finished()) {
             return;
         }
         let weak = Arc::downgrade(&self.inner);
@@ -1032,6 +1056,15 @@ fn usable_with(ctx: &Ctx, cfg: &CalcCfg) -> Result<Usable, &'static str> {
     })
 }
 
+/// Whether a running box may still answer: the key its image verified
+/// against (`Ready::key`, a key id) is still in `[blind.calc] image_keys`,
+/// and its image is the pinned `[blind.calc] image` when one is set.
+fn still_trusted(cfg: &CalcCfg, ready: &Ready) -> bool {
+    let key_kept = cfg.keys().iter().any(|k| sign::key_id(k) == ready.key);
+    let pin_moved = cfg.image.as_ref().is_some_and(|id| *id != ready.image);
+    key_kept && !pin_moved
+}
+
 /// Stops idle and superseded boxes that no run holds (the reaper's tick;
 /// `superseded_only` for a start waiting for room, which stops superseded
 /// boxes at once and leaves idle ones to their timer).
@@ -1073,9 +1106,28 @@ fn mark_stopping(inner: &Inner, b: &Arc<CalcBox>) {
     lock(&inner.stopping).push(Arc::clone(b));
 }
 
+/// Takes a box out of `stopping` and wakes the waiters when its
+/// [`stop_box`] ends in any way (done, panicked or cancelled), so a
+/// [`CalcBoxes::forget`] never waits for a stop that will not end.
+struct Stopped {
+    inner: Arc<Inner>,
+    b: Arc<CalcBox>,
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        lock(&self.inner.stopping).retain(|x| !Arc::ptr_eq(x, &self.b));
+        self.inner.freed.notify_waiters();
+    }
+}
+
 /// Stops a box taken out of the map: waits for its boot, stops the VMM,
 /// removes its dirs, writes the `stop` record.
 async fn stop_box(inner: Arc<Inner>, b: Arc<CalcBox>, why: &'static str) {
+    let _stopped = Stopped {
+        inner,
+        b: Arc::clone(&b),
+    };
     let mut p = b.phase.lock().await;
     let prev = std::mem::replace(&mut *p, Phase::Gone(unavailable()));
     b.set_state("stopping");
@@ -1087,8 +1139,6 @@ async fn stop_box(inner: Arc<Inner>, b: Arc<CalcBox>, why: &'static str) {
             .await;
     }
     drop(p);
-    lock(&inner.stopping).retain(|x| !Arc::ptr_eq(x, &b));
-    inner.freed.notify_waiters();
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -673,7 +673,7 @@ async fn image_keys_change_takes_effect() {
     let w = world(Opts::default());
     let held = w.held("crm", "a", 0);
     assert_eq!(w.run(&held, job(10_000)).await.unwrap().key, seed_key());
-    w.ctx.blind.calcboxes.stop_all().await;
+    w.ctx.blind.calcboxes.forget(&w.ctx, &w.ds).await;
     let paths = calcbox_fx::image_paths(&w.state);
     let other = add_image(&w.root, &paths, "other shield image\n", Some(OTHER_SEED));
     let other_keys = format!("image_keys = [\"{}\"]\n", public_hex(&OTHER_SEED));
@@ -681,11 +681,62 @@ async fn image_keys_change_takes_effect() {
     let b = w.run(&held, job(10_000)).await.unwrap();
     assert_eq!(b.image, other);
     assert_eq!(b.key, sign::key_id(&sign::public_key(&OTHER_SEED)));
-    w.ctx.blind.calcboxes.stop_all().await;
+    w.ctx.blind.calcboxes.forget(&w.ctx, &w.ds).await;
     // the first image: its key is no longer pinned
     w.set_calc(&format!("image = \"{}\"\n{other_keys}", w.image));
     let r = w.run(&held, job(10_000)).await;
     assert_eq!(r.unwrap_err(), BoxError::Unavailable(UNTRUSTED_CALC_IMAGE));
+    w.done().await;
+}
+
+/// Final review I1: a running box answers only while the key that verified
+/// its image is in `[blind.calc] image_keys` and its image is the pinned
+/// one (when one is pinned): otherwise the next run stops it (`untrusted`)
+/// and a fresh start is verified again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removed_key_stops_running_box() {
+    need_landlock!("removed_key_stops_running_box");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    let held = w.held("crm", "a", 0);
+    assert_eq!(w.run(&held, job(10_000)).await.unwrap().key, seed_key());
+    assert_eq!(w.box_dirs(), vec!["c1"]);
+    // SEED's key removed (another key trusted): the running box no longer
+    // answers, and no box starts from the image only SEED signed
+    w.set_calc(&format!("image_keys = [\"{}\"]\n", public_hex(&OTHER_SEED)));
+    let r = w.run(&held, job(10_000)).await;
+    assert_eq!(r.unwrap_err(), BoxError::Unavailable(UNTRUSTED_CALC_IMAGE));
+    wait_until("the untrusted box to stop", Duration::from_secs(15), || {
+        w.box_dirs().is_empty()
+    })
+    .await;
+    wait_until("the stop record", Duration::from_secs(5), || {
+        !w.actions("stop").is_empty()
+    })
+    .await;
+    let stops = w.actions("stop");
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0]["reason"], "untrusted");
+    assert_eq!(w.actions("start").len(), 1);
+    assert!(w.ctx.blind.calcboxes.status().is_empty());
+    // SEED trusted again: a fresh, verified box
+    w.set_calc(&format!("image_keys = [\"{}\"]\n", public_hex(&SEED)));
+    let b = w.run(&held, job(10_000)).await.unwrap();
+    assert_eq!(b.key, seed_key());
+    assert_eq!(b.image, w.image);
+    assert_eq!(w.box_dirs(), vec!["c2"]);
+    // the `image` pin moves to another image SEED signed: the running box
+    // (of the old image) stops and the next run boots the pinned one
+    let paths = calcbox_fx::image_paths(&w.state);
+    let other = add_image(&w.root, &paths, "pinned shield image\n", Some(SEED));
+    w.set_calc(&format!("image = \"{other}\"\nimage_keys = [\"{}\"]\n", public_hex(&SEED)));
+    let b = w.run(&held, job(10_000)).await.unwrap();
+    assert_eq!(b.image, other);
+    wait_until("the unpinned box to stop", Duration::from_secs(15), || {
+        w.box_dirs() == vec!["c3"]
+    })
+    .await;
+    assert_eq!(w.actions("start").len(), 3);
     w.done().await;
 }
 
@@ -1203,6 +1254,59 @@ async fn refresh_without_box_starts_none() {
     assert!(w.actions("start").is_empty());
     assert!(w.actions("refused").is_empty());
     assert_eq!(w.box_dirs(), Vec::<String>::new());
+    w.done().await;
+}
+
+/// Final review M4: in mode `"process"` a refresh warms no box, even while
+/// a box of the dataset (left from mode `"box"`) still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_mode_refresh_prewarms_none() {
+    need_landlock!("process_mode_refresh_prewarms_none");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    w.build_live().await;
+    let a = w.live();
+    w.prewarm(a.held()).await;
+    assert_eq!(w.actions("start").len(), 1);
+    let conf = w.root.join("config.toml");
+    std::fs::write(
+        &conf,
+        format!(
+            "version = 2\n\n[blind.calc]\nmode = \"process\"\n{}{CRM_POLICY}",
+            calcbox_fx::trust_seed()
+        ),
+    )
+    .unwrap();
+    let l = saiife_policy::load_system(&conf).unwrap();
+    *w.ctx.policy.lock().unwrap() =
+        PolicyState::from_loaded(&l, &[], saiife_broker::Catalog::new(&[], vec![]));
+    w.refresh(&fixture_sqlite(&w.root, 12)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // only the leftover box (A's): no start for the new build
+    assert_eq!(w.actions("start").len(), 1);
+    assert_eq!(w.ctx.blind.calcboxes.status().len(), 1);
+    drop(a);
+    w.done().await;
+}
+
+/// Final review M2: `stop_all` (daemon shutdown) latches: a prewarm after
+/// it starts nothing and a late run is refused, with no box and no dir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_all_latches() {
+    need_landlock!("stop_all_latches");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    let held = w.held("crm", "a", 0);
+    w.run(&held, job(10_000)).await.unwrap();
+    w.ctx.blind.calcboxes.stop_all().await;
+    assert_eq!(w.box_dirs(), Vec::<String>::new());
+    w.prewarm(&held).await;
+    assert!(w.ctx.blind.calcboxes.status().is_empty());
+    let r = w.run(&held, job(10_000)).await;
+    assert_eq!(r.unwrap_err(), BoxError::Unavailable(BOX_UNAVAILABLE_TEXT));
+    assert!(w.ctx.blind.calcboxes.status().is_empty());
+    assert_eq!(w.box_dirs(), Vec::<String>::new());
+    assert_eq!(w.actions("start").len(), 1);
     w.done().await;
 }
 

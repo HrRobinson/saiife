@@ -27,7 +27,7 @@ use super::{keys, private_dir, write_private, Blind, DatasetState, LiveHandles, 
 use crate::ops::{Conn, Ctx};
 use saiife_ipc::msg::ErrorCode;
 use saiife_ipc::peer::PeerCred;
-use saiife_policy::blind::{BlindDataset, BlindSource};
+use saiife_policy::blind::{BlindDataset, BlindSource, CalcMode};
 use saiife_shield::dataset::{
     finish, load_manifest, propose, stage_snapshot, DatasetDir, Manifest, Proposal,
     MANIFEST_VERSION,
@@ -1461,13 +1461,15 @@ pub async fn refresh(
         first: !guard.had_live(),
         started,
     };
-    // Plan 53 T4: a dataset with a running box gets one for the new build.
-    let warm = ctx
-        .blind
-        .calcboxes
-        .status()
-        .iter()
-        .any(|b| b.dataset == name.as_str() && b.state == "running");
+    // Plan 53 T4: a dataset with a running box gets one for the new build,
+    // unless `[blind.calc] mode` is "process" (a leftover box warms none).
+    let warm = super::calc::calc_mode(ctx) != CalcMode::Process
+        && ctx
+            .blind
+            .calcboxes
+            .status()
+            .iter()
+            .any(|b| b.dataset == name.as_str() && b.state == "running");
     let task_ctx = Arc::clone(ctx);
     let h = tokio::spawn(async move {
         let ctx = task_ctx;

@@ -1562,6 +1562,15 @@ mod imp {
         (sent, checked)
     }
 
+    /// The calculator label a footer ends with (plan 53 R53-8: the
+    /// segments after the `numbers checked` one), if any.
+    pub(crate) fn footer_calculator(footer: &str) -> Option<String> {
+        let mut parts = footer.split('·').map(str::trim);
+        parts.position(|p| p.ends_with("numbers checked") || p.ends_with("tal tjekket"))?;
+        let rest: Vec<&str> = parts.filter(|p| !p.is_empty()).collect();
+        (!rest.is_empty()).then(|| rest.join(" · "))
+    }
+
     /// The method text of a `── method: …` line.
     fn method_of(line: &str) -> String {
         line.strip_prefix("── ")
@@ -1657,6 +1666,12 @@ mod imp {
                     );
                     for l in labelled("answer:", &text) {
                         outln!("{l}");
+                    }
+                    // R53-8: the calculator the answer came from.
+                    if let Some(c) = footer_calculator(s(&step, "footer")) {
+                        for l in labelled("calculator:", &c) {
+                            outln!("{l}");
+                        }
                     }
                     return Ok(true);
                 }
@@ -2042,6 +2057,25 @@ mod imp {
                     "── præcis · ny metode · 0 personlige værdier sendt · 2/2 tal tjekket"
                 ),
                 ("0".into(), "2/2".into())
+            );
+            // R53-8: the daemon ends the footer with the calculator label;
+            // the counts still parse and the label is read
+            let boxed = "── exact · new method · 0 personal values sent · 2/2 numbers checked \
+                         · calculator box";
+            assert_eq!(footer_counts(boxed), ("0".into(), "2/2".into()));
+            assert_eq!(footer_calculator(boxed), Some("calculator box".into()));
+            let weaker = "── præcis · ny metode · 0 personlige værdier sendt · 1/1 tal tjekket \
+                          · calculator not in a box (weaker)";
+            assert_eq!(footer_counts(weaker), ("0".into(), "1/1".into()));
+            assert_eq!(
+                footer_calculator(weaker),
+                Some("calculator not in a box (weaker)".into())
+            );
+            assert_eq!(
+                footer_calculator(
+                    "── exact · new method · 0 personal values sent · 1/1 numbers checked"
+                ),
+                None
             );
             assert_eq!(
                 method_of("── method: counted the customers"),

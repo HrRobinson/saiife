@@ -622,7 +622,7 @@ async fn choice_kept_within_ask() {
     assert_eq!(kept.label(), "calculator box");
     assert!(matches!(calc::outcome(&first.answer), Outcome::Ran { .. }));
     // The box goes and no new one can start (no /dev/kvm now).
-    ctx.blind.calcboxes.stop_all().await;
+    ctx.blind.calcboxes.forget(&ctx, &crm()).await;
     env.set(saiife_daemon::blind::calcbox::NO_KVM_SEAM, "1");
     let marker = root.join("started");
     let fake = script(

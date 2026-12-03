@@ -437,7 +437,7 @@ fn time_cap(calculator: Calculator) -> Ran {
 }
 
 /// `[blind.calc] mode` in force.
-fn calc_mode(ctx: &Ctx) -> CalcMode {
+pub(super) fn calc_mode(ctx: &Ctx) -> CalcMode {
     ctx.policy()
         .system
         .and_then(|s| s.blind.calc.clone())
