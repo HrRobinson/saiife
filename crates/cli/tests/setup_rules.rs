@@ -53,6 +53,30 @@ fn setup_noninteractive_never_imports() {
     assert!(!packs.exists(), "{packs:?} was written");
 }
 
+/// From a subdirectory of a guarded project, the rules files at the
+/// project root are found (as the packs and guard steps find the root).
+#[test]
+fn setup_in_a_subdirectory_finds_the_root_rules_files() {
+    let env = Env::new(&["claude"]);
+    assert_eq!(code(&setup(&env, &[])), 0);
+    env.write("CLAUDE.md", "- never run deploy-prod\n");
+    let sub = env.root().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let absent = common::absent_system_config(env.home.path());
+    let out = env
+        .command_in(&sub, &["setup", "--yes", "--no-demo"])
+        .env("SAIIFE_TEST_SYSTEM_CONFIG", &absent)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    let text = stdout(&out);
+    assert_eq!(code(&out), 0, "{text}{}", stderr(&out));
+    assert!(
+        rules_line(&text).contains("run in your terminal: saiife rules import"),
+        "{text}"
+    );
+}
+
 #[test]
 fn setup_json_puts_the_rules_line_in_the_step() {
     let env = Env::new(&["claude"]);

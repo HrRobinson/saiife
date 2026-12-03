@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{Asker, Ctx, StepResult, StepStatus};
+use crate::project::project_root;
 use crate::rules_cmd::{source_path, store, DEFAULT_FILES};
 
 fn result(status: StepStatus, line: String) -> StepResult {
@@ -45,7 +46,9 @@ fn already_imported(dir: &Path, file: &Path) -> bool {
 }
 
 pub fn step(ctx: &Ctx, ask: &mut dyn Asker) -> StepResult {
-    let files = found_files(&ctx.cwd);
+    // The project root, as the packs and guard steps use it (and as `rules
+    // import`, run from `ctx.cwd` below, finds it by its config).
+    let files = found_files(&project_root(&ctx.cwd));
     if files.is_empty() {
         return result(
             StepStatus::Skipped,
