@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{Asker, Ctx, StepResult, StepStatus};
-use crate::rules_cmd::{store, DEFAULT_FILES};
+use crate::rules_cmd::{source_path, store, DEFAULT_FILES};
 
 fn result(status: StepStatus, line: String) -> StepResult {
     StepResult {
@@ -34,12 +34,10 @@ fn found_files(root: &Path) -> Vec<PathBuf> {
 /// Whether `rules import` already wrote the pack of `file`: a re-import
 /// would replace it. The pack id and directory come from `rules import`.
 fn already_imported(dir: &Path, file: &Path) -> bool {
-    // `rules import` knows a file by its absolute path, directory resolved.
-    let abs = match (file.parent(), file.file_name()) {
-        (Some(d), Some(n)) => std::fs::canonicalize(d).map(|d| d.join(n)).ok(),
-        _ => None,
-    }
-    .unwrap_or_else(|| file.to_path_buf());
+    // The path `rules import` knows the file by: its own function.
+    let Ok(abs) = source_path(file) else {
+        return false;
+    };
     match store::pack_id(&abs, None) {
         Ok(id) => std::fs::symlink_metadata(dir.join(format!("{id}.toml"))).is_ok(),
         Err(_) => false,
@@ -94,6 +92,11 @@ pub fn step(ctx: &Ctx, ask: &mut dyn Asker) -> StepResult {
         .status();
     match status {
         Ok(s) if s.success() => result(StepStatus::Done, format!("imported from {list}")),
+        // Exit 1: `rules import` stopped or the person refused a rule.
+        Ok(s) if s.code() == Some(1) => result(
+            StepStatus::Skipped,
+            "no never-rules imported; run later: saiife rules import".into(),
+        ),
         Ok(_) => result(
             StepStatus::Failed,
             "saiife rules import did not finish; run it again: saiife rules import".into(),
