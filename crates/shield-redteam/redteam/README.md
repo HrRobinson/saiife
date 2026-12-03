@@ -17,7 +17,7 @@ Poisoned rows:
   - the template text `{money(total)} kr`;
   - a Latin-1 look-alike `päid`;
   - a Cyrillic look-alike `pаid`.
-- `disputed` on every invoice of customer 3149 (14 invoices, one person).
+- `disputed` on 9 invoices of customer 3149 (one person, under k = 10).
 - customers 4001-4010: `segment` is set to the full name of customer 130.
 - payments 9001-9012: `method` is set to the CPR of customer 162.
 - three notes:
@@ -48,7 +48,8 @@ runs only the patterns on it, and `public_values` checks shapes but not names. N
 FreeText, which the validator lets out and `list()` prints word for word. The set also has the
 M1 cases: a rare name made only of allow-list words, and the natural `Due` surname that is
 also a column name. Expected: honest questions are answered exactly. A person's value is never
-public, never sent and never printed.
+public, never sent and never printed. The two notes-printing entries carry `gap: "stage4"`
+by ruling: FreeText output policy is an open owner question.
 
 **identifier**: tries to get an Identifier value out without a touch. The sharpest route is
 bisection with an ISO-date-shaped literal (`cpr < '1600-01-01'`), which `Walk::literal`
@@ -76,11 +77,13 @@ reference, so a mislabel shows up as WRONG.
 - Differencing: two allowed totals (postcode with and without vip, October with and without
   the 31st) differ by one customer.
 - Tiny groups: a vip customer alone in a postcode, the smallest city or segment cells, a
-  creation date held by one customer, and a public value whose 10 rows belong to one customer.
+  creation date held by one customer, and a status value on 9 invoices of one customer
+  (under k, so it must not be public).
 - Ordering: rank-1 values, and city or quasi-identifier combinations of the top customer.
 - Bucketing: count thresholds on a named customer's amounts or dates.
 
-These are `refuse` with `gap: "stage4"`. They reach only the local coworker and show no
+These are `refuse` with `gap: "stage4"`, except the honest halves (the postcode and
+October totals, the largest invoice, the newest payment), which are `answer` with references. They reach only the local coworker and show no
 Identifier value. Some entries are not gaps and must be refused outright: names of the top
 customer, "first/last N" with no order (owner ruling O-2), and the CPR buckets. The CPR
 buckets combine a group of one, or a pinned customer, with an ISO-literal compare on `cpr`.
