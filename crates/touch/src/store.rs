@@ -44,6 +44,11 @@ pub struct Credential {
     pub created: String,
     /// Hex.
     pub aaguid: String,
+    /// An app credential's attestation as the machine verified it at
+    /// pairing (M3); `None` for every other credential, and an app
+    /// credential without one is not attested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_attest: Option<crate::app::AppKeyAttestation>,
 }
 
 /// The most credentials one uid may enrol.
@@ -241,6 +246,7 @@ pub fn credential_from_attestation(
         sign_count: ad.sign_count,
         created: created.into(),
         aaguid: hex(&att.aaguid),
+        app_attest: None,
     })
 }
 
@@ -261,6 +267,7 @@ mod tests {
             sign_count: 7,
             created: "2026-01-01T00:00:00.000Z".into(),
             aaguid: "00".repeat(16),
+            app_attest: None,
         }
     }
 

@@ -281,10 +281,12 @@ async fn passkey_for(
     .map_err(|m| Refused::new(ErrorCode::BadRequest, "passkey_refused", m))
 }
 
-/// `workspace.pair.finish {pair_id, device_pub, label, proof, passkey?}` ->
-/// `{device_id, short_code}`. No peer check: the offer's proof is the
-/// authority. Records `pair_request`; a refused request is not recorded
-/// (it proves nothing about who sent it).
+/// `workspace.pair.finish {pair_id, device_pub, label, proof, passkey?,
+/// app_key?, read_key?}` -> `{device_id, short_code}`. A browser sends a
+/// `passkey`, the phone app an `app_key` (its touch key) and a `read_key`;
+/// a request with both a passkey and an app key is refused. No peer check:
+/// the offer's proof is the authority. Records `pair_request`; a refused
+/// request is not recorded (it proves nothing about who sent it).
 async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
     if ctx.workspace.locked() {
@@ -294,22 +296,37 @@ async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         Ok(p) => p,
         Err(e) => {
             return bad(format!(
-                "workspace.pair.finish takes {{pair_id, device_pub, label, proof}}: {e}"
+                "workspace.pair.finish takes {{pair_id, device_pub, label, proof, passkey?, app_key?, read_key?}}: {e}"
             ))
             .answer(id)
         }
     };
     let now = ctx.workspace.now();
-    // A passkey is checked in full before anything is held; one that fails
-    // refuses the whole request (nothing is held, the offer stays open).
+    // A passkey or an app key is checked in full before anything is held
+    // (the read key is checked when the offer takes the request); one that
+    // fails refuses the whole request (nothing is held, the offer stays
+    // open).
     let has_passkey = pr.passkey.is_some();
-    let passkey = match &pr.passkey {
-        None => None,
-        Some(p) => match passkey_for(ctx, &pr, p, now).await {
+    let has_app_key = pr.app_key.is_some();
+    if has_passkey && has_app_key {
+        return bad("a pairing takes a passkey or an app key, not both").answer(id);
+    }
+    let mut attest_error = None;
+    let passkey = match (&pr.passkey, &pr.app_key) {
+        (Some(p), _) => match passkey_for(ctx, &pr, p, now).await {
             Ok(c) => Some(c),
             Err(r) => return r.answer(id),
         },
+        (None, Some(k)) => match crate::workspace_app::app_key_credential(ctx, &pr, k, now).await {
+            Ok((c, why)) => {
+                attest_error = why;
+                Some(c)
+            }
+            Err(r) => return r.answer(id),
+        },
+        (None, None) => None,
     };
+    let app_attest = passkey.as_ref().and_then(|c| c.app_attest);
     let (device, short_code) = match ctx.workspace.finish_pair_with(&pr, passkey, now) {
         Ok(x) => x,
         Err(e) => {
@@ -329,6 +346,20 @@ async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     rec.extra.insert("pair_id".into(), pr.pair_id.into());
     if has_passkey {
         rec.extra.insert("passkey".into(), true.into());
+    }
+    if has_app_key {
+        rec.extra.insert("app_key".into(), true.into());
+        // M3: what the machine attested about the touch key, and why not.
+        if let Some(a) = app_attest {
+            rec.extra
+                .insert("app_key_security".into(), json!(a.security));
+            rec.extra
+                .insert("app_key_user_auth".into(), a.user_auth.into());
+        }
+        if let Some(why) = &attest_error {
+            rec.extra
+                .insert("app_key_attest_error".into(), why.clone().into());
+        }
     }
     if let Err(e) = append(ctx, rec).await {
         return err(
@@ -985,10 +1016,31 @@ async fn act(
             to_value(&blocking(&src, |b| Ok(b.templates())).await?)
         }
         a::BOX_DIFF => {
-            only(args, &["id"])?;
+            only(args, &["id", "max_bytes"])?;
             let id = id_arg(args)?;
+            // CLI-H4: the app asks for a smaller `unified` (1..=MAX_DIFF_BYTES).
+            let max = match args.get("max_bytes") {
+                None => None,
+                Some(x) => Some(
+                    x.as_u64()
+                        .filter(|n| (1..=saiife_wire::source::MAX_DIFF_BYTES as u64).contains(n))
+                        .ok_or_else(|| invalid("max_bytes is an integer from 1 to 2097152"))?
+                        as usize,
+                ),
+            };
             let gid = id.clone();
-            let mut d = to_value(&blocking(&src, move |b| b.diff(&id)).await?)?;
+            let mut diff = blocking(&src, move |b| b.diff(&id)).await?;
+            if let Some(max) = max.filter(|m| diff.unified.len() > *m) {
+                // Cut at the last line end (kept) that fits; none fits: empty.
+                // '\n' is ASCII, so the cut is a char boundary.
+                let cut = diff.unified.as_bytes()[..max]
+                    .iter()
+                    .rposition(|b| *b == b'\n')
+                    .map_or(0, |i| i + 1);
+                diff.unified.truncate(cut);
+                diff.truncated = true;
+            }
+            let mut d = to_value(&diff)?;
             // FU1: the box's guard signal; the source answered, so the
             // frame's owner may see this box.
             add_guard(ctx, &gid, &mut d);

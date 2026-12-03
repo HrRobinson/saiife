@@ -406,7 +406,7 @@ fn pending_issues_four_per_owner() {
         assert_eq!(f["target_ref"], format!("saiife/box-{}", i.as_str()));
         assert!(
             x.summary
-                .starts_with(&format!("land {}: 3 files (+2 \u{2212}1)", i.as_str())),
+                .starts_with(&format!("land {}: 3 files (+2 -1)", i.as_str())),
             "{}",
             x.summary
         );
@@ -2119,4 +2119,107 @@ fn unattached_book_answers_no_lands() {
         assert_eq!(a["error"], "unavailable", "{op}: {a}");
         assert_eq!(a["message"], box_land::NO_LANDS, "{op}: {a}");
     }
+}
+
+/// A land summary over [`box_land::MAX_SUMMARY`] chars is cut to exactly
+/// that many, ending in ASCII "..." (not U+2026), so the cut summary stays
+/// in the app's showable set and a long land is still app-signable.
+#[test]
+fn long_land_summary_is_cut_with_ascii_dots() {
+    let id = BoxId::parse("b-long").unwrap();
+    let flags: Vec<serde_json::Value> = (0..40)
+        .map(|k| serde_json::json!({"path": format!("src/file{k}.rs"), "why": "a long reason"}))
+        .collect();
+    let r: saiife_boxhost::review::Review = serde_json::from_value(serde_json::json!({
+        "n": 1,
+        "summary": {
+            "id": "b-long",
+            "base_commit": "b".repeat(40),
+            "diff_sha256": "0".repeat(64),
+            "files": [{"path": "a.rs", "status": "modified", "added": 2, "removed": 1, "binary": false}],
+            "unified": "",
+            "truncated": false,
+            "tests": null,
+        },
+        "flags": flags,
+        "entries": [],
+        "base_head": null,
+    }))
+    .unwrap();
+    let s = box_land::summary(&id, &r);
+    // M4: a cut summary does not show the whole land: shown = part.
+    assert_eq!(
+        box_land::summary_shown(&id, &r),
+        (s.clone(), saiife_touch::SHOWN_PART)
+    );
+    assert_eq!(s.chars().count(), box_land::MAX_SUMMARY, "{s}");
+    assert!(s.ends_with("..."), "{s}");
+    assert!(!s.contains('\u{2026}'), "{s}");
+    assert!(saiife_touch::showable_text(&s), "{s}");
+    // A short one is not cut.
+    let short = serde_json::from_value::<saiife_boxhost::review::Review>({
+        let mut v = serde_json::to_value(&r).unwrap();
+        v["flags"] = serde_json::json!([]);
+        v
+    })
+    .unwrap();
+    assert_eq!(
+        box_land::summary(&id, &short),
+        "land b-long: 1 files (+2 -1)"
+    );
+    assert_eq!(
+        box_land::summary_shown(&id, &short).1,
+        saiife_touch::SHOWN_ALL
+    );
+}
+
+/// M4: one flagged file with a ~480-char path pushes the real red flags past
+/// the cut; such a land is never shown as whole, so the app cannot sign it.
+#[test]
+fn long_flagged_path_makes_the_land_shown_part() {
+    let id = BoxId::parse("b-long").unwrap();
+    let long = format!("{}/x.rs", "d".repeat(476));
+    let r: saiife_boxhost::review::Review = serde_json::from_value(serde_json::json!({
+        "n": 1,
+        "summary": {
+            "id": "b-long",
+            "base_commit": "b".repeat(40),
+            "diff_sha256": "0".repeat(64),
+            "files": [
+                {"path": long, "status": "added", "added": 1, "removed": 0, "binary": false},
+                {"path": ".github/workflows/x.yml", "status": "added", "added": 1, "removed": 0, "binary": false}
+            ],
+            "unified": "",
+            "truncated": false,
+            "tests": null,
+        },
+        "flags": [
+            {"path": long, "why": "binary"},
+            {"path": ".github/workflows/x.yml", "why": "protected path"}
+        ],
+        "entries": [],
+        "base_head": null,
+    }))
+    .unwrap();
+    let (s, shown) = box_land::summary_shown(&id, &r);
+    assert!(!s.contains(".github/workflows"), "{s}");
+    assert_eq!(shown, saiife_touch::SHOWN_PART, "{s}");
+    let rec = saiife_touch::ActionRecord {
+        instance_id: [0; 16],
+        request_id: 1,
+        class: saiife_touch::TouchClass::Land,
+        summary: s,
+        fields: std::collections::BTreeMap::from([("shown".to_string(), shown.to_string())]),
+        nonce: [0; 32],
+        expires_at: 1,
+    };
+    assert!(!rec.signable());
+    // Exactly at the limit: whole.
+    let mut v = serde_json::to_value(&r).unwrap();
+    v["flags"] = serde_json::json!([]);
+    let short: saiife_boxhost::review::Review = serde_json::from_value(v).unwrap();
+    assert_eq!(
+        box_land::summary_shown(&id, &short).1,
+        saiife_touch::SHOWN_ALL
+    );
 }

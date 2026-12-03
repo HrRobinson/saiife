@@ -377,8 +377,14 @@ mod imp {
         };
         for d in list {
             let s = |k: &str| sanitize(d.get(k).and_then(Value::as_str).unwrap_or(""));
+            // M3: a phone app's touch key, as the machine attested it.
+            let key = match d.get("touch_key").and_then(Value::as_str) {
+                Some("hardware") => "  touch key: hardware-backed",
+                Some(_) => "  touch key: not hardware-backed (no fingerprint approvals)",
+                None => "",
+            };
             outln!(
-                "{}  {}  {}  {}",
+                "{}  {}  {}  {}{key}",
                 s("id"),
                 s("state"),
                 s("owner_user"),

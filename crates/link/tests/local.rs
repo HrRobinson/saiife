@@ -334,6 +334,26 @@ async fn pair_post_accepts_passkey_key() {
     assert!(a["error"].is_string() && a["message"].is_string(), "{a}");
 }
 
+/// `app_key` and `read_key` pass this server's whitelist; the daemon judges
+/// them (junk comes back as its refusal, not a 400).
+#[tokio::test]
+async fn pair_post_accepts_app_key_and_read_key() {
+    let (_w, s) = up().await;
+    for extra in [
+        json!({"app_key": {"public_key": "AA"}}),
+        json!({"read_key": {"public_key": "AA"}}),
+        json!({"app_key": {}, "read_key": {}}),
+    ] {
+        let mut v = json!({"pair_id": "nope", "device_pub": "AAAA", "label": "x", "proof": "AAAA"});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (st, _, body) = s.post("/api/pair", &v).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(json_of(&body)["ok"], false, "{v}");
+    }
+}
+
 #[tokio::test]
 async fn pair_post_refuses_other_extra_keys() {
     let (_w, s) = up().await;
@@ -341,6 +361,8 @@ async fn pair_post_refuses_other_extra_keys() {
         json!({"pair_id": "a", "device_pub": "A", "label": "x", "proof": "A", "extra": "b"}),
         json!({"pair_id": "a", "device_pub": "A", "label": "x", "proof": "A",
                "passkey": {}, "via": "hub"}),
+        json!({"pair_id": "a", "device_pub": "A", "label": "x", "proof": "A",
+               "app_key": {}, "read_key": {}, "write_key": {}}),
     ] {
         let (st, _, _) = s.post("/api/pair", &v).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
