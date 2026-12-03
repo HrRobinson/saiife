@@ -104,16 +104,18 @@ pub fn diff(prev: &OrgState, next: &OrgState, prev_until: u64, next_until: u64) 
             Some(p) => {
                 if n != p {
                     touches_roster = true;
-                }
-                if n.role != p.role && (is_root_role(n.role) || is_root_role(p.role)) {
-                    touches_root = true;
+                    // Any change to an admin or owner entry (role, name, a key
+                    // added or stripped) is a root change, so one admin can't
+                    // rename or strip another. The member's own trim stays
+                    // cheap through `self_removal_of`: `kind_matches` and the
+                    // verifier then accept that member's signature alone.
+                    if is_root_role(n.role) || is_root_role(p.role) {
+                        touches_root = true;
+                    }
                 }
                 // Full equality: a same-id credential with any changed field is new.
                 let gains = n.credentials.iter().any(|c| !p.credentials.contains(c))
                     || n.device_keys.iter().any(|k| !p.device_keys.contains(k));
-                if gains && (is_root_role(n.role) || is_root_role(p.role)) {
-                    touches_root = true;
-                }
                 if gains || rank(n.role) > rank(p.role) || n.name != p.name {
                     grants = true;
                 }
@@ -458,6 +460,55 @@ mod tests {
         let mut n = base();
         n.members[1].role = Role::Admin;
         assert!(!kind_matches(Kind::Roster, &d(&p, &n)));
+    }
+
+    #[test]
+    fn admin_renames_owner_touches_root() {
+        let p = base();
+        let mut n = base();
+        n.members[0].name = "Renamed".into();
+        let r = d(&p, &n);
+        assert!(r.touches_root && r.grants);
+        assert_eq!(r.self_removal_of, None);
+        assert!(!kind_matches(Kind::Roster, &r));
+        assert!(kind_matches(Kind::Root, &r));
+        // Renaming an admin too.
+        let mut p = base();
+        p.members[1].role = Role::Admin;
+        let mut n = p.clone();
+        n.members[1].name = "Renamed".into();
+        assert!(diff(&p, &n, 100, 100).touches_root);
+        // Renaming a plain member does not touch root.
+        let p = base();
+        let mut n = base();
+        n.members[2].name = "Renamed".into();
+        assert!(!d(&p, &n).touches_root);
+    }
+
+    #[test]
+    fn admin_strips_owner_key_touches_root() {
+        let p = base();
+        let mut n = base();
+        n.members[0].device_keys.clear();
+        let r = d(&p, &n);
+        assert!(r.touches_root && !r.grants);
+        // It is the owner's own trim, so only the owner's own signature may
+        // carry it as a roster statement (the verifier checks the signer).
+        assert_eq!(r.self_removal_of.as_deref(), Some("a"));
+        assert!(kind_matches(Kind::Roster, &r));
+        // Stripping a credential from an admin also touches root.
+        let mut p = base();
+        p.members[1].role = Role::Admin;
+        let mut n = p.clone();
+        n.members[1].credentials.pop();
+        let r = diff(&p, &n, 100, 100);
+        assert!(r.touches_root && !r.grants);
+        assert_eq!(r.self_removal_of.as_deref(), Some("b"));
+        // A plain member losing a key does not touch root.
+        let p = base();
+        let mut n = base();
+        n.members[1].credentials.pop();
+        assert!(!d(&p, &n).touches_root);
     }
 
     #[test]

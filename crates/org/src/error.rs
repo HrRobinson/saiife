@@ -1,4 +1,25 @@
 //! Org errors and the policy rule each maps to.
+//!
+//! Which error a refusal gets, across the crate:
+//! - `Malformed`: the input can never be accepted, whatever head the
+//!   machine holds: `Statement::check` or `OrgState::validate` fails, the
+//!   validity window is inconsistent or out of bounds against `now`, a
+//!   recovery's timing is off (delay too short, received too late), a
+//!   recovery keeps the old `recovery_pub`, or a second recovery arrives
+//!   while one is pending.
+//! - `Chain`: a well-formed statement that does not extend the held head
+//!   (`org`, `seq`, `prev`), or, while a recovery is pending, anything that
+//!   is not shaped as an owner cancel.
+//! - `Kind`: the statement's `kind` can't carry its diff.
+//! - `Threshold`: the signatures are of the wrong type (a recovery
+//!   signature on the touch path, a touch on the recovery path, a bad
+//!   recovery signature) or the distinct signers do not reach the role and
+//!   count the diff needs.
+//! - `WebGrant`, `HubRp`, `Touch`: one signature's credential or touch.
+//! - `Expired`: past `valid_until` at verification, a stale head
+//!   (`lookup::fresh`), or a recovery that can never activate.
+//! - `NotYetValid`: reserved (rule `org_not_yet_valid`); nothing in this
+//!   crate returns it today.
 
 use saiife_touch::TouchError;
 use std::fmt;
@@ -12,6 +33,7 @@ pub enum OrgError {
     HubRp,
     Kind,
     Expired,
+    /// Reserved: nothing in this crate returns it today.
     NotYetValid,
     Malformed,
     Touch(TouchError),
