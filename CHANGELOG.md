@@ -171,7 +171,18 @@ server and gateway, the personal broker and fleet packages.
 - See `docs/fleet.md`.
 - The Linux deb and rpm now carry FIDO key support through a helper, `/usr/libexec/saiife/saiife-fido`. The static `saiife` checks it (root-owned, not writable by others), refuses another version and passes the PIN over a pipe. `saiife doctor` gains a `touch-helper` check. The tarball and `install.sh` installs still refuse with the no-support line. See `docs/touch.md`.
 
+### Phone app approvals
+
+- The phone app's touch key is believed to verify its user only when its Android key attestation checks out at pairing. The key must be in hardware, need user verification (biometric or device PIN) for every signature, and be on a locked, verified-boot phone. The chain must end at a pinned Google root, with no revoked or out-of-date certificate. The revocation snapshot ships in the binary and must be at most 90 days old.
+- `saiife workspace devices` labels each app key `hardware_uv`, `hardware_no_uv` or `not_hardware`.
+- **Re-pair needed:** app keys paired before this change have no attestation. They lose user verification and can approve only what needs none, and their earlier `uv: true` audit records no longer re-verify. Pair the phone again to get it back.
+- The app signs a command approval only when the command is printable ASCII. Others are approved on the machine or in the web Workspace.
+- A land summary cuts each flagged path to 80 characters (keeping both ends) and counts flags that do not fit as `+N more`. Such a land is shown in part, so the app does not sign it.
+- An older saiife can read a devices file a newer one wrote; unknown device fields are ignored.
+
 ### Known limits
+
+- A leaked Android attestation key that Google has not revoked, or revoked after the build's snapshot, can still make a rooted phone's software key pass as `hardware_uv`.
 
 - Windows locked mode is a preview for Codex and Gemini CLI. A process running as the agent's own user can end a hook with `TerminateProcess(hook, 0)`. Before plan 20 the agent read that exit 0 as allow, and nothing was recorded (measured on `windows-2022` and `windows-2025`). `doctor` says so on every locked run (`locked.preview`). An elevated `doctor` says so for Claude Code too, as it does not run `claude.exe`.
 - For Claude Code it is not a preview since plan 21. After plan 20 the co-signer blocked a forged exit 0, but not a forged allow, which needs no code injection. Code injected into the hook could do the same, as Windows gives a user full access to its own processes. Plan 21's own judgment by the service closes both: a forged allow cannot let a call the policy denies run (CI run 42673682022).

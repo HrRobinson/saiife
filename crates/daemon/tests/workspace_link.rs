@@ -478,7 +478,7 @@ async fn reads_are_not_recorded() {
     let who = send(&w, &mut link, &d, "workspace.whoami", json!({})).await;
     assert_eq!(
         who["result"],
-        json!({"device_id": d.device_id(), "label": "phone", "owner_user": ME, "passkeys": []})
+        json!({"device_id": d.device_id(), "label": "phone", "owner_user": ME, "passkeys": [], "touch_key": null})
     );
     let inbox = send(&w, &mut link, &d, "box.inbox", json!({})).await;
     let items = inbox["result"]["items"].as_array().unwrap();
@@ -3555,8 +3555,9 @@ async fn pair_with_app_key_then_confirm_stores_credential() {
     assert_eq!(field(r, "app_key"), &json!(true), "{r}");
 }
 
-/// M3: an attested app key (a TEE key needing the biometric per use) is
-/// stored with its attestation; the device and the record say "hardware".
+/// M3: an attested app key (a TEE key needing user verification per use)
+/// is stored with its attestation; the device and the record say
+/// "hardware_uv".
 #[tokio::test]
 async fn pair_with_attested_app_key_records_hardware() {
     let (w, _link, _d, _tp) = paired_with_app_key().await;
@@ -3566,7 +3567,7 @@ async fn pair_with_attested_app_key_records_hardware() {
     assert!(a.user_auth);
     assert_eq!(
         w.ctx.workspace.devices()[0].touch_key.as_deref(),
-        Some("hardware")
+        Some("hardware_uv")
     );
     let recs = records(&w);
     let r = recs
@@ -3576,7 +3577,7 @@ async fn pair_with_attested_app_key_records_hardware() {
     assert_eq!(field(r, "app_key_security"), "tee", "{r}");
     assert_eq!(field(r, "app_key_user_auth"), &json!(true), "{r}");
     let d = control(&w, saiife_ipc::msg::OP_WORKSPACE_DEVICES, json!({})).await;
-    assert_eq!(d["devices"][0]["touch_key"], "hardware", "{d}");
+    assert_eq!(d["devices"][0]["touch_key"], "hardware_uv", "{d}");
 }
 
 /// M3: an app key without a chain that verifies (an emulator, a software
@@ -3644,10 +3645,90 @@ async fn unattested_app_key_pairs_without_uv() {
     )
     .await;
     assert_eq!(a["ok"], false, "{a}");
+    // Refused for the rule itself: its UV is not credible (NotVerified).
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_failed", "{a}");
+    assert!(
+        a["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("user verification"),
+        "{a}"
+    );
     assert_eq!(
         approval_state(&w, req.id),
         saiife_daemon::approvals::State::Pending
     );
+}
+
+/// Pairs a phone whose app key has no attestation chain (`not_hardware`).
+async fn pair_unattested_app(w: &World, link: &mut Link) -> AppPhone {
+    let mut kp = None;
+    let (b, args, d) = app_pair_args(w, |pid, d| {
+        let (mut k, _, p) = app_key_for(pid, d);
+        k.attestation.clear();
+        kp = Some(p);
+        json!({"app_key": k})
+    })
+    .await;
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+    assert_eq!(f["ok"], true, "{f}");
+    let c = control(
+        w,
+        OP_WORKSPACE_PAIR_CONFIRM,
+        json!({"pair_id": b["pair_id"], "accept": true}),
+    )
+    .await;
+    assert_eq!(c["ok"], true, "{c}");
+    AppPhone { d, kp: kp.unwrap() }
+}
+
+/// M3: an unattested app key still approves a class that does not need UV
+/// (egress:external), and the audit records `uv: false` though its
+/// authData claims UV.
+#[tokio::test]
+async fn unattested_app_key_approves_a_non_uv_class_without_uv() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    approvals_on(&w);
+    let ph = pair_unattested_app(&w, &mut link).await;
+    assert_eq!(
+        w.ctx.workspace.devices()[0].touch_key.as_deref(),
+        Some("not_hardware")
+    );
+    let who = send(&w, &mut link, &ph.d, "workspace.whoami", json!({})).await;
+    assert_eq!(who["result"]["touch_key"], "not_hardware", "{who}");
+    let req = make_request(&w, Some("egress:external"));
+    let (rid, ch) = begin_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": req.id}),
+    )
+    .await;
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": req.id}),
+        ph.proof(rid, &ch),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(
+        approval_state(&w, req.id),
+        saiife_daemon::approvals::State::Approved
+    );
+    let rs = approval_records(&w);
+    let rec = rs
+        .iter()
+        .rev()
+        .find(|v| field(v, "action") == "approved")
+        .unwrap_or_else(|| panic!("{rs:?}"));
+    assert_eq!(field(rec, "touch")["via"], "app", "{rec}");
+    assert_eq!(field(rec, "touch")["uv"], false, "{rec}");
 }
 
 #[tokio::test]
@@ -3790,6 +3871,8 @@ async fn whoami_lists_app_credential() {
     let cid = saiife_touch::app_credential_id(&tp);
     let who = send(&w, &mut link, &d, "workspace.whoami", json!({})).await;
     assert_eq!(who["result"]["passkeys"], json!([b64::enc(&cid)]), "{who}");
+    // M3: the phone reads the machine's verdict on its touch key here.
+    assert_eq!(who["result"]["touch_key"], "hardware_uv", "{who}");
 }
 
 // ---- touches signed by the app key (CLI-T2, CLI-T3, CLI-T7) ----
@@ -3929,6 +4012,8 @@ async fn app_approval_touch_approves() {
     assert_eq!(field(rec, "touch")["cred_id"], ph.cred_id(), "{rec}");
     // The touch evidence names the app (a browser's says "web").
     assert_eq!(field(rec, "touch")["via"], "app", "{rec}");
+    // An attested key's UV is believed (M3).
+    assert_eq!(field(rec, "touch")["uv"], true, "{rec}");
     assert_eq!(field(rec, "workspace")["device"], ph.d.device_id(), "{rec}");
 }
 

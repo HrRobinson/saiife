@@ -270,9 +270,13 @@ pub fn summary(id: &BoxId, r: &Review) -> String {
 }
 
 /// [`summary`] and the land record's `shown` (M4, an allowlist):
-/// [`SHOWN_ALL`](saiife_touch::SHOWN_ALL) only when the summary is uncut,
-/// else [`SHOWN_PART`](saiife_touch::SHOWN_PART), which the app never signs
-/// (a long path could push the real flags past the cut).
+/// [`SHOWN_ALL`](saiife_touch::SHOWN_ALL) only when every flag (and every
+/// git-config path) is in the summary, else
+/// [`SHOWN_PART`](saiife_touch::SHOWN_PART), which the app never signs.
+/// Each path and reason is cut to [`MAX_ITEM`] chars first (the middle
+/// becomes `...`, so both ends stay), so one long path cannot push the
+/// other flags out; flags that still do not fit are counted as `+N more`
+/// and make the land shown in part.
 pub fn summary_shown(id: &BoxId, r: &Review) -> (String, &'static str) {
     summary_with(id, r, &[])
 }
@@ -288,18 +292,41 @@ fn summary_with(id: &BoxId, r: &Review, git: &[String]) -> (String, &'static str
         id.as_str(),
         files.len()
     );
-    if !git.is_empty() {
-        s.push_str("; git config: ");
-        s.push_str(&git.join(", "));
-    }
-    if !r.flags.is_empty() {
-        let flagged: Vec<String> = r
-            .flags
-            .iter()
-            .map(|f| format!("{} ({})", review::escape(&f.path), review::escape(&f.why)))
-            .collect();
-        s.push_str("; flagged: ");
-        s.push_str(&flagged.join(", "));
+    let mut whole = true;
+    let git: Vec<String> = git.iter().map(|g| cap_middle(g, MAX_ITEM)).collect();
+    let flagged: Vec<String> = r
+        .flags
+        .iter()
+        .map(|f| {
+            format!(
+                "{} ({})",
+                cap_middle(&review::escape(&f.path), MAX_ITEM),
+                cap_middle(&review::escape(&f.why), MAX_ITEM)
+            )
+        })
+        .collect();
+    for (head, items) in [("; git config: ", &git), ("; flagged: ", &flagged)] {
+        if items.is_empty() {
+            continue;
+        }
+        s.push_str(head);
+        for (k, item) in items.iter().enumerate() {
+            let sep = if k == 0 { "" } else { ", " };
+            let left = items.len() - k;
+            // Room for this item, and for a "+N more" after it if any follow.
+            let tail = if left > 1 {
+                format!(" +{} more", left - 1).len()
+            } else {
+                0
+            };
+            if s.chars().count() + sep.len() + item.chars().count() + tail > MAX_SUMMARY {
+                s.push_str(&format!("{sep}+{left} more"));
+                whole = false;
+                break;
+            }
+            s.push_str(sep);
+            s.push_str(item);
+        }
     }
     if s.chars().count() > MAX_SUMMARY {
         // ASCII "...", not U+2026, for the screens that show it; but a cut
@@ -309,7 +336,31 @@ fn summary_with(id: &BoxId, r: &Review, git: &[String]) -> (String, &'static str
         s.push_str("...");
         return (s, saiife_touch::SHOWN_PART);
     }
-    (s, saiife_touch::SHOWN_ALL)
+    if whole {
+        (s, saiife_touch::SHOWN_ALL)
+    } else {
+        (s, saiife_touch::SHOWN_PART)
+    }
+}
+
+/// The most chars one flagged path, reason or git-config path takes in a
+/// land summary.
+pub const MAX_ITEM: usize = 80;
+
+/// `s` in at most `max` chars (`max` >= 5): a longer one keeps its start
+/// and its end around an ASCII `...`.
+fn cap_middle(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let keep = max - 3;
+    let head = keep / 2;
+    let tail = keep - head;
+    let mut out: String = s.chars().take(head).collect();
+    out.push_str("...");
+    out.extend(s.chars().skip(n - tail));
+    out
 }
 
 /// The fields a `land` touch binds (plan 26's reserved names).

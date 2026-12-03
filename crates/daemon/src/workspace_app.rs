@@ -57,7 +57,7 @@ pub(crate) async fn app_key_credential(
         &device_pub,
         k,
         &touch_pub,
-        &saiife_wire::attest::trusted_roots(),
+        &saiife_wire::attest::Trust::machine(now),
     );
     cred.app_attest = Some(att);
     Ok((cred, why))

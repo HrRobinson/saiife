@@ -983,6 +983,10 @@ async fn act(
             only(args, &[])?;
             let device = ctx.workspace.device(&v.device_id);
             let label = device.as_ref().map(|d| d.label.clone());
+            // M3: the machine's verdict on this phone's app touch key
+            // (`hardware_uv`, `hardware_no_uv`, `not_hardware`), so the app
+            // says what the machine decided, not what its keystore claims.
+            let touch_key = device.as_ref().and_then(|d| d.touch_key.clone());
             // The passkeys a touch from this browser may use, as the daemon
             // holds them (none when the owner is unknown: fail closed).
             let passkeys: Vec<String> = match (device, uid_of(ctx, &v.owner_user).await) {
@@ -1001,6 +1005,7 @@ async fn act(
                 "label": label,
                 "owner_user": v.owner_user,
                 "passkeys": passkeys,
+                "touch_key": touch_key,
             }))
         }
         a::BOX_OVERVIEW => {

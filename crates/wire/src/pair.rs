@@ -203,8 +203,8 @@ pub fn verify_app_key(
 }
 
 /// What the machine can attest about the app's touch key `key_pub` (from
-/// [`verify_app_key`]) for this pairing, against `roots`
-/// ([`crate::attest::trusted_roots`] outside tests): an
+/// [`verify_app_key`]) for this pairing, against `trust`
+/// ([`crate::attest::Trust::machine`] outside tests): an
 /// [`AppKeyAttestation`](saiife_touch::AppKeyAttestation), and why it is
 /// [`NONE`](saiife_touch::AppKeyAttestation::NONE) when it is.
 pub fn attest_app_key(
@@ -212,10 +212,10 @@ pub fn attest_app_key(
     device_pub: &[u8; 65],
     k: &AppKey,
     key_pub: &[u8; 65],
-    roots: &[[u8; 32]],
+    trust: &crate::attest::Trust,
 ) -> (saiife_touch::AppKeyAttestation, Option<String>) {
     let ch = crate::attest::attestation_challenge(pair_id, device_pub);
-    crate::attest::attest_or_none(&k.attestation, &ch, key_pub, roots)
+    crate::attest::attest_or_none(&k.attestation, &ch, key_pub, trust)
 }
 
 /// Verifies the app's read key for this pairing; returns its public key.

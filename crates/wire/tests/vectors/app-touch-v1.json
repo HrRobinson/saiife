@@ -224,8 +224,13 @@
     },
     {
       "key": "input",
-      "ok": true,
+      "ok": false,
       "text": "caf\u00e9"
+    },
+    {
+      "key": "input",
+      "ok": true,
+      "text": "git commit -m 'fix: x'"
     },
     {
       "key": "project",

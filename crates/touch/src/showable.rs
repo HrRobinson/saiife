@@ -30,15 +30,16 @@ pub fn showable_text(s: &str) -> bool {
 }
 
 /// The field keys whose values may hold the Latin letters beyond ASCII
-/// (L19): free text a person reads (`body`, `body_summary`, `input`,
-/// `param.*`) and the user's own paths (`project`, `scope`, `repo`). Every
-/// other value (ids, hashes, targets, headers, the bookkeeping fields) is
-/// printable ASCII, so a look-alike letter cannot pass for another there.
+/// (L19): free text a person reads (`body`, `body_summary`, `param.*`) and
+/// the user's own paths (`project`, `scope`, `repo`). Every other value
+/// (ids, hashes, targets, headers, the bookkeeping fields) is printable
+/// ASCII, so a look-alike letter cannot pass for another there. That
+/// includes `input`, the exact command an agent asks to run: the agent
+/// chooses it, and a command with a non-ASCII letter is approved on the
+/// machine or the web Workspace, not the app.
 pub fn wide_field(key: &str) -> bool {
-    matches!(
-        key,
-        "body" | "body_summary" | "input" | "project" | "scope" | "repo"
-    ) || key.starts_with("param.")
+    matches!(key, "body" | "body_summary" | "project" | "scope" | "repo")
+        || key.starts_with("param.")
 }
 
 /// A field value the app may show and sign under `key`: a showable text,
@@ -84,10 +85,12 @@ mod tests {
         assert!(!f("header.host", "\u{0110}omain"));
         assert!(!f("diff_sha256", "\u{017F}"));
         assert!(!f("service", "caf\u{e9}"));
+        assert!(!f("input", "caf\u{e9}"));
+        assert!(!f("input", "rm -rf /tmp/\u{0131}"));
+        assert!(f("input", "git commit -m 'fix: x'"));
         for k in [
             "body",
             "body_summary",
-            "input",
             "project",
             "scope",
             "repo",

@@ -369,7 +369,7 @@ fn app_attest_challenge_vector() {
 }
 
 fn signable_field_rows() -> Vec<Value> {
-    let rows: [(&str, &str, bool); 14] = [
+    let rows: [(&str, &str, bool); 15] = [
         ("target", "POST https://api.example.com/v1", true),
         ("target", "POST https://api.exampl\u{131}.com", false),
         ("header.host", "\u{110}omain", false),
@@ -377,7 +377,8 @@ fn signable_field_rows() -> Vec<Value> {
         ("diff_sha256", "\u{17f}", false),
         ("body", "caf\u{e9}", true),
         ("body_summary", "caf\u{e9}", true),
-        ("input", "caf\u{e9}", true),
+        ("input", "caf\u{e9}", false),
+        ("input", "git commit -m 'fix: x'", true),
         ("project", "/home/caf\u{e9}", true),
         ("scope", "/home/caf\u{e9}", true),
         ("repo", "caf\u{e9}", true),

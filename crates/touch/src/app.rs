@@ -1,4 +1,5 @@
-//! The app key: a phone's biometric touch key, enrolled as a WebAuthn
+//! The app key: a phone's touch key (user verification by biometric or
+//! device PIN), enrolled as a WebAuthn
 //! credential under the app's own relying party and origin.
 
 use crate::action::sha256;
@@ -39,7 +40,8 @@ pub enum KeySecurity {
 
 /// What the machine verified about an app key at pairing (M3): its
 /// [`KeySecurity`], and whether the keystore makes every signature need
-/// the user's biometric (`user_auth`). Only both make the key's UV
+/// user verification, biometric or device PIN (`user_auth`). Only both
+/// make the key's UV
 /// credible ([`AppKeyAttestation::uv_bound`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,13 +63,19 @@ impl AppKeyAttestation {
         self.security != KeySecurity::Software && self.user_auth
     }
 
-    /// `hardware` for a TEE or StrongBox key, else `not_hardware`: the
-    /// label the machine shows for a paired phone's touch key.
+    /// The label the machine shows for a paired phone's touch key:
+    /// `hardware_uv` when [`uv_bound`](Self::uv_bound) (a hardware key that
+    /// needs user verification, biometric or device PIN, for every
+    /// signature), `hardware_no_uv` for a hardware key that does not, and
+    /// `not_hardware` for a key the machine could not attest. Only
+    /// `hardware_uv` approves a class that needs user verification.
     pub fn label(&self) -> &'static str {
-        if self.security == KeySecurity::Software {
-            "not_hardware"
+        if self.uv_bound() {
+            "hardware_uv"
+        } else if self.security != KeySecurity::Software {
+            "hardware_no_uv"
         } else {
-            "hardware"
+            "not_hardware"
         }
     }
 }
@@ -137,6 +145,27 @@ pub(crate) mod tests {
         p[1..33].copy_from_slice(&x);
         p[33..].copy_from_slice(&y);
         p
+    }
+
+    /// Three labels: only `hardware_uv` is a key whose UV is believed.
+    #[test]
+    fn attestation_labels() {
+        let a = |security, user_auth| AppKeyAttestation {
+            security,
+            user_auth,
+        };
+        for (sec, ua, label, uv) in [
+            (KeySecurity::Tee, true, "hardware_uv", true),
+            (KeySecurity::StrongBox, true, "hardware_uv", true),
+            (KeySecurity::Tee, false, "hardware_no_uv", false),
+            (KeySecurity::StrongBox, false, "hardware_no_uv", false),
+            (KeySecurity::Software, true, "not_hardware", false),
+            (KeySecurity::Software, false, "not_hardware", false),
+        ] {
+            assert_eq!(a(sec, ua).label(), label, "{sec:?} {ua}");
+            assert_eq!(a(sec, ua).uv_bound(), uv, "{sec:?} {ua}");
+        }
+        assert_eq!(AppKeyAttestation::NONE.label(), "not_hardware");
     }
 
     #[test]

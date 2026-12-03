@@ -3,7 +3,9 @@
 //! key; the frozen certificates are verified, never regenerated and compared.
 
 use saiife_touch::{AppKeyAttestation, KeySecurity};
-use saiife_wire::attest::{attestation_challenge, verify_chain, GOOGLE_ROOTS};
+use saiife_wire::attest::{
+    attestation_challenge, revoked_serials, snapshot_fetched_at, verify_chain, Trust, GOOGLE_ROOTS,
+};
 use saiife_wire::b64;
 use serde_json::Value;
 
@@ -11,6 +13,17 @@ const VECTOR: &str = include_str!("vectors/app-key-attest-v1.json");
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_else(|| panic!("{k}"))
+}
+
+/// `roots` and the built-in revocation snapshot, at the snapshot's date.
+fn trust(roots: Vec<[u8; 32]>) -> Trust {
+    let at = snapshot_fetched_at().expect("a dated snapshot");
+    Trust {
+        roots,
+        revoked: revoked_serials(),
+        snapshot_at: Some(at),
+        now: at,
+    }
 }
 
 fn unhex32(h: &str) -> [u8; 32] {
@@ -30,7 +43,7 @@ fn app_key_attest_vectors() {
     let test_root = unhex32(s(&v, "test_root_spki_sha256"));
     assert!(!GOOGLE_ROOTS.contains(&test_root));
     let cases = v["cases"].as_array().unwrap();
-    assert!(cases.len() >= 6);
+    assert!(cases.len() >= 8);
     for c in cases {
         let name = s(c, "name");
         let chain: Vec<Vec<u8>> = c["chain"]
@@ -44,7 +57,7 @@ fn app_key_attest_vectors() {
             "google" => GOOGLE_ROOTS.to_vec(),
             r => panic!("{name}: roots {r}"),
         };
-        let got = verify_chain(&chain, &ch, &kp, &roots);
+        let got = verify_chain(&chain, &ch, &kp, &trust(roots));
         if c["want"].is_null() {
             assert!(got.is_err(), "{name}: {got:?}");
         } else {
@@ -55,7 +68,7 @@ fn app_key_attest_vectors() {
         let mut other = ch;
         other[31] ^= 1;
         assert!(
-            verify_chain(&chain, &other, &kp, &[test_root]).is_err(),
+            verify_chain(&chain, &other, &kp, &trust(vec![test_root])).is_err(),
             "{name}"
         );
     }
@@ -121,11 +134,30 @@ fn real_android_tee_chain_verifies_to_google_root() {
         .expect("a P-256 leaf")
         + hdr.len();
     let kp: [u8; 65] = chain[0][at..at + 65].try_into().unwrap();
-    let got = verify_chain(&chain, &[0u8; 32], &kp, &GOOGLE_ROOTS);
+    // A fixed clock inside the intermediates' validity (2018-2028; the
+    // 2016 root copy expired in May 2026 and is a trust anchor, not checked).
+    let at = |now: i64| Trust {
+        roots: GOOGLE_ROOTS.to_vec(),
+        revoked: revoked_serials(),
+        snapshot_at: Some(now),
+        now,
+    };
+    let dec_2026 = 1_796_256_000;
+    let got = verify_chain(&chain, &[0u8; 32], &kp, &at(dec_2026));
     assert_eq!(
         got,
         Err("the attestation challenge is not this pairing's".to_string())
     );
+    // After the intermediates expire (March 2028) it is refused for that.
+    let apr_2028 = 1_838_160_000;
+    assert_eq!(
+        verify_chain(&chain, &[0u8; 32], &kp, &at(apr_2028)),
+        Err("a certificate in the chain is not in date".to_string())
+    );
+    // Its real issuing certificates are CAs with keyCertSign, and none of
+    // its serials is revoked: the date and challenge are what refuse it.
     // Without the pins it is not trusted at all.
-    assert!(verify_chain(&chain, &[0u8; 32], &kp, &[[0u8; 32]]).is_err());
+    let mut t = at(dec_2026);
+    t.roots = vec![[0u8; 32]];
+    assert!(verify_chain(&chain, &[0u8; 32], &kp, &t).is_err());
 }

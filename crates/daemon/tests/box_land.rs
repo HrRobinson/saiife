@@ -2121,11 +2121,11 @@ fn unattached_book_answers_no_lands() {
     }
 }
 
-/// A land summary over [`box_land::MAX_SUMMARY`] chars is cut to exactly
-/// that many, ending in ASCII "..." (not U+2026), so the cut summary stays
-/// in the app's showable set and a long land is still app-signable.
+/// A land with more flags than fit in [`box_land::MAX_SUMMARY`] chars lists
+/// the ones that fit and counts the rest ("+N more", ASCII), so the summary
+/// stays in the app's showable set; it is shown in part (M4).
 #[test]
-fn long_land_summary_is_cut_with_ascii_dots() {
+fn long_land_summary_counts_the_flags_that_do_not_fit() {
     let id = BoxId::parse("b-long").unwrap();
     let flags: Vec<serde_json::Value> = (0..40)
         .map(|k| serde_json::json!({"path": format!("src/file{k}.rs"), "why": "a long reason"}))
@@ -2152,8 +2152,10 @@ fn long_land_summary_is_cut_with_ascii_dots() {
         box_land::summary_shown(&id, &r),
         (s.clone(), saiife_touch::SHOWN_PART)
     );
-    assert_eq!(s.chars().count(), box_land::MAX_SUMMARY, "{s}");
-    assert!(s.ends_with("..."), "{s}");
+    assert!(s.chars().count() <= box_land::MAX_SUMMARY, "{s}");
+    let listed = s.matches("(a long reason)").count();
+    assert!(listed > 5, "{s}");
+    assert!(s.ends_with(&format!(", +{} more", 40 - listed)), "{s}");
     assert!(!s.contains('\u{2026}'), "{s}");
     assert!(saiife_touch::showable_text(&s), "{s}");
     // A short one is not cut.
@@ -2173,10 +2175,11 @@ fn long_land_summary_is_cut_with_ascii_dots() {
     );
 }
 
-/// M4: one flagged file with a ~480-char path pushes the real red flags past
-/// the cut; such a land is never shown as whole, so the app cannot sign it.
+/// M4: one flagged file with a ~480-char path no longer pushes the real red
+/// flags past the cut: each path is cut to MAX_ITEM chars in the middle, so
+/// the other flags stay in view and the land is still shown whole.
 #[test]
-fn long_flagged_path_makes_the_land_shown_part() {
+fn long_flagged_path_is_cut_and_the_other_flags_stay() {
     let id = BoxId::parse("b-long").unwrap();
     let long = format!("{}/x.rs", "d".repeat(476));
     let r: saiife_boxhost::review::Review = serde_json::from_value(serde_json::json!({
@@ -2202,7 +2205,29 @@ fn long_flagged_path_makes_the_land_shown_part() {
     }))
     .unwrap();
     let (s, shown) = box_land::summary_shown(&id, &r);
-    assert!(!s.contains(".github/workflows"), "{s}");
+    assert!(
+        s.contains(".github/workflows/x.yml (protected path)"),
+        "{s}"
+    );
+    let want_path = format!("{}...{}/x.rs", "d".repeat(38), "d".repeat(34));
+    assert!(s.contains(&format!("{want_path} (binary)")), "{s}");
+    assert_eq!(want_path.chars().count(), box_land::MAX_ITEM);
+    assert_eq!(shown, saiife_touch::SHOWN_ALL, "{s}");
+    assert!(saiife_touch::showable_text(&s), "{s}");
+    // Many flags: those that do not fit are counted, and the land is shown
+    // in part, which the app never signs.
+    let mut v = serde_json::to_value(&r).unwrap();
+    v["flags"] = serde_json::Value::Array(
+        (0..20)
+            .map(|k| serde_json::json!({"path": format!("{}{k}", "p".repeat(70)), "why": "protected path"}))
+            .collect(),
+    );
+    let many: saiife_boxhost::review::Review = serde_json::from_value(v).unwrap();
+    let (s, shown) = box_land::summary_shown(&id, &many);
+    assert!(s.chars().count() <= box_land::MAX_SUMMARY, "{s}");
+    assert!(s.ends_with(" more"), "{s}");
+    let listed = s.matches("(protected path)").count();
+    assert!(s.ends_with(&format!(", +{} more", 20 - listed)), "{s}");
     assert_eq!(shown, saiife_touch::SHOWN_PART, "{s}");
     let rec = saiife_touch::ActionRecord {
         instance_id: [0; 16],
