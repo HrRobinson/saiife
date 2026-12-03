@@ -141,7 +141,7 @@ pub fn run(config: Option<PathBuf>, packs: Vec<String>, action: Option<RulesActi
 }
 
 /// The files `import` looks for when none is named (D6).
-const DEFAULT_FILES: [&str; 3] = ["CLAUDE.md", "AGENTS.md", "GEMINI.md"];
+pub(crate) const DEFAULT_FILES: [&str; 3] = ["CLAUDE.md", "AGENTS.md", "GEMINI.md"];
 
 /// Why `import` stopped: the exit code (1 stopped or refused, 2 bad input)
 /// and the message.
