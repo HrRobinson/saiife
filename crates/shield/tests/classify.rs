@@ -528,6 +528,14 @@ fn a_person_name_is_never_a_public_value() {
         ("Lasse Quorvik", 12),
         // A first name and a last name of the dataset, of two people.
         ("Ida Bækgaard", 12),
+        // Security review: 5+ tokens, a title, punctuation, a digit
+        // suffix, and a full name embedded among other words.
+        ("Dr Kjærstine Marie Bækgaard Holm", 12),
+        ("Bækgaard, Kjærstine!", 12),
+        ("Kjærstine Bækgaard2", 12),
+        ("Kunde Kjærstine Bækgaard VIP", 12),
+        ("Lasse Quorvik2", 12),
+        ("Hr. Lasse Quorvik Hansen Holm", 12),
     ]);
     let pv = public_values(&c, "customers", "segment", 10, &count, &people).unwrap();
     assert_eq!(pv.passing, vec!["erhverv", "vip"]);
@@ -545,4 +553,102 @@ fn a_person_name_is_never_a_public_value() {
     assert!(!pv.passing.iter().any(|v| v == "Lasse Quorvik"));
     // M1: a rare last name alone (`Erhverv`) does not drop the segment.
     assert!(pv.passing.iter().any(|v| v == "erhverv"));
+}
+
+/// A one-column person store for the class tests: table `t` with the name
+/// column `col` (class `class`, TEXT) holding one real full name, and a
+/// public `seg` holding a look-alike of that name and an honest value on
+/// 12 rows each.
+fn one_name_column(
+    col: &str,
+    class: saiife_shield::schema::ColumnClass,
+) -> (rusqlite::Connection, KnownPeople) {
+    use saiife_shield::schema::{ColumnInfo, TableInfo};
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch(&format!(
+        "CREATE TABLE t (_rowid INTEGER PRIMARY KEY, \"{col}\" TEXT, seg TEXT);"
+    ))
+    .unwrap();
+    c.execute(
+        &format!("INSERT INTO t (\"{col}\", seg) VALUES ('Kjærstine Bækgaard', NULL)"),
+        [],
+    )
+    .unwrap();
+    for v in ["Kjärstine Bäkgaard", "erhverv"] {
+        for _ in 0..12 {
+            c.execute("INSERT INTO t (seg) VALUES (?1)", [v]).unwrap();
+        }
+    }
+    let t = TableInfo {
+        name: "t".into(),
+        alias: None,
+        rows: 0,
+        columns: vec![
+            ColumnInfo {
+                name: col.into(),
+                ty: ColType::Text,
+                class,
+                alias: None,
+            },
+            ColumnInfo {
+                name: "seg".into(),
+                ty: ColType::Text,
+                class: Public,
+                alias: None,
+            },
+        ],
+    };
+    (c, KnownPeople::new(&[t], &[]))
+}
+
+/// Security review (class gate) and red-team follow-up: the person values
+/// come from every non-Public TEXT column at least as strict as Identifier
+/// whatever its header (`col_7`), and from a column whose name says it
+/// holds names whatever its class. A look-alike of a name held there is
+/// never public.
+#[test]
+fn name_sources_do_not_depend_on_headers_or_identifier_class() {
+    for (col, class) in [
+        ("col_7", Identifier),
+        ("kontakt", Sensitive),
+        ("bemaerkning", FreeText),
+        ("name", Quasi),
+        ("navn", Sensitive),
+    ] {
+        let (c, people) = one_name_column(col, class);
+        let pv = public_values(&c, "t", "seg", 10, &PeopleCount::rows(), &people).unwrap();
+        assert_eq!(pv.passing, vec!["erhverv"], "{col} {class:?}");
+    }
+    // A Quasi first and last name column pair (no entity): the parts.
+    use saiife_shield::schema::{ColumnInfo, TableInfo};
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE t (_rowid INTEGER PRIMARY KEY, fornavn TEXT, efternavn TEXT, seg TEXT);
+         INSERT INTO t (fornavn, efternavn) VALUES ('Kjærstine', 'Bækgaard');",
+    )
+    .unwrap();
+    for v in ["Kjärstine Bäkgaard", "Dr Kjarstine Bakgaard2", "erhverv"] {
+        for _ in 0..12 {
+            c.execute("INSERT INTO t (seg) VALUES (?1)", [v]).unwrap();
+        }
+    }
+    let col = |n: &str, class| ColumnInfo {
+        name: n.into(),
+        ty: ColType::Text,
+        class,
+        alias: None,
+    };
+    let t = TableInfo {
+        name: "t".into(),
+        alias: None,
+        rows: 0,
+        columns: vec![
+            col("fornavn", Quasi),
+            col("efternavn", Quasi),
+            col("seg", Public),
+        ],
+    };
+    let people = KnownPeople::new(&[t], &[]);
+    let pv = public_values(&c, "t", "seg", 10, &PeopleCount::rows(), &people).unwrap();
+    assert_eq!(pv.passing, vec!["erhverv"]);
 }
