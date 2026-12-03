@@ -321,7 +321,7 @@ pub fn image_paths(
     if env(FAKE_ENV).as_deref() == Some(std::ffi::OsStr::new("1")) {
         return Some(crate::box_images::paths_for(state_dir, &Mode::Personal));
     }
-    #[cfg(all(target_os = "linux", feature = "boxes"))]
+    #[cfg(all(target_os = "linux", any(feature = "boxes", feature = "calc-box")))]
     {
         let layout = crate::box_vmm::layout_for(state_dir, mode, env).ok()?;
         Some(crate::box_images::ImagePaths {
@@ -329,7 +329,7 @@ pub fn image_paths(
             images: layout.images,
         })
     }
-    #[cfg(not(all(target_os = "linux", feature = "boxes")))]
+    #[cfg(not(all(target_os = "linux", any(feature = "boxes", feature = "calc-box"))))]
     {
         let _ = (state_dir, mode, env);
         None

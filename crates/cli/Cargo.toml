@@ -73,6 +73,8 @@ fake-vmm = ["saiife-daemon/fake-vmm"]
 # Real boxes in the daemon this binary runs (plan 35, R38): off by default;
 # the release workflows never set it.
 boxes = ["saiife-daemon/boxes"]
+# Data Shield calculator boxes in the daemon this binary runs (plan 53).
+calc-box = ["saiife-daemon/calc-box"]
 
 [target.'cfg(unix)'.dependencies]
 saiife-boxhost = { path = "../boxhost" }
