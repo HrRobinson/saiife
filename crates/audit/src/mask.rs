@@ -23,8 +23,11 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         (r#"(?i)(\baws\s+configure\s+set\s+(?:[A-Za-z0-9_-]+\.)*(?:aws_secret_access_key|aws_session_token)\s+)(?:'[^']*'|"[^"]*"|\S+)"#, "${1}[MASKED]"),
         (r#"(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_KEY)[A-Z0-9_]*=)(?:'[^']*'|"[^"]*"|\S+)"#, "${1}[MASKED]"),
         // No leading `\b`: a token glued to an identifier (`X_ghp_…`) still counts.
-        (r"(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}\b", MASK),
-        (r"github_pat_[A-Za-z0-9_]{20,}\b", MASK),
+        // The token runs to the end of the word (`\w*`), not to a `\b` that
+        // must follow: `_` and non-ASCII letters are word characters, so a
+        // trailing `\b` rejected `ghp_…github_pat_…` outright and left it plain.
+        (r"(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}\w*", MASK),
+        (r"github_pat_[A-Za-z0-9_]{20,}\w*", MASK),
         // saiife's own gateway bearer tokens (`saiife api token`).
         (r"saiife_gw_[A-Za-z0-9_-]{20,}", MASK),
         (r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", MASK),
@@ -82,15 +85,37 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     .collect()
 });
 
-/// Replace anything that looks like a secret with `[MASKED]`.
+/// Upper bound on rule passes. One replacement can expose a secret to an
+/// earlier rule (`x://TOKEN='a/b'@host`: the assignment rule removes the
+/// `/` that stopped the URL rule), so the passes repeat until nothing
+/// changes; two suffice for every known shape, the bound only caps the work.
+const MAX_PASSES: usize = 4;
+
+/// Replace anything that looks like a secret with `[MASKED]`. Idempotent:
+/// `mask(mask(x)) == mask(x)`.
 pub fn mask(input: &str) -> String {
     let mut out = input.to_string();
-    for (re, replacement) in RULES.iter() {
-        if re.is_match(&out) {
-            out = re.replace_all(&out, *replacement).into_owned();
+    for _ in 0..MAX_PASSES {
+        if !mask_pass(&mut out) {
+            break;
         }
     }
     out
+}
+
+/// One pass of every rule in order; true when anything changed.
+fn mask_pass(out: &mut String) -> bool {
+    let mut changed = false;
+    for (re, replacement) in RULES.iter() {
+        if re.is_match(out) {
+            let next = re.replace_all(out, *replacement);
+            if next != out.as_str() {
+                *out = next.into_owned();
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// [`mask`], then cut to at most `max` bytes on a character boundary (no
@@ -110,6 +135,37 @@ pub fn mask_cut(input: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every test input doubles as an idempotence check: masking the
+    /// masked output changes nothing.
+    fn mask(input: &str) -> String {
+        let once = super::mask(input);
+        assert_eq!(super::mask(&once), once, "mask is not idempotent for {input:?}");
+        once
+    }
+
+    #[test]
+    fn github_token_glued_to_another_token_masked_in_one_pass() {
+        let glued = format!("ghp_{}github_pat_{}", "a".repeat(36), "B".repeat(40));
+        let once = super::mask(&glued);
+        assert!(!once.contains("aaaa") && !once.contains("BBBB"), "{once}");
+        let two = format!("ghp_{}gho_{}", "a".repeat(36), "c".repeat(36));
+        let once = super::mask(&two);
+        assert!(!once.contains("aaaa") && !once.contains("cccc"), "{once}");
+        // A non-ASCII word character right after the token.
+        let uni = format!("ghp_{}é", "a".repeat(36));
+        assert!(!super::mask(&uni).contains("aaaa"));
+        let pat = format!("github_pat_{}é", "B".repeat(40));
+        assert!(!super::mask(&pat).contains("BBBB"));
+    }
+
+    #[test]
+    fn url_credential_behind_quoted_assignment_masked_in_one_pass() {
+        assert_eq!(super::mask("x://TOKEN='a/b'@host"), "x://[MASKED]@host");
+        let glued = format!("ghp_{}github_pat_{}", "a".repeat(36), "B".repeat(40));
+        mask(&glued);
+        mask("x://TOKEN='a/b'@host");
+    }
 
     #[test]
     fn mask_cut_masks_then_cuts_on_a_boundary() {
