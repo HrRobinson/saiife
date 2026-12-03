@@ -260,6 +260,7 @@ pub fn load_system_with(
         cfg.blind.outbox_days = cfg.blind.outbox_days.or(b.outbox_days);
         cfg.blind.ner = cfg.blind.ner.take().or(b.ner);
         cfg.blind.cloud = cfg.blind.cloud.take().or(b.cloud);
+        cfg.blind.calc = cfg.blind.calc.take().or(b.calc);
     }
 
     // User packs (plan 32): read below policy.d/packs, their `ask` rules
@@ -346,7 +347,7 @@ pub fn load_system_with(
 }
 
 /// The single-valued `[blind]` keys and whether `b` sets each.
-fn blind_singletons(b: &crate::blind::BlindCfg) -> [(&'static str, bool); 6] {
+fn blind_singletons(b: &crate::blind::BlindCfg) -> [(&'static str, bool); 7] {
     [
         ("k", b.k.is_some()),
         ("list_cap", b.list_cap.is_some()),
@@ -354,6 +355,7 @@ fn blind_singletons(b: &crate::blind::BlindCfg) -> [(&'static str, bool); 6] {
         ("outbox_days", b.outbox_days.is_some()),
         ("ner", b.ner.is_some()),
         ("cloud", b.cloud.is_some()),
+        ("calc", b.calc.is_some()),
     ]
 }
 

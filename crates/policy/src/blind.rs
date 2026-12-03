@@ -17,6 +17,15 @@ pub const DEFAULT_CLOUD_MODEL: &str = "claude-opus-5-5";
 /// The five column classes.
 pub const COLUMN_CLASSES: [&str; 5] = ["identifier", "quasi", "sensitive", "free_text", "public"];
 
+pub const DEFAULT_CALC_VCPUS: u32 = 2;
+pub const DEFAULT_CALC_MEM_MIB: u32 = 2048;
+pub const DEFAULT_CALC_IDLE_MINUTES: u32 = 15;
+pub const DEFAULT_CALC_MAX_BOXES: u32 = 4;
+pub const CALC_VCPUS_RANGE: std::ops::RangeInclusive<u32> = 1..=2;
+pub const CALC_MEM_MIB_RANGE: std::ops::RangeInclusive<u32> = 1024..=4096;
+pub const CALC_IDLE_MINUTES_RANGE: std::ops::RangeInclusive<u32> = 1..=240;
+pub const CALC_MAX_BOXES_RANGE: std::ops::RangeInclusive<u32> = 1..=16;
+
 fn exact() -> String {
     "exact".to_string()
 }
@@ -36,6 +45,9 @@ pub struct BlindCfg {
     pub ner: Option<NerCfg>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<CloudModelCfg>,
+    /// `[blind.calc]` (plan 53): the calculator box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calc: Option<CalcCfg>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dataset: Vec<BlindDataset>,
 }
@@ -52,6 +64,118 @@ pub struct NerCfg {
     /// Default 1 GiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+}
+
+/// `[blind.calc]` (plan 53): where checked methods run.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalcCfg {
+    /// "auto" (default), "box" or "process".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// An image id, `base-<64 hex>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Ed25519 public keys (64 hex each) that may sign images.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_boxes: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalcMode {
+    Auto,
+    Box,
+    Process,
+}
+
+impl CalcCfg {
+    pub fn mode(&self) -> CalcMode {
+        match self.mode.as_deref() {
+            Some("box") => CalcMode::Box,
+            Some("process") => CalcMode::Process,
+            _ => CalcMode::Auto,
+        }
+    }
+
+    pub fn vcpus(&self) -> u32 {
+        self.vcpus.unwrap_or(DEFAULT_CALC_VCPUS)
+    }
+
+    pub fn mem_mib(&self) -> u32 {
+        self.mem_mib.unwrap_or(DEFAULT_CALC_MEM_MIB)
+    }
+
+    pub fn idle(&self) -> Duration {
+        Duration::from_secs(60 * u64::from(self.idle_minutes.unwrap_or(DEFAULT_CALC_IDLE_MINUTES)))
+    }
+
+    pub fn max_boxes(&self) -> u32 {
+        self.max_boxes.unwrap_or(DEFAULT_CALC_MAX_BOXES)
+    }
+
+    /// The trusted image keys. Validation guarantees each is 64 hex digits;
+    /// an entry that somehow is not is skipped.
+    pub fn keys(&self) -> Vec<[u8; 32]> {
+        self.image_keys
+            .iter()
+            .filter_map(|k| {
+                let b = k.as_bytes();
+                if !is_hex64(k) {
+                    return None;
+                }
+                let mut out = [0u8; 32];
+                for (i, o) in out.iter_mut().enumerate() {
+                    let h = |c: u8| if c <= b'9' { c - b'0' } else { c - b'a' + 10 };
+                    *o = (h(b[2 * i]) << 4) | h(b[2 * i + 1]);
+                }
+                Some(out)
+            })
+            .collect()
+    }
+
+    /// `Err` names the key at fault, never its value.
+    fn validate(&self) -> Result<(), String> {
+        if !matches!(
+            self.mode.as_deref(),
+            None | Some("auto" | "box" | "process")
+        ) {
+            return Err("[blind.calc] mode must be \"auto\", \"box\" or \"process\"".to_string());
+        }
+        if let Some(i) = &self.image {
+            if !i.strip_prefix("base-").is_some_and(is_hex64) {
+                return Err("[blind.calc] image must be base-<64 lowercase hex digits>".to_string());
+            }
+        }
+        if self.image_keys.iter().any(|k| !is_hex64(k)) {
+            return Err(
+                "[blind.calc] image_keys has an entry that is not 64 lowercase hex digits"
+                    .to_string(),
+            );
+        }
+        for (key, v, r) in [
+            ("vcpus", self.vcpus, &CALC_VCPUS_RANGE),
+            ("mem_mib", self.mem_mib, &CALC_MEM_MIB_RANGE),
+            ("idle_minutes", self.idle_minutes, &CALC_IDLE_MINUTES_RANGE),
+            ("max_boxes", self.max_boxes, &CALC_MAX_BOXES_RANGE),
+        ] {
+            if v.is_some_and(|v| !r.contains(&v)) {
+                return Err(format!(
+                    "[blind.calc] {key} must be {}..={}",
+                    r.start(),
+                    r.end()
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -238,6 +362,9 @@ impl BlindCfg {
             if c.model.as_deref() == Some("") {
                 return Err("[blind.cloud] model is empty".to_string());
             }
+        }
+        if let Some(c) = &self.calc {
+            c.validate()?;
         }
         let mut seen = BTreeSet::new();
         for d in &self.dataset {
