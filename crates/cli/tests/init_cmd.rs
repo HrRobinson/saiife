@@ -48,6 +48,12 @@ fn init_ends_with_next_line() {
         .unwrap_or_else(|| panic!("{text}"));
     assert!(last.starts_with("Next: "), "{text}");
     assert!(last.contains("saiife test"), "{text}");
+    // Plain `saiife init` keeps its own hints (setup drops them).
+    assert!(text.contains("\nNext steps:\n"), "{text}");
+    assert!(
+        text.contains("Check the setup any time with `saiife status`."),
+        "{text}"
+    );
 }
 
 #[test]
@@ -199,6 +205,8 @@ fn init_warns_when_saiife_is_not_on_path() {
         "{}",
         stdout(&out)
     );
+    // The warning's own fix is the next step, not `saiife test`.
+    assert!(!stdout(&out).contains("Next: try"), "{}", stdout(&out));
 }
 
 /// A config the user edited between two inits is not saiife's to delete.

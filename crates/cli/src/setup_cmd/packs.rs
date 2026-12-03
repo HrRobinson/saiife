@@ -129,6 +129,7 @@ fn step_with(ctx: &Ctx, ask: &mut dyn Asker, on_path: impl Fn(&str) -> bool) -> 
     let opts = init_cmd::RunOpts {
         allow_no_agent: true,
         detect: false,
+        quiet_hints: true,
     };
     let mut discard = |_: &str| {};
     let outcome = init_cmd::run_with(

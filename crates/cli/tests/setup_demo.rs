@@ -91,7 +91,31 @@ fn setup_demo_fails_loudly_when_not_blocked() {
     assert!(line.contains("saiife doctor"), "{line}");
     assert!(!text.contains("BLOCKED"), "{text}");
     assert!(!text.contains("your agent tried"), "{text}");
+    let last = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    assert_eq!(last, "Next: saiife doctor", "{text}");
     assert!(leftovers(tmp.path()).is_empty(), "{:?}", leftovers(tmp.path()));
+}
+
+/// An empty TMPDIR must not put the sandbox inside the project.
+#[cfg(unix)]
+#[test]
+fn setup_demo_refuses_an_empty_temp_dir() {
+    let env = Env::new(&["claude"]);
+    let mut cmd = env.command_in(env.root(), &["setup", "--yes"]);
+    cmd.env("TMPDIR", "");
+    let out = cmd.output().unwrap();
+    let text = stdout(&out);
+    assert_eq!(code(&out), 1, "{text}{}", stderr(&out));
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("  demo  "))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(line.contains("set TMPDIR to an absolute"), "{line}");
+    assert!(leftovers(env.root()).is_empty(), "{:?}", leftovers(env.root()));
 }
 
 /// Review Focus 5: a project path and a temp dir with a space and a

@@ -46,8 +46,6 @@ pub struct StepResult {
 /// Asks the person a yes/no question. Without a person (`--yes`, `--json`,
 /// no TTY) the answer is the default; a step that needs a person to confirm
 /// a write checks `ctx.interactive` instead of asking.
-// Called only by the steps Tasks 3-6 fill in.
-#[allow(dead_code)]
 pub trait Asker {
     fn yes_no(&mut self, question: &str, default_yes: bool) -> bool;
 }
@@ -63,8 +61,6 @@ pub type Judge = Box<dyn Fn(&str) -> Option<String>>;
 /// mode (`--yes` or no TTY) a step may print its preview lines to stdout
 /// only when `!json`. With `json`, nothing goes to stdout: everything the
 /// step has to say goes into its `StepResult::line`.
-// Some fields are read only by the steps Tasks 3-6 fill in.
-#[allow(dead_code)]
 pub struct Ctx {
     pub cwd: PathBuf,
     /// stdin is a TTY, and neither `--yes` nor `--json` was given.
@@ -338,6 +334,7 @@ fn guard(ctx: &Ctx) -> (StepResult, Vec<String>) {
     let opts = init_cmd::RunOpts {
         allow_no_agent: true,
         detect: false,
+        quiet_hints: true,
     };
     let outcome = init_cmd::run_with(
         &ctx.builtin,
@@ -389,9 +386,14 @@ fn guard_result(o: &init_cmd::RunOutcome) -> (StepStatus, String) {
     }
 }
 
-/// The one next step, as `saiife doctor` picks it: the project is guarded
-/// when the guard step succeeded; the key's state is the approval step's.
+/// The one next step. A failed step comes first: its line says what went
+/// wrong, and `saiife doctor` checks the whole install. Otherwise as
+/// `saiife doctor` picks it: the project is guarded when the guard step
+/// succeeded; the key's state is the approval step's.
 fn next_line(ctx: &Ctx, steps: &[StepResult]) -> String {
+    if steps.iter().any(|s| s.status == StepStatus::Failed) {
+        return "saiife doctor".into();
+    }
     let guarded = steps
         .iter()
         .any(|s| s.id == "guard" && s.status == StepStatus::Done);
@@ -506,6 +508,23 @@ mod tests {
             guard_result(&outcome(0, false, Some(OtherBinary("WARNING: y".into()))));
         assert_eq!(status, StepStatus::Done);
         assert_eq!(line, "already set up; WARNING: y");
+    }
+
+    #[test]
+    fn a_failed_step_makes_doctor_the_next_step() {
+        let steps = [
+            StepResult {
+                id: "guard",
+                status: StepStatus::Done,
+                line: "this project is guarded".into(),
+            },
+            StepResult {
+                id: "demo",
+                status: StepStatus::Failed,
+                line: "the guard did not block \"echo hi\" (exit 0)".into(),
+            },
+        ];
+        assert_eq!(next_line(&ctx(), &steps), "saiife doctor");
     }
 
     #[test]

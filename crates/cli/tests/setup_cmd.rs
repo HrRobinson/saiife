@@ -39,6 +39,7 @@ fn setup_twice_is_idempotent() {
     let first = env.saiife(&["setup", "--yes", "--no-demo"]);
     assert_eq!(code(&first), 0, "{}", stderr(&first));
     let cfg = std::fs::read(env.root().join(".saiife/config.toml")).unwrap();
+    let hooks = std::fs::read(env.root().join(".claude/settings.json")).unwrap();
     let second = env.saiife(&["setup", "--yes", "--no-demo"]);
     assert_eq!(code(&second), 0, "{}", stderr(&second));
     assert!(
@@ -50,6 +51,24 @@ fn setup_twice_is_idempotent() {
         std::fs::read(env.root().join(".saiife/config.toml")).unwrap(),
         cfg
     );
+    assert_eq!(
+        std::fs::read(env.root().join(".claude/settings.json")).unwrap(),
+        hooks
+    );
+}
+
+/// Setup's `Next:` line is the one next step: init's "Next steps:" heading
+/// and its `saiife status` hint do not compete with it.
+#[test]
+fn setup_shows_no_competing_next_steps() {
+    let env = Env::new(&["claude"]);
+    let out = env.saiife(&["setup", "--yes", "--no-demo"]);
+    let text = stdout(&out);
+    assert_eq!(code(&out), 0, "{text}{}", stderr(&out));
+    assert!(text.contains("To finish:"), "{text}");
+    assert!(!text.contains("Next steps:"), "{text}");
+    assert!(!text.contains("Check the setup any time"), "{text}");
+    assert_eq!(text.matches("Next: ").count(), 1, "{text}");
 }
 
 #[test]
@@ -103,7 +122,8 @@ fn setup_unknown_agent_fails_but_later_steps_run() {
     assert_eq!(code(&out), 1, "{text}{}", stderr(&out));
     assert!(text.contains("unknown agent"), "{text}");
     assert!(text.contains("  approval  "), "{text}");
-    assert!(last_line(&text).starts_with("Next: "), "{text}");
+    // A failed step makes `saiife doctor` the next step.
+    assert_eq!(last_line(&text), "Next: saiife doctor", "{text}");
 }
 
 /// A mistyped `--agent` fails the agents step and guards no agent the
@@ -135,6 +155,7 @@ fn setup_json_reports_hooks_that_cannot_run() {
     let line = guard["line"].as_str().unwrap();
     assert!(line.contains("not on your PATH"), "{line}");
     assert!(!line.contains("this project is guarded"), "{line}");
+    assert_eq!(v["next_step"], "saiife doctor", "{v:#}");
 }
 
 /// The developer hook judging one Bash command: its exit code.

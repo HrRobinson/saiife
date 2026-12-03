@@ -95,6 +95,7 @@ pub fn run(
     let opts = RunOpts {
         allow_no_agent: false,
         detect: true,
+        quiet_hints: false,
     };
     let outcome = run_with(
         builtin,
@@ -105,7 +106,8 @@ pub fn run(
         &mut print,
     );
     // `saiife setup` calls run_with and prints its own single `Next:` line.
-    if outcome.code == 0 {
+    // With a PATH problem the warning's own fix is the next step.
+    if outcome.code == 0 && outcome.path_problem.is_none() {
         outln!("Next: try saiife test \"rm -rf ~\"");
     }
     ExitCode::from(outcome.code)
@@ -120,6 +122,10 @@ pub struct RunOpts {
     /// No agent named: look for the supported agents on PATH. `false`: no
     /// agent named means no agent hook (the caller resolved the agents).
     pub detect: bool,
+    /// `saiife setup`: its own `Next:` line is the one next step, so the
+    /// per-agent lines come under "To finish:" and the `saiife status`
+    /// hint is left out.
+    pub quiet_hints: bool,
 }
 
 /// What [`run_with`] did.
@@ -431,12 +437,19 @@ pub fn run_with(
         say!(out, "\n{w}");
     }
     if !installed.is_empty() {
-        say!(out, "\nNext steps:");
+        let heading = if opts.quiet_hints {
+            "To finish:"
+        } else {
+            "Next steps:"
+        };
+        say!(out, "\n{heading}");
         for agent in &installed {
             say!(out, "  - {}: {}", agent.label(), agent.next_step());
         }
     }
-    say!(out, "Check the setup any time with `saiife status`.");
+    if !opts.quiet_hints {
+        say!(out, "Check the setup any time with `saiife status`.");
+    }
     RunOutcome {
         code: u8::from(failed),
         changed,
