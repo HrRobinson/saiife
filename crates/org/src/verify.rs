@@ -248,8 +248,8 @@ pub fn verify_next(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, O
 /// holds it until then. Checks, stopping at the first failure:
 /// 0. shape: `Statement::check` and `OrgState::validate` (`Malformed`);
 /// 1. chain, as in `verify_next` (`Chain`); the validity window, as in
-///    `verify_next`, plus `valid_from >= issued_at + RECOVERY_DELAY`
-///    (`Malformed`);
+///    `verify_next`, plus `valid_from >= issued_at + RECOVERY_DELAY` and
+///    `issued_at + MAX_SKEW >= now`, not backdated (`Malformed`);
 /// 2. kind `root` (`Kind`), and a `recovery_pub` different from the head's,
 ///    so the used code is retired (`Malformed`);
 /// 3. exactly one signature, a `Recovery` one: ASN.1 DER ECDSA P-256 SHA-256
@@ -270,7 +270,7 @@ pub fn verify_recovery(head: &Head, s: &SignedStatement, now: u64) -> Result<Hea
         .issued_at
         .checked_add(RECOVERY_DELAY)
         .ok_or(OrgError::Malformed)?;
-    if st.valid_from < earliest {
+    if st.valid_from < earliest || st.issued_at.saturating_add(MAX_SKEW) < now {
         return Err(OrgError::Malformed);
     }
 

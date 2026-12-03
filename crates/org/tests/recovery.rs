@@ -5,7 +5,7 @@ use base64::Engine as _;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use saiife_org::recovery::{Applied, Chain, RECOVERY_DELAY};
-use saiife_org::verify::{verify_next, Head, RP_CLI, RP_WEB};
+use saiife_org::verify::{verify_next, Head, MAX_SKEW, RP_CLI, RP_WEB};
 use saiife_org::{Kind, Member, OrgError, OrgSig, OrgState, Role, SignedStatement, Statement};
 use saiife_touch::soft::SoftAuthenticator;
 use saiife_touch::Credential;
@@ -472,4 +472,80 @@ fn recovery_must_be_root_kind() {
     let mut st = recovery_statement(&o.chain.head, &n1, &rk2.public);
     st.kind = Kind::Roster;
     assert_eq!(o.chain.apply(recover(st, &o.rk), NOW), Err(OrgError::Kind));
+}
+
+#[test]
+fn backdated_recovery_still_waits_72h_from_receipt() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2) = (key(), recovery_key());
+    let st = recovery_statement(&before, &n1, &rk2.public);
+    // Received MAX_SKEW after issued_at: the most backdating allowed.
+    let received = st.issued_at + MAX_SKEW;
+    assert_eq!(
+        o.chain.apply(recover(st.clone(), &o.rk), received),
+        Ok(Applied::PendingRecovery)
+    );
+    assert_eq!(o.chain.pending_since, received);
+    // valid_from is reached, but not 72 h since this machine received it.
+    assert_eq!(o.chain.tick(st.valid_from), None);
+    assert_eq!(o.chain.tick(received + RECOVERY_DELAY - 1), None);
+    assert_eq!(o.chain.head, before);
+    assert_eq!(
+        o.chain.tick(received + RECOVERY_DELAY),
+        Some(Applied::RecoveryActivated)
+    );
+    assert_eq!(o.chain.head.statement, st);
+}
+
+#[test]
+fn backdated_issued_at_malformed() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2) = (key(), recovery_key());
+    // Signed as if 72 h ago, so valid_from is now: refused.
+    let mut st = recovery_statement(&before, &n1, &rk2.public);
+    st.issued_at = NOW - RECOVERY_DELAY;
+    st.valid_from = NOW;
+    st.valid_until = NOW + WEEK;
+    assert_eq!(
+        o.chain.apply(recover(st, &o.rk), NOW),
+        Err(OrgError::Malformed)
+    );
+    // Just past the skew: refused.
+    let mut st = recovery_statement(&before, &n1, &rk2.public);
+    st.issued_at = NOW - MAX_SKEW - 1;
+    st.valid_from = st.issued_at + RECOVERY_DELAY;
+    assert_eq!(
+        o.chain.apply(recover(st, &o.rk), NOW),
+        Err(OrgError::Malformed)
+    );
+    assert_eq!(o.chain.pending_recovery, None);
+    // Within the skew: accepted.
+    let mut st = recovery_statement(&before, &n1, &rk2.public);
+    st.issued_at = NOW - MAX_SKEW;
+    st.valid_from = st.issued_at + RECOVERY_DELAY;
+    assert_eq!(
+        o.chain.apply(recover(st, &o.rk), NOW),
+        Ok(Applied::PendingRecovery)
+    );
+}
+
+#[test]
+fn expired_pending_recovery_is_dropped() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2) = (key(), recovery_key());
+    let mut st = recovery_statement(&before, &n1, &rk2.public);
+    st.valid_until = st.valid_from;
+    assert_eq!(
+        o.chain.apply(recover(st.clone(), &o.rk), NOW),
+        Ok(Applied::PendingRecovery)
+    );
+    // Nobody ticked inside the window: dropped, never activated.
+    assert_eq!(o.chain.tick(st.valid_until + 1), None);
+    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.head, before);
+    assert_eq!(o.chain.tick(st.valid_until + 2), None);
+    assert_eq!(o.chain.head, before);
 }

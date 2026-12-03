@@ -5,8 +5,10 @@
 //! least `RECOVERY_DELAY` after `issued_at`. In that window the only
 //! statement accepted is an owner's cancel (`verify_cancel`): any other
 //! would let an admin stop the recovery, or break its `prev`, by advancing
-//! the chain. `tick` makes the pending statement the head once its
-//! `valid_from` is reached.
+//! the chain. `tick` makes the pending statement the head once both its
+//! `valid_from` and `RECOVERY_DELAY` after this machine received it have
+//! passed, so a backdated statement still waits 72 h by the machine's clock.
+//! An expired pending recovery is dropped, never activated.
 
 use crate::error::OrgError;
 use crate::statement::{OrgSig, SignedStatement};
@@ -20,6 +22,8 @@ pub const RECOVERY_DELAY: u64 = 72 * 3600;
 pub struct Chain {
     pub head: Head,
     pub pending_recovery: Option<SignedStatement>,
+    /// The verifier's `now` when `apply` accepted the pending recovery.
+    pub pending_since: u64,
 }
 
 /// What `Chain::apply` or `Chain::tick` did.
@@ -46,6 +50,7 @@ impl Chain {
         Self {
             head,
             pending_recovery: None,
+            pending_since: 0,
         }
     }
 
@@ -76,6 +81,7 @@ impl Chain {
             }
             verify_recovery(&self.head, &s, now)?;
             self.pending_recovery = Some(s);
+            self.pending_since = now;
             return Ok(Applied::PendingRecovery);
         }
         if self.pending_recovery.is_some() {
@@ -87,12 +93,23 @@ impl Chain {
         Ok(Applied::Advanced)
     }
 
-    /// Activates the pending recovery once `now >= valid_from`. It was fully
-    /// verified (shape, `OrgState::validate`, chain, signature) when applied;
-    /// it is dropped instead if it no longer chains onto the head.
+    /// Activates the pending recovery once `now >= valid_from` and
+    /// `now >= pending_since + RECOVERY_DELAY` (the delay counts on this
+    /// machine's clock, whatever the signer wrote). It was fully verified
+    /// (shape, `OrgState::validate`, chain, signature) when applied. It is
+    /// dropped instead (returns `None`) once `valid_until < now`, or if it no
+    /// longer chains onto the head.
     pub fn tick(&mut self, now: u64) -> Option<Applied> {
         let pending = self.pending_recovery.as_ref()?;
-        if now < pending.statement.valid_from {
+        if pending.statement.valid_until < now {
+            self.pending_recovery = None;
+            return None;
+        }
+        let due = pending
+            .statement
+            .valid_from
+            .max(self.pending_since.saturating_add(RECOVERY_DELAY));
+        if now < due {
             return None;
         }
         let st = self.pending_recovery.take()?.statement;
