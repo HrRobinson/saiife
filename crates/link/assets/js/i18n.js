@@ -61,6 +61,14 @@ function numberFormat(loc, opts) {
   return f;
 }
 
+// A number as JavaScript writes it (every digit kept), with the active
+// locale's decimal separator: "37.25" -> "37,25" in Danish.
+export function plainNum(n) {
+  const s = String(n);
+  const sep = numberFormat(current, { minimumFractionDigits: 1 }).formatToParts(1.5).find((p) => p.type === "decimal");
+  return sep ? s.replace(".", sep.value) : s;
+}
+
 // A number in the active locale. Grouping starts at five digits ("8192",
 // "12,345"), so limits and byte counts read as before.
 export function num(n, opts = {}, loc = current) {
@@ -121,12 +129,13 @@ function arg(inner, params, loc) {
     return Object.hasOwn(params, m[1]) && params[m[1]] !== undefined && params[m[1]] !== null ? value(params[m[1]], loc) : null;
   }
   m = PLURAL.exec(inner);
-  if (!m || !Object.hasOwn(params, m[1])) return null;
-  const n = Number(params[m[1]]);
-  if (!Number.isFinite(n)) return null;
+  if (!m) return null;
   const forms = branches(m[2]);
+  const n = Object.hasOwn(params, m[1]) && params[m[1]] !== null ? Number(params[m[1]]) : NaN;
+  // No number: the "other" form with "?" for "#", never the message source.
+  if (!Number.isFinite(n)) return forms.has("other") ? format(forms.get("other"), params, loc, "?") : "?";
   const pick = forms.get(`=${n}`) ?? forms.get(new Intl.PluralRules(loc).select(n)) ?? forms.get("other");
-  return pick === undefined ? null : format(pick, params, loc, num(n, {}, loc));
+  return pick === undefined ? "?" : format(pick, params, loc, num(n, {}, loc));
 }
 
 // One pass over `msg`; text from params is never read again.
@@ -203,17 +212,31 @@ function sentenceKeys() {
   return sentences;
 }
 
-// The words for a refusal {error, rule, message}, not yet escaped (the
-// caller puts them through visible()). The page's own sentences are
-// translated; a known daemon code (`rule ?? error`) is errors.<code> outside
-// the source locale; anything else is the daemon's text as it came.
-export function errorText(a, fallback = "common.failed") {
+// What a refusal {error, rule, message} says: {key, detail}. `key` is a
+// catalog sentence (or null), `detail` the daemon's own text to show as it
+// came (or null). The page's own sentences are their key. A known daemon
+// code (`rule ?? error`) is errors.<code> outside the source locale, with
+// the daemon's text as detail when it says more than the code's English
+// sentence; in the source locale the daemon's text alone. Anything else:
+// the daemon's text, or `fallback` when there is none.
+export function reason(a, fallback = "common.failed") {
   const msg = a && typeof a.message === "string" && a.message !== "" ? a.message : null;
-  if (msg !== null && sentenceKeys().has(msg)) return t(sentenceKeys().get(msg));
+  if (msg !== null && sentenceKeys().has(msg)) return { key: sentenceKeys().get(msg), detail: null };
   const code = a ? a.rule ?? a.error : null;
   const key = typeof code === "string" ? `errors.${code}` : null;
-  if (key !== null && lookup(SOURCE, key) !== null && (current !== SOURCE || msg === null)) return t(key);
-  return msg ?? t(fallback);
+  if (key !== null && lookup(SOURCE, key) !== null) {
+    if (msg === null) return { key, detail: null };
+    if (current !== SOURCE) return { key, detail: msg === lookup(SOURCE, key) ? null : msg };
+  }
+  return msg !== null ? { key: null, detail: msg } : { key: fallback, detail: null };
+}
+
+// reason() as one string, not yet escaped (the caller puts it through
+// visible()): "Danish sentence. Daemon detail". Screens use a11y.errorNode,
+// which marks the detail's language.
+export function errorText(a, fallback = "common.failed") {
+  const r = reason(a, fallback);
+  return [r.key === null ? null : t(r.key), r.detail].filter((x) => x !== null).join(" ");
 }
 
 // ---- the chosen locale -----------------------------------------------------

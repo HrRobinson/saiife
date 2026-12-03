@@ -7,6 +7,9 @@ import { countsLine, loadLine, counter } from "../js/overviewlogic.js";
 import { timeLeft, checkTask } from "../js/inboxlogic.js";
 import { touchNow } from "../js/touchprompt.js";
 import { defaultLabel, DEFAULT_LABEL } from "../js/pairing.js";
+import { errorNode, busyWhile, isBusy } from "../js/a11y.js";
+import { show } from "../js/touchprompt.js";
+import { rerenderable } from "../js/app.js";
 
 // A tiny IndexedDB: one database of stores of key -> value, with the
 // request/transaction callbacks i18n.js uses.
@@ -188,7 +191,7 @@ test("Intl helpers use the active locale", async () => {
   assert.equal(bytes(2048), "2,0 KiB");
   assert.equal(ago(180), "3 min.");
   assert.equal(timeLeft(1300, 1000).text, "5 min. tilbage");
-  assert.equal(loadLine({ load: { cpu_pct: 37, mem_used_mb: 6144, mem_total_mb: 16384 } }), "CPU 37 % · RAM 6,0/16,0 GB");
+  assert.equal(loadLine({ load: { cpu_pct: 37, mem_used_mb: 6144, mem_total_mb: 16384 } }), "CPU 37 % · RAM 6,0/16,0 GB");
   assert.equal(counter("é").text, "2 / 4096 byte");
   assert.equal(checkTask("a".repeat(8193)), "Opgaven må højst være på 8192 byte.");
   assert.match(unit(5, "minute"), /5/);
@@ -207,7 +210,9 @@ test("daemon codes map to errors.*; unknown codes keep the daemon's text", async
   assert.equal(errorText({ ok: false, error: "forbidden", rule: "some_new_rule", message: "nope" }), "nope");
   assert.equal(errorText({ ok: false }), "That did not work.");
   await setLocale("da");
-  assert.equal(errorText({ ok: false, error: "busy", message: "the box is busy right now" }), t("errors.busy"));
+  // Danish sentence, then the daemon's own detail.
+  assert.equal(errorText({ ok: false, error: "busy", message: "the box is busy right now" }), `${t("errors.busy")} the box is busy right now`);
+  assert.equal(errorText({ ok: false, error: "busy" }), t("errors.busy"));
   assert.notEqual(t("errors.busy"), "errors.busy");
   assert.equal(errorText({ ok: false, error: "forbidden", rule: "some_new_rule", message: "nope" }), "nope");
   // The page's own sentences (wire.js) are found by their English text.
@@ -251,4 +256,73 @@ test("the language picker: a labelled select, own-language names with lang", asy
   assert.equal(locale(), "da");
   assert.equal(all(label), "Sprog");
   await reset();
+});
+
+test("errorNode: Danish keeps the daemon's reason, verbatim and marked English", async () => {
+  const a = { ok: false, error: "forbidden", rule: "touch_unavailable", message: "no passkey is enrolled for device ab‮12" };
+  await reset();
+  // English: one text, byte-identical to the old visible(a.message).
+  assert.deepEqual(errorNode(a), ["no passkey is enrolled for device ab⟨U+202E⟩12"]);
+  assert.deepEqual(errorNode({ ok: false }), ["That did not work."]);
+  assert.deepEqual(errorNode({ ok: false, error: "x", message: "The saiife daemon is not reachable" }), ["The saiife daemon is not reachable"]);
+  await setLocale("da");
+  const parts = errorNode(a);
+  assert.equal(parts[0], t("errors.touch_unavailable"));
+  assert.equal(parts[1], " ");
+  assert.equal(parts[2].tag, "span");
+  assert.equal(parts[2].attrs.lang, "en");
+  assert.equal(all(parts[2]), "no passkey is enrolled for device ab⟨U+202E⟩12");
+  // The same words as the code's English sentence: no detail.
+  assert.deepEqual(errorNode({ ok: false, error: "busy", message: "The machine is busy. Try again in a moment." }), [t("errors.busy")]);
+  // An unknown code: the daemon's text alone, marked English.
+  const u = errorNode({ ok: false, error: "forbidden", rule: "brand_new", message: "nope" });
+  assert.equal(u.length, 1);
+  assert.equal(u[0].attrs.lang, "en");
+  // The page's own sentence: Danish only.
+  assert.deepEqual(errorNode({ ok: false, error: "unreachable", message: "The saiife daemon is not reachable" }), [t("errors.daemonUnreachable")]);
+  // The machine prompt shows both too.
+  const text = all(show(a, { action: "box.steer", id: "b-1" }));
+  assert.ok(text.includes(t("errors.touch_unavailable")) && text.includes("no passkey is enrolled"), text);
+  assert.ok(text.includes("Anmodning: Send en besked til boksen"), text);
+  await reset();
+  assert.ok(all(show(a, { action: "box.steer", id: "b-1" })).includes("Asked: Send a message to the box"));
+});
+
+test("a plural without its number uses the other form with ?", async () => {
+  await reset();
+  assert.equal(t("review.files", {}), "? files");
+  assert.equal(t("review.files", { n: "x" }), "? files");
+  await setLocale("da");
+  assert.equal(t("review.files"), "? filer");
+  await reset();
+});
+
+test("the CPU figure keeps every digit; a missing one is a dash", async () => {
+  await reset();
+  const l = (cpu_pct) => loadLine({ load: { cpu_pct, mem_used_mb: 1024, mem_total_mb: 2048 } });
+  assert.equal(l(37.25), "CPU 37.25% · RAM 1.0/2.0 GB");
+  assert.equal(l(3), "CPU 3% · RAM 1.0/2.0 GB");
+  assert.equal(l(undefined), "CPU — · RAM 1.0/2.0 GB");
+  assert.equal(l(null), "CPU — · RAM 1.0/2.0 GB");
+  assert.ok(!l(NaN).includes("NaN"));
+  await setLocale("da");
+  assert.equal(l(37.25), "CPU 37,25 % · RAM 1,0/2,0 GB");
+  await reset();
+});
+
+test("no re-render for a new locale during a pairing or an action in flight", async () => {
+  assert.equal(rerenderable({ name: "overview" }, false), true);
+  assert.equal(rerenderable({ name: "pair", fragment: "#pair=x" }, false), false);
+  assert.equal(rerenderable({ name: "steer", id: "b-1" }, true), false);
+  let release;
+  const held = busyWhile(() => new Promise((r) => { release = r; }));
+  assert.equal(isBusy(), true);
+  assert.equal(rerenderable({ name: "steer", id: "b-1" }), false);
+  release();
+  await held;
+  assert.equal(isBusy(), false);
+  assert.equal(rerenderable({ name: "steer", id: "b-1" }), true);
+  // A failing action settles too.
+  await busyWhile(async () => { throw new Error("x"); }).catch(() => {});
+  assert.equal(isBusy(), false);
 });

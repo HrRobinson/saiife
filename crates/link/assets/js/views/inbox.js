@@ -13,7 +13,7 @@ import { poller } from "../poller.js";
 import { touch } from "../touch.js";
 import { patchList } from "../keyed.js";
 import { announce } from "../announce.js";
-import { pauseControl, isPaused, setText, codeNode, showResult } from "../a11y.js";
+import { pauseControl, isPaused, setText, codeNode, showResult, errorNode, busyWhile } from "../a11y.js";
 import { t, tn, errorText } from "../i18n.js";
 
 export const POLL_MS = 5000;
@@ -86,7 +86,8 @@ export function view(client) {
       typeof r.project === "string" ? h("p", { class: "muted" }, t("inbox.project", { project: visible(r.project) })) : null,
     ];
     if (n !== null && cls) {
-      const approve = async () => {
+      // An approval in flight holds off a re-render for a new locale.
+      const approve = () => busyWhile(async () => {
         if (approving) return;
         approving = true;
         let a;
@@ -110,8 +111,8 @@ export function view(client) {
           refresh.now();
           return;
         }
-        showResult(prompt, h("p", { class: "error", role: "alert" }, visible(errorText(a))), true);
-      };
+        showResult(prompt, h("p", { class: "error", role: "alert" }, errorNode(a)), true);
+      });
       kids.push(h("p", {}, h("button", { type: "button", class: "primary", "data-focus": "go", on: { click: approve } }, t("common.approveWithTouch"))));
     } else {
       kids.push(h("p", { class: "muted" }, t("inbox.onMachine")));
@@ -126,7 +127,7 @@ export function view(client) {
     if (await leaveIfUnpaired(a)) return;
     if (!a.ok) {
       setText(head, t("inbox.loadFailed"));
-      setText(note, visible(errorText(a)));
+      setText(note, errorText(a), errorNode(a));
       return;
     }
     setText(note, "");

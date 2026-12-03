@@ -8,6 +8,7 @@ import { render as inbox } from "./views/inbox.js";
 import { render as spawn } from "./views/spawn.js";
 import { render as pair } from "./views/pair.js";
 import { t, initLocale, languagePicker, LOCALE_EVENT } from "./i18n.js";
+import { isBusy } from "./a11y.js";
 
 const BOX_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
@@ -110,11 +111,19 @@ async function route() {
   markNav(r.name);
 }
 
+// Whether a new locale may show route `r` again: not a pairing in progress
+// (it holds an unsaved key) and not while an action is in flight (a send
+// or a touch; its outcome would be lost). Skipped, the screen keeps its
+// words until the next one.
+export function rerenderable(r, busy = isBusy()) {
+  return !(r && r.fragment) && !busy;
+}
+
 // A new locale: the chrome, then the screen again. The screens stop their
 // polls on hashchange, so a synthetic one ends them and re-runs the router.
 function relocalize() {
   chrome();
-  if (shown && shown.fragment) return;
+  if (!rerenderable(shown)) return;
   keepFocus = true;
   window.dispatchEvent(new Event("hashchange"));
 }

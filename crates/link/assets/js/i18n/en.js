@@ -50,6 +50,7 @@ export const MESSAGES = Object.freeze({
   "overview.empty": "No boxes yet.",
   "overview.counts": "{running} running · {queued} queued · {free} free slots",
   "overview.load": "CPU {cpu} · RAM {used}/{total} GB",
+  "overview.percent": "{n}%",
   "overview.doneLockdown": "Lockdown is on. Every agent is stopped.",
   "overview.doneReorder": "The queue order is saved.",
   "overview.done": "Done.",

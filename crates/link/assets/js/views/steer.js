@@ -11,7 +11,7 @@ import { leaveIfUnpaired } from "../unpaired.js";
 import { touch } from "../touch.js";
 import { poller, render as renderTerm, lines as termLines } from "../term.js";
 import { announce } from "../announce.js";
-import { pauseControl, isPaused, setText, showResult } from "../a11y.js";
+import { pauseControl, isPaused, setText, showResult, errorNode, withReason, busyWhile } from "../a11y.js";
 import { t, errorText } from "../i18n.js";
 
 // The pane: one <pre> of text, no controls. Polled while the page is
@@ -35,8 +35,9 @@ function terminal(client, id) {
       if (error) {
         if (await leaveIfUnpaired(error)) return p.stop();
         // Stopped for good: a plain sentence. Busy: say so and keep trying.
-        const why = error.message ? visible(errorText(error)) : "";
-        setText(note, failed ? t("term.unreadableBecause", { why }).trim() : t("steer.termBusy"));
+        if (!failed) setText(note, t("steer.termBusy"));
+        else if (!error.message) setText(note, t("term.unreadableBecause", { why: "" }).trim());
+        else setText(note, t("term.unreadableBecause", { why: errorText(error) }), withReason("term.unreadableBecause", error));
         return;
       }
       const ls = termLines(screen);
@@ -64,7 +65,12 @@ export function view(client, id) {
   const out = h("div", {});
   const send = h("button", { type: "submit", class: "primary" }, t("steer.send"));
 
-  async function run(action, args, summary, okText) {
+  // An action in flight holds off a re-render for a new locale.
+  function run(...a) {
+    return busyWhile(() => runNow(...a));
+  }
+
+  async function runNow(action, args, summary, okText) {
     out.replaceChildren(h("p", { class: "muted" }, t("common.working")));
     // After a touch, focus goes to the outcome (the prompt it was on is gone).
     let touched = false;
@@ -86,7 +92,7 @@ export function view(client, id) {
       announce(okText, { force: true });
       return;
     }
-    result(h("p", { class: "error", role: "alert" }, visible(errorText(a))));
+    result(h("p", { class: "error", role: "alert" }, errorNode(a)));
   }
 
   let over = false;

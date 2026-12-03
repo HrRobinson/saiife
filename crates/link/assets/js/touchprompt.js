@@ -4,9 +4,9 @@
 // the short code is on the page before the passkey dialog opens (§8.3).
 import { h } from "./dom.js";
 import { visible } from "./format.js";
-import { codeNode } from "./a11y.js";
+import { codeNode, errorNode } from "./a11y.js";
 import { machineCommand } from "./overviewlogic.js";
-import { t, tn, errorText } from "./i18n.js";
+import { t, tn } from "./i18n.js";
 
 // Client-made descriptions for the machine route only (show()); never
 // under "Asked:" during a touch.
@@ -31,7 +31,7 @@ export function show(refusal, { action, id, summary } = {}) {
     h("p", {}, t("touch.needsTouch")),
     cmd ? h("p", { class: "muted" }, t("touch.runOnMachine")) : h("p", { class: "muted" }, t("touch.approveOnMachine")),
     cmd ? h("pre", {}, cmd) : null,
-    refusal && refusal.message ? h("p", { class: "muted" }, visible(errorText(refusal))) : null,
+    refusal && refusal.message ? h("p", { class: "muted" }, errorNode(refusal)) : null,
   );
 }
 

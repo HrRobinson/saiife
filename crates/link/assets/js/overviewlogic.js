@@ -1,11 +1,11 @@
 // Pure helpers for the overview and steer screens. No DOM.
-import { t, num } from "./i18n.js";
+import { t, plainNum } from "./i18n.js";
 import { dec1 } from "./format.js";
 
 export const TASK_PREVIEW_CHARS = 140;
 export const MAX_STEER_BYTES = 4096;
 
-const gb = (mb) => dec1(mb / 1024);
+const gb = (mb) => (Number.isFinite(mb) ? dec1(mb / 1024) : "—");
 
 // "N running · M queued · K free slots": the overview's live header. It
 // changes only when the boxes do, so a screen reader is not told the same
@@ -21,7 +21,8 @@ export function countsLine(ov) {
 export function loadLine(ov) {
   const l = ov?.load;
   if (!l) return "";
-  const cpu = num(Number(l.cpu_pct) / 100, { style: "percent", maximumFractionDigits: 2 });
+  // Every digit the machine sent, as before; a missing value is a dash.
+  const cpu = Number.isFinite(l.cpu_pct) ? t("overview.percent", { n: plainNum(l.cpu_pct) }) : "—";
   return t("overview.load", { cpu, used: gb(l.mem_used_mb), total: gb(l.mem_total_mb) });
 }
 

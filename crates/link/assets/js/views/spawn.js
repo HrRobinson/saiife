@@ -8,8 +8,8 @@ import { show } from "../touchprompt.js";
 import { leaveIfUnpaired } from "../unpaired.js";
 import { touch } from "../touch.js";
 import { announce } from "../announce.js";
-import { showResult } from "../a11y.js";
-import { t, errorText } from "../i18n.js";
+import { showResult, errorNode, busyWhile } from "../a11y.js";
+import { t } from "../i18n.js";
 
 export function view(client) {
   const select = h("select", { id: "spawn-template", name: "template" });
@@ -51,7 +51,7 @@ export function view(client) {
     const a = await client.send(ACTIONS.templates, {});
     if (await leaveIfUnpaired(a)) return;
     if (!a.ok || !Array.isArray(a.result)) {
-      out.replaceChildren(h("p", { class: "error", role: "alert" }, visible(errorText(a, "spawn.loadFailed"))));
+      out.replaceChildren(h("p", { class: "error", role: "alert" }, errorNode(a, "spawn.loadFailed")));
       return;
     }
     templates = a.result;
@@ -74,7 +74,12 @@ export function view(client) {
     field.focus();
   }
 
-  async function go(startNow) {
+  // A spawn in flight holds off a re-render for a new locale.
+  function go(startNow) {
+    return busyWhile(() => goNow(startNow));
+  }
+
+  async function goNow(startNow) {
     if (inFlight) return;
     const repoProblem = checkRepo(repo.value);
     const taskProblem = repoProblem ? null : checkTask(task.value);
@@ -111,7 +116,7 @@ export function view(client) {
     if (o === "needs_touch" || a.rule === "touch_unavailable") {
       return result(show(a, { action: ACTIONS.spawn, id: "", summary: t("spawn.summary", { template: visible(args.template), repo: visible(args.repo) }) }));
     }
-    result(h("p", { class: "error", role: "alert" }, visible(errorText(a))));
+    result(h("p", { class: "error", role: "alert" }, errorNode(a)));
   }
 
   select.addEventListener("change", describe);

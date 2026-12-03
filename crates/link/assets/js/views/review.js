@@ -10,10 +10,8 @@ import { show } from "../touchprompt.js";
 import { leaveIfUnpaired } from "../unpaired.js";
 import { touch, pendingLand } from "../touch.js";
 import { announce } from "../announce.js";
-import { showResult } from "../a11y.js";
-import { t, tn, num, errorText } from "../i18n.js";
-
-const message = (a) => visible(errorText(a));
+import { showResult, errorNode, withReason, busyWhile } from "../a11y.js";
+import { t, tn, num } from "../i18n.js";
 
 function statusOf(f) {
   const s = f.status;
@@ -109,7 +107,12 @@ export function view(client, id, { credentials } = {}) {
   };
   window.addEventListener("hashchange", leave, { once: true });
 
-  async function run(action, args, summary, onDone) {
+  // An action in flight holds off a re-render for a new locale.
+  function run(...a) {
+    return busyWhile(() => runNow(...a));
+  }
+
+  async function runNow(action, args, summary, onDone) {
     if (inFlight) return;
     inFlight = true;
     buttons();
@@ -151,7 +154,7 @@ export function view(client, id, { credentials } = {}) {
     // A touch-level action is never shown as done here.
     if (o === "needs_touch") return result(show(a, { action, id, summary }));
     if (o === "done") return onDone();
-    result(h("p", { class: "error", role: "alert" }, message(a)));
+    result(h("p", { class: "error", role: "alert" }, errorNode(a)));
   }
 
   approve.addEventListener("click", () => {
@@ -190,7 +193,7 @@ export function view(client, id, { credentials } = {}) {
     if (left) return;
     if (await leaveIfUnpaired(a)) return;
     if (!a.ok) {
-      head.replaceChildren(h("p", { class: "error", role: "alert" }, t("review.loadFailed", { why: message(a) })));
+      head.replaceChildren(h("p", { class: "error", role: "alert" }, withReason("review.loadFailed", a)));
       return;
     }
     const d = a.result || {};

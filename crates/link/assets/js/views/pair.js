@@ -3,22 +3,21 @@
 // the "#pair=" fragment in `route.fragment` after clearing it from the
 // address bar; it lives only in this closure.
 import { h } from "../dom.js";
-import { visible } from "../format.js";
-import { codeNode } from "../a11y.js";
+import { codeNode, errorNode } from "../a11y.js";
 import * as keystore from "../keystore.js";
 import { takeNotice } from "../unpaired.js";
 import { pair, parseFragment, waitAndSave, checkLabel, defaultLabel, MAX_LABEL_CHARS, WAIT_MS, FRAGMENT_INVALID } from "../pairing.js";
-import { t, errorText } from "../i18n.js";
+import { t } from "../i18n.js";
 
 // The command is never translated; the sentence around it is.
 const PAIR_COMMAND = "saiife workspace pair --local";
 const how = () => t("pair.how", { command: PAIR_COMMAND });
 
-// A pairing refusal in words: the invalid-link sentence carries the
+// A pairing refusal as children: the invalid-link sentence carries the
 // command; the rest are errors.* sentences or the machine's own text.
 function why(text, rule) {
-  if (text === FRAGMENT_INVALID) return t("pair.fragmentInvalid", { command: PAIR_COMMAND });
-  return visible(errorText({ message: text, rule }));
+  if (text === FRAGMENT_INVALID) return [t("pair.fragmentInvalid", { command: PAIR_COMMAND })];
+  return errorNode({ message: text, rule });
 }
 
 function show(root, ...kids) {
@@ -40,7 +39,7 @@ function form(root, fragment) {
     if (bad) {
       // Tie the message to the field and go back to it (WS-A11Y-14).
       status.className = "error";
-      status.replaceChildren(why(bad));
+      status.replaceChildren(...why(bad));
       input.setAttribute("aria-invalid", "true");
       input.setAttribute("aria-describedby", "pair-status");
       input.focus();
@@ -55,7 +54,7 @@ function form(root, fragment) {
     if (r.error) {
       button.disabled = false;
       status.className = "error";
-      status.replaceChildren(why(r.error, r.rule));
+      status.replaceChildren(...why(r.error, r.rule));
       return;
     }
     waiting(root, r.shortCode, r.device, r.passkey);
@@ -118,7 +117,7 @@ function waiting(root, code, device, made) {
       if (e.kind === "timeout") {
         status.replaceChildren(t("pair.notConfirmed", { how: how() }));
       } else {
-        status.replaceChildren(why(e.message));
+        status.replaceChildren(...why(e.message));
       }
     },
   });

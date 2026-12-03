@@ -49,6 +49,7 @@ export const MESSAGES = Object.freeze({
   "overview.empty": "Ingen bokse endnu.",
   "overview.counts": "{running} kører · {queued} i kø · {free, plural, one {# ledig plads} other {# ledige pladser}}",
   "overview.load": "CPU {cpu} · RAM {used}/{total} GB",
+  "overview.percent": "{n} %",
   "overview.doneLockdown": "Nødstop er slået til. Alle agenter er stoppet.",
   "overview.doneReorder": "Rækkefølgen i køen er gemt.",
   "overview.done": "Færdig.",
@@ -88,7 +89,7 @@ export const MESSAGES = Object.freeze({
   "review.confirmDiscard": "Vil du kassere boksens arbejde?",
   "review.summaryDiscard": "Kassér boksens arbejde",
   "review.summaryRevise": "Send boksen tilbage med en kommentar",
-  "review.accepted": "Maskinen har modtaget anmodningen.",
+  "review.accepted": "Maskinen har accepteret anmodningen.",
   "review.revising": "Boksen arbejder på det.",
   "review.baseCommit": "Basis-commit {commit} · Diff {digest}",
   "review.files": "{n, plural, one {# fil} other {# filer}}",
@@ -159,7 +160,7 @@ export const MESSAGES = Object.freeze({
 
   // Berøring
   "touch.notDone": "Ikke udført endnu",
-  "touch.asked": "Spurgt: {what}",
+  "touch.asked": "Anmodning: {what}",
   "touch.needsTouch": "Kræver en berøring på en parret adgangsnøgle.",
   "touch.runOnMachine": "Kør på maskinen:",
   "touch.approveOnMachine": "Godkend det på maskinen.",

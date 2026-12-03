@@ -7,14 +7,11 @@ import { countsLine, loadLine, preview, hrefFor, reorderIds, stateClass, showsRu
 import { leaveIfUnpaired } from "../unpaired.js";
 import { poller } from "../poller.js";
 import { patchList } from "../keyed.js";
-import { pauseControl, isPaused, setText } from "../a11y.js";
+import { pauseControl, isPaused, setText, errorNode } from "../a11y.js";
 import { t, errorText } from "../i18n.js";
 
 export const POLL_MS = 3000;
 
-function message(a) {
-  return visible(errorText(a));
-}
 
 function taskNode(task) {
   const p = preview(task);
@@ -57,7 +54,7 @@ export function view(client) {
     if (stopped) return;
     if (await leaveIfUnpaired(a)) return;
     status.className = a.ok ? "" : "error";
-    status.replaceChildren(a.ok ? doneText(action) : message(a));
+    status.replaceChildren(...(a.ok ? [doneText(action)] : errorNode(a)));
     // Always show the machine's state after an action, even mid-poll.
     refresh.now();
   }
@@ -97,7 +94,7 @@ export function view(client) {
     if (await leaveIfUnpaired(a)) return;
     if (!a.ok) {
       setText(head, t("overview.loadFailed"));
-      setText(note, message(a));
+      setText(note, errorText(a), errorNode(a));
       return;
     }
     setText(note, "");
