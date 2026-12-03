@@ -36,6 +36,21 @@ fn init_hooks_detected_agents_and_writes_the_config() {
 }
 
 #[test]
+fn init_ends_with_next_line() {
+    let env = Env::new(&["claude", "gemini"]);
+    let out = env.saiife(&["init"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let text = stdout(&out);
+    let last = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(last.starts_with("Next: "), "{text}");
+    assert!(last.contains("saiife test"), "{text}");
+}
+
+#[test]
 fn explicit_agents_and_packs() {
     let env = Env::new(&[]);
     let out = env.saiife(&[

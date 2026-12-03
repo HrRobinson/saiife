@@ -96,17 +96,19 @@ pub fn run(
         allow_no_agent: false,
         detect: true,
     };
-    ExitCode::from(
-        run_with(
-            builtin,
-            agent_names,
-            pack_ids,
-            system_root,
-            opts,
-            &mut print,
-        )
-        .code,
-    )
+    let outcome = run_with(
+        builtin,
+        agent_names,
+        pack_ids,
+        system_root,
+        opts,
+        &mut print,
+    );
+    // `saiife setup` calls run_with and prints its own single `Next:` line.
+    if outcome.code == 0 {
+        outln!("Next: try saiife test \"rm -rf ~\"");
+    }
+    ExitCode::from(outcome.code)
 }
 
 /// How [`run_with`] behaves where `saiife setup` differs from `saiife init`.

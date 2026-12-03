@@ -153,6 +153,24 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'windows-latest' }}
         shell: powershell
         run: ./scripts/differential-windows.ps1 -Saiife target/debug/saiife.exe
+      # First run on every OS: `saiife setup` in a fresh project with a fresh
+      # profile, then the demo block must be in the audit log.
+      - name: first run (saiife setup, demo block in the audit log)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p saiife --bin saiife
+          bin="$PWD/target/debug/saiife"
+          home="$RUNNER_TEMP/first-run-home"
+          proj="$RUNNER_TEMP/first-run-project"
+          mkdir -p "$home" "$proj"
+          export HOME="$home" USERPROFILE="$home" LOCALAPPDATA="$home/localappdata"
+          cd "$proj"
+          "$bin" setup --yes --agent claude
+          audit="$("$bin" audit --agent demo --blocked)"
+          printf '%s\n' "$audit"
+          printf '%s\n' "$audit" | grep -q 'rm -rf'
       # The locked-windows scripts (plan 19b): every .ps1 parses, and run.ps1 refuses
       # (exit 2, nothing done) with SAIIFE_LOCKED_CI unset or outside Actions. The
       # lock-check VM harness parses and refuses without SAIIFE_LOCKCHECK_WINDOWS_VM.

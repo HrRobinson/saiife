@@ -104,7 +104,9 @@ use saiifeguard::profile::{select_active, Profile};
 #[command(
     name = "saiife",
     version,
-    about = "Guard and audit for AI coding agents"
+    about = "Guard and audit for AI coding agents",
+    before_help = "New here? Run: saiife setup",
+    arg_required_else_help = true
 )]
 struct Cli {
     /// Enable an opt-in pack by id (repeatable), e.g. `--pack cloud.gcloud`.
