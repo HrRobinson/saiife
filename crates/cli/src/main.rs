@@ -83,6 +83,7 @@ mod report_html;
 mod rules_cmd;
 mod run_cmd;
 mod secret_cmd;
+mod setup_cmd;
 mod status_cmd;
 #[cfg(any(unix, windows))]
 mod system_cmd;
@@ -172,6 +173,27 @@ enum Cmd {
         /// Remove exactly what `saiife init` added.
         #[arg(long, conflicts_with = "agents")]
         off: bool,
+        /// Read the locked-mode tree under this directory (tests).
+        #[arg(long, hide = true, value_name = "DIR")]
+        root: Option<std::path::PathBuf>,
+    },
+    /// Set saiife up for this project in one go: find the agents, guard
+    /// the project, offer packs and never-rules, show one real block, and
+    /// print the one next step.
+    Setup {
+        /// Agent to set up (claude, codex, gemini; repeatable). Default: every
+        /// supported agent found on PATH.
+        #[arg(long = "agent", value_name = "AGENT")]
+        agents: Vec<String>,
+        /// Take every default without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Skip the demo block.
+        #[arg(long = "no-demo")]
+        no_demo: bool,
+        /// Print one JSON object: each step's result and the next step.
+        #[arg(long)]
+        json: bool,
         /// Read the locked-mode tree under this directory (tests).
         #[arg(long, hide = true, value_name = "DIR")]
         root: Option<std::path::PathBuf>,
@@ -559,6 +581,7 @@ fn windows_refusal(cmd: &Cmd) -> Option<&'static str> {
         | Cmd::Test { .. }
         | Cmd::Explain { .. }
         | Cmd::Init { .. }
+        | Cmd::Setup { .. }
         | Cmd::Status { .. }
         | Cmd::Packs { .. } => None,
         #[cfg(debug_assertions)]
@@ -866,7 +889,9 @@ fn main() -> ExitCode {
         _ => Profile::Host,
     };
     let user = match &cli.command {
-        Cmd::Test { .. } | Cmd::Explain { .. } | Cmd::Packs { .. } => dev_user_pack_list(profile),
+        Cmd::Test { .. } | Cmd::Explain { .. } | Cmd::Packs { .. } | Cmd::Setup { .. } => {
+            dev_user_pack_list(profile)
+        }
         _ => Vec::new(),
     };
     let active = || {
@@ -932,6 +957,21 @@ fn main() -> ExitCode {
             off: false,
             root,
         } => init_cmd::run(&packs, &agents, &cli.packs, root),
+        Cmd::Setup {
+            agents,
+            yes,
+            no_demo,
+            json,
+            root,
+        } => {
+            let args = setup_cmd::SetupArgs {
+                agents,
+                yes,
+                no_demo,
+                json,
+            };
+            setup_cmd::run(&packs, args, root, judge_of(engine()))
+        }
         Cmd::Status { root } => status_cmd::run(&packs, root),
         Cmd::Packs { id } => packs_cmd::run(&packs, &user, &cli.packs, &vars(), id.as_deref()),
         Cmd::Audit {
@@ -1414,6 +1454,16 @@ fn dev_user_pack_list(profile: Profile) -> Vec<saiifeguard::Pack> {
     }
 }
 
+/// The verdict `saiife test` gives, as `saiife setup`'s demo needs it:
+/// `Some("<pack>: <reason>")` when `engine` blocks a command, `None` when it
+/// allows it.
+fn judge_of(engine: Engine) -> setup_cmd::Judge {
+    Box::new(move |command| match engine.evaluate(command) {
+        Decision::Deny { pack, reason, .. } => Some(format!("{pack}: {reason}")),
+        Decision::Allow { .. } => None,
+    })
+}
+
 fn cmd_test(engine: &Engine, command: &str) -> ExitCode {
     match engine.evaluate(command) {
         Decision::Deny {
@@ -1516,6 +1566,24 @@ fn trace(decision: Decision) -> String {
 
 pub(crate) fn warn(msg: &str) {
     let _ = writeln!(std::io::stderr(), "saiife: {msg}");
+}
+
+#[cfg(test)]
+mod judge_tests {
+    use super::*;
+
+    /// The judge `saiife setup` gets is the engine `saiife test` uses: the
+    /// default packs block `rm -rf ~` and allow `ls`.
+    #[test]
+    fn judge_blocks_what_test_blocks() {
+        let (packs, _) = builtin_packs();
+        let cwd = std::env::current_dir().ok();
+        let vars = paths::path_vars(cwd.as_deref(), None);
+        let judge = judge_of(Engine::new(select_active(packs, &[])).with_paths(vars));
+        let why = judge("rm -rf ~").expect("rm -rf ~ must be blocked");
+        assert!(why.starts_with("core."), "{why}");
+        assert_eq!(judge("ls -la"), None);
+    }
 }
 
 #[cfg(all(test, unix))]

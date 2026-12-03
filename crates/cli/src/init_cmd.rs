@@ -26,6 +26,11 @@ fn locked_mode(system_root: Option<PathBuf>) -> Option<Vec<String>> {
     locked_mode_with(&crate::win_locked::system_file_trust, system_root)
 }
 
+/// Whether this host is in locked mode, as `init` decides it.
+pub fn is_locked(system_root: Option<PathBuf>) -> bool {
+    locked_mode(system_root).is_some()
+}
+
 /// [`locked_mode`] with Windows' DACL check given. ProgramData is not root-owned, so a
 /// planted record must not make `init` skip the project hook. On a tree that is not ours
 /// the record is ignored: developer mode, with a warning. On our tree one that fails is
@@ -86,27 +91,86 @@ pub fn run(
     pack_ids: &[String],
     system_root: Option<PathBuf>,
 ) -> ExitCode {
+    let mut print = |line: &str| outln!("{line}");
+    let opts = RunOpts {
+        allow_no_agent: false,
+    };
+    ExitCode::from(
+        run_with(
+            builtin,
+            agent_names,
+            pack_ids,
+            system_root,
+            opts,
+            &mut print,
+        )
+        .code,
+    )
+}
+
+/// How [`run_with`] behaves where `saiife setup` differs from `saiife init`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunOpts {
+    /// No agent named and none on PATH: write the project config anyway
+    /// (guarded for when one is installed) instead of exiting 2.
+    pub allow_no_agent: bool,
+}
+
+/// What [`run_with`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunOutcome {
+    /// The exit code `saiife init` returns.
+    pub code: u8,
+    /// Whether any file was created or changed (false: already set up).
+    pub changed: bool,
+}
+
+impl RunOutcome {
+    fn exit(code: u8) -> RunOutcome {
+        RunOutcome {
+            code,
+            changed: false,
+        }
+    }
+}
+
+/// Print one line, through `out`.
+macro_rules! say {
+    ($out:expr, $($arg:tt)*) => {
+        ($out)(&format!($($arg)*))
+    };
+}
+
+/// [`run`] with its stdout lines given to `out` (errors still go to stderr).
+pub fn run_with(
+    builtin: &[Pack],
+    agent_names: &[String],
+    pack_ids: &[String],
+    system_root: Option<PathBuf>,
+    opts: RunOpts,
+    out: &mut dyn FnMut(&str),
+) -> RunOutcome {
     let locked = locked_mode(system_root);
     let managed = locked.clone().unwrap_or_default();
     let Ok(cwd) = std::env::current_dir() else {
         eprintln!("saiife: cannot read the current directory");
-        return ExitCode::from(2);
+        return RunOutcome::exit(2);
     };
     let root = project_root(&cwd);
     if root != cwd {
-        outln!("Using the saiife project at {}", root.display());
+        say!(out, "Using the saiife project at {}", root.display());
     }
 
     // Which agents.
     let agents = if agent_names.is_empty() {
         let found = detect_agents();
         // Locked mode still writes the project config (its packs apply).
-        if found.is_empty() && locked.is_none() {
+        if found.is_empty() && locked.is_none() && !opts.allow_no_agent {
             eprintln!(
                 "saiife: no supported agent found on PATH (looked for claude, codex, gemini).\n\
                  Install one, or name it: saiife init --agent claude"
             );
-            return ExitCode::from(2);
+            return RunOutcome::exit(2);
         }
         found
     } else {
@@ -117,7 +181,7 @@ pub fn run(
                 Some(_) => {}
                 None => {
                     eprintln!("saiife: unknown agent {name:?} (choose claude, codex or gemini)");
-                    return ExitCode::from(2);
+                    return RunOutcome::exit(2);
                 }
             }
         }
@@ -155,11 +219,11 @@ pub fn run(
         Ok(Some(p)) => p,
         Ok(None) => {
             eprintln!("saiife: could not determine the data directory; set SAIIFE_DATA_DIR");
-            return ExitCode::from(1);
+            return RunOutcome::exit(1);
         }
         Err(e) => {
             eprintln!("saiife: {e}");
-            return ExitCode::from(1);
+            return RunOutcome::exit(1);
         }
     };
     let previous = match Integrity::load(&record_path) {
@@ -193,10 +257,11 @@ pub fn run(
         Ok(c) => c,
         Err(e) => {
             eprintln!("saiife: {e}");
-            return ExitCode::from(1);
+            return RunOutcome::exit(1);
         }
     };
     note_created(&mut created, &config_change, CONFIG_REL);
+    let mut changed = config_change != Change::Unchanged;
     let mut failed = false;
     match config_change {
         Change::Created { .. } => {
@@ -230,6 +295,7 @@ pub fn run(
         }
         match agent.install(&root) {
             Ok(change) => {
+                changed |= change != Change::Unchanged;
                 note_created(&mut created, &change, agent.config_rel());
                 hooks.insert(
                     agent.name().to_string(),
@@ -320,9 +386,9 @@ pub fn run(
         lines.push(format!("  integrity record FAILED: {e}"));
     }
 
-    outln!("saiife is on for {}", root.display());
+    say!(out, "saiife is on for {}", root.display());
     for l in &lines {
-        outln!("{l}");
+        say!(out, "{l}");
     }
     if let Ok(cfg) = config::load(&root) {
         let active: Vec<&str> = builtin
@@ -330,39 +396,40 @@ pub fn run(
             .filter(|p| p.default_on || cfg.packs.contains(&p.id))
             .map(|p| p.id.as_str())
             .collect();
-        outln!("  packs   {}", active.join(", "));
+        say!(out, "  packs   {}", active.join(", "));
     }
     for w in &warnings {
-        outln!("\n{w}");
+        say!(out, "\n{w}");
     }
     // The PATH matters only to project hooks.
     if locked.is_none() || !installed.is_empty() {
-        path_warning(&exe);
+        path_warning(&exe, out);
     }
     if !installed.is_empty() {
-        outln!("\nNext steps:");
+        say!(out, "\nNext steps:");
         for agent in &installed {
-            outln!("  - {}: {}", agent.label(), agent.next_step());
+            say!(out, "  - {}: {}", agent.label(), agent.next_step());
         }
     }
-    outln!("Check the setup any time with `saiife status`.");
-    if failed {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
+    say!(out, "Check the setup any time with `saiife status`.");
+    RunOutcome {
+        code: u8::from(failed),
+        changed,
     }
 }
 
 /// The hooks run whatever `saiife` is on PATH. Say so plainly when that is
 /// nothing, or a different binary.
-fn path_warning(exe: &Path) {
+fn path_warning(exe: &Path, out: &mut dyn FnMut(&str)) {
     match which("saiife").map(|p| std::fs::canonicalize(&p).unwrap_or(p)) {
-        None => outln!(
+        None => say!(
+            out,
             "\nWARNING: `saiife` is not on your PATH, so the agents cannot run the hook and \
              their actions are NOT guarded. Put saiife in a PATH directory (e.g. ~/.local/bin), \
              then run `saiife init` again."
         ),
-        Some(p) if p != exe => outln!(
+        Some(p) if p != exe => say!(
+            out,
             "\nWARNING: the hooks will run {} (the saiife on your PATH), not this binary ({}). \
              Run `saiife init` with the saiife on your PATH.",
             saiife_win::display::shown(&p),
