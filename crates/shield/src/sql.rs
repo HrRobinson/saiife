@@ -803,6 +803,10 @@ struct Item {
     /// Identifier column (by origin through CTEs), or a date function,
     /// non-COUNT aggregate or arithmetic over one.
     ident: bool,
+    /// Red-team F-2 follow-up: it reads a person's name column
+    /// ([`crate::public::person_name_part`], by origin through CTEs, date
+    /// functions, aggregates and arithmetic). ORDER BY refuses it.
+    name_like: bool,
 }
 
 impl Item {
@@ -820,6 +824,7 @@ impl Item {
             norm: None,
             key_count: false,
             ident: false,
+            name_like: false,
         }
     }
 
@@ -861,6 +866,8 @@ struct OutCol {
     fp: String,
     /// It yields an Identifier-class value (R45-13).
     ident: bool,
+    /// It reads a person's name column (red-team F-2 follow-up).
+    name_like: bool,
 }
 
 #[derive(Debug)]
@@ -1529,7 +1536,7 @@ impl<'a> Walk<'a> {
                     .origin
                     .as_ref()
                     .is_some_and(|(_, c)| crate::public::person_name_part(c));
-                if it.ident || name_like {
+                if it.ident || it.name_like || name_like {
                     return fail(ErrorClass::IdentifierOutput);
                 }
                 // R49-4: under a LIMIT, every key is an output column (the
@@ -1588,6 +1595,7 @@ impl<'a> Walk<'a> {
                 unique: it.kind == Kind::Col && groups.len() == 1 && grouped,
                 fp: it.fp,
                 ident: it.ident,
+                name_like: it.name_like,
             });
         }
         Ok(out)
@@ -1883,6 +1891,7 @@ impl<'a> Walk<'a> {
                         it.origin = Some((t.name.clone(), c.name.clone()));
                         it.base = true;
                         it.ident = c.class == ColumnClass::Identifier;
+                        it.name_like = crate::public::person_name_part(&c.name);
                         let cloud = c.alias.clone().unwrap_or_else(|| c.name.clone());
                         (cloud, c.name.clone(), it)
                     })
@@ -1898,6 +1907,7 @@ impl<'a> Walk<'a> {
                     it.repeats = c.repeats;
                     it.unique = c.unique;
                     it.ident = c.ident;
+                    it.name_like = c.name_like;
                     Some((n.clone(), n, it))
                 })
                 .collect(),
@@ -2168,6 +2178,7 @@ impl<'a> Walk<'a> {
                 let mut it = Item::new(Kind::Arith, Some(ty), fp);
                 it.nullable = a.nullable || b.nullable || divide;
                 it.ident = a.ident || b.ident;
+                it.name_like = a.name_like || b.name_like;
                 Ok(it)
             }
             Expr::Value(v) => match v.value {
@@ -2257,9 +2268,9 @@ impl<'a> Walk<'a> {
             return construct();
         };
         let mut key_count = false;
-        let (arg_ty, arg_fp, base, arg_ident) = match arg {
+        let (arg_ty, arg_fp, base, arg_ident, arg_name) = match arg {
             FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if count && !distinct => {
-                (None, "*".to_string(), true, false)
+                (None, "*".to_string(), true, false, false)
             }
             FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => {
                 // An output alias is not a column here.
@@ -2290,7 +2301,7 @@ impl<'a> Walk<'a> {
                 if matches!(l, "sum" | "avg") && !is_num(it.ty) {
                     return construct();
                 }
-                (it.ty, it.fp, it.base, it.ident)
+                (it.ty, it.fp, it.base, it.ident, it.name_like)
             }
             _ => return construct(),
         };
@@ -2299,6 +2310,11 @@ impl<'a> Walk<'a> {
         // HAVING, a CTE, a scalar sub-query): compared with a threshold,
         // each answer is one bit of it. Only the COUNTs may take one.
         if arg_ident && !count {
+            return fail(ErrorClass::IdentifierOutput);
+        }
+        // F-2 follow-up (fail closed): MIN / MAX over a person's name column
+        // whatever its class return one person's name and rank people.
+        if arg_name && !count {
             return fail(ErrorClass::IdentifierOutput);
         }
         self.agg_seen = true;
@@ -2327,6 +2343,7 @@ impl<'a> Walk<'a> {
         // Ruling F-j: only the COUNTs hide an Identifier; MIN / MAX (and
         // SUM / AVG) return one of its values.
         it.ident = arg_ident && !count;
+        it.name_like = arg_name && !count;
         Ok(it)
     }
 
@@ -2343,6 +2360,7 @@ impl<'a> Walk<'a> {
         }
         let mut src = None;
         let mut ident = false;
+        let mut name_like = false;
         let mut parts = Vec::with_capacity(n);
         for (i, a) in list.args.iter_mut().enumerate() {
             let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a else {
@@ -2355,6 +2373,7 @@ impl<'a> Walk<'a> {
                 }
                 src = it.src;
                 ident = it.ident;
+                name_like = it.name_like;
                 parts.push(it.fp);
                 continue;
             }
@@ -2381,6 +2400,7 @@ impl<'a> Walk<'a> {
         let mut it = Item::new(Kind::DateOf, Some(ty), fp);
         it.src = src;
         it.ident = ident;
+        it.name_like = name_like;
         Ok(it)
     }
 

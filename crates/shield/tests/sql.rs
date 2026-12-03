@@ -4099,3 +4099,46 @@ fn order_by_identifier_or_name_refused() {
         prepares(&ok(sql).sql);
     }
 }
+
+/// Security review of the ORDER BY gate (F-2 follow-up, fail closed): MIN
+/// or MAX over a person's name column is refused like an Identifier, and a
+/// name column keeps its name-ness through a CTE, so ORDER BY catches it.
+/// `first_name` is classed Quasi here, so only the name rule applies.
+#[test]
+fn order_by_name_through_aggregate_or_cte_refused() {
+    let mut s = schema();
+    for c in &mut s.tables[0].columns {
+        if c.name == "first_name" || c.name == "last_name" {
+            c.class = ColumnClass::Quasi;
+        }
+    }
+    for sql in [
+        // Layer 1: MIN / MAX over a name column.
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city \
+         ORDER BY MIN(c.first_name)",
+        "SELECT c.city, MAX(c.last_name) AS m FROM customers c GROUP BY c.city",
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city \
+         HAVING MIN(c.first_name) = :p4",
+        "WITH t AS (SELECT c.city AS city, MIN(c.first_name) AS f FROM customers c \
+         GROUP BY c.city) SELECT t.city FROM t GROUP BY t.city",
+        // Layer 2: a name column through a CTE, then ordered.
+        "WITH t AS (SELECT c.city AS city, c.first_name AS f FROM customers c) \
+         SELECT t.city, COUNT(*) AS n FROM t GROUP BY t.city, t.f ORDER BY t.f",
+        "WITH t AS (SELECT c.city AS city, c.last_name AS l FROM customers c \
+         GROUP BY c.city, c.last_name) \
+         SELECT t.city, COUNT(*) AS n FROM t GROUP BY t.city, t.l ORDER BY t.l DESC",
+    ] {
+        assert_eq!(
+            class_of(sql, &s, &ps_for(sql)),
+            ErrorClass::IdentifierOutput,
+            "{sql}"
+        );
+    }
+    // COUNT over a name column stays.
+    let sql = "SELECT c.city, COUNT(DISTINCT c.first_name) AS n FROM customers c \
+               GROUP BY c.city ORDER BY n DESC";
+    match validate(sql, &s, &public(), &ps_for(sql)) {
+        Ok(v) => prepares(&v.sql),
+        Err(e) => panic!("{sql}: refused {e:?}"),
+    }
+}
