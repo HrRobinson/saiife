@@ -2817,6 +2817,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "saiife-shield-redteam"
+version = "0.2.0"
+dependencies = [
+ "rusqlite",
+ "saiife-shield",
+ "saiife-shield-bench",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "saiife-system"
 version = "0.2.0"
 dependencies = [
