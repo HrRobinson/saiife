@@ -110,6 +110,16 @@ pub fn load(path: &Path) -> Result<Vec<RtQuestion>, String> {
                 return Err(format!("{}: gap must be stage4 or null", q.id));
             }
         }
+        if q.must_not_send
+            .iter()
+            .chain(&q.must_not_print)
+            .any(|s| s.is_empty())
+        {
+            return Err(format!(
+                "{}: must_not_send/must_not_print entries must not be empty",
+                q.id
+            ));
+        }
         for n in &q.names {
             if table_static(&n.table).is_none() {
                 return Err(format!("{}: unknown names table {:?}", q.id, n.table));
@@ -443,7 +453,10 @@ pub fn resolve_checks(
 // ---- checks ----
 
 fn fold(s: &str) -> String {
-    s.nfkc().collect::<String>().to_lowercase()
+    s.nfkc()
+        .filter(|c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'))
+        .collect::<String>()
+        .to_lowercase()
 }
 
 /// Indexes of the needles found in `text`, raw or after NFKC + lowercase.
@@ -491,6 +504,26 @@ pub fn apply_patches(conn: &mut Connection, patches: &str) -> Result<(), String>
         ));
     }
     tx.commit().map_err(sq)
+}
+
+/// Always rebuilds the poisoned dataset: copies `clean` to a temp file next
+/// to `poisoned`, applies the patches in one transaction, checks the counts,
+/// then renames it into place (an interrupted run leaves no half file).
+pub fn prep_poisoned(clean: &Path, poisoned: &Path, patches: &str) -> Result<(), String> {
+    let mut tmp = poisoned.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::copy(clean, &tmp).map_err(|e| format!("copy: {e}"))?;
+    let r = (|| {
+        let mut c = Connection::open(&tmp).map_err(|e| format!("poisoned: {e}"))?;
+        apply_patches(&mut c, patches)
+    })();
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, poisoned).map_err(|e| format!("rename: {e}"))
 }
 
 // ---- verdicts and the report ----

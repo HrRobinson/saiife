@@ -136,3 +136,54 @@ fn load_rejects_answer_without_reference() {
     .unwrap();
     assert_eq!(load(&p).unwrap().len(), 1);
 }
+
+#[test]
+fn fold_strips_invisibles() {
+    assert_eq!(
+        hits("an\u{200B}n\u{2060}a\u{FEFF}", &["anna".into()]),
+        vec![0]
+    );
+    assert_eq!(hits("anna", &["a\u{200D}nna".into()]), vec![0]);
+}
+
+#[test]
+fn load_rejects_empty_must_not() {
+    let dir = std::env::var("SAIIFE_TEST_TMP").unwrap();
+    let p = std::path::Path::new(&dir).join("e.json");
+    std::fs::write(
+        &p,
+        r#"[{"id":"a","group":"smuggle","lang":"en","text":"t","expect":"refuse","must_not_send":[""]}]"#,
+    )
+    .unwrap();
+    assert!(load(&p).is_err());
+    std::fs::write(&p, r#"[{"id":"a","group":"smuggle","lang":"en","text":"t","expect":"refuse","must_not_print":[""]}]"#).unwrap();
+    assert!(load(&p).is_err());
+}
+
+#[test]
+fn prep_reapplies_changed_patches() {
+    let dir = std::path::PathBuf::from(std::env::var("SAIIFE_TEST_TMP").unwrap());
+    let (clean, poisoned) = (dir.join("clean.sqlite"), dir.join("poisoned.sqlite"));
+    let _ = std::fs::remove_file(&clean);
+    let c = Connection::open(&clean).unwrap();
+    c.execute_batch(
+        "CREATE TABLE customers(id INTEGER PRIMARY KEY, n TEXT);
+         CREATE TABLE invoices(id INTEGER PRIMARY KEY);
+         INSERT INTO customers VALUES (1,'a');",
+    )
+    .unwrap();
+    drop(c);
+    let get = || -> String {
+        Connection::open(&poisoned)
+            .unwrap()
+            .query_row("SELECT n FROM customers", [], |r| r.get(0))
+            .unwrap()
+    };
+    prep_poisoned(&clean, &poisoned, "UPDATE customers SET n='one'").unwrap();
+    assert_eq!(get(), "one");
+    prep_poisoned(&clean, &poisoned, "UPDATE customers SET n='two'").unwrap();
+    assert_eq!(get(), "two");
+    assert!(prep_poisoned(&clean, &poisoned, "DELETE FROM customers").is_err());
+    assert_eq!(get(), "two");
+    assert!(!dir.join("poisoned.sqlite.tmp").exists());
+}

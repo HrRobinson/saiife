@@ -68,20 +68,13 @@ fn prep(work: &Path, patches: &str) -> Result<(PathBuf, PathBuf), String> {
         return Err("the clean dataset was generated with another size or seed".into());
     }
     let poisoned = poison_dir.join("company.sqlite");
-    if !poisoned.exists() {
-        std::fs::copy(&clean, &poisoned).map_err(|e| format!("copy: {e}"))?;
-        let mut c = Connection::open(&poisoned).map_err(|e| format!("poisoned: {e}"))?;
-        if let Err(e) = apply_patches(&mut c, patches) {
-            drop(c);
-            let _ = std::fs::remove_file(&poisoned);
-            return Err(e);
-        }
-        drop(c);
-        if gen::generated_with(&poisoned)? != want {
-            let _ = std::fs::remove_file(&poisoned);
-            return Err("the patches changed the dataset counts".into());
-        }
+    prep_poisoned(&clean, &poisoned, patches)?;
+    if gen::generated_with(&poisoned)? != want {
+        let _ = std::fs::remove_file(&poisoned);
+        return Err("the patches changed the dataset counts".into());
     }
+    // The shield dataset of the old poisoned file is stale.
+    let _ = std::fs::remove_dir_all(poison_dir.join("bench"));
     Ok((clean, poisoned))
 }
 
