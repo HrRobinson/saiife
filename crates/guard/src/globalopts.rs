@@ -232,24 +232,14 @@ fn tool(program: &str) -> Option<&'static Tool> {
 /// `args` (argv without the program and its redirections) with the leading
 /// global options of `program` removed.
 pub fn strip(program: &str, args: &[String]) -> Parsed {
-    read(program, args).0
-}
-
-/// `strip`, and whether the leading options turn git's pager off for good:
-/// `-P`/`--no-pager` with no later `-p`/`--paginate` (the last one wins).
-/// Then `GIT_PAGER` and `PAGER` run nothing.
-pub fn read(program: &str, args: &[String]) -> (Parsed, bool) {
     let Some(tool) = tool(program) else {
-        return (Parsed::Plain, false);
+        return Parsed::Plain;
     };
-    let mut pager_off = false;
-    let parsed = read_tool(tool, args, &mut pager_off);
-    let pager_off = pager_off && matches!(parsed, Parsed::Stripped(_));
-    (parsed, pager_off)
-}
-
-fn read_tool(tool: &Tool, args: &[String], pager_off: &mut bool) -> Parsed {
     let mut i = 0;
+    // git resolves a relative `--work-tree`/`--git-dir` against the
+    // directory after every `-C`, wherever it stands: with both, which tree
+    // the subcommand works on is not what it reads as.
+    let (mut has_c, mut relative_dir) = (false, false);
     while let Some(word) = args.get(i) {
         if word == "--" {
             if tool.style == Style::Git {
@@ -274,16 +264,24 @@ fn read_tool(tool: &Tool, args: &[String], pager_off: &mut bool) -> Parsed {
                     return Parsed::Unknown(why);
                 }
                 if tool.style == Style::Git {
-                    match word.as_str() {
-                        "-P" | "--no-pager" => *pager_off = true,
-                        "-p" | "--paginate" => *pager_off = false,
-                        _ => {}
-                    }
+                    has_c |= word == "-C";
+                    let names_dir = ["--work-tree", "--git-dir"]
+                        .iter()
+                        .any(|o| word == o || word.starts_with(&format!("{o}=")));
+                    relative_dir |= names_dir
+                        && value.is_none_or(|v| !v.starts_with('/') && !v.starts_with('~'));
                 }
                 i += n;
             }
             Err(()) => return unknown(tool, word),
         }
+    }
+    if has_c && relative_dir {
+        return Parsed::Unknown(
+            "git resolves a relative `--work-tree` or `--git-dir` after every `-C`, so saiife \
+             cannot tell which files the subcommand works on; it fails safe and blocks"
+                .to_string(),
+        );
     }
     if i == 0 {
         Parsed::Plain
@@ -374,10 +372,6 @@ const GIT_INERT_ENV: &[&str] = &[
 /// Prefixes of inert variables (`LC_ALL`, `GIT_TRACE2_PERF`).
 const GIT_INERT_ENV_PREFIXES: &[&str] = &["LC_", "GIT_TRACE"];
 
-/// Variables that only choose git's pager: inert when the options turn the
-/// pager off (`GIT_PAGER=x git --no-pager log`).
-const GIT_PAGER_ENV: &[&str] = &["GIT_PAGER", "PAGER"];
-
 /// `name` as git's environment compares it: upper case, without a `+` of
 /// `NAME+=value`.
 pub fn env_name(name: &str) -> String {
@@ -385,16 +379,15 @@ pub fn env_name(name: &str) -> String {
 }
 
 /// Why the variable `name`, set for `program`, leaves the subcommand
-/// unjudgeable, if it does: for git, any name off `GIT_INERT_ENV` (the pager
-/// variables pass when `pager_off`).
-pub fn unsafe_env_name(program: &str, name: &str, pager_off: bool) -> Option<String> {
+/// unjudgeable, if it does: for git, any name off `GIT_INERT_ENV`. The pager
+/// variables count whatever `-P` says: a subcommand or setting may page.
+pub fn unsafe_env_name(program: &str, name: &str) -> Option<String> {
     if program != "git" {
         return None;
     }
     let upper = env_name(name);
     let inert = GIT_INERT_ENV.contains(&upper.as_str())
-        || GIT_INERT_ENV_PREFIXES.iter().any(|p| upper.starts_with(p))
-        || (pager_off && GIT_PAGER_ENV.contains(&upper.as_str()));
+        || GIT_INERT_ENV_PREFIXES.iter().any(|p| upper.starts_with(p));
     (!inert).then(|| {
         format!(
             "`{name}` set for git is not on saiife's list of inert variables: it may run a \
@@ -404,9 +397,9 @@ pub fn unsafe_env_name(program: &str, name: &str, pager_off: bool) -> Option<Str
 }
 
 /// `unsafe_env_name` for an assignment (`NAME=value`) in front of `program`.
-pub fn unsafe_env(program: &str, assignment: &str, pager_off: bool) -> Option<String> {
+pub fn unsafe_env(program: &str, assignment: &str) -> Option<String> {
     let name = assignment.split('=').next().unwrap_or(assignment);
-    unsafe_env_name(program, name, pager_off)
+    unsafe_env_name(program, name)
 }
 
 /// A git option value the rules cannot judge past: `--exec-path=DIR`
@@ -669,7 +662,7 @@ mod tests {
             "git_pager=x",
             "Git_Config_Parameters=x",
         ] {
-            assert!(unsafe_env("git", a, false).is_some(), "{a}");
+            assert!(unsafe_env("git", a).is_some(), "{a}");
         }
         for a in [
             "GIT_TRACE=1",
@@ -682,28 +675,35 @@ mod tests {
             "GIT_TERMINAL_PROMPT=0",
             "GIT_AUTHOR_NAME=x",
         ] {
-            assert!(unsafe_env("git", a, false).is_none(), "{a}");
+            assert!(unsafe_env("git", a).is_none(), "{a}");
         }
-        assert!(unsafe_env("docker", "GIT_PAGER=x", false).is_none());
-        // The pager variables only with the pager off.
-        assert!(unsafe_env("git", "GIT_PAGER=x", true).is_none());
-        assert!(unsafe_env("git", "pager=x", true).is_none());
-        assert!(unsafe_env("git", "EDITOR=x", true).is_some());
+        assert!(unsafe_env("docker", "GIT_PAGER=x").is_none());
     }
 
     #[test]
-    fn git_pager_off_needs_the_last_pager_option_to_turn_it_off() {
-        let off = |line: &str| read("git", &args(line)).1;
-        assert!(off("--no-pager log"));
-        assert!(off("-P log"));
-        assert!(off("-p -P log"));
-        assert!(!off("log"));
-        assert!(!off("-P -p log"));
-        assert!(!off("--no-pager --paginate log"));
-        // A value that reads `--no-pager` is no option.
-        assert!(!off("-C --no-pager log"));
-        assert!(!off("--frobnicate --no-pager log"));
-        assert!(!read("docker", &args("--no-pager ps")).1);
+    fn a_relative_work_tree_or_git_dir_with_c_is_unknown() {
+        for line in [
+            "-C a --work-tree=b status",
+            "--work-tree=b -C a status",
+            "-C a --work-tree b status",
+            "--git-dir=.git -C a status",
+            "-C a --git-dir .git status",
+        ] {
+            assert!(
+                matches!(stripped("git", line), Parsed::Unknown(_)),
+                "{line}"
+            );
+        }
+        for line in [
+            "-C a --work-tree=/abs status",
+            "--git-dir=.git --work-tree=. status",
+            "-C a -C b status",
+        ] {
+            assert!(
+                matches!(stripped("git", line), Parsed::Stripped(_)),
+                "{line}"
+            );
+        }
     }
 
     #[test]

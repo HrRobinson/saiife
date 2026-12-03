@@ -238,9 +238,10 @@ fn git_environment_that_runs_programs_fails_closed() {
         "XDG_CONFIG_HOME=/tmp/x git status",
         "GIT_DIR=/tmp/x/.git git status",
         "GIT_COMMON_DIR=/tmp/x git status",
-        // The pager variables pass only with the pager off for good.
+        // The pager variables fail closed whatever `-P` says.
+        "PAGER=evil git -P log",
+        "GIT_PAGER=x git --no-pager log",
         "GIT_PAGER=x git -P -p log",
-        "GIT_PAGER=x git -C --no-pager log",
         // `+=` sets the variable too (to the value, when it was unset).
         "GIT_CONFIG_COUNT+=1 GIT_CONFIG_KEY_0+=alias.x GIT_CONFIG_VALUE_0+='!git reset --hard' git x",
         "GIT_PAGER+='sh -c x' git log",
@@ -255,8 +256,6 @@ fn git_environment_that_runs_programs_fails_closed() {
         "LC_ALL=C TZ=UTC NO_COLOR=1 git log",
         "GIT_TERMINAL_PROMPT=0 git fetch",
         "GIT_PAGER=x ls",
-        "GIT_PAGER=cat git --no-pager log",
-        "PAGER=cat git -P log",
     ] {
         assert_allow(&e, cmd);
     }
@@ -308,7 +307,6 @@ fn git_environment_set_earlier_on_the_line_fails_closed() {
     for cmd in [
         "export LANG=C; git log",
         "export GIT_TRACE=1 LC_ALL=C; git status",
-        "export GIT_PAGER=cat; git --no-pager log",
         // Not git: nothing reads it.
         "export GIT_PAGER=x; ls",
         "echo GIT_PAGER=x; git status",
@@ -333,6 +331,56 @@ fn a_word_that_may_vanish_before_the_git_subcommand_does_not_hide_it() {
     ] {
         assert_deny(&e, cmd);
     }
+}
+
+#[test]
+fn git_env_set_out_of_order_or_by_an_untracked_form_fails_closed() {
+    let e = engine();
+    for cmd in [
+        // A loop, function or trap runs text before an assignment after it.
+        "for i in 1 2; do git push; done; GIT_DIR=/x",
+        "while true; do git log; done; export GIT_PAGER=x",
+        "f() { git log; }; GIT_PAGER=x; f",
+        "function f { git log; }; export PAGER=x; f",
+        "trap 'git log' EXIT; export GIT_PAGER=x",
+        // Forms that set a variable without an assignment word.
+        "for GIT_DIR in /x; do git status; done",
+        "select GIT_PAGER in x; do git log; done",
+        "getopts p GIT_PAGER; git log",
+        ": ${GIT_PAGER:=x}; git log",
+        ": ${GIT_DIR=/x}; git status",
+        ": ${GIT_PAGER:?}; git log",
+        "(( GIT_X = 1 )); git status",
+        "echo $(( X += 1 )); git status",
+        "let GIT_X=1; git status",
+        "printf -v pager x; git log",
+        "printf -vGIT_PAGER x; git log",
+    ] {
+        assert_deny(&e, cmd);
+    }
+    for cmd in [
+        // A loop with nothing git reads set on the line.
+        "while read f; do git add \"$f\"; done < list.txt",
+        "echo $((n + 1)); git status",
+        "(( n == 1 )) && git status",
+    ] {
+        assert_allow(&e, cmd);
+    }
+}
+
+#[test]
+fn a_relative_work_tree_with_a_c_option_fails_closed() {
+    let e = engine();
+    for cmd in [
+        "git -C a --work-tree=b rm -r f",
+        "git --work-tree=b -C a rm -r f",
+        "git -C a --git-dir=b checkout -- f",
+        "git -C a --work-tree=b status",
+    ] {
+        assert_deny(&e, cmd);
+    }
+    assert_allow(&e, "git -C a status");
+    assert_allow(&e, "git -C a --work-tree=/abs status");
 }
 
 #[test]

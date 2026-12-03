@@ -818,6 +818,9 @@ impl Engine {
             self.vars.style() == PathStyle::Windows
                 && posix_profile_assignments(raw_cmd, &mut segments, &mut found)
         };
+        if !reader && git_env_unknowable(raw_cmd, &segments) {
+            state.git_env.unknown = true;
+        }
         null_device_words(&mut segments, dialect, state.null_redirect_discards);
         if self.vars.style() == PathStyle::Windows {
             windows_words(&mut segments, reader, dialect);
@@ -1476,7 +1479,7 @@ impl Engine {
             }
         };
         let args = without_redirections(words, argv);
-        let (parsed, pager_off) = globalopts::read(program, &args);
+        let parsed = globalopts::strip(program, &args);
         // `GIT_CONFIG_PARAMETERS=… git …`: what `-c` would set, from the
         // environment the segment gives the command, or an earlier segment
         // set (`export GIT_PAGER=x; git log`).
@@ -1484,8 +1487,8 @@ impl Engine {
         if let Some(reason) = view.seg[..prefix]
             .iter()
             .filter(|w| !w.redirect && (w.assignment || is_env_assignment(&w.text)))
-            .find_map(|w| globalopts::unsafe_env(program, &w.text, pager_off))
-            .or_else(|| state.git_env.unsafe_for(program, pager_off))
+            .find_map(|w| globalopts::unsafe_env(program, &w.text))
+            .or_else(|| state.git_env.unsafe_for(program))
         {
             return fail_closed(reason);
         }
@@ -2770,6 +2773,110 @@ fn posix_runs_out_of_order(raw_cmd: &str, segments: &[Vec<Word>]) -> bool {
             .any(|w| !w.quoted && repeats(&w.text))
 }
 
+/// Can a POSIX line set a variable git reads in a way `GitEnv::note` does
+/// not follow? Then every git on it fails closed (`GitEnv::unknown`):
+/// - a loop, function or trap runs text written before an assignment after
+///   it (`for i in 1; do git push; done; GIT_DIR=/x` repeats), when the line
+///   assigns any variable `GitEnv` would note;
+/// - on a line that names git: a `for`/`select` variable, `getopts`, an
+///   assigning expansion (`${X:=v}`, `${X=v}`, `${X:?}`), arithmetic
+///   (`(( X = 1 ))`, `let`) or `printf -v`.
+fn git_env_unknowable(raw_cmd: &str, segments: &[Vec<Word>]) -> bool {
+    let out_of_order = posix_runs_out_of_order(raw_cmd, segments)
+        || plain_words(raw_cmd).any(|w| w == "trap")
+        || segments
+            .iter()
+            .flatten()
+            .any(|w| !w.quoted && w.text == "trap");
+    if out_of_order {
+        let mut noted = GitEnv::default();
+        for seg in segments {
+            noted.note(seg, Dialect::Posix);
+        }
+        if noted.unknown || noted.eval_pending || !noted.names.is_empty() {
+            return true;
+        }
+    }
+    if !raw_cmd.to_ascii_lowercase().contains("git") {
+        return false;
+    }
+    let word = |names: &[&str]| {
+        plain_words(raw_cmd).any(|w| names.contains(&w))
+            || segments
+                .iter()
+                .flatten()
+                .any(|w| !w.quoted && names.contains(&w.text.as_str()))
+    };
+    if word(&["for", "select", "getopts", "let"]) {
+        return true;
+    }
+    if segments.iter().any(|seg| {
+        seg.iter().any(|w| w.text == "printf") && seg.iter().any(|w| w.text.starts_with("-v"))
+    }) {
+        return true;
+    }
+    assigning_expansion(raw_cmd) || arithmetic_assignment(raw_cmd)
+}
+
+/// Is the `=` at `k` the end of `==`, `!=`, `<=` or `>=` (not `<<=`/`>>=`)?
+fn comparison(body: &[u8], k: usize) -> bool {
+    let before = |n: usize| k.checked_sub(n).map(|p| body[p]);
+    match before(1) {
+        Some(b'=' | b'!') => true,
+        Some(c @ (b'<' | b'>')) => before(2) != Some(c),
+        _ => false,
+    }
+}
+
+/// Does an arithmetic `((…))` or `$((…))` in `raw` assign (`=`, `+=`, `++`,
+/// …)? A comparison (`==`, `<=`, `>=`, `!=`) does not. An unclosed one
+/// counts.
+fn arithmetic_assignment(raw: &str) -> bool {
+    let mut i = 0;
+    while let Some(at) = raw[i..].find("((") {
+        let start = i + at + 2;
+        let end = raw[start..].find("))").map_or(raw.len(), |e| start + e);
+        let body = raw[start..end].as_bytes();
+        let assigns = body.windows(2).any(|w| w == b"++" || w == b"--")
+            || body
+                .iter()
+                .enumerate()
+                .any(|(k, &c)| c == b'=' && body.get(k + 1) != Some(&b'=') && !comparison(body, k));
+        if assigns {
+            return true;
+        }
+        i = end.max(start);
+        if i >= raw.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Does `raw` hold `${NAME:=…}`, `${NAME=…}`, `${NAME:?…}` or `${NAME?…}`?
+/// Read off the raw text, quotes and all: fail closed.
+fn assigning_expansion(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while let Some(at) = raw[i..].find("${") {
+        let mut j = i + at + 2;
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+            j += 1;
+        }
+        let rest = &raw[j..];
+        if j > i + at + 2
+            && (rest.starts_with(":=")
+                || rest.starts_with('=')
+                || rest.starts_with(":?")
+                || rest.starts_with('?'))
+        {
+            return true;
+        }
+        i = j.max(i + at + 2);
+    }
+    false
+}
+
 /// A reserved word the POSIX lexer drops from the front of a segment.
 fn heads_a_compound(word: &str) -> bool {
     matches!(
@@ -3569,7 +3676,7 @@ impl GitEnv {
         if !exported && name.chars().any(|c| c.is_ascii_lowercase()) {
             return;
         }
-        if globalopts::unsafe_env_name("git", name, false).is_none() {
+        if globalopts::unsafe_env_name("git", name).is_none() {
             return;
         }
         let name = globalopts::env_name(name);
@@ -3585,7 +3692,7 @@ impl GitEnv {
 
     /// Why what earlier segments set leaves `program`'s subcommand
     /// unjudgeable, if it does.
-    fn unsafe_for(&self, program: &str, pager_off: bool) -> Option<String> {
+    fn unsafe_for(&self, program: &str) -> Option<String> {
         if program != "git" {
             return None;
         }
@@ -3598,7 +3705,7 @@ impl GitEnv {
         }
         self.names
             .iter()
-            .find_map(|n| globalopts::unsafe_env_name(program, n, pager_off))
+            .find_map(|n| globalopts::unsafe_env_name(program, n))
     }
 
     fn weight(&self) -> usize {
