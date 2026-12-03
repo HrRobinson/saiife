@@ -1,4 +1,9 @@
 //! saiife Team org statements. Pure and sans-IO: no tokio, no files, no network.
+//!
+//! Daemons advance an org head only through `recovery::Chain::apply` and
+//! `Chain::tick`, never `verify::verify_next` directly while a recovery may
+//! be pending, and persist the whole `Chain` (`head`, `pending_recovery`,
+//! `pending_since`) atomically.
 
 #![forbid(unsafe_code)]
 

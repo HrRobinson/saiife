@@ -494,36 +494,46 @@ fn backdated_recovery_still_waits_72h_from_receipt() {
 }
 
 #[test]
-fn backdated_issued_at_malformed() {
+fn late_received_recovery_waits_72h_from_receipt() {
+    // A machine that was offline for 2 days receives a normal recovery.
     let mut o = org();
     let before = o.chain.head.clone();
     let (n1, rk2) = (key(), recovery_key());
-    // Signed as if 72 h ago, so valid_from is now: refused.
+    let st = recovery_statement(&before, &n1, &rk2.public);
+    let received = NOW + 2 * 86_400;
+    assert_eq!(
+        o.chain.apply(recover(st.clone(), &o.rk), received),
+        Ok(Applied::PendingRecovery)
+    );
+    assert_eq!(o.chain.pending_since, received);
+    assert_eq!(o.chain.tick(st.valid_from), None);
+    assert_eq!(o.chain.tick(received + RECOVERY_DELAY - 1), None);
+    assert_eq!(o.chain.head, before);
+    assert_eq!(
+        o.chain.tick(received + RECOVERY_DELAY),
+        Some(Applied::RecoveryActivated)
+    );
+    assert_eq!(o.chain.head.statement, st);
+
+    // A statement signed as if 72 h ago (valid_from = now) is accepted too,
+    // but still waits 72 h from receipt.
+    let mut o = org();
+    let before = o.chain.head.clone();
     let mut st = recovery_statement(&before, &n1, &rk2.public);
     st.issued_at = NOW - RECOVERY_DELAY;
     st.valid_from = NOW;
     st.valid_until = NOW + WEEK;
     assert_eq!(
-        o.chain.apply(recover(st, &o.rk), NOW),
-        Err(OrgError::Malformed)
-    );
-    // Just past the skew: refused.
-    let mut st = recovery_statement(&before, &n1, &rk2.public);
-    st.issued_at = NOW - MAX_SKEW - 1;
-    st.valid_from = st.issued_at + RECOVERY_DELAY;
-    assert_eq!(
-        o.chain.apply(recover(st, &o.rk), NOW),
-        Err(OrgError::Malformed)
-    );
-    assert_eq!(o.chain.pending_recovery, None);
-    // Within the skew: accepted.
-    let mut st = recovery_statement(&before, &n1, &rk2.public);
-    st.issued_at = NOW - MAX_SKEW;
-    st.valid_from = st.issued_at + RECOVERY_DELAY;
-    assert_eq!(
-        o.chain.apply(recover(st, &o.rk), NOW),
+        o.chain.apply(recover(st.clone(), &o.rk), NOW),
         Ok(Applied::PendingRecovery)
     );
+    assert_eq!(o.chain.tick(NOW), None);
+    assert_eq!(o.chain.tick(NOW + RECOVERY_DELAY - 1), None);
+    assert_eq!(
+        o.chain.tick(NOW + RECOVERY_DELAY),
+        Some(Applied::RecoveryActivated)
+    );
+    assert_eq!(o.chain.head.statement, st);
 }
 
 #[test]
@@ -553,7 +563,9 @@ fn owner_cancel_can_rotate_recovery_pub() {
     let rec = recover(recovery_statement(&before, &n1, &rk2.public), &o.rk);
     assert_eq!(o.chain.apply(rec, NOW), Ok(Applied::PendingRecovery));
 
-    // Cancel and retire the leaked code in one step.
+    // Cancel and retire the leaked code in one step: root_threshold is 1
+    // here, so the one owner meets it.
+    assert_eq!(before.statement.state.root_threshold, 1);
     let cancel = touch(rotate_recovery(&before, &rk3.public), &[("o1", &o.o1)]);
     assert_eq!(
         o.chain.apply(cancel.clone(), NOW + 3600),
@@ -627,5 +639,84 @@ fn old_recovery_code_after_rotating_cancel_threshold() {
     assert_eq!(
         o.chain.apply(recover(st, &rk3), at),
         Ok(Applied::PendingRecovery)
+    );
+}
+
+/// Owners o1 and o2 (CLI), root_threshold 2, a recovery pending since NOW.
+fn two_owners_pending() -> (Key, Key, Chain) {
+    let (o1, o2, n1) = (key(), key(), key());
+    let (rk, rk2) = (recovery_key(), recovery_key());
+    let mut s = state(
+        vec![
+            member("o1", Role::Owner, &[&o1]),
+            member("o2", Role::Owner, &[&o2]),
+        ],
+        &rk.public,
+    );
+    s.root_threshold = 2;
+    let mut chain = chain_at(s);
+    let rec = recover(recovery_statement(&chain.head, &n1, &rk2.public), &rk);
+    assert_eq!(chain.apply(rec, NOW), Ok(Applied::PendingRecovery));
+    (o1, o2, chain)
+}
+
+#[test]
+fn single_owner_rotating_cancel_threshold() {
+    let (o1, _o2, mut chain) = two_owners_pending();
+    let before = chain.head.clone();
+    let rk3 = recovery_key();
+    let cancel = touch(rotate_recovery(&before, &rk3.public), &[("o1", &o1)]);
+    assert_eq!(chain.apply(cancel, NOW + 3600), Err(OrgError::Threshold));
+    assert_eq!(chain.head, before);
+    assert!(chain.pending_recovery.is_some());
+    // The same owner's twin signature does not count twice.
+    let cancel = touch(
+        rotate_recovery(&before, &rk3.public),
+        &[("o1", &o1), ("o1", &o1)],
+    );
+    assert_eq!(chain.apply(cancel, NOW + 3600), Err(OrgError::Threshold));
+    assert!(chain.pending_recovery.is_some());
+}
+
+#[test]
+fn two_owner_rotating_cancel_ok() {
+    let (o1, o2, mut chain) = two_owners_pending();
+    let before = chain.head.clone();
+    let rk3 = recovery_key();
+    let cancel = touch(
+        rotate_recovery(&before, &rk3.public),
+        &[("o1", &o1), ("o2", &o2)],
+    );
+    assert_eq!(
+        chain.apply(cancel.clone(), NOW + 3600),
+        Ok(Applied::RecoveryCancelled)
+    );
+    assert_eq!(chain.head.statement, cancel.statement);
+    assert_eq!(chain.head.statement.state.recovery_pub, rk3.public);
+    assert_eq!(chain.pending_recovery, None);
+}
+
+#[test]
+fn cancel_with_future_valid_from_malformed() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2) = (key(), recovery_key());
+    let rec = recover(recovery_statement(&before, &n1, &rk2.public), &o.rk);
+    assert_eq!(o.chain.apply(rec, NOW), Ok(Applied::PendingRecovery));
+
+    let at = NOW + 3600;
+    let mut st = noop_root(&before);
+    st.valid_from = at + MAX_SKEW + 1;
+    assert_eq!(
+        o.chain.apply(touch(st, &[("o1", &o.o1)]), at),
+        Err(OrgError::Malformed)
+    );
+    assert!(o.chain.pending_recovery.is_some());
+    // Within the skew is fine.
+    let mut st = noop_root(&before);
+    st.valid_from = at + MAX_SKEW;
+    assert_eq!(
+        o.chain.apply(touch(st, &[("o1", &o.o1)]), at),
+        Ok(Applied::RecoveryCancelled)
     );
 }

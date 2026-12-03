@@ -65,8 +65,9 @@ impl Chain {
     ///   accepted is an owner cancel (`verify_cancel`): a `root` statement
     ///   extending the head with the head's state, where only the window and
     ///   `recovery_pub` may change (cancel and retire the code in one step),
-    ///   signed by at least one current owner through the app or
-    ///   CLI, whatever `root_threshold` is. It becomes the head and drops
+    ///   signed through the app or CLI by one current owner when the state is
+    ///   unchanged, or by `root_threshold` owners when it rotates
+    ///   `recovery_pub`. It becomes the head and drops
     ///   the recovery (`RecoveryCancelled`). Anything else is refused:
     ///   `Chain` for another kind or state, `Threshold` without an owner
     ///   signer, `WebGrant`/`HubRp` for a web or hub credential.
