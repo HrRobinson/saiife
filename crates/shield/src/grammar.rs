@@ -80,6 +80,22 @@ const NEIGHBOURS: &[&str] = &[
     "pct",
     "mil",
     "mill",
+    // Red-team F-4: scale-and-currency compounds (`tkr.` is thousands of
+    // kroner), a lone `t` (`t. kr.`) and the dozen.
+    "tkr",
+    "mkr",
+    "kkr",
+    "tdkk",
+    "kdkk",
+    "mdkk",
+    "teur",
+    "keur",
+    "meur",
+    "kusd",
+    "musd",
+    "t",
+    "dozen",
+    "dusin",
 ];
 
 fn allowed_char(c: char) -> bool {

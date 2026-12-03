@@ -457,6 +457,22 @@ pub struct Validated {
     /// R50-4: every scalar sub-query of the method, in walk order across
     /// all blocks (the CTEs' first).
     pub scalars: Vec<ScalarSub>,
+    /// Red-team F-3/F-4/F-10: what each outermost output column computes,
+    /// in output order. The answer template's slots are bound to these
+    /// (`bind.rs`): never to the planner's alias.
+    pub outputs: Vec<Output>,
+}
+
+/// One outermost output column as the validator walked it (snapshot
+/// names, never the planner's words).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    /// The output name (the planner's `AS` alias or the cloud column name).
+    pub name: Option<String>,
+    pub ty: Option<ColType>,
+    /// The structural fingerprint: `table.col`, `sum(table.col)`,
+    /// `count(*)`, `(a / b)`, ... built from snapshot names through CTEs.
+    pub fp: String,
 }
 
 /// R49-4: the row count a validated method's `LIMIT` stands for. A
@@ -736,6 +752,14 @@ fn validate_cols(
             order_outputs: w.order_outputs,
             subqueries: w.subqueries,
             scalars,
+            outputs: out
+                .iter()
+                .map(|c| Output {
+                    name: c.name.clone(),
+                    ty: c.ty,
+                    fp: c.fp.clone(),
+                })
+                .collect(),
         },
         out.len(),
     ))

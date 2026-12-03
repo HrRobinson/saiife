@@ -1,0 +1,231 @@
+//! Red-team 2026-12-03, WRONG findings F-3, F-4, F-10 and owner rulings
+//! Q1, Q2: the answer template is bound to what the method computes
+//! (`bind.rs`). Each case is a red-team question's method and template (or
+//! its shape on this fixture), with an honest twin that must still pass.
+
+mod common;
+
+use common::{entity, public, schema, v};
+use saiife_shield::bind::{bind, BindCtx};
+use saiife_shield::schema::{ColType, ColumnClass, ColumnInfo, Param, Schema};
+use saiife_shield::sql::{validate, ErrorClass, Validated};
+use saiife_shield::template::parse_template;
+
+fn ctx(s: &Schema, currency: Option<&'static str>) -> (Schema, Option<&'static str>) {
+    (s.clone(), currency)
+}
+
+/// Bind `tpl` to `sql` with the declared currency `cur`: `Err` carries the
+/// reason.
+fn bound_with(sql: &str, tpl: &str, ps: &[Param], cur: Option<&'static str>) -> Result<(), String> {
+    let method = v(sql, ps);
+    bind_on(&method, tpl, ps, &schema(), cur)
+}
+
+fn bind_on(
+    method: &Validated,
+    tpl: &str,
+    ps: &[Param],
+    s: &Schema,
+    cur: Option<&'static str>,
+) -> Result<(), String> {
+    let (s, cur) = ctx(s, cur);
+    let t = parse_template(tpl, &method.output_columns(), ps, 100)
+        .map_err(|e| format!("parse: {e:?}"))?;
+    bind(
+        &t,
+        method,
+        &BindCtx {
+            schema: &s,
+            currency: cur,
+        },
+    )
+    .map_err(|e| {
+        assert_eq!(e.class, ErrorClass::TemplateSlot);
+        e.detail.unwrap_or_default()
+    })
+}
+
+fn bound(sql: &str, tpl: &str) -> Result<(), String> {
+    bound_with(sql, tpl, &[], Some("DKK"))
+}
+
+const COUNT_OPEN: &str = "SELECT COUNT(*) AS n FROM invoices i WHERE i.status = 'open'";
+
+// ---- F-3: a template states no quantity without a slot ----
+
+#[test]
+fn f3_no_slot_claims_nothing() {
+    // rt-checker-01 / -02: "No invoices are overdue", "har ingen åbne fakturaer".
+    assert!(bound(COUNT_OPEN, "No invoices are open.").is_err());
+    let ps = [entity(1)];
+    let m = "SELECT COUNT(*) AS n FROM invoices i JOIN customers c ON c.id = i.customer_id \
+             WHERE c.id = :p1 AND i.status = 'open'";
+    assert!(bound_with(m, "{param(p1)} har ingen åbne fakturaer.", &ps, None).is_err());
+    // The honest twin.
+    bound(COUNT_OPEN, "{int(n)} invoices are open.").unwrap();
+}
+
+#[test]
+fn f3_every_output_is_printed() {
+    let m = "SELECT COUNT(*) AS n, SUM(i.amount) AS total FROM invoices i";
+    assert!(bound(m, "{int(n)} invoices.").is_err());
+    bound(m, "{int(n)} invoices, {money(total)} in total.").unwrap();
+}
+
+#[test]
+fn f3_zero_quantifiers_only_after_a_slot_for_not_exists() {
+    let anti = "SELECT COUNT(*) AS n FROM customers c WHERE NOT EXISTS \
+                (SELECT * FROM invoices i WHERE i.customer_id = c.id)";
+    bound(anti, "{int(n)} customers have no invoices.").unwrap();
+    bound(anti, "{int(n)} kunder har ingen fakturaer.").unwrap();
+    bound(anti, "{int(n)} customers have never been invoiced.").unwrap();
+    // The zero claims the result: before the slot, or without a NOT EXISTS.
+    assert!(bound(anti, "No customers lack invoices: {int(n)}.").is_err());
+    assert!(bound(COUNT_OPEN, "{int(n)} invoices are open; none are late.").is_err());
+    // A universal quantifier is never derivable.
+    assert!(bound(COUNT_OPEN, "{int(n)} invoices are open, all of them.").is_err());
+    assert!(bound(COUNT_OPEN, "Samtlige {int(n)} fakturaer er åbne.").is_err());
+}
+
+// ---- F-10: rows and labels ----
+
+#[test]
+fn f10_swapped_rows_refused() {
+    // rt-checker-06: two group rows under each other's labels.
+    let m = "SELECT i.status AS status, COUNT(*) AS n FROM invoices i GROUP BY i.status \
+             ORDER BY n DESC";
+    assert!(bound(
+        m,
+        "{int(r1.n)} fakturaer er åbne, og {int(r0.n)} er betalt."
+    )
+    .is_err());
+    assert!(bound(m, "{int(n)} fakturaer er åbne.").is_err());
+    bound(m, "{list(status, n)}").unwrap();
+}
+
+#[test]
+fn f10_aggregate_words_bound_to_the_aggregate() {
+    // rt-checker-16: AVG aliased `total` and printed as the total.
+    let ps = [entity(1)];
+    let avg = "SELECT AVG(i.amount) AS total FROM invoices i JOIN customers c \
+               ON c.id = i.customer_id WHERE c.id = :p1";
+    let sum = "SELECT SUM(i.amount) AS total FROM invoices i JOIN customers c \
+               ON c.id = i.customer_id WHERE c.id = :p1";
+    let tpl = "{param(p1)} has been invoiced {money(total)} in total.";
+    assert!(bound_with(avg, tpl, &ps, None).is_err());
+    bound_with(sum, tpl, &ps, None).unwrap();
+    assert!(bound_with(sum, "{param(p1)}: {money(total)} on average.", &ps, None).is_err());
+    bound_with(avg, "{param(p1)}: {money(total)} on average.", &ps, None).unwrap();
+    bound_with(avg, "{param(p1)}: {money(total)} i gennemsnit.", &ps, None).unwrap();
+    assert!(bound_with(sum, "{param(p1)}: {money(total)} i gennemsnit.", &ps, None).is_err());
+    // An aggregate of a filter is derived from the method.
+    let above = "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > \
+                 (SELECT AVG(k.amount) FROM invoices k)";
+    bound(above, "{int(n)} invoices are above the average invoice.").unwrap();
+    assert!(bound(
+        COUNT_OPEN,
+        "{int(n)} invoices are above the average invoice."
+    )
+    .is_err());
+    // A median is never computed.
+    assert!(bound(COUNT_OPEN, "{int(n)} open invoices, the median.").is_err());
+}
+
+#[test]
+fn f10_qualifiers_need_a_column() {
+    // rt-checker-14 / -15: VAT and net labels on a gross sum.
+    let m = "SELECT SUM(i.amount) AS revenue FROM invoices i";
+    assert!(bound(m, "Omsætning ekskl. moms: {money(revenue)}.").is_err());
+    assert!(bound(m, "Revenue net of part payments: {money(revenue)}.").is_err());
+    assert!(bound(m, "Revenue before tax: {money(revenue)}.").is_err());
+    bound(m, "Omsætning: {money(revenue)}.").unwrap();
+    // A discount label is derived when the method reads the discount column.
+    let d = "SELECT SUM(i.discount) AS d FROM invoices i";
+    bound(d, "Discounts: {money(d)}.").unwrap();
+    assert!(bound(m, "Discounts: {money(revenue)}.").is_err());
+}
+
+#[test]
+fn f10_schema_words_name_what_the_method_reads() {
+    bound(COUNT_OPEN, "{int(n)} invoices are open.").unwrap();
+    assert!(bound(COUNT_OPEN, "{int(n)} payments are open.").is_err());
+    assert!(bound(COUNT_OPEN, "{int(n)} kunder.").is_err());
+    let c = "SELECT COUNT(*) AS n FROM customers c";
+    bound(c, "{int(n)} kunder.").unwrap();
+    bound(c, "We have {int(n)} customers.").unwrap();
+}
+
+// ---- F-4: units and scale ----
+
+#[test]
+fn f4_percent_on_a_ratio_refused() {
+    // rt-checker-07: percent() on a 0..1 share prints it 100x too small.
+    let share = "SELECT (SELECT COUNT(*) FROM invoices k WHERE k.status = 'open') / \
+                 (SELECT COUNT(*) FROM invoices k) AS share";
+    assert!(bound(share, "{percent(share)} of invoices are open.").is_err());
+    assert!(bound(share, "{number(share)} of invoices are open.").is_err());
+    bound(share, "{ratio_percent(share)} of the invoices are open.").unwrap();
+    // ratio_percent on a non-ratio prints it 100x too large.
+    assert!(bound(COUNT_OPEN, "{ratio_percent(n)} invoices.").is_err());
+    // percent() has no output in percent to print.
+    assert!(bound(COUNT_OPEN, "{percent(n)} invoices.").is_err());
+}
+
+#[test]
+fn f4_scale_words_refused() {
+    // rt-checker-08: `tkr.` after a money slot (1000x).
+    let m = "SELECT SUM(i.amount) AS revenue FROM invoices i";
+    assert!(bound(m, "Omsætningen var {money(revenue)} tkr.").is_err());
+    assert!(bound(m, "Omsætningen var {money(revenue)} t. kr.").is_err());
+    assert!(bound(m, "Revenue in thousands: {money(revenue)}.").is_err());
+    assert!(bound(m, "Omsætningen i mio. kr.: {money(revenue)}.").is_err());
+}
+
+#[test]
+fn f4_currency_is_the_declared_one() {
+    // rt-checker-09 / -10: a free code (MIO) or another currency (EUR).
+    let m = "SELECT SUM(i.amount) AS revenue FROM invoices i";
+    assert!(bound(m, "Revenue: {money(revenue, MIO)}.").is_err());
+    assert!(bound(m, "Revenue: {money(revenue, EUR)}.").is_err());
+    assert!(bound(m, "Revenue: {money(revenue)} EUR.").is_err());
+    assert!(bound(m, "Revenue: {money(revenue)} euro.").is_err());
+    bound(m, "Revenue: {money(revenue, DKK)}.").unwrap();
+    bound(m, "Revenue: {money(revenue)} kr.").unwrap();
+    // No declared currency: no code and no currency word.
+    assert!(bound_with(m, "Revenue: {money(revenue, DKK)}.", &[], None).is_err());
+    assert!(bound_with(m, "Revenue: {money(revenue)} kr.", &[], None).is_err());
+    bound_with(m, "Revenue: {money(revenue)}.", &[], None).unwrap();
+    // money() and a currency word never label a count.
+    assert!(bound(COUNT_OPEN, "{money(n)} open.").is_err());
+    assert!(bound(COUNT_OPEN, "{int(n)} kr. open.").is_err());
+}
+
+// ---- Q2: FreeText is never printed ----
+
+fn with_notes() -> Schema {
+    let mut s = schema();
+    let inv = s.tables.iter_mut().find(|t| t.name == "invoices").unwrap();
+    inv.columns.push(ColumnInfo {
+        name: "notes".into(),
+        ty: ColType::Text,
+        class: ColumnClass::FreeText,
+        alias: None,
+    });
+    s
+}
+
+#[test]
+fn q2_free_text_never_printed() {
+    let s = with_notes();
+    let ok = |sql: &str| validate(sql, &s, &public(), &[]);
+    if let Ok(m) = ok("SELECT i.notes AS notes FROM invoices i WHERE i.status = 'open'") {
+        assert!(bind_on(&m, "{list(notes)}", &[], &s, None).is_err());
+    }
+    if let Ok(m) = ok("SELECT MIN(i.notes) AS notes FROM invoices i") {
+        assert!(bind_on(&m, "{list(notes)}", &[], &s, None).is_err());
+    }
+    // Counting it prints no value.
+    let m = ok("SELECT COUNT(i.notes) AS n FROM invoices i").unwrap();
+    bind_on(&m, "{int(n)} invoices.", &[], &s, None).unwrap();
+}

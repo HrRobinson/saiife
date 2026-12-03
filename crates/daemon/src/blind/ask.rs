@@ -32,6 +32,7 @@ use super::{keys, lock, Blind, Refusal};
 use crate::ops::Ctx;
 use saiife_ipc::msg::ErrorCode;
 use saiife_ipc::peer::PeerCred;
+use saiife_shield::bind::{bind, BindCtx};
 use saiife_shield::envelope::{
     bind_context, build_envelope, cloud_schema, logged_question, method_sha256, schema_sha256,
     synthetic_sha256, Retry, SentSummary,
@@ -1692,6 +1693,16 @@ fn check_reply(
     }
     let t = parse_template(&r.template, &v.output_columns(), params, list_cap)?;
     check_params_covered(&v, &t, params)?;
+    // Red-team F-3/F-4/F-10: the template is bound to the method. No
+    // dataset declares a currency yet.
+    bind(
+        &t,
+        &v,
+        &BindCtx {
+            schema,
+            currency: None,
+        },
+    )?;
     Ok(v)
 }
 
