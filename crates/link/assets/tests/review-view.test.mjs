@@ -60,7 +60,7 @@ const credentials = {
 
 async function approve(c) {
   const { view } = await import("../js/views/review.js");
-  const root = view(c, "b-done", { credentials });
+  const root = view(c, "b-done", { credentials, settleMs: 0 });
   await settle();
   const b = find(root, (n) => n.tag === "button" && texts(n).join("") === "Approve with touch");
   b.listeners.click();

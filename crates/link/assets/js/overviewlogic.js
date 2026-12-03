@@ -5,17 +5,27 @@ export const MAX_STEER_BYTES = 4096;
 
 const gb = (mb) => (mb / 1024).toFixed(1);
 
-// "N running · M queued · K free slots · CPU x% · RAM a/b GB"; load may be null.
-export function headerLine(ov) {
+// "N running · M queued · K free slots": the overview's live header. It
+// changes only when the boxes do, so a screen reader is not told the same
+// thing every poll (WS-A11Y-2).
+export function countsLine(ov) {
   const boxes = Array.isArray(ov?.boxes) ? ov.boxes : [];
   const n = (s) => boxes.filter((b) => b.state === s).length;
-  const parts = [`${n("running")} running`, `${n("queued")} queued`, `${ov?.slots_free ?? 0} free slots`];
+  return [`${n("running")} running`, `${n("queued")} queued`, `${ov?.slots_free ?? 0} free slots`].join(" · ");
+}
+
+// "CPU x% · RAM a/b GB", or "" when load is null. Shown outside the live
+// header: it changes on almost every poll.
+export function loadLine(ov) {
   const l = ov?.load;
-  if (l) {
-    parts.push(`CPU ${l.cpu_pct}%`);
-    parts.push(`RAM ${gb(l.mem_used_mb)}/${gb(l.mem_total_mb)} GB`);
-  }
-  return parts.join(" · ");
+  if (!l) return "";
+  return [`CPU ${l.cpu_pct}%`, `RAM ${gb(l.mem_used_mb)}/${gb(l.mem_total_mb)} GB`].join(" · ");
+}
+
+// "N running · M queued · K free slots · CPU x% · RAM a/b GB"; load may be null.
+export function headerLine(ov) {
+  const load = loadLine(ov);
+  return load ? `${countsLine(ov)} · ${load}` : countsLine(ov);
 }
 
 // First 140 characters (by code point) and whether the text was cut.

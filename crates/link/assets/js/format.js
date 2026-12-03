@@ -45,3 +45,11 @@ export function bytes(n) {
 export function plural(n, one, many = `${one}s`) {
   return `${n} ${n === 1 ? one : many}`;
 }
+
+// A digit code as spaced digits ("042917" -> "0 4 2 9 1 7"), so a screen
+// reader says each digit rather than a number. Anything that is not all
+// digits is shown as it came (escaped).
+export function spaced(code) {
+  const v = visible(code);
+  return /^[0-9]+$/.test(v) ? Array.from(v).join(" ") : v;
+}

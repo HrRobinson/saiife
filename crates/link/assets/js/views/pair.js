@@ -3,7 +3,7 @@
 // the "#pair=" fragment in `route.fragment` after clearing it from the
 // address bar; it lives only in this closure.
 import { h } from "../dom.js";
-import { visible } from "../format.js";
+import { visible, spaced } from "../format.js";
 import * as keystore from "../keystore.js";
 import { takeNotice, UNPAIRED, PAIR_AGAIN } from "../unpaired.js";
 import { NO_TOUCHES, pair, parseFragment, waitAndSave, checkLabel, DEFAULT_LABEL, MAX_LABEL_CHARS, WAIT_MS, FRAGMENT_INVALID } from "../pairing.js";
@@ -20,17 +20,23 @@ function intro(root) {
 
 function form(root, fragment) {
   const input = h("input", { id: "pair-label", name: "label", type: "text", maxlength: MAX_LABEL_CHARS, value: DEFAULT_LABEL });
-  const status = h("p", { role: "status", "aria-live": "polite" });
+  const status = h("p", { id: "pair-status", role: "status", "aria-live": "polite" });
   const button = h("button", { type: "submit", class: "primary" }, "Pair this browser");
   const submit = async (ev) => {
     ev.preventDefault();
     const label = input.value;
     const why = checkLabel(label);
     if (why) {
+      // Tie the message to the field and go back to it (WS-A11Y-14).
       status.className = "error";
       status.replaceChildren(why);
+      input.setAttribute("aria-invalid", "true");
+      input.setAttribute("aria-describedby", "pair-status");
+      input.focus();
       return;
     }
+    input.setAttribute("aria-invalid", "false");
+    input.removeAttribute("aria-describedby");
     button.disabled = true;
     status.className = "muted";
     status.replaceChildren("Pairing…");
@@ -68,8 +74,12 @@ function waiting(root, code, device, made) {
   show(
     root,
     h("h1", {}, "Confirm on the machine"),
-    h("p", { class: "code", "aria-label": `Short code ${code}` }, visible(code)),
+    // A visible label and spaced digits, no aria-label (WS-A11Y-18).
+    h("p", {}, "Short code"),
+    h("p", { class: "code" }, spaced(code)),
     h("p", {}, "Check that your machine shows the same code, then confirm there."),
+    // The limit, stated up front (WS-A11Y-15).
+    h("p", { class: "muted" }, "The code works for 5 minutes after you ran the pair command on the machine."),
     ...(made ? [] : [h("p", { class: "muted" }, NO_TOUCHES)]),
     status,
   );

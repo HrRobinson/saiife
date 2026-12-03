@@ -3,7 +3,10 @@
 
 const PLAIN = new Set([
   "class", "id", "type", "name", "value", "placeholder", "for", "role",
-  "disabled", "rows", "maxlength", "href", "title",
+  "disabled", "rows", "maxlength", "href", "title", "lang", "tabindex",
+  // Covered by the aria-* rule too; listed so the allowlist says what the
+  // screens rely on.
+  "aria-current", "aria-invalid", "aria-describedby", "aria-pressed", "aria-busy",
 ]);
 const PREFIXED = /^(aria|data)-[a-z0-9-]+$/;
 const EVENT = /^[a-z]+$/;
@@ -49,7 +52,19 @@ export function clear(el) {
   el.replaceChildren();
 }
 
-export function mount(view) {
-  const root = doc().getElementById("view");
+export const APP_TITLE = "saiife Workspace";
+
+// Put a screen in the page. `title`: the screen's name for the tab
+// ("<title> · saiife Workspace"). `focus`: move focus to the screen's h1,
+// so a keyboard or screen reader user starts at the new screen.
+export function mount(view, { title, focus = false } = {}) {
+  const d = doc();
+  const root = d.getElementById("view");
   root.replaceChildren(view);
+  if (typeof title === "string" && title !== "") d.title = `${title} · ${APP_TITLE}`;
+  if (!focus || !view || typeof view.querySelector !== "function") return;
+  const h1 = view.querySelector("h1");
+  if (!h1) return;
+  h1.setAttribute("tabindex", "-1");
+  h1.focus();
 }

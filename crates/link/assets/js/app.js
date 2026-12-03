@@ -30,7 +30,26 @@ export function parse(hash) {
   return { name: "overview", render: overview };
 }
 
+// The tab title of a route (WS-A11Y-7); ids are checked by parse().
+const TITLES = { overview: "Overview", inbox: "Approve", spawn: "New box", pair: "Pair this browser" };
+export function titleFor(r) {
+  if (r.name === "review") return `Review ${r.id}`;
+  if (r.name === "steer") return `Steer ${r.id}`;
+  return TITLES[r.name] ?? "Overview";
+}
+
+// aria-current="page" on the nav link of the screen shown, if it has one.
+function markNav(name, d = globalThis.document) {
+  for (const a of d.querySelectorAll("nav a")) {
+    if (a.getAttribute("href") === `#/${name}`) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
+}
+
 let latest = 0;
+// The first screen keeps the browser's own focus; later ones move it to
+// the new screen's h1.
+let first = true;
 
 // A pairing link "#pair=<offer>": the secret leaves the address bar and
 // this history entry at once (replaceState fires no hashchange), before any
@@ -52,11 +71,14 @@ async function route() {
     return;
   }
   if (mine !== latest) return;
+  const focus = !first;
+  first = false;
   try {
-    mount(r.render(r));
+    mount(r.render(r), { title: titleFor(r), focus });
   } catch {
     mount(h("p", {}, "This page could not be shown."));
   }
+  markNav(r.name);
 }
 
 if (typeof window !== "undefined") {

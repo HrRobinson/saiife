@@ -10,6 +10,9 @@ import { holdsPasskey } from "./pairing.js";
 export const PROMPT_TIMEOUT_MS = 120000; // saiife_touch::PROMPT_TIMEOUT_SECS × 1000
 export const NOT_APPROVED = "Not approved";
 export const BEGIN = "workspace.touch.begin";
+// How long the prompt is on the page, focused, before the passkey dialog
+// opens: a screen reader starts reading the code first (WS-A11Y-3).
+export const SETTLE_MS = 250;
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const SHORT_CODE = /^[0-9]{6}$/;
@@ -85,6 +88,8 @@ export function proofOf(requestId, credential) {
 // skipped and `request` ({challenge, allow, short_code, summary}) is the
 // touch the daemon already issued (a pending land from the inbox). `mount`
 // puts a prompt node on the page; it runs before the passkey dialog opens.
+// `retry`: called by the "Try again" button of the "Not approved" prompt.
+// `settleMs`: the pause between the prompt and the dialog (tests pass 0).
 export async function touch(client, {
   action,
   args,
@@ -93,6 +98,8 @@ export async function touch(client, {
   credentials = globalThis.navigator && globalThis.navigator.credentials,
   rpId = globalThis.location && globalThis.location.hostname,
   mount = () => {},
+  retry,
+  settleMs = SETTLE_MS,
 } = {}) {
   let req;
   if (requestId === undefined || requestId === null) {
@@ -106,8 +113,12 @@ export async function touch(client, {
   if (!req || typeof requestId !== "string" || !REQUEST_ID.test(requestId)) return badAnswer();
 
   const what = { action, id: args && typeof args.id === "string" ? args.id : "", summary: req.summary };
-  // The code is on the page before the dialog opens.
-  mount(touchNow({ ...what, short_code: req.short_code }));
+  // The code is on the page, and focus on its heading, before the dialog opens.
+  const prompt = touchNow({ ...what, short_code: req.short_code, minutes: PROMPT_TIMEOUT_MS / 60000 });
+  mount(prompt);
+  const head = prompt && prompt.children ? prompt.children[0] : null;
+  if (head && typeof head.focus === "function") head.focus();
+  if (settleMs > 0) await new Promise((r) => setTimeout(r, settleMs));
   let cred = null;
   try {
     if (!credentials || typeof credentials.get !== "function") throw new Error("no WebAuthn");
@@ -126,7 +137,7 @@ export async function touch(client, {
     proof = null;
   }
   if (!proof) {
-    mount(notApproved(what));
+    mount(notApproved(what, { retry }));
     return notApprovedAnswer();
   }
   // Client.send resends this same proof once on stale_epoch, with a new body.
