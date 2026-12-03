@@ -1294,3 +1294,41 @@ fn never_model_text_balance() {
     assert_eq!(pa, pb);
     assert!(!pa.text.contains("ignore") && !pa.text.contains("nothing is owed"));
 }
+
+// ------------------------------------------- plan 49 T6 (R49-2) ----
+
+#[test]
+fn phrase_preview_en_da() {
+    let mut s = schema();
+    s.tables[1]
+        .columns
+        .push(col("notes", ColType::Text, ColumnClass::FreeText));
+    let ps = vec![Param {
+        name: "p1".into(),
+        ty: ParamType::Phrase,
+        bound: Some(Bound::Phrase("rykker sendt på Ærø".into())),
+        display: "rykker sendt på Ærø".into(),
+        role: None,
+    }];
+    let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE :p1";
+    let v = validate(sql, &s, &public(), &ps).unwrap();
+    let p = preview(&v, &ps, &s, Lang::En);
+    assert!(
+        p.text
+            .contains("whose notes contains \"rykker sendt på Ærø\" (a–z in any case)"),
+        "{}",
+        p.text
+    );
+    assert_eq!(p.fragments, 0, "{}", p.text);
+    let p = preview(&v, &ps, &s, Lang::Da);
+    assert!(
+        p.text.contains(
+            "hvor notes indeholder \"rykker sendt på Ærø\" (a–z uanset store/små bogstaver)"
+        ),
+        "{}",
+        p.text
+    );
+    assert_eq!(p.fragments, 0, "{}", p.text);
+    // The ESCAPE saiife adds is not shown as a fragment.
+    assert!(!p.text.contains("ESCAPE"), "{}", p.text);
+}

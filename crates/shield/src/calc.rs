@@ -21,6 +21,10 @@
 //! indexes ([`crate::dataset::snapshot_index_columns`]) make each probe a
 //! `SEARCH`.
 //!
+//! Plan 49 R49-2: a phrase parameter binds as [`like_contains`] (`%…%`,
+//! its `\`, `%` and `_` escaped) into the validator's `LIKE :pN ESCAPE
+//! '\'`.
+//!
 //! `PRAGMA hard_heap_limit` is process-wide in SQLite: the calculator process
 //! runs one job.
 
@@ -507,6 +511,23 @@ fn single_key(params: &[Param], name: &str) -> Result<i64, CalcFailure> {
     }
 }
 
+/// R49-2: the `LIKE` pattern of a phrase: `%` + the phrase with each `\`,
+/// `%` and `_` escaped by `\` + `%` (the validator renders `ESCAPE '\'`),
+/// so the user's wildcards match literally. Case: SQLite's `LIKE` folds
+/// a–z only (the preview says so).
+pub fn like_contains(phrase: &str) -> String {
+    let mut out = String::with_capacity(phrase.len() + 2);
+    out.push('%');
+    for c in phrase.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
 fn bound_value(b: &Bound, sfx: Suffix) -> Option<Value> {
     Some(match (b, sfx) {
         (Bound::Keys(k), Suffix::None) if k.len() == 1 => Value::Integer(k[0]),
@@ -515,6 +536,7 @@ fn bound_value(b: &Bound, sfx: Suffix) -> Option<Value> {
         }
         (Bound::Integer(i), Suffix::None) => Value::Integer(*i),
         (Bound::Date(s) | Bound::Text(s), Suffix::None) => Value::Text(s.clone()),
+        (Bound::Phrase(s), Suffix::None) => Value::Text(like_contains(s)),
         (Bound::DateRange(from, _), Suffix::From) => Value::Text(from.clone()),
         (Bound::DateRange(_, to), Suffix::To) => Value::Text(to.clone()),
         _ => return None,

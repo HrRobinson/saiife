@@ -152,8 +152,9 @@ const PHRASE_SPLIT: [char; 5] = ['.', '!', '?', ';', '\n'];
 /// Years before today that make a date in free text a birth date.
 const BIRTH_YEARS: i64 = 15;
 
-/// The parameter type tags (plan 44 fixed values).
-pub const PARAM_TYPES: [&str; 7] = [
+/// The parameter type tags (plan 44 fixed values; plan 49 R49-2 adds
+/// `phrase`, a quoted phrase bound locally).
+pub const PARAM_TYPES: [&str; 8] = [
     "entity",
     "amount",
     "integer",
@@ -161,6 +162,7 @@ pub const PARAM_TYPES: [&str; 7] = [
     "date",
     "date_range",
     "text",
+    "phrase",
 ];
 
 /// Plan 45 R45-8: the error classes that can go back to the planner (the
@@ -1823,6 +1825,8 @@ mod tests {
         );
         assert_eq!(tag_check(&schema, "text:customers.email"), Ok(None));
         assert_eq!(tag_check(&schema, "amount"), Ok(None));
+        assert_eq!(tag_check(&schema, "phrase"), Ok(None));
+        assert_eq!(tag_check(&schema, "phrase:customers.email"), Err(()));
         assert_eq!(tag_check(&schema, "text:customers.phone"), Err(()));
         assert_eq!(tag_check(&schema, "entity:orders"), Err(()));
         assert_eq!(tag_check(&schema, "money"), Err(()));

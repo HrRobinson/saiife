@@ -65,7 +65,10 @@ The planner gets, and nothing else:
 - stand-in symbols;
 - the question with every name, ID and literal replaced by a typed parameter
   ("what does customer `:p1` (a customer key) owe, and is it over `:p2` (an
-  amount)?");
+  amount)?"). When the dataset has a free-text column, a phrase in quotes
+  (`'rykker sendt'`, `"…"`, `“…”`, `„…“`, `«…»`) becomes one `:pN` (a
+  phrase): it is bound locally and only filters that column as a
+  contains-match, a–z in any case;
 - category values from columns you marked `public`, only those that occur in at
   least k records;
 - a few synthetic sample rows built from the schema and the column classes,

@@ -74,6 +74,8 @@ schema. Rules:
 - Refer to every specific value only through its parameter :pN. The only literals you may write \
 are the public values listed in the schema, numbers in LIMIT, and strftime/date format strings \
 and modifiers.
+- A parameter of type phrase may only appear as the WHERE condition t.c LIKE :pN on a free_text \
+column: write no ESCAPE and no pattern (saiife binds it as a contains-match).
 - One statement; SELECT only; at most two non-recursive WITH blocks; at most four INNER JOINs, \
 each ON an equality of a key pair the schema's joins declare (key table.key = table.column); no \
 CASE, no CAST, no OFFSET.

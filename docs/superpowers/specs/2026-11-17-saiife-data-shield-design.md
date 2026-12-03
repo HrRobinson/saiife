@@ -86,7 +86,7 @@ Every column gets one class:
 | `identifier` | name, email, phone, national ID, customer number | never; only stand-ins |
 | `quasi` | postcode, birth date, city, job title, gender | only generalized, through k-guard |
 | `sensitive` | balance, salary, diagnosis, amount | exact mode: never. Judgment mode: only as fiction, through k-guard and touch |
-| `free_text` | notes, comments, emails | never in exact mode; judgment mode only after the firewall, with touch |
+| `free_text` | notes, comments, emails | the cloud never sees values; exact mode may filter a free-text column by a locally bound quoted phrase (R49-2); judgment mode only after the firewall, with touch |
 | `public` | product code, invoice status, currency | values that pass the k-floor only (below) |
 
 - A local, offline classifier guesses from the column name, value patterns (email, IBAN, phone, check digits) and value statistics (distinct ratio, length).

@@ -2335,3 +2335,41 @@ fn row_key_joins_pass_the_firewall() {
     );
     assert!(h.contains(&part), "{h:?}");
 }
+
+// ------------------------------------------- plan 49 T6 (R49-2) ----
+
+/// Review Focus 2: a quoted phrase holding a rare name and SQL wildcards
+/// leaves only as `:p1` with the tag `phrase`.
+#[test]
+fn phrase_never_in_envelope() {
+    let f = fx();
+    let notes = f
+        .schema()
+        .tables
+        .iter()
+        .flat_map(|t| t.columns.iter())
+        .find(|c| c.name == "notes")
+        .map(|c| c.class);
+    assert_eq!(notes, Some(ColumnClass::FreeText), "the fixture's notes");
+    let mut s = session(&f);
+    let q = format!("How many invoices have the note '{RARE_FIRST} {RARE_LAST} a_b 100%'?");
+    let d = match parameterize(&q, None, f.schema(), &f.lex, &none()).unwrap() {
+        Step::Ready(d) => d,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert_eq!(d.text, "How many invoices have the note :p1?");
+    assert_eq!(d.params[0].ty, ParamType::Phrase);
+    let e = envelope(&f, &mut s, &d);
+    let c = String::from_utf8(e.canonical()).unwrap();
+    assert!(c.contains("\"ty\":\"phrase\""), "{c}");
+    for v in [RARE_FIRST, RARE_LAST, "a_b", "100%"] {
+        assert!(!c.contains(v), "{v} in the envelope");
+    }
+    let det = ListDetector::new(&[("Søren Østerby", SpanLabel::Person)]);
+    let v = fw(&f, &det, &[]).check_outgoing(&e, d.lang).unwrap();
+    assert_eq!(v, Verdict::Pass, "{:?}", hits(v.clone()));
+    assert_eq!(
+        fw(&f, &det, &[]).check_bytes(&c.into_bytes()).unwrap(),
+        Verdict::Pass
+    );
+}

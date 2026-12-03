@@ -453,13 +453,23 @@ impl<'de> Deserialize<'de> for Decimal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParamType {
-    Entity { table: String, word: String },
+    Entity {
+        table: String,
+        word: String,
+    },
     Amount,
     Integer,
     Percent,
     Date,
     DateRange,
-    Text { table: String, column: String },
+    Text {
+        table: String,
+        column: String,
+    },
+    /// Plan 49 R49-2: a quoted phrase, bound locally and matched as a
+    /// contains-match on a free-text column (`t.c LIKE :pN`). The cloud sees
+    /// the tag `phrase` only.
+    Phrase,
 }
 
 impl ParamType {
@@ -473,6 +483,7 @@ impl ParamType {
             ParamType::Date => "date".to_string(),
             ParamType::DateRange => "date_range".to_string(),
             ParamType::Text { table, column } => format!("text:{table}.{column}"),
+            ParamType::Phrase => "phrase".to_string(),
         }
     }
 }
@@ -487,6 +498,9 @@ pub enum Bound {
     Date(String),
     DateRange(String, String),
     Text(String),
+    /// R49-2: the phrase as the user quoted it (trimmed, inner whitespace
+    /// collapsed, NFC); the executor binds it as `%…%` with `\` escapes.
+    Phrase(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,6 +542,7 @@ impl fmt::Debug for Bound {
             Bound::Date(_) => f.write_str("Date(..)"),
             Bound::DateRange(..) => f.write_str("DateRange(..)"),
             Bound::Text(_) => f.write_str("Text(..)"),
+            Bound::Phrase(_) => f.write_str("Phrase(..)"),
         }
     }
 }
@@ -640,6 +655,11 @@ mod tests {
         assert_eq!(t.tag(), "text:customers.city");
         assert_eq!(ParamType::DateRange.tag(), "date_range");
         assert_eq!(ParamType::Amount.tag(), "amount");
+        assert_eq!(ParamType::Phrase.tag(), "phrase");
+        assert_eq!(
+            serde_json::to_string(&ParamType::Phrase).unwrap(),
+            "\"phrase\""
+        );
     }
 
     /// I8: the Debug text of a parameter carries no real value.
@@ -666,6 +686,7 @@ mod tests {
             Bound::Percent(dec("44.11")),
             Bound::Date("1980-04-11".into()),
             Bound::DateRange("1980-04-11".into(), "1980-04-12".into()),
+            Bound::Phrase("Anna Berg 4411".into()),
         ] {
             let d = format!("{b:?}");
             assert!(

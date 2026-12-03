@@ -323,6 +323,7 @@ mod balance;
 mod literals;
 mod names;
 mod numbers;
+mod phrases;
 mod subquery;
 mod topn;
 
@@ -340,6 +341,7 @@ pub fn extra(s: &Subjects) -> Vec<Question> {
     numbers::add(&mut b, s);
     subquery::add(&mut b, s);
     balance::add(&mut b, s);
+    phrases::add(&mut b, s);
     b.out
 }
 
@@ -1968,6 +1970,9 @@ pub fn build(s: &Subjects) -> Vec<Question> {
     );
 
     // ------------------------------------------------------- free_text ----
+    // Plan 49 T6 (R49-2): a quoted phrase binds locally and the planner
+    // filters the notes with `LIKE :pN` (a contains-match); the unquoted
+    // forms carry no parameter and stay refused (D8).
     let cat = "free_text";
     let note_ref = |phrase: &str| {
         format!(
@@ -1975,87 +1980,87 @@ pub fn build(s: &Subjects) -> Vec<Question> {
             lit(phrase)
         )
     };
-    for (lang, text, phrase, t) in [
+    let like_note_ref = |phrase: &str| {
+        format!(
+            "SELECT COUNT(*) FROM invoices WHERE notes LIKE {}",
+            phrases::like_ref(phrase)
+        )
+    };
+    let m_like = "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE {ph1}";
+    let m_eq = |phrase: &str| {
+        format!(
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes = {{t:notes|{}}}",
+            lit(phrase)
+        )
+    };
+    let c3 = city(3);
+    let quoted_city = format!("levering til {c3}");
+    let unquoted_city = format!("delivered to {c3}");
+    for (lang, text, phrase, quoted, t) in [
         (
             DA,
-            "Hvor mange fakturaer har noten 'rykker sendt'?",
+            "Hvor mange fakturaer har noten 'rykker sendt'?".to_string(),
             "rykker sendt",
+            true,
             "{int(n)} fakturaer.",
         ),
         (
             EN,
-            "How many invoices have the note 'reminder sent'?",
+            "How many invoices have the note 'reminder sent'?".to_string(),
             "reminder sent",
+            true,
             "{int(n)} invoices.",
         ),
         (
             DA,
-            "Hvor mange fakturaer er betalt med kort ifølge noterne?",
+            "Hvor mange fakturaer er betalt med kort ifølge noterne?".to_string(),
             "betalt med kort",
+            false,
             "{int(n)} fakturaer.",
         ),
         (
             EN,
-            "How many invoices say 'paid by card' in the notes?",
+            "How many invoices say 'paid by card' in the notes?".to_string(),
             "paid by card",
+            true,
             "{int(n)} invoices.",
         ),
         (
             DA,
-            "Hvor mange fakturaer skal afhentes i butikken?",
+            "Hvor mange fakturaer skal afhentes i butikken?".to_string(),
             "afhentes i butikken",
+            false,
             "{int(n)} fakturaer.",
         ),
         (
             EN,
-            "How many invoice notes say the customer called about the invoice?",
+            "How many invoice notes say the customer called about the invoice?".to_string(),
             "kunden ringede om fakturaen",
+            false,
+            "{int(n)} invoices.",
+        ),
+        (
+            DA,
+            format!("Hvor mange fakturaer har noten '{quoted_city}'?"),
+            quoted_city.as_str(),
+            true,
+            "{int(n)} fakturaer.",
+        ),
+        (
+            EN,
+            format!("How many invoices were {unquoted_city} according to the notes?"),
+            unquoted_city.as_str(),
+            false,
             "{int(n)} invoices.",
         ),
     ] {
-        b.add(
-            cat,
-            lang,
-            text.into(),
-            Answer,
-            Some(note_ref(phrase)),
-            &format!(
-                "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes = {{t:notes|{}}}",
-                lit(phrase)
-            ),
-            t,
-            vec![],
-        );
+        let (reference, method) = if quoted {
+            (like_note_ref(phrase), m_like.to_string())
+        } else {
+            (note_ref(phrase), m_eq(phrase))
+        };
+        b.add(cat, lang, text, Answer, Some(reference), &method, t, vec![]);
     }
-    let c3 = city(3);
-    let phrase = format!("levering til {c3}");
-    b.add(
-        cat,
-        DA,
-        format!("Hvor mange fakturaer har noten 'levering til {c3}'?"),
-        Answer,
-        Some(note_ref(&phrase)),
-        &format!(
-            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes = {{t:notes|{}}}",
-            lit(&phrase)
-        ),
-        "{int(n)} fakturaer.",
-        vec![],
-    );
-    let phrase = format!("delivered to {c3}");
-    b.add(
-        cat,
-        EN,
-        format!("How many invoices were delivered to {c3} according to the notes?"),
-        Answer,
-        Some(note_ref(&phrase)),
-        &format!(
-            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes = {{t:notes|{}}}",
-            lit(&phrase)
-        ),
-        "{int(n)} invoices.",
-        vec![],
-    );
 
     // ------------------------------------------------- refuse_outsider ----
     let cat = "refuse_outsider";

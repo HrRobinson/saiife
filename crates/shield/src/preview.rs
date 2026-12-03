@@ -21,6 +21,10 @@
 //! a `HAVING` holding one is phrased per conjunct (any other `HAVING` stays
 //! one fragment).
 //!
+//! Plan 49 R49-2: a phrase reads en `whose <c> contains "<phrase>" (a–z in
+//! any case)`, da `hvor <c> indeholder "<phrase>" (a–z uanset store/små
+//! bogstaver)`.
+//!
 //! Plan 51 (`preview/balance.rs`): the balance output (`Validated::balance`)
 //! reads `summing all <P> (<col>) less the <C> (<col>) linked to them, with
 //! 0 for <P> that have no <C>`, then the child filter ` (only <C> where …)`
@@ -688,6 +692,28 @@ fn pred_phrase(cx: &Cx, e: &Expr) -> Option<String> {
             Some(cx.t(
                 &format!("where {c} is {en} {x}"),
                 &format!("hvor {c} er {da} {x}"),
+            ))
+        }
+        // R49-2: `t.c LIKE :pN ESCAPE '\'` with a phrase (the validator
+        // adds the ESCAPE): the match rule is stated, so a case miss on
+        // æ ø å is visible.
+        Expr::Like {
+            negated: false,
+            any: false,
+            expr,
+            pattern,
+            ..
+        } => {
+            let (t, c) = col_of(cx, expr)?;
+            let c = cx.colname(&t, &c);
+            let p = cx.param(placeholder(pattern)?)?;
+            if p.ty != ParamType::Phrase || p.display.is_empty() {
+                return None;
+            }
+            let x = &p.display;
+            Some(cx.t(
+                &format!("whose {c} contains \"{x}\" (a–z in any case)"),
+                &format!("hvor {c} indeholder \"{x}\" (a–z uanset store/små bogstaver)"),
             ))
         }
         // Ruling F-k: `t.c IS [NOT] NULL`.

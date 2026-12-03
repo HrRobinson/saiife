@@ -2148,3 +2148,48 @@ async fn approved_method_footer() {
     assert_eq!(records(&f, "blind_run")[0]["method"], mid.as_str());
     assert!(outbox(&f).is_empty());
 }
+
+/// Plan 49 T6 (R49-2): a quoted phrase leaves as `:p1` (tag `phrase`),
+/// binds locally, crosses the calculator job as `Bound::Phrase` and counts
+/// the notes that contain it.
+#[tokio::test]
+async fn quoted_phrase_runs_end_to_end() {
+    let t = scratch();
+    let method = "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE :p1";
+    let f = fx(
+        t.path(),
+        &[reply(
+            method,
+            "{int(n)} invoices.",
+            "counts the matching notes",
+        )],
+    )
+    .await;
+    if no_calc("quoted_phrase_runs_end_to_end") {
+        return;
+    }
+    let (id, step) = ask_q(&f, "How many invoices have the note 'Reminder sent'?").await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    let text = step["text"].as_str().unwrap();
+    assert!(
+        text.contains("whose notes contains \"Reminder sent\" (a–z in any case)"),
+        "{text}"
+    );
+    let ob = outbox(&f);
+    let env = envelope_of(&ob[0]);
+    assert_eq!(env["question"], "How many invoices have the note :p1?");
+    assert_eq!(env["params"][0]["ty"], "phrase");
+    assert!(!env.to_string().contains("eminder"), "{env}");
+    let step = answer(&f, &id, json!({"run": true})).await;
+    assert_eq!(step["kind"], "answer", "{step}");
+    let want: i64 = rusqlite::Connection::open(&f.sqlite)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM invoices WHERE notes LIKE '%reminder sent%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(want > 0);
+    assert_eq!(step["text"], format!("{want} invoices."));
+}

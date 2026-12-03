@@ -25,7 +25,11 @@
 //!   entity tables only). `dataset::finish` checks every key side unique.
 //! - `WHERE`: an AND of `col op (:pN | literal)`, `col IN (items)` and
 //!   (ruling F-k) `t.c IS [NOT] NULL` over a plain non-key column, where
-//!   `col` is a plain column or a date expression over one.
+//!   `col` is a plain column or a date expression over one. Plan 49 R49-2:
+//!   also `t.c LIKE :pN` with `pN` a phrase and `t.c` a free-text column
+//!   by origin (not in a sub-query), rendered `… ESCAPE '\'`; a phrase
+//!   anywhere else is `param_misuse`, and a bound phrase the method does
+//!   not use is `param_misuse` too.
 //! - Plan 50 R50-1 / R50-2 (`sql/subquery.rs`): in the WHERE of the
 //!   outermost block or of a CTE, a top-level AND conjunct `[NOT] EXISTS
 //!   (SELECT 1|* FROM R [a] WHERE <corr> [AND <conjuncts>])`: R a base
@@ -834,12 +838,16 @@ fn validate_cols(
         }
         _ => return construct(),
     };
-    // A bound entity the method ignores answers another question.
+    // A bound entity the method ignores answers another question; so does
+    // a bound phrase (R49-2).
     if all_entities {
         let unused = params.iter().any(|p| {
-            matches!(p.ty, ParamType::Entity { .. })
+            (matches!(p.ty, ParamType::Entity { .. })
                 && p.bound.is_some()
-                && !w.entity_params.contains(&p.name)
+                && !w.entity_params.contains(&p.name))
+                || (p.ty == ParamType::Phrase
+                    && p.bound.is_some()
+                    && !w.params_used.contains(&p.name))
         });
         if unused {
             return fail(ErrorClass::ParamMisuse);
@@ -1276,6 +1284,14 @@ pub fn split_placeholder(t: &str) -> Option<(&str, Suffix)> {
     let n = base.strip_prefix('p')?;
     let ok = !n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit());
     ok.then_some((base, sfx))
+}
+
+/// `e` without its parentheses.
+fn unnest_expr(mut e: &Expr) -> &Expr {
+    while let Expr::Nested(i) = e {
+        e = i;
+    }
+    e
 }
 
 /// The top-level AND conjuncts of an expression (through parentheses).
@@ -2830,6 +2846,20 @@ impl<'a> Walk<'a> {
                 }
                 Ok(())
             }
+            // R49-2: `t.c LIKE :pN`, a phrase on a free-text column.
+            Expr::Like {
+                negated,
+                any,
+                expr,
+                pattern,
+                escape_char,
+            } => self.like(*negated || *any, expr, pattern, escape_char, sc, having),
+            // R49-2: a negated phrase (`NOT t.c LIKE :pN`) is another
+            // question.
+            Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr,
+            } if matches!(unnest_expr(expr), Expr::Like { .. }) => fail(ErrorClass::ParamMisuse),
             // R50-1 / R50-2: `[NOT] EXISTS (…)` as a top-level WHERE
             // conjunct of the outermost block or a CTE (inside a sub-query it
             // is `too_deep`). Only the outermost block's are listed.
@@ -2843,6 +2873,75 @@ impl<'a> Walk<'a> {
             }
             _ => construct(),
         }
+    }
+
+    /// R49-2: `t.c LIKE :pN` in a WHERE of the outermost block or a CTE
+    /// (never inside a sub-query), `pN` a [`ParamType::Phrase`] and `t.c` a
+    /// plain column whose origin (through CTEs) is a free-text column. The
+    /// planner writes no pattern and no `ESCAPE` (both
+    /// `construct_not_allowed`, as any `LIKE` was before R49-2); the
+    /// rendered SQL gets `ESCAPE '\'` and the executor binds `%` + the
+    /// escaped phrase + `%` ([`crate::calc::like_contains`]). `NOT LIKE`,
+    /// `HAVING`, a sub-query or any other column is `param_misuse`; another
+    /// parameter type `param_type`.
+    fn like(
+        &mut self,
+        negated: bool,
+        expr: &mut Expr,
+        pattern: &Expr,
+        escape: &mut Option<Box<Expr>>,
+        sc: &Scope,
+        having: bool,
+    ) -> R<()> {
+        let misuse = || fail(ErrorClass::ParamMisuse);
+        let Expr::Value(v) = pattern else {
+            return construct();
+        };
+        // A written pattern stays `construct_not_allowed`, as before R49-2.
+        let Value::Placeholder(t) = &v.value else {
+            return construct();
+        };
+        let Some((base, Suffix::None)) = split_placeholder(t) else {
+            return misuse();
+        };
+        let Some(p) = self.params.iter().find(|p| p.name == base) else {
+            return misuse();
+        };
+        if p.ty != ParamType::Phrase {
+            return fail(ErrorClass::ParamType);
+        }
+        if !matches!(p.bound, None | Some(Bound::Phrase(_))) {
+            return misuse();
+        }
+        if escape.is_some() {
+            return construct();
+        }
+        if negated || having || self.depth > 0 {
+            return misuse();
+        }
+        let it = self.term(expr, sc, false)?;
+        if !self.free_text(&it) {
+            return misuse();
+        }
+        *escape = Some(Box::new(Expr::value(Value::SingleQuotedString(
+            "\\".into(),
+        ))));
+        if !self.params_used.iter().any(|n| n == base) {
+            self.params_used.push(base.to_string());
+        }
+        Ok(())
+    }
+
+    /// R49-2: a plain column whose origin (through CTEs) is a free-text
+    /// column, and no key.
+    fn free_text(&self, it: &Item) -> bool {
+        it.kind == Kind::Col
+            && !self.structural(it)
+            && it.origin.as_ref().is_some_and(|(t, c)| {
+                self.schema
+                    .column(t, c)
+                    .is_some_and(|x| x.class == ColumnClass::FreeText)
+            })
     }
 
     /// R50-4: `subject cmp (SELECT <agg> …)`, already flipped so the subject
@@ -2972,6 +3071,10 @@ impl<'a> Walk<'a> {
         let Some(p) = self.params.iter().find(|p| p.name == base) else {
             return misuse();
         };
+        // R49-2: a phrase stands in `t.c LIKE :pN` only.
+        if p.ty == ParamType::Phrase {
+            return misuse();
+        }
         if p.ty != ParamType::Integer || !matches!(p.bound, None | Some(Bound::Integer(_))) {
             return fail(ErrorClass::ParamType);
         }
@@ -3086,6 +3189,8 @@ impl<'a> Walk<'a> {
                 partner.kind == Kind::Col
                     && partner.origin.as_ref() == Some(&(table.clone(), column.clone()))
             }
+            // R49-2: a phrase stands only in `t.c LIKE :pN` ([`Walk::like`]).
+            (ParamType::Phrase, _) => return misuse(),
         };
         if !type_ok {
             return fail(ErrorClass::ParamType);

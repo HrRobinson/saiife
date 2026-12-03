@@ -3081,3 +3081,270 @@ fn scale_range_split_by_a_name_refuses() {
         other => panic!("{other:?}"),
     }
 }
+
+// ------------------------------------------- plan 49 T6 (R49-2) ----
+
+use saiife_shield::question::{find_quotes, PHRASE_TOO_LONG, QUOTE_NOT_CLOSED};
+
+/// The `fx_with` customers plus a public `status` (`paid`, `open`) and a
+/// free-text `notes` column (synthetic Danish notes with æ ø å).
+fn fx_notes() -> Fx {
+    let people: Vec<(&str, &str, &str)> = PEOPLE.to_vec();
+    let notes = [
+        "rykker sendt",
+        "betalt med kort på Ærø",
+        "levering til Aarhus",
+        "kunden ringede om fakturaen",
+        "afhentes i butikken",
+    ];
+    let rows: Vec<Vec<Cell>> = people
+        .iter()
+        .enumerate()
+        .map(|(i, (f, l, c))| {
+            vec![
+                Cell::Int(i as i64 + 1),
+                Cell::Text((*f).into()),
+                Cell::Text((*l).into()),
+                Cell::Text((*c).into()),
+                Cell::Text("retail".into()),
+                Cell::Text(if i % 2 == 0 { "paid" } else { "open" }.into()),
+                Cell::Text(notes[i % notes.len()].into()),
+            ]
+        })
+        .collect();
+    let mut schema = schema(rows.len() as u64);
+    for (n, class) in [
+        ("status", ColumnClass::Public),
+        ("notes", ColumnClass::FreeText),
+    ] {
+        schema.tables[0].columns.push(ColumnInfo {
+            name: n.into(),
+            ty: ColType::Text,
+            class,
+            alias: None,
+        });
+    }
+    let mut src = VecSource {
+        tables: vec![(
+            SourceTable {
+                name: "customers".into(),
+                columns: schema.tables[0]
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect(),
+            },
+            rows,
+        )],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ds = dir.path().join("ds");
+    let info = build_snapshot(&mut src, &ds, &mut |_| {}).unwrap();
+    let lexp = ds.join("lexicon.sqlite");
+    build_lexicon(&info.path, &schema, &lexp).unwrap();
+    Fx {
+        _dir: dir,
+        lex: Lexicon::open(&lexp).unwrap(),
+        schema,
+    }
+}
+
+fn phrases(d: &Draft) -> Vec<String> {
+    d.params
+        .iter()
+        .filter_map(|p| match (&p.ty, &p.bound) {
+            (ParamType::Phrase, Some(Bound::Phrase(s))) => Some(s.clone()),
+            (ParamType::Phrase, other) => panic!("a phrase bound as {other:?}"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn quoted_phrase_becomes_param() {
+    let f = fx_notes();
+    let d = ready(run(
+        &f,
+        "Hvor mange fakturaer har noten 'rykker sendt'?",
+        &none(),
+    ));
+    assert_eq!(d.text, "Hvor mange fakturaer har noten :p1?");
+    assert_eq!(d.params.len(), 1);
+    assert_eq!(d.params[0].name, "p1");
+    assert_eq!(d.params[0].ty, ParamType::Phrase);
+    assert_eq!(d.params[0].ty.tag(), "phrase");
+    assert_eq!(
+        d.params[0].bound,
+        Some(Bound::Phrase("rykker sendt".into()))
+    );
+    assert_eq!(d.params[0].display, "rykker sendt");
+    // The span covers the quotes.
+    let q = "Hvor mange fakturaer har noten 'rykker sendt'?";
+    assert_eq!(d.param_spans, vec![("p1".to_string(), 31, 45)]);
+    assert_eq!(&q[31..45], "'rykker sendt'");
+    // Inner whitespace collapsed, trimmed.
+    let d = ready(run(
+        &f,
+        "How many notes say \"  reminder \t  sent \"?",
+        &none(),
+    ));
+    assert_eq!(phrases(&d), vec!["reminder sent".to_string()]);
+    assert_eq!(d.text, "How many notes say :p1?");
+    // The template key tells a phrase question apart.
+    let (_, tags) = template_key(&d);
+    assert_eq!(tags, vec!["phrase".to_string()]);
+}
+
+#[test]
+fn quotes_win_over_spans() {
+    let f = fx_notes();
+    // `paid` is a public status value; `Aarhus` a known city; `Anna Berg`
+    // two customers; `100%` and `2025` literals: inside quotes, nothing is
+    // parsed further.
+    for (q, want) in [
+        ("How many invoices say 'paid by card'?", "paid by card"),
+        (
+            "Hvor mange fakturaer har noten 'levering til Aarhus'?",
+            "levering til Aarhus",
+        ),
+        ("How many notes say 'Anna Berg'?", "Anna Berg"),
+        ("How many notes say '100% betalt 2025'?", "100% betalt 2025"),
+    ] {
+        let d = ready(run(&f, q, &none()));
+        assert_eq!(d.params.len(), 1, "{q}");
+        assert_eq!(phrases(&d), vec![want.to_string()], "{q}");
+        assert!(d.pending.is_empty(), "{q}");
+    }
+    // A span outside the quotes still binds as before.
+    let d = ready(run(
+        &f,
+        "How many paid invoices say 'reminder sent'?",
+        &none(),
+    ));
+    assert_eq!(d.params.len(), 2);
+    assert!(matches!(d.params[0].ty, ParamType::Text { .. }));
+    assert_eq!(phrases(&d), vec!["reminder sent".to_string()]);
+    // A detector span inside the quotes is dropped.
+    let det = ListDetector::new(&[("Freja Holm", SpanLabel::Person)]);
+    let d = ready(run(&f, "How many notes say 'ring til Freja Holm'?", &det));
+    assert_eq!(phrases(&d), vec!["ring til Freja Holm".to_string()]);
+    assert!(d.pending.is_empty());
+}
+
+#[test]
+fn apostrophe_is_not_a_quote() {
+    let f = fx_notes();
+    for q in [
+        "How many of Søren's notes are there?",
+        "How many customers' notes are there?",
+        "What was 2025's total?",
+    ] {
+        let s = run(&f, q, &none());
+        let d = match s {
+            Step::Ready(d) | Step::Ask(d) => d,
+            Step::Refuse(r) => panic!("{q}: refused {r:?}"),
+        };
+        assert!(phrases(&d).is_empty(), "{q}");
+        assert!(d.text.contains('\''), "{q}: {}", d.text);
+    }
+    // An apostrophe inside a phrase: the closing quote must precede a
+    // non-letter.
+    let d = ready(run(
+        &f,
+        "How many customers' notes say 'Søren's bil'?",
+        &none(),
+    ));
+    assert_eq!(phrases(&d), vec!["Søren's bil".to_string()]);
+    assert_eq!(d.text, "How many customers' notes say :p1?");
+}
+
+#[test]
+fn no_free_text_column_no_phrase() {
+    let f = fx();
+    let q = "Hvor mange fakturaer har noten 'rykker sendt'?";
+    let d = ready(run(&f, q, &none()));
+    assert!(d.params.is_empty());
+    assert_eq!(d.text, q);
+    // find_quotes itself still finds it; the parameterizer only uses it
+    // when the dataset has a free-text column.
+    assert_eq!(find_quotes(q).unwrap().len(), 1);
+}
+
+#[test]
+fn typographic_quotes() {
+    let f = fx_notes();
+    for q in [
+        "Hvor mange noter siger “rykker sendt”?",
+        "Hvor mange noter siger „rykker sendt“?",
+        "Hvor mange noter siger «rykker sendt»?",
+        "Hvor mange noter siger ‘rykker sendt’?",
+        "Hvor mange noter siger \"rykker sendt\"?",
+    ] {
+        let d = ready(run(&f, q, &none()));
+        assert_eq!(phrases(&d), vec!["rykker sendt".to_string()], "{q}");
+        assert_eq!(d.text, "Hvor mange noter siger :p1?", "{q}");
+    }
+    let spans = find_quotes("a 'x' and “y z” and «æ ø å»").unwrap();
+    let got: Vec<(usize, usize, &str)> = spans
+        .iter()
+        .map(|s| (s.start, s.end, s.phrase.as_str()))
+        .collect();
+    assert_eq!(got, vec![(2, 5, "x"), (10, 19, "y z"), (24, 36, "æ ø å")]);
+}
+
+#[test]
+fn phrase_too_long() {
+    let f = fx_notes();
+    let long = "a".repeat(201);
+    let q = format!("How many notes say '{long}'?");
+    match refusal(run(&f, &q, &none())) {
+        Refusal::BadLiteral { span, why } => {
+            assert_eq!(why, PHRASE_TOO_LONG);
+            assert_eq!(why, "phrase too long");
+            assert_eq!(&q[span.0..span.1], format!("'{long}'"));
+        }
+        other => panic!("{other:?}"),
+    }
+    // 200 characters is fine; so are 12 words; 13 are too many.
+    let ok = "b".repeat(200);
+    let d = ready(run(&f, &format!("How many notes say '{ok}'?"), &none()));
+    assert_eq!(phrases(&d), vec![ok]);
+    let twelve = ["ord"; 12].join(" ");
+    let d = ready(run(&f, &format!("How many notes say '{twelve}'?"), &none()));
+    assert_eq!(phrases(&d), vec![twelve]);
+    let thirteen = ["ord"; 13].join(" ");
+    let s = run(&f, &format!("How many notes say '{thirteen}'?"), &none());
+    assert_eq!(bad_literal_why(s), PHRASE_TOO_LONG);
+    assert!(matches!(
+        find_quotes(&q),
+        Err(Refusal::BadLiteral {
+            why: PHRASE_TOO_LONG,
+            ..
+        })
+    ));
+}
+
+/// Implementer ruling: an opening double or typographic quote with no
+/// closing one refuses (the user marked the rest as a phrase); a lone `'`
+/// is also an apostrophe (`'90s`) and stays text, as before.
+#[test]
+fn unclosed_quote() {
+    let f = fx_notes();
+    for q in [
+        "How many notes say “rykker sendt?",
+        "How many notes say \"rykker sendt?",
+        "How many notes say «rykker sendt?",
+        "How many notes say „rykker sendt?",
+    ] {
+        assert_eq!(
+            bad_literal_why(run(&f, q, &none())),
+            QUOTE_NOT_CLOSED,
+            "{q}"
+        );
+    }
+    let d = ready(run(&f, "How many notes from the '90s are there?", &none()));
+    assert!(phrases(&d).is_empty());
+    // Empty quotes carry nothing: they stay text.
+    let d = ready(run(&f, "How many notes say '' or \" \"?", &none()));
+    assert!(d.params.is_empty());
+}

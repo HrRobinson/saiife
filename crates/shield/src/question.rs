@@ -19,6 +19,11 @@
 //! ruling O-2: `the first
 //! N` / `the last N` need an order word ([`ROW_ORDER_MISSING`]).
 //!
+//! Plan 49 R49-2: when the dataset has a free-text column, quoted phrases
+//! ([`find_quotes`]) are claimed before anything else and become one
+//! [`ParamType::Phrase`] parameter each; the later steps read the question
+//! with them blanked, so nothing inside the quotes is parsed further.
+//!
 //! Spans are claimed in this order (ruling P-12): the literals
 //! ([`find_literals`]) first; then the lexicon spans, searched in each part of
 //! the question between literals; then the name detector's spans, searched
@@ -49,7 +54,7 @@ use crate::lang::{
 use crate::lexicon::{Candidate, Lexicon, Resolve, SpanHit};
 use crate::ner::{DetectError, NameDetector, NameSpan, SpanLabel};
 use crate::norm::token_spans;
-use crate::schema::{Bound, Decimal, Lang, Param, ParamRole, ParamType, Schema};
+use crate::schema::{Bound, ColumnClass, Decimal, Lang, Param, ParamRole, ParamType, Schema};
 use std::fmt;
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::{is_nfc, is_nfkc, UnicodeNormalization};
@@ -326,6 +331,8 @@ enum Raw {
     Reading(Literal, [Decimal; 2]),
     /// R49-5: one end of a range with one scale word.
     Scale([[Decimal; 2]; 2], bool),
+    /// R49-2: a quoted phrase, bound as written (trimmed, collapsed).
+    Phrase(String),
 }
 
 fn literal_state(lit: Literal, written: &str) -> State {
@@ -432,6 +439,8 @@ enum Found {
     Reading(Literal, [Decimal; 2]),
     /// R49-5: one end (`hi`) of a range with one scale word.
     Scale([[Decimal; 2]; 2], bool),
+    /// R49-2: a quoted phrase (not from the scan: [`find_quotes`]).
+    Phrase(String),
 }
 
 /// Steps 1 and 1b: the literals, the relative periods and the year-less
@@ -554,6 +563,9 @@ fn scan(
                 // after these spans are built (the R49-5 loop below), so
                 // this arm is unreachable here; the 0 is a placeholder.
                 Found::Scale(..) => Literal::Integer(0),
+                // Never here: phrases join the scan's spans afterwards
+                // (`parameterize_with`); the 0 is a placeholder.
+                Found::Phrase(_) => Literal::Integer(0),
                 Found::RowCount(n) => Literal::Integer(*n),
                 Found::Open(_) => Literal::DateRange {
                     from: String::new(),
@@ -678,14 +690,30 @@ pub fn parameterize_with(
         }));
     }
 
+    // 0b. R49-2: with a free-text column in the dataset, quoted phrases
+    // come first; every later step reads the question with them blanked.
+    let has_free_text = schema
+        .tables
+        .iter()
+        .any(|t| t.columns.iter().any(|c| c.class == ColumnClass::FreeText));
+    let quotes = if has_free_text {
+        match find_quotes(question) {
+            Ok(v) => v,
+            Err(r) => return Ok(Step::Refuse(r)),
+        }
+    } else {
+        Vec::new()
+    };
+    let masked = mask_quotes(question, &quotes);
+
     // 1. Literals and periods. A decomposed letter (`halva` + U+030A from
     // macOS input or a PDF) hides a word from the parsers: the composed
     // text must read the same, and is checked first, so such a question
     // refuses as decomposed.
     let orders = OrderNames::of(schema);
-    let found = scan(question, lang, readings, &o.today, &orders);
-    if !is_nfc(question) {
-        let nfc: String = question.nfc().collect();
+    let found = scan(&masked, lang, readings, &o.today, &orders);
+    if !is_nfc(&masked) {
+        let nfc: String = masked.nfc().collect();
         let same = match (&found, scan(&nfc, lang, readings, &o.today, &orders)) {
             (Ok(a), Ok(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.2 == y.2),
             _ => false,
@@ -697,10 +725,24 @@ pub fn parameterize_with(
             }));
         }
     }
-    let found = match found {
+    let mut found = match found {
         Ok(v) => v,
         Err((a, b, why)) => return Ok(Step::Refuse(Refusal::BadLiteral { span: (a, b), why })),
     };
+    // A literal never reaches into a blanked phrase; one that would is a
+    // span that does not fit.
+    if found
+        .iter()
+        .any(|(a, b, _)| quotes.iter().any(|q| *a < q.end && q.start < *b))
+    {
+        return Err(bad_span());
+    }
+    found.extend(
+        quotes
+            .into_iter()
+            .map(|q| (q.start, q.end, Found::Phrase(q.phrase))),
+    );
+    found.sort_by_key(|f| f.0);
     let mut raw: Vec<(usize, usize, Raw)> = Vec::new();
     let mut segments: Vec<(usize, usize)> = Vec::new();
     let mut at = 0;
@@ -718,6 +760,7 @@ pub fn parameterize_with(
             Found::Open(k) => Raw::Open(k),
             Found::Reading(l, r) => Raw::Reading(l, r),
             Found::Scale(r, hi) => Raw::Scale(r, hi),
+            Found::Phrase(p) => Raw::Phrase(p),
         };
         raw.push((start, end, r));
     }
@@ -853,6 +896,11 @@ pub fn parameterize_with(
                 kind,
                 default_year: default_year(kind, &o.today),
             },
+            Raw::Phrase(p) => State::Bound {
+                ty: ParamType::Phrase,
+                display: p.clone(),
+                bound: Bound::Phrase(p),
+            },
             Raw::Text(table, column, value) => State::Bound {
                 ty: ParamType::Text { table, column },
                 bound: Bound::Text(value),
@@ -891,6 +939,125 @@ pub fn parameterize_with(
     // run into a digit, say): otherwise fail closed.
     check(&d)?;
     Ok(step(d))
+}
+
+// ------------------------------------------- quoted phrases (R49-2) ----
+
+/// Refused (R49-2): a quoted phrase over [`MAX_PHRASE_CHARS`] characters
+/// or [`MAX_PHRASE_WORDS`] words.
+pub const PHRASE_TOO_LONG: &str = "phrase too long";
+/// Refused (implementer ruling, plan 49 T6): an opening `"`, `“`, `„`, `«`
+/// or `‘` with no closing quote. The user marked the rest as a phrase, so
+/// it is not sent as text. A lone `'` is also an apostrophe (`'90s`) and
+/// stays text, as before.
+pub const QUOTE_NOT_CLOSED: &str = "a quote that is not closed";
+/// The longest phrase, in characters after trimming and collapsing.
+pub const MAX_PHRASE_CHARS: usize = 200;
+/// The most words in a phrase.
+pub const MAX_PHRASE_WORDS: usize = 12;
+
+/// The quote pairs (R49-2): opening, closing.
+const QUOTE_PAIRS: [(char, char); 6] = [
+    ('\'', '\''),
+    ('"', '"'),
+    ('‘', '’'),
+    ('“', '”'),
+    ('„', '“'),
+    ('«', '»'),
+];
+
+/// A quoted phrase in the question (R49-2): byte offsets into the
+/// question, the quotes included, and the phrase trimmed, its inner
+/// whitespace collapsed to one space, NFC. Local only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct QuoteSpan {
+    pub start: usize,
+    /// Byte offset after the closing quote.
+    pub end: usize,
+    pub phrase: String,
+}
+
+impl fmt::Debug for QuoteSpan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuoteSpan")
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("phrase", &"..")
+            .finish()
+    }
+}
+
+/// R49-2: the quoted phrases of `text`, in order. An opening quote follows
+/// the start or a character that is no letter or digit; its closing quote
+/// is the first matching one that precedes the end or such a character
+/// (so `Søren's` and `2025's` hold no quote, and `'Søren's bil'` is one
+/// phrase). Nothing inside the quotes is parsed further. Empty quotes are
+/// no phrase (they stay text). A phrase over [`MAX_PHRASE_CHARS`]
+/// characters or [`MAX_PHRASE_WORDS`] words refuses with
+/// [`PHRASE_TOO_LONG`]; an opening quote other than `'` with no closing
+/// one refuses with [`QUOTE_NOT_CLOSED`]; a lone `'` is skipped.
+pub fn find_quotes(text: &str) -> Result<Vec<QuoteSpan>, Refusal> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let boundary = |i: Option<usize>| {
+        i.and_then(|i| chars.get(i))
+            .is_none_or(|&(_, c)| !c.is_alphanumeric())
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let (a, c) = chars[i];
+        let close = QUOTE_PAIRS.iter().find(|p| p.0 == c).map(|p| p.1);
+        let Some(close) = close.filter(|_| boundary(i.checked_sub(1))) else {
+            i += 1;
+            continue;
+        };
+        let found = (i + 1..chars.len()).find(|&j| chars[j].1 == close && boundary(Some(j + 1)));
+        let Some(j) = found else {
+            if c == '\'' {
+                i += 1;
+                continue;
+            }
+            return Err(Refusal::BadLiteral {
+                span: (a, text.len()),
+                why: QUOTE_NOT_CLOSED,
+            });
+        };
+        let (inner_a, inner_b) = (a + c.len_utf8(), chars[j].0);
+        let end = inner_b + close.len_utf8();
+        let inner = text.get(inner_a..inner_b).unwrap_or_default();
+        let words: Vec<&str> = inner.split_whitespace().collect();
+        let phrase: String = words.join(" ").nfc().collect();
+        i = j + 1;
+        if phrase.is_empty() {
+            continue;
+        }
+        if phrase.chars().count() > MAX_PHRASE_CHARS || words.len() > MAX_PHRASE_WORDS {
+            return Err(Refusal::BadLiteral {
+                span: (a, end),
+                why: PHRASE_TOO_LONG,
+            });
+        }
+        out.push(QuoteSpan {
+            start: a,
+            end,
+            phrase,
+        });
+    }
+    Ok(out)
+}
+
+/// `q` with each quote span's bytes as spaces (offsets kept, valid UTF-8):
+/// what the literal scan reads, so nothing inside quotes is parsed.
+fn mask_quotes(q: &str, quotes: &[QuoteSpan]) -> String {
+    let mut out = String::with_capacity(q.len());
+    for (at, c) in q.char_indices() {
+        if quotes.iter().any(|s| s.start <= at && at < s.end) {
+            out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 // ------------------------------------------------ row counts (R49-4) ----

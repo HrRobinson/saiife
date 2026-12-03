@@ -12,7 +12,8 @@
 //!
 //! Placeholders: `{c1}`/`{c2}` customer entities, `{pr1}` a product,
 //! `{rN.from}`/`{rN.to}` date ranges, `{dN}` dates, `{numN}`
-//! amount/integer/percent, `{nN}` integers, `{t:col}` / `{t:col|'lit'}` the
+//! amount/integer/percent, `{nN}` integers, `{phN}` quoted phrases (plan 49
+//! R49-2), `{t:col}` / `{t:col|'lit'}` the
 //! text parameter of a column (or the literal, which the planner may read in
 //! the cloud schema's public values). In templates `param(KEY)` names the
 //! parameter and `{nN}` inside a slot is its name.
@@ -138,6 +139,7 @@ impl Kinds<'_> {
             "d" => self.nth(|t| t == "date", idx),
             "num" => self.nth(|t| matches!(t, "amount" | "integer" | "percent"), idx),
             "n" => self.nth(|t| t == "integer", idx),
+            "ph" => self.nth(|t| t == "phrase", idx),
             _ => None,
         }
     }
@@ -220,6 +222,7 @@ fn kind_word(key: &str) -> &'static str {
         Some("d") => "date",
         Some("num") => "number",
         Some("n") => "integer",
+        Some("ph") => "phrase",
         _ => "known",
     }
 }
@@ -297,6 +300,7 @@ mod tests {
     fn keys_split() {
         assert_eq!(split_key("c1"), Some(("c", 0)));
         assert_eq!(split_key("num2"), Some(("num", 1)));
+        assert_eq!(split_key("ph1"), Some(("ph", 0)));
         assert_eq!(split_key("c0"), None);
         assert_eq!(split_key("x"), None);
     }
