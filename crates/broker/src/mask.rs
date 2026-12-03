@@ -278,12 +278,18 @@ impl Masker {
         if let Some(ac) = &self.ac {
             spans.extend(ac.find_overlapping_iter(b).map(|m| (m.start(), m.end())));
         }
+        // Overlapping, like `ac` above: a value that repeats itself (`abab`
+        // as `%61b%61b%61b`) has matches that `find_iter` would skip. Each
+        // search starts one byte after the last match's start, so there
+        // are at most `b.len()` searches.
         for re in &self.pct {
-            spans.extend(
-                re.find_iter(b)
-                    .filter(|m| !m.is_empty())
-                    .map(|m| (m.start(), m.end())),
-            );
+            let mut at = 0;
+            while let Some(m) = re.find_at(b, at) {
+                if !m.is_empty() {
+                    spans.push((m.start(), m.end()));
+                }
+                at = m.start() + 1;
+            }
         }
     }
 
@@ -1344,6 +1350,20 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out)
         );
+    }
+
+    #[test]
+    fn overlapping_percent_matches_of_a_repeating_value_all_masked() {
+        let m = Masker::new(&["abab"]);
+        // `%61b` is `ab`: any two adjacent copies are the value, and a
+        // non-overlapping search would skip the last of an odd count.
+        for n in [3, 5, 21] {
+            let body = "%61b".repeat(n);
+            assert_eq!(m.mask_bytes(body.as_bytes()), MASK.as_bytes(), "{n}");
+        }
+        let body = "%61b".repeat(20);
+        let out = stream(&m, body.as_bytes(), &[75, 5], usize::MAX);
+        assert_eq!(out, MASK.as_bytes(), "{}", String::from_utf8_lossy(&out));
     }
 
     #[test]
