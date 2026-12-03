@@ -37,7 +37,9 @@ file (the `core.self` pack blocks it).
   `terminate` or `force`. Check what it affects before you run it.
 
 These rules also apply with global options before the service
-(`aws --profile prod --region eu-west-1 ...`) and through `sudo`.
+(`aws --profile prod --region eu-west-1 ...`) and through `sudo`. A global
+option saiife does not know (or an abbreviated one, such as `--prof`) is
+blocked, because saiife cannot tell which service runs.
 
 ## Allowed on purpose
 

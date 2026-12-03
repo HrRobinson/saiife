@@ -27,7 +27,9 @@ file (the `core.self` pack blocks it).
 - Any other `az ... delete`. Check what it affects before you run it.
 
 These rules also apply with global options before the command group
-(`az --subscription prod group delete ...`) and through `sudo`.
+(`az --subscription prod group delete ...`, `az -ojson role assignment ...`)
+and through `sudo`. A global option saiife does not know is blocked, because
+saiife cannot tell which command runs.
 
 ## Allowed on purpose
 

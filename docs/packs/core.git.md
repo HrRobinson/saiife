@@ -21,6 +21,12 @@ Yes. It is always on. It cannot be turned off in `.saiife/config.toml`: the
 - `git checkout .` and `git checkout -- .`. They discard every unstaged change
   in the project at once.
 
+These rules also apply with git's global options before the subcommand
+(`git -C dir reset --hard`, `git -c k=v --no-pager push --force`). A global
+option saiife does not know, or one written in a form git would not accept,
+is blocked, because saiife cannot tell which subcommand runs. So is an alias
+defined on the command line (`git -c alias.x=... x`).
+
 ## Allowed on purpose
 
 - `git reset --hard HEAD~1` (any `HEAD~N`). This is a deliberate rewind, and
@@ -39,6 +45,8 @@ Yes. It is always on. It cannot be turned off in `.saiife/config.toml`: the
   (`git push origin +main`) is not judged.
 - The long spellings `git clean --force` and `git branch --delete --force` are
   allowed. The rules look only for the short flags `-f` and `-D`.
+- An alias defined in a git config file (`git config alias.x 'reset --hard'`,
+  then `git x`) is not resolved.
 - Rewriting history with `git rebase` or `git filter-branch` is allowed.
 - Reading a secret from git history (`git show HEAD:.env`) is a `core.secrets`
   topic and is not seen there either.
@@ -58,4 +66,10 @@ allow git push --force-with-lease
 allow git branch -d merged
 allow git status
 allow git clean -n
+deny git -C dir reset --hard
+deny git -c user.name=x --no-pager push --force
+deny git --frobnicate status
+deny git -c alias.nuke=status nuke
+allow git -C dir status
+allow git -C dir reset --hard HEAD~1
 ```

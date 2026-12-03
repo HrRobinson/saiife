@@ -29,6 +29,7 @@ use crate::canon::{
 };
 use crate::cdtrack::RuleCwd;
 use crate::cmdexe;
+use crate::globalopts::{self, Parsed};
 use crate::globlap;
 use crate::lexer::{
     fed_script_in, fed_script_may_be_stdin, find_all_substitution_kinds, literal_word, readable,
@@ -84,6 +85,10 @@ pub(crate) const UNRESOLVED_REASON: &str = "eval of a command substitution canno
 
 /// The deny for what the PowerShell or cmd reader could not read.
 const UNREADABLE_COMMAND_PATTERN: &str = "reader-could-not-judge";
+
+/// The pattern of the deny for a global option the tool's table does not
+/// know (`globalopts`): the subcommand cannot be told.
+const UNKNOWN_GLOBAL_OPTION_PATTERN: &str = "unknown-global-option";
 
 /// The guarded-argument fail-safe's pattern (`command_rules_phase`).
 const GUARDED_SUBSTITUTION_PATTERN: &str = "guarded-command-substitution-argument";
@@ -1410,7 +1415,85 @@ impl Engine {
             JudgeOutcome::TimedOut => return Some(timed_out()),
             JudgeOutcome::Clean => {}
         }
+        match self.global_options_judge(&view.resolved, argv, view, cx) {
+            Err(d) => return Some(d),
+            Ok(Some(trace)) => {
+                found.allow_trace.get_or_insert(trace);
+            }
+            Ok(None) => {}
+        }
         self.cd_resolved_phase(view, cx, state)
+    }
+
+    /// The command with its tool's leading global options removed
+    /// (`globalopts`), judged by the same rules as the line as written, so
+    /// `git -C dir reset --hard` is also judged as `git reset --hard`: a
+    /// deny on either form denies. A global option the tool's table does not
+    /// know (or a malformed one) leaves the subcommand unknown, which denies
+    /// when an active pack guards the tool (fail closed). `Err` on a deny or
+    /// a timeout; `Ok(Some)` an allow rule's trace on the canonical form.
+    fn global_options_judge(
+        &self,
+        words: &[Word],
+        argv: &[String],
+        view: &SegmentView,
+        cx: &Ctx,
+    ) -> Result<Option<AllowTrace>, Decision> {
+        let Some(program) = argv.first() else {
+            return Ok(None);
+        };
+        if !globalopts::knows(program) {
+            return Ok(None);
+        }
+        let args = without_redirections(words, argv);
+        let stripped = match globalopts::strip(program, &args) {
+            Parsed::Plain => return Ok(None),
+            Parsed::Unknown(reason) if self.has_deny_for(program) => {
+                return Err(Decision::Deny {
+                    pack: SUBSTITUTION_GUARD_PACK.to_string(),
+                    pattern: UNKNOWN_GLOBAL_OPTION_PATTERN.to_string(),
+                    reason,
+                    via_inline: None,
+                });
+            }
+            Parsed::Unknown(_) => return Ok(None),
+            Parsed::Stripped(s) => s,
+        };
+        let mut canon: Vec<String> = std::iter::once(program.clone()).chain(stripped).collect();
+        let canon_args_line = canon.join(" ");
+        let canon_args = canon[1..].to_vec();
+        canon.extend(redirections_in(words, argv));
+        let mut line = canon.join(" ");
+        if !view.peeled.is_empty() {
+            line.push(' ');
+            line.push_str(&view.peeled);
+        }
+        let segment = if view.whole.is_some() {
+            view.segment_line()
+        } else {
+            &line
+        };
+        let lines = Lines {
+            matching: &line,
+            args: &canon_args_line,
+            segment,
+            wrappers: &view.wrappers,
+            operands: &canon_args,
+        };
+        match self.judge(lines, view.env_changed, cx.start, &cx.clock.spent) {
+            JudgeOutcome::Decided(d @ Decision::Deny { .. }) => Err(d),
+            JudgeOutcome::Decided(Decision::Allow { trace }) => Ok(Some(trace)),
+            JudgeOutcome::TimedOut => Err(timed_out()),
+            JudgeOutcome::Clean => Ok(None),
+        }
+    }
+
+    /// An active pack has a deny rule and names `program` as a trigger.
+    fn has_deny_for(&self, program: &str) -> bool {
+        self.packs
+            .iter()
+            .filter(|p| p.has_deny())
+            .any(|p| p.triggers.iter().any(|t| t.eq_ignore_ascii_case(program)))
     }
 
     /// A destructive command's relative operands after a `cd` on the same
@@ -1520,6 +1603,9 @@ impl Engine {
                     JudgeOutcome::Decided(d @ Decision::Deny { .. }) => return Some(d),
                     JudgeOutcome::TimedOut => return Some(timed_out()),
                     _ => {}
+                }
+                if let Err(d) = self.global_options_judge(alt_eff, &alt_argv, view, cx) {
+                    return Some(d);
                 }
             }
             let ops = self.shell_ops(alt_seg, alt_eff, &alt_argv, view.reads.clone());
@@ -3744,6 +3830,23 @@ fn without_redirections(words: &[Word], argv: &[String]) -> Vec<String> {
             continue;
         }
         out.push(argv[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// The redirections of `argv[1..]`, each operator word with its target:
+/// what `without_redirections` leaves out. `words` and `argv` are the same
+/// command, word for word.
+fn redirections_in(words: &[Word], argv: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < argv.len() {
+        if words.get(i).is_some_and(|w| w.redirect) {
+            out.extend(argv[i..argv.len().min(i + 2)].iter().cloned());
+            i += 2;
+            continue;
+        }
         i += 1;
     }
     out
