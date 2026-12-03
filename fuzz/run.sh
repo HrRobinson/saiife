@@ -16,11 +16,15 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$here/.."
 
 ran=0
+failed=()
 while read -r t g _ <&3; do
   case "$t" in ''|'#'*) continue ;; esac
   if [ "$group" = all ] || [ "$group" = "$g" ]; then
     echo "::group::fuzz $t ($g) for ${secs}s"
-    cargo fuzz run "$t" -- -max_total_time="$secs"
+    # Keep going: one crashing target must not hide the others.
+    if ! cargo fuzz run "$t" -- -max_total_time="$secs"; then
+      failed+=("$t")
+    fi
     echo "::endgroup::"
     ran=$((ran + 1))
   fi
@@ -28,3 +32,7 @@ done 3< "$here/targets.txt"
 
 [ "$ran" -gt 0 ] || { echo "no targets in group $group" >&2; exit 1; }
 echo "ran $ran target(s)"
+if [ "${#failed[@]}" -gt 0 ]; then
+  echo "failed: ${failed[*]} (crash inputs in fuzz/artifacts/<target>/)" >&2
+  exit 1
+fi

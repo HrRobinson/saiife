@@ -30,7 +30,9 @@ const DIALECTS: [Dialects; 6] = [
     Dialects::Strictest(Posix, Cmd),
 ];
 
-const BUDGET: Duration = Duration::from_millis(30);
+// Large, so every evaluation finishes the same way on a loaded runner and
+// a crash replays; libFuzzer's own timeout still catches hangs.
+const BUDGET: Duration = Duration::from_secs(5);
 
 fn posix_engine() -> Engine {
     Engine::new(builtin_packs().0)

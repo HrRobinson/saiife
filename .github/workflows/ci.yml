@@ -760,7 +760,7 @@ jobs:
           path: ${{ runner.temp }}/v010-cache
           key: saiife-v010-${{ env.V010_SHA256 }}
 
-  # Fuzzing: 60 s per target on every push; the long run is
+  # Fuzzing: 30 s per target (fuzz/targets.txt) on every push; the long run is
   # fuzz-nightly.yml. libFuzzer needs a nightly toolchain, pinned by date.
   fuzz:
     runs-on: ubuntu-latest

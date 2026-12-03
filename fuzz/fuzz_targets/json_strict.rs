@@ -27,9 +27,15 @@ fn run(data: &[u8]) {
     match &wire {
         Some(v) => {
             // A strict parse is a plain parse with no duplicate keys, so
-            // the permissive parser sees the same value.
-            let plain: Value = serde_json::from_slice(data).expect("strict JSON is JSON");
-            assert_eq!(&plain, v);
+            // the permissive parser sees the same value. Except: with
+            // serde_json's `raw_value` feature (on through saiife-mcp),
+            // Value's own visitor re-parses an object keyed by the RawValue
+            // token, so such input is left out of this comparison.
+            if !has_raw_value_key(v) {
+                let plain: Value =
+                    serde_json::from_slice(data).expect("strict JSON is JSON");
+                assert_eq!(&plain, v);
+            }
             // mcp refuses only what nests deeper than its cap.
             if depth(v) <= saiife_mcp::codec::MAX_DEPTH {
                 assert_eq!(mcp.as_ref(), Some(v));
@@ -43,3 +49,15 @@ fn run(data: &[u8]) {
 }
 
 fuzz_target!(|data: &[u8]| run(data));
+
+const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+fn has_raw_value_key(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => {
+            m.contains_key(RAW_VALUE_TOKEN) || m.values().any(has_raw_value_key)
+        }
+        Value::Array(a) => a.iter().any(has_raw_value_key),
+        _ => false,
+    }
+}
