@@ -18,7 +18,7 @@ use saiife_daemon::blind::pg_tls::{
 use saiife_daemon::ops::{Ctx, CtxInit, Mode};
 use saiife_daemon::vault;
 use saiife_daemon::writer::{self, WriterConfig};
-use saiife_policy::blind::BlindSource;
+use saiife_policy::blind::{BlindSource, PgTlsCfg};
 use saiife_policy::{Directory, FixedDirectory, Fsync};
 use sha2::{Digest, Sha256, Sha384};
 use std::net::Ipv4Addr;
@@ -103,6 +103,10 @@ fn ctx(root: &Path, mode: Mode) -> Arc<Ctx> {
 }
 
 fn src(host: &str, port: u16) -> BlindSource {
+    src_tls(host, port, None)
+}
+
+fn src_tls(host: &str, port: u16, tls: Option<PgTlsCfg>) -> BlindSource {
     BlindSource::Postgres {
         host: host.into(),
         port: Some(port),
@@ -110,7 +114,7 @@ fn src(host: &str, port: u16) -> BlindSource {
         user: "me".into(),
         password_secret: "pg".into(),
         tables: vec!["customers".into()],
-        tls: None,
+        tls,
     }
 }
 
@@ -313,6 +317,36 @@ async fn verified_tls_reaches_startup() {
     assert_eq!(e, "the database connection ended early");
 }
 
+/// The policy's `tls` reaches the connector: `pg_source` with a policy
+/// source naming the CA file and `server_name` shakes hands and sends the
+/// StartupMessage over TLS.
+#[tokio::test]
+async fn policy_tls_reaches_the_connector() {
+    let _seam = SEAM.read().await;
+    let t = scratch();
+    let c = ctx(t.path(), Mode::Personal);
+    let ca = ca();
+    let (port, saw, task) = server(Some(leaf(&ca, &["db.test"]))).await;
+    let cfg = PgTlsCfg {
+        ca_file: write_ca(t.path(), &ca.pem).to_str().unwrap().to_string(),
+        server_name: Some("db.test".into()),
+    };
+    let e = tokio::time::timeout(
+        Duration::from_secs(20),
+        pg::pg_source(&c, &src_tls("127.0.0.1", port, Some(cfg))),
+    )
+    .await
+    .expect("pg_source hung")
+    .expect_err("the fake server closes after the StartupMessage");
+    finished(task).await;
+    assert!(saw.tls.load(Ordering::SeqCst), "no TLS handshake");
+    assert!(
+        saw.startup.load(Ordering::SeqCst),
+        "no StartupMessage over TLS"
+    );
+    assert_eq!(e, "the database connection ended early");
+}
+
 /// A server certificate from a CA the file does not hold (as a public CA
 /// would be) is untrusted: no system roots, no StartupMessage.
 #[tokio::test]
@@ -452,7 +486,7 @@ async fn empty_ca_file_refused() {
         ca_file,
         server_name: None,
     };
-    // Port 9 on loopback: nothing is listening; the CA is refused first.
+    // A remote host that is never reached: the CA is refused first.
     assert_eq!(refused(&c, "db.example.test", 9, &opts).await, CA_BAD);
     let junk = write_ca(t.path(), "not a certificate\n");
     assert_eq!(pg_tls::load_ca(&junk, false).unwrap_err(), CA_BAD);

@@ -525,6 +525,9 @@ impl BlindDataset {
                     ));
                 }
                 None => {}
+                Some(_) if host.starts_with('/') => {
+                    return Err(format!("[[blind.dataset]] {n}: tls needs a TCP host"));
+                }
                 Some(t) => {
                     if !t.ca_file.starts_with('/') {
                         return Err(format!(

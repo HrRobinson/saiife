@@ -157,7 +157,7 @@ What the refusals mean:
 | --- | --- |
 | the database's TLS certificate is not trusted (check [blind.dataset] tls.ca_file and the host name) | `ca_file` holds the right CA; the host or `server_name` is a name on the certificate |
 | the database does not accept TLS | `ssl = on` in the server's `postgresql.conf` |
-| the database cannot bind the login to TLS (it needs SCRAM-SHA-256-PLUS) | the user's password is SCRAM; no pooler in between that lacks SCRAM-SHA-256-PLUS |
+| the database cannot bind the login to TLS (it needs SCRAM-SHA-256-PLUS) | the user's password is SCRAM; no pooler in between that lacks SCRAM-SHA-256-PLUS; the server certificate is signed with RSA (PKCS#1) or ECDSA (one signed with RSA-PSS or Ed25519 cannot bind the login) |
 | tls.ca_file is not a usable CA file | the path is absolute, the file is PEM certificates, and (locked mode) root's |
 
 ## Asking

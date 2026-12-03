@@ -14,7 +14,7 @@ use rustls_pki_types::pem::PemObject;
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 use std::future::Future;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -69,13 +69,22 @@ pub fn load_ca(path: &Path, locked: bool) -> Result<RootCertStore, &'static str>
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return Err(CA_BAD);
     }
+    // Locked: never through a symlink, and the open file itself is root's
+    // and writable by root only (on top of the path check above).
+    let mut flags = rustix::fs::OFlags::NONBLOCK;
+    if locked {
+        flags |= rustix::fs::OFlags::NOFOLLOW;
+    }
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .custom_flags(flags.bits() as i32)
         .open(path)
         .map_err(|_| CA_BAD)?;
     let m = f.metadata().map_err(|_| CA_BAD)?;
     if !m.is_file() || m.len() > CA_MAX_BYTES {
+        return Err(CA_BAD);
+    }
+    if locked && (m.uid() != 0 || m.mode() & 0o022 != 0) {
         return Err(CA_BAD);
     }
     let mut buf = Vec::new();
@@ -186,7 +195,10 @@ where
     /// The name checked is the connector's own (the policy's), not the
     /// `domain` tokio-postgres passes. Called once per address tried, so
     /// the record starts over: the outcome is the last attempt's, as the
-    /// error tokio-postgres returns is.
+    /// error tokio-postgres returns is. tokio-postgres calls it only after
+    /// a TCP connect succeeded, so when a later address fails at TCP the
+    /// record is still an earlier address's: the text may then name the
+    /// wrong cause, but it is always a refusal.
     fn make_tls_connect(&mut self, _domain: &str) -> Result<PgTls, TlsFail> {
         record(&self.outcome, TlsOutcome::NotStarted);
         Ok(self.clone())

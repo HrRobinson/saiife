@@ -1413,6 +1413,19 @@ fn ca_file_must_be_absolute() {
 }
 
 #[test]
+fn tls_needs_a_tcp_host() {
+    let e = blind_err(
+        &pg_tls("/run/postgresql", ", tls = { ca_file = \"/ca.pem\" }"),
+        &[],
+    );
+    assert!(
+        e.contains("[[blind.dataset]] pg: tls needs a TCP host"),
+        "{e}"
+    );
+    assert!(!e.contains("/run/postgresql"), "{e}");
+}
+
+#[test]
 fn tls_unknown_key_refused() {
     let e = blind_err(
         &pg_tls(
