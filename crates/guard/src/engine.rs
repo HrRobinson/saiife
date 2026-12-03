@@ -2797,7 +2797,17 @@ fn git_env_unknowable(raw_cmd: &str, segments: &[Vec<Word>]) -> bool {
             return true;
         }
     }
-    if !raw_cmd.to_ascii_lowercase().contains("git") {
+    // Judge the dequoted words, not the raw text: `g""it`, `\git` and `$G`
+    // all name git without the letters appearing in a row in `raw_cmd`.
+    // A `$` anywhere may expand to git (`$G push`): fail closed on it too.
+    let names_git = raw_cmd.contains('$')
+        || raw_cmd.contains('`')
+        || segments.iter().flatten().any(|w| {
+            w.has_substitution
+                || w.text.contains('$')
+                || w.text.to_ascii_lowercase().contains("git")
+        });
+    if !names_git {
         return false;
     }
     let word = |names: &[&str]| {
@@ -2832,6 +2842,9 @@ fn comparison(body: &[u8], k: usize) -> bool {
 /// …)? A comparison (`==`, `<=`, `>=`, `!=`) does not. An unclosed one
 /// counts.
 fn arithmetic_assignment(raw: &str) -> bool {
+    if other_arithmetic_assignment(raw) {
+        return true;
+    }
     let mut i = 0;
     while let Some(at) = raw[i..].find("((") {
         let start = i + at + 2;
@@ -2848,6 +2861,38 @@ fn arithmetic_assignment(raw: &str) -> bool {
         i = end.max(start);
         if i >= raw.len() {
             break;
+        }
+    }
+    false
+}
+
+/// Other arithmetic contexts that can assign: `$[…]`, an `=` in a `name[…]`
+/// subscript or a `${x:…}` offset, and `[[ … -eq … ]]` with an `=` operand.
+/// Read off the raw text: fail closed.
+fn other_arithmetic_assignment(raw: &str) -> bool {
+    if raw.contains("$[") {
+        return true;
+    }
+    let b = raw.as_bytes();
+    for (at, _) in raw.match_indices('[') {
+        let after_name = at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_');
+        if after_name && raw[at..].split(']').next().is_some_and(|s| s.contains('=')) {
+            return true;
+        }
+    }
+    for (at, _) in raw.match_indices("${") {
+        let body = raw[at..].split('}').next().unwrap_or("");
+        if body.contains(':') && body.contains('=') {
+            return true;
+        }
+    }
+    for (at, _) in raw.match_indices("[[") {
+        let body = raw[at..].split("]]").next().unwrap_or("");
+        let cmp = body
+            .split_whitespace()
+            .any(|w| matches!(w, "-eq" | "-ne" | "-lt" | "-gt" | "-le" | "-ge"));
+        if cmp && body.contains('=') {
+            return true;
         }
     }
     false
@@ -4931,6 +4976,23 @@ reason = "other pack says no"
         assert!(!g.evaluate("LANG=C git status").is_deny());
         // A variable off git's inert list fails closed (`globalopts`).
         assert!(g.evaluate("FOO=1 git status").is_deny());
+    }
+
+    #[test]
+    fn git_env_unknowable_by_spelling_and_arithmetic_forms() {
+        let g = test_engine();
+        for cmd in [
+            r#"for i in 1; do g""it push; done; GIT_DIR=/x"#,
+            r#"for i in 1; do \git push; done; GIT_DIR=/x"#,
+            r#"for i in 1; do $G push; done; GIT_DIR=/x"#,
+            "git status; echo $[ X = 1 ]",
+            "git status; a[X=1]=2",
+            "git status; echo ${y:X=1:2}",
+            "git status; [[ 1 -eq X=1 ]]",
+            "git -C a --work-tree=~bob status",
+        ] {
+            assert!(g.evaluate(cmd).is_deny(), "expected DENY for {cmd:?}");
+        }
     }
 
     // `cd $(x)` is unjudged only on POSIX: under Windows style what the reader cannot

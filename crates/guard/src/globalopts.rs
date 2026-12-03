@@ -268,8 +268,7 @@ pub fn strip(program: &str, args: &[String]) -> Parsed {
                     let names_dir = ["--work-tree", "--git-dir"]
                         .iter()
                         .any(|o| word == o || word.starts_with(&format!("{o}=")));
-                    relative_dir |= names_dir
-                        && value.is_none_or(|v| !v.starts_with('/') && !v.starts_with('~'));
+                    relative_dir |= names_dir && value.is_none_or(|v| !absolute_dir(v));
                 }
                 i += n;
             }
@@ -288,6 +287,18 @@ pub fn strip(program: &str, args: &[String]) -> Parsed {
     } else {
         Parsed::Stripped(args[i..].to_vec())
     }
+}
+
+/// Only these read as absolute: `/…`, `~`, `~/…`, `$HOME`, `${HOME}`, each
+/// optionally followed by `/…`. `~name` and anything else is relative.
+fn absolute_dir(v: &str) -> bool {
+    if v.starts_with('/') {
+        return true;
+    }
+    ["~", "$HOME", "${HOME}"].iter().any(|p| {
+        v.strip_prefix(p)
+            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    })
 }
 
 fn unknown(tool: &Tool, word: &str) -> Parsed {
@@ -688,6 +699,8 @@ mod tests {
             "-C a --work-tree b status",
             "--git-dir=.git -C a status",
             "-C a --git-dir .git status",
+            "-C a --work-tree=~bob status",
+            "-C a --work-tree=$HOMEX status",
         ] {
             assert!(
                 matches!(stripped("git", line), Parsed::Unknown(_)),
