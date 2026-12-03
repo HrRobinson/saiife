@@ -106,6 +106,37 @@ fn setup_unknown_agent_fails_but_later_steps_run() {
     assert!(last_line(&text).starts_with("Next: "), "{text}");
 }
 
+/// A mistyped `--agent` fails the agents step and guards no agent the
+/// person did not name, even one on PATH.
+#[test]
+fn setup_mistyped_agent_does_not_guard_path_agents() {
+    let env = Env::new(&["claude"]);
+    let out = env.saiife(&["setup", "--yes", "--no-demo", "--agent", "cluade"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert!(
+        !env.root().join(".claude/settings.json").exists(),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// With `saiife` off PATH the hooks cannot run: `--json` says so in the
+/// guard step instead of claiming the project is guarded.
+#[test]
+fn setup_json_reports_hooks_that_cannot_run() {
+    let env = Env::bare(&["claude"]);
+    let out = env.saiife(&["setup", "--yes", "--no-demo", "--json"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let v: serde_json::Value =
+        serde_json::from_str(&stdout(&out)).unwrap_or_else(|e| panic!("{e}: {}", stdout(&out)));
+    let guard = &v["steps"][2];
+    assert_eq!(guard["id"], "guard");
+    assert_eq!(guard["status"], "failed");
+    let line = guard["line"].as_str().unwrap();
+    assert!(line.contains("not on your PATH"), "{line}");
+    assert!(!line.contains("this project is guarded"), "{line}");
+}
+
 /// The developer hook judging one Bash command: its exit code.
 fn hook_verdict(env: &Env, command: &str) -> i32 {
     let payload = serde_json::json!({

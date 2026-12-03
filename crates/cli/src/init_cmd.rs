@@ -94,6 +94,7 @@ pub fn run(
     let mut print = |line: &str| outln!("{line}");
     let opts = RunOpts {
         allow_no_agent: false,
+        detect: true,
     };
     ExitCode::from(
         run_with(
@@ -114,15 +115,29 @@ pub struct RunOpts {
     /// No agent named and none on PATH: write the project config anyway
     /// (guarded for when one is installed) instead of exiting 2.
     pub allow_no_agent: bool,
+    /// No agent named: look for the supported agents on PATH. `false`: no
+    /// agent named means no agent hook (the caller resolved the agents).
+    pub detect: bool,
 }
 
 /// What [`run_with`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunOutcome {
     /// The exit code `saiife init` returns.
     pub code: u8,
     /// Whether any file was created or changed (false: already set up).
     pub changed: bool,
+    /// The PATH warning init printed, if any.
+    pub path_problem: Option<PathProblem>,
+}
+
+/// Why the project hooks may not run this binary (the warning text included).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathProblem {
+    /// No `saiife` on PATH: the hooks cannot run, nothing is guarded.
+    NotOnPath(String),
+    /// The hooks will run another `saiife` than this one.
+    OtherBinary(String),
 }
 
 impl RunOutcome {
@@ -130,6 +145,7 @@ impl RunOutcome {
         RunOutcome {
             code,
             changed: false,
+            path_problem: None,
         }
     }
 }
@@ -162,7 +178,9 @@ pub fn run_with(
     }
 
     // Which agents.
-    let agents = if agent_names.is_empty() {
+    let agents = if agent_names.is_empty() && !opts.detect {
+        Vec::new()
+    } else if agent_names.is_empty() {
         let found = detect_agents();
         // Locked mode still writes the project config (its packs apply).
         if found.is_empty() && locked.is_none() && !opts.allow_no_agent {
@@ -174,10 +192,10 @@ pub fn run_with(
         }
         found
     } else {
-        let mut out = Vec::new();
+        let mut chosen = Vec::new();
         for name in agent_names {
             match Agent::from_name(name) {
-                Some(a) if !out.contains(&a) => out.push(a),
+                Some(a) if !chosen.contains(&a) => chosen.push(a),
                 Some(_) => {}
                 None => {
                     eprintln!("saiife: unknown agent {name:?} (choose claude, codex or gemini)");
@@ -185,7 +203,7 @@ pub fn run_with(
                 }
             }
         }
-        out
+        chosen
     };
 
     // Which packs.
@@ -402,8 +420,13 @@ pub fn run_with(
         say!(out, "\n{w}");
     }
     // The PATH matters only to project hooks.
-    if locked.is_none() || !installed.is_empty() {
-        path_warning(&exe, out);
+    let path_problem = if locked.is_none() || !installed.is_empty() {
+        path_warning(&exe)
+    } else {
+        None
+    };
+    if let Some(PathProblem::NotOnPath(w) | PathProblem::OtherBinary(w)) = &path_problem {
+        say!(out, "\n{w}");
     }
     if !installed.is_empty() {
         say!(out, "\nNext steps:");
@@ -415,27 +438,27 @@ pub fn run_with(
     RunOutcome {
         code: u8::from(failed),
         changed,
+        path_problem,
     }
 }
 
 /// The hooks run whatever `saiife` is on PATH. Say so plainly when that is
 /// nothing, or a different binary.
-fn path_warning(exe: &Path, out: &mut dyn FnMut(&str)) {
+fn path_warning(exe: &Path) -> Option<PathProblem> {
     match which("saiife").map(|p| std::fs::canonicalize(&p).unwrap_or(p)) {
-        None => say!(
-            out,
-            "\nWARNING: `saiife` is not on your PATH, so the agents cannot run the hook and \
+        None => Some(PathProblem::NotOnPath(
+            "WARNING: `saiife` is not on your PATH, so the agents cannot run the hook and \
              their actions are NOT guarded. Put saiife in a PATH directory (e.g. ~/.local/bin), \
              then run `saiife init` again."
-        ),
-        Some(p) if p != exe => say!(
-            out,
-            "\nWARNING: the hooks will run {} (the saiife on your PATH), not this binary ({}). \
+                .to_string(),
+        )),
+        Some(p) if p != exe => Some(PathProblem::OtherBinary(format!(
+            "WARNING: the hooks will run {} (the saiife on your PATH), not this binary ({}). \
              Run `saiife init` with the saiife on your PATH.",
             saiife_win::display::shown(&p),
             saiife_win::display::shown(exe)
-        ),
-        Some(_) => {}
+        ))),
+        Some(_) => None,
     }
 }
 

@@ -292,8 +292,12 @@ fn guard(ctx: &Ctx) -> (StepResult, Vec<String>) {
                 .map(str::to_string),
         )
     };
+    // The agents step resolved the agents: an empty list means no agent
+    // hook, never "whatever is on PATH" (a mistyped --agent must not guard
+    // agents the person did not name).
     let opts = init_cmd::RunOpts {
         allow_no_agent: true,
+        detect: false,
     };
     let outcome = init_cmd::run_with(
         &ctx.builtin,
@@ -303,14 +307,13 @@ fn guard(ctx: &Ctx) -> (StepResult, Vec<String>) {
         opts,
         &mut collect,
     );
-    let (status, line) = match outcome {
-        o if o.code != 0 => (
-            StepStatus::Failed,
-            "could not guard this project (see the error above); fix it, then run `saiife setup` again".to_string(),
-        ),
-        o if o.changed => (StepStatus::Done, "this project is guarded".to_string()),
-        _ => (StepStatus::Done, "already set up".to_string()),
-    };
+    let (status, line) = guard_result(&outcome);
+    // The PATH warning is in the step line; do not print it twice.
+    if let Some(init_cmd::PathProblem::NotOnPath(w) | init_cmd::PathProblem::OtherBinary(w)) =
+        &outcome.path_problem
+    {
+        lines.retain(|l| l.trim() != w.trim());
+    }
     (
         StepResult {
             id: "guard",
@@ -319,6 +322,31 @@ fn guard(ctx: &Ctx) -> (StepResult, Vec<String>) {
         },
         lines,
     )
+}
+
+/// The guard step's status and line for what init did. It never says
+/// "guarded" when init warned that the hooks cannot run.
+fn guard_result(o: &init_cmd::RunOutcome) -> (StepStatus, String) {
+    use init_cmd::PathProblem;
+    if o.code != 0 {
+        return (
+            StepStatus::Failed,
+            "could not guard this project (see the error above); fix it, then run `saiife setup` again".into(),
+        );
+    }
+    let done = if o.changed {
+        "this project is guarded"
+    } else {
+        "already set up"
+    };
+    match &o.path_problem {
+        None => (StepStatus::Done, done.into()),
+        Some(PathProblem::NotOnPath(w)) => (
+            StepStatus::Failed,
+            format!("hooks written, but they cannot run: {}", w.trim()),
+        ),
+        Some(PathProblem::OtherBinary(w)) => (StepStatus::Done, format!("{done}; {}", w.trim())),
+    }
 }
 
 /// The one next step.
@@ -389,6 +417,42 @@ mod tests {
         assert_eq!(ids, ["packs", "rules", "demo", "approval"]);
         assert_eq!(steps[2].status, StepStatus::Skipped);
         assert_eq!(steps[2].line, "skipped (--no-demo)");
+    }
+
+    fn outcome(
+        code: u8,
+        changed: bool,
+        path_problem: Option<init_cmd::PathProblem>,
+    ) -> init_cmd::RunOutcome {
+        init_cmd::RunOutcome {
+            code,
+            changed,
+            path_problem,
+        }
+    }
+
+    #[test]
+    fn guard_line_follows_what_init_did() {
+        use init_cmd::PathProblem::{NotOnPath, OtherBinary};
+        assert_eq!(
+            guard_result(&outcome(0, true, None)),
+            (StepStatus::Done, "this project is guarded".into())
+        );
+        assert_eq!(
+            guard_result(&outcome(0, false, None)),
+            (StepStatus::Done, "already set up".into())
+        );
+        assert_eq!(guard_result(&outcome(1, true, None)).0, StepStatus::Failed);
+        let (status, line) = guard_result(&outcome(0, true, Some(NotOnPath("WARNING: x".into()))));
+        assert_eq!(status, StepStatus::Failed);
+        assert!(
+            line.contains("WARNING: x") && !line.contains("guarded"),
+            "{line}"
+        );
+        let (status, line) =
+            guard_result(&outcome(0, false, Some(OtherBinary("WARNING: y".into()))));
+        assert_eq!(status, StepStatus::Done);
+        assert_eq!(line, "already set up; WARNING: y");
     }
 
     #[test]
