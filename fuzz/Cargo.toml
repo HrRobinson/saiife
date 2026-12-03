@@ -16,7 +16,7 @@ saiife-broker = { path = "../crates/broker" }
 saiife-daemon = { path = "../crates/daemon" }
 saiife-org = { path = "../crates/org" }
 saiife-touch = { path = "../crates/touch" }
-serde_json = "1"
+serde_json = "=1.0.154"
 
 # Its own project: not part of the workspace (the root Cargo.toml excludes it).
 [workspace]
