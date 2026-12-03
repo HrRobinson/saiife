@@ -266,12 +266,20 @@ fn guest_text(s: &str) -> String {
 /// `...`). ASCII `-` and `...`: the phone app signs only text in its
 /// showable set (CLI-T7), which has no U+2212 or U+2026.
 pub fn summary(id: &BoxId, r: &Review) -> String {
+    summary_with(id, r, &[]).0
+}
+
+/// [`summary`] and the land record's `shown` (M4, an allowlist):
+/// [`SHOWN_ALL`](saiife_touch::SHOWN_ALL) only when the summary is uncut,
+/// else [`SHOWN_PART`](saiife_touch::SHOWN_PART), which the app never signs
+/// (a long path could push the real flags past the cut).
+pub fn summary_shown(id: &BoxId, r: &Review) -> (String, &'static str) {
     summary_with(id, r, &[])
 }
 
-/// [`summary`], naming the git-config paths (escaped) that land (R-T6e)
-/// before the flags, so the cut never drops them first.
-fn summary_with(id: &BoxId, r: &Review, git: &[String]) -> String {
+/// [`summary_shown`], naming the git-config paths (escaped) that land
+/// (R-T6e) before the flags, so the cut never drops them first.
+fn summary_with(id: &BoxId, r: &Review, git: &[String]) -> (String, &'static str) {
     let files = &r.summary.files;
     let added: u64 = files.iter().map(|f| u64::from(f.added)).sum();
     let removed: u64 = files.iter().map(|f| u64::from(f.removed)).sum();
@@ -294,12 +302,14 @@ fn summary_with(id: &BoxId, r: &Review, git: &[String]) -> String {
         s.push_str(&flagged.join(", "));
     }
     if s.chars().count() > MAX_SUMMARY {
-        // ASCII "...", not U+2026: the cut summary stays in the app's
-        // showable set (CLI-T7), so a long land is still app-signable.
+        // ASCII "...", not U+2026, for the screens that show it; but a cut
+        // summary hides part of the land, so it is shown in part (M4) and
+        // only the machine or the web Workspace approves it.
         s = s.chars().take(MAX_SUMMARY - 3).collect();
         s.push_str("...");
+        return (s, saiife_touch::SHOWN_PART);
     }
-    s
+    (s, saiife_touch::SHOWN_ALL)
 }
 
 /// The fields a `land` touch binds (plan 26's reserved names).
@@ -811,8 +821,9 @@ impl Lands {
                 i = id.as_str()
             )));
         }
-        let summary = summary_with(id, &land, &git);
+        let (summary, shown) = summary_with(id, &land, &git);
         let mut fields = fields(id, &cached.base, &land);
+        fields.insert(saiife_touch::SHOWN.into(), shown.into());
         if !git.is_empty() {
             fields.insert("git_config".into(), "allowed".into());
         }
@@ -1200,8 +1211,9 @@ impl Lands {
             review::escape(remote)
         );
         if summary.chars().count() > MAX_SUMMARY {
-            summary = summary.chars().take(MAX_SUMMARY - 1).collect();
-            summary.push('\u{2026}');
+            // ASCII "...": every signed summary stays in the showable set.
+            summary = summary.chars().take(MAX_SUMMARY - 3).collect();
+            summary.push_str("...");
         }
         let fields = BTreeMap::from([
             ("repo".to_string(), rec.repo.clone()),
@@ -1302,8 +1314,8 @@ impl Lands {
         };
         let mut d = review::escape(detail);
         if d.chars().count() > MAX_SUMMARY {
-            d = d.chars().take(MAX_SUMMARY - 1).collect();
-            d.push('\u{2026}');
+            d = d.chars().take(MAX_SUMMARY - 3).collect();
+            d.push_str("...");
         }
         let mut r = self.record(&ctx, "push", &req.id, Some(req.owner));
         if !ok {

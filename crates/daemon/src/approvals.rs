@@ -490,6 +490,9 @@ pub fn action_record(
                     f.insert(k.into(), v.clone());
                 }
             }
+            // The input is the exact command (its hash is checked when the
+            // request is made) and every field is whole (M4: an allowlist).
+            f.insert(saiife_touch::SHOWN.into(), saiife_touch::SHOWN_ALL.into());
         }
     }
     saiife_touch::ActionRecord {
@@ -1403,12 +1406,14 @@ mod tests {
             ("input", "git push --force"),
             ("scope", "/p"),
             ("ask_rule", "core.git/push-force"),
+            ("shown", "all"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
         assert_eq!(a.fields, want);
         assert_eq!(a.summary, reauth_detail(&c));
+        assert!(a.signable());
     }
 
     /// WYSIWYS: the signed action shows what the request sends (target,
@@ -1478,9 +1483,11 @@ mod tests {
             s.starts_with(r#"{"memo":"xxx"#) && s.ends_with("..."),
             "{s}"
         );
-        // A command request is as before: no body fields, no `shown`.
+        // A command request: no body fields, and `shown = all` (M4: the
+        // exact command and every field are whole).
         let c = rec(&from_json(command_json()));
-        assert!(!c.fields.contains_key("shown"));
+        assert!(!c.fields.contains_key("body"));
+        assert_eq!(c.fields["shown"], "all");
     }
 
     /// The guard approval vectors the phone app is pinned to

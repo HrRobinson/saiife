@@ -117,9 +117,10 @@ impl<'de> Deserialize<'de> for TouchClass {
 ///
 /// `fields` carry the policy-relevant detail. Box plans use `repo`,
 /// `base_commit`, `target_ref`, `diff_sha256` and `remote` (reserved names).
-/// [`SHOWN`] (`shown`) is reserved too: `part` says the fields show only
-/// part of what the action sends (a cut body summary), so the app may not
-/// sign it. `expires_at` is in Unix seconds.
+/// [`SHOWN`] (`shown`) is reserved too: `all` says the summary and the
+/// fields show every signed byte uncut, and only then may the app sign it;
+/// `part` (a cut summary or body) or no `shown` at all is not app-signable.
+/// `expires_at` is in Unix seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionRecord {
     pub instance_id: [u8; 16],
@@ -132,7 +133,7 @@ pub struct ActionRecord {
 }
 
 /// The reserved field that says whether the fields show the whole action:
-/// [`SHOWN_PART`] makes the action not app-signable.
+/// only [`SHOWN_ALL`] makes the action app-signable (an allowlist).
 pub const SHOWN: &str = "shown";
 /// [`SHOWN`]'s value when the fields show the whole action.
 pub const SHOWN_ALL: &str = "all";
@@ -200,18 +201,17 @@ impl ActionRecord {
         }
     }
 
-    /// Whether the app may show and sign this action: the class and the field
-    /// keys are showable names, the summary and the values showable texts,
-    /// and no [`SHOWN`] field says the fields show only part of it.
+    /// Whether the app may show and sign this action (an allowlist, M4): the
+    /// [`SHOWN`] field says [`SHOWN_ALL`] (the builder sets it only when every
+    /// signed byte is shown uncut), the class is a showable name, the summary
+    /// a showable text, and every field a showable field (L19: ASCII unless
+    /// its key is free text). A record without `shown` is not signable.
     pub fn signable(&self) -> bool {
-        use crate::showable::{showable_name, showable_text};
-        self.fields.get(SHOWN).map(String::as_str) != Some(SHOWN_PART)
+        use crate::showable::{showable_field, showable_name, showable_text};
+        self.fields.get(SHOWN).map(String::as_str) == Some(SHOWN_ALL)
             && showable_name(self.class.name())
             && showable_text(&self.summary)
-            && self
-                .fields
-                .iter()
-                .all(|(k, v)| showable_name(k) && showable_text(v))
+            && self.fields.iter().all(|(k, v)| showable_field(k, v))
     }
 }
 
@@ -303,23 +303,56 @@ mod tests {
         assert!(serde_json::from_str::<SignedAction>(&j.replace('}', ",\"x\":1}")).is_err());
     }
 
+    fn shown_all() -> ActionRecord {
+        let mut a = fixture();
+        a.fields.insert(SHOWN.into(), SHOWN_ALL.into());
+        a
+    }
+
+    /// M4: `shown = all` is an allowlist. A record without it (or with any
+    /// other value) is not app-signable.
+    #[test]
+    fn signable_needs_shown_all() {
+        assert!(!fixture().signable(), "no shown field");
+        assert!(shown_all().signable());
+        for v in ["part", "", "ALL", "all "] {
+            let mut a = fixture();
+            a.fields.insert(SHOWN.into(), v.into());
+            assert!(!a.signable(), "{v:?}");
+        }
+    }
+
+    /// L19: values outside the wide keys are ASCII.
+    #[test]
+    fn signable_ascii_outside_wide_fields() {
+        let mut a = shown_all();
+        a.fields.insert("service".into(), "erp\u{0131}".into());
+        assert!(!a.signable());
+        let mut a = shown_all();
+        a.fields.insert("param.memo".into(), "caf\u{e9}".into());
+        assert!(a.signable());
+        let mut a = shown_all();
+        a.summary = "#42 caf\u{e9}".into();
+        assert!(a.signable());
+    }
+
     #[test]
     fn signable_rejects_bad_field() {
-        assert!(fixture().signable());
-        let mut a = fixture();
+        assert!(shown_all().signable());
+        let mut a = shown_all();
         a.summary = "a\u{202E}b".into();
         assert!(!a.signable());
-        let mut a = fixture();
+        let mut a = shown_all();
         a.fields.insert("service".into(), "e\u{0301}".into());
         assert!(!a.signable());
-        let mut a = fixture();
+        let mut a = shown_all();
         a.fields.insert("Bad".into(), "x".into());
         assert!(!a.signable());
-        let mut a = fixture();
+        let mut a = shown_all();
         a.class = TouchClass::Land;
         assert!(a.signable());
         // `shown = part`: the fields show only part of the action.
-        let mut a = fixture();
+        let mut a = shown_all();
         a.fields.insert(SHOWN.into(), SHOWN_PART.into());
         assert!(!a.signable());
         a.fields.insert(SHOWN.into(), SHOWN_ALL.into());

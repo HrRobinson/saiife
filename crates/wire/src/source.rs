@@ -638,6 +638,13 @@ mod tests {
             "9759e53f34fc0f4308fe8e0d10a32b4bd0e0d85365c969948afca55866496db6"
         );
         assert_eq!(v.short_code, "918949");
+        // Without `shown = all` nothing is app-signable (M4, an allowlist).
+        assert!(!p.record.signable());
+        let mut p = p;
+        p.record
+            .fields
+            .insert(saiife_touch::SHOWN.into(), saiife_touch::SHOWN_ALL.into());
+        let v = p.view();
         // Signable text, but not a land: the app key cannot touch it.
         assert!(p.record.signable());
         assert!(!v.app_signable);

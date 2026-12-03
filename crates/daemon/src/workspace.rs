@@ -363,6 +363,13 @@ impl Workspace {
         if let Some(c) = held {
             if add(&c).is_ok() {
                 device.touch_credentials = vec![b64::enc(&c.id)];
+                // M3: the label of an app touch key, as attested at pairing.
+                if c.rp_id == saiife_touch::APP_RP_ID {
+                    let a = c
+                        .app_attest
+                        .unwrap_or(saiife_touch::AppKeyAttestation::NONE);
+                    device.touch_key = Some(a.label().into());
+                }
             }
         }
         let mut next = g.devices.clone();
@@ -631,6 +638,7 @@ mod tests {
                 added_at: 1,
                 touch_credentials: vec![],
                 read_key: None,
+                touch_key: None,
             }],
         };
         std::fs::write(dir.join(DEVICES_FILE), list.to_bytes()).unwrap();

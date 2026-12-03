@@ -4,6 +4,7 @@
 //! test binaries that pair or touch with the app key.
 
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use saiife_wire::attest::testing as attest;
 use saiife_wire::sig::TestDevice;
 use saiife_wire::{b64, pair};
 use serde_json::{json, Value};
@@ -30,11 +31,15 @@ pub fn app_key_with(pair_id: &str, d: &TestDevice, kp: &EcdsaKeyPair) -> (pair::
     let pop = kp
         .sign(&rng, &[pair::APP_KEY_POP_DOMAIN, msg.as_slice()].concat())
         .unwrap();
+    let ch = saiife_wire::attest::attestation_challenge(pair_id, &d.public_raw());
     let key = pair::AppKey {
         public_key: b64::enc(&touch_pub),
         credential_id: b64::enc(&saiife_touch::app_credential_id(&touch_pub)),
         pop_sig: b64::enc(pop.as_ref()),
         device_sig: b64::enc(&d.sign_domain(pair::APP_KEY_SIG_DOMAIN, &msg)),
+        // A TEE key that needs the biometric per use, under the test root
+        // the `test-attest` build trusts (M3).
+        attestation: attest::chain_b64(&touch_pub, &attest::Opts::good(&ch)),
     };
     (key, touch_pub)
 }

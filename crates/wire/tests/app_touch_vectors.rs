@@ -9,8 +9,9 @@ use ring::signature::{
     ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING,
 };
 use saiife_touch::{
-    app_credential, app_credential_id, app_origin, challenge, short_code, showable_name,
-    showable_text, verify, Assertion, SignedAction, APP_RP_ID,
+    app_credential, app_credential_id, app_origin, challenge, short_code, showable_field,
+    showable_name, showable_text, verify, AppKeyAttestation, Assertion, KeySecurity, SignedAction,
+    APP_RP_ID,
 };
 use saiife_wire::b64;
 use saiife_wire::frame::TouchProof;
@@ -272,6 +273,12 @@ fn check_signed_entry(v: &Value, t: &Value) {
         "2026-12-01T00:00:00Z",
     )
     .unwrap();
+    // As the machine stores it when the key's attestation verified (M3).
+    let mut cred = cred;
+    cred.app_attest = Some(AppKeyAttestation {
+        security: KeySecurity::StrongBox,
+        user_auth: true,
+    });
     let asr = Assertion::WebAuthn {
         credential_id: b64::dec(&proof.credential_id).unwrap(),
         auth_data: b64::dec(&proof.authenticator_data).unwrap(),
@@ -291,6 +298,120 @@ fn check_signed_entry(v: &Value, t: &Value) {
         rec.expires_at + 1
     )
     .is_err());
+}
+
+/// M4: a land with a cut summary is `shown = part`: not app-signable.
+#[test]
+fn app_land_part_vector() {
+    let v: Value = serde_json::from_str(VECTOR).unwrap();
+    let u = &v["land_part"];
+    let rec = record(&u["action"]);
+    assert_eq!(s(u, "canonical"), rec.canonical_action());
+    assert_eq!(
+        serde_json::from_value::<SignedAction>(u["signed_action"].clone()).unwrap(),
+        rec.signed_action()
+    );
+    assert_eq!(rec.fields["shown"], "part");
+    assert!(showable_text(&rec.summary));
+    assert_eq!(rec.summary.chars().count(), 512);
+    assert!(rec.summary.ends_with("..."));
+    assert!(!rec.signable());
+    assert_eq!(u["app_signable"], false);
+    // Every other signed land in the file says shown = all.
+    for k in ["touch", "unsignable"] {
+        assert_eq!(v[k]["action"]["fields"]["shown"], "all", "{k}");
+    }
+}
+
+/// L19: a non-wide field holding a letter beyond ASCII is not signable.
+#[test]
+fn app_approval_homoglyph_vector() {
+    let v: Value = serde_json::from_str(VECTOR).unwrap();
+    let u = &v["approval_homoglyph"];
+    let rec = record(&u["action"]);
+    assert_eq!(s(u, "canonical"), rec.canonical_action());
+    assert_eq!(rec.fields["shown"], "all");
+    assert!(rec.fields["target"].contains('\u{131}'));
+    assert!(rec.fields.values().all(|t| showable_text(t)));
+    assert!(!rec.signable());
+    assert_eq!(u["app_signable"], false);
+}
+
+/// L19: the per-field table the app checks itself against.
+#[test]
+fn app_signable_field_table_vector() {
+    let v: Value = serde_json::from_str(VECTOR).unwrap();
+    let rows = v["signable_field"].as_array().unwrap();
+    assert_eq!(rows, &signable_field_rows());
+    for r in rows {
+        let (k, t) = (s(r, "key"), s(r, "text"));
+        assert_eq!(
+            showable_field(&k, &t),
+            r["ok"].as_bool().unwrap(),
+            "{k}: {t:?}"
+        );
+    }
+}
+
+/// M3: the attestation challenge the touch key is made with.
+#[test]
+fn app_attest_challenge_vector() {
+    let v: Value = serde_json::from_str(VECTOR).unwrap();
+    let a = &v["attest_challenge"];
+    assert_eq!(s(a, "pair_id"), PAIR_ID);
+    assert_eq!(s(a, "device_pub"), s(&v["enrol"], "device_pub"));
+    let ch = saiife_wire::attest::attestation_challenge(PAIR_ID, &pt(a, "device_pub"));
+    assert_eq!(s(a, "challenge_hex"), hx(&ch));
+    assert_eq!(
+        s(a, "domain").as_bytes(),
+        saiife_wire::attest::ATTEST_CHALLENGE_DOMAIN
+    );
+}
+
+fn signable_field_rows() -> Vec<Value> {
+    let rows: [(&str, &str, bool); 14] = [
+        ("target", "POST https://api.example.com/v1", true),
+        ("target", "POST https://api.exampl\u{131}.com", false),
+        ("header.host", "\u{110}omain", false),
+        ("service", "caf\u{e9}", false),
+        ("diff_sha256", "\u{17f}", false),
+        ("body", "caf\u{e9}", true),
+        ("body_summary", "caf\u{e9}", true),
+        ("input", "caf\u{e9}", true),
+        ("project", "/home/caf\u{e9}", true),
+        ("scope", "/home/caf\u{e9}", true),
+        ("repo", "caf\u{e9}", true),
+        ("param.memo", "caf\u{e9}", true),
+        ("paramx", "caf\u{e9}", false),
+        ("param.memo", "a\u{202e}b", false),
+    ];
+    rows.iter()
+        .map(|(k, t, ok)| json!({"key": k, "text": t, "ok": ok}))
+        .collect()
+}
+
+/// Prints the M3/M4/L19 additions (`signable_field`, `attest_challenge`) for
+/// the file: `cargo test -p saiife-wire --test app_touch_vectors -- --ignored
+/// print_extras --nocapture`.
+#[test]
+#[ignore = "prints entries for the frozen file"]
+fn print_extras() {
+    let v: Value = serde_json::from_str(VECTOR).unwrap();
+    let dp = pt(&v["enrol"], "device_pub");
+    let ch = saiife_wire::attest::attestation_challenge(PAIR_ID, &dp);
+    println!(
+        "{}",
+        ascii_json(&json!({
+            "signable_field": signable_field_rows(),
+            "attest_challenge": {
+                "pair_id": PAIR_ID,
+                "device_pub": s(&v["enrol"], "device_pub"),
+                "domain": String::from_utf8(saiife_wire::attest::ATTEST_CHALLENGE_DOMAIN.to_vec()).unwrap(),
+                "challenge_hex": hx(&ch),
+                "note": "The app makes its touch key with setAttestationChallenge(SHA-256(domain || pair_id ASCII || device_pub)) and sends KeyStore.getCertificateChain as app_key.attestation (base64url DER, leaf first).",
+            },
+        }))
+    );
 }
 
 /// An action outside the signable set: its canonical form is pinned, and
@@ -382,6 +503,7 @@ fn generate() {
         credential_id: b64::enc(&app_credential_id(&tp)),
         pop_sig: sign_raw(&touch, APP_KEY_POP_DOMAIN, &mt),
         device_sig: sign_raw(&device, APP_KEY_SIG_DOMAIN, &mt),
+        attestation: vec![],
     };
     let read_key = ReadKey {
         public_key: b64::enc(&rp),
@@ -529,6 +651,7 @@ fn land_action() -> Value {
             "base_commit": "0123456789abcdef0123456789abcdef01234567",
             "target_ref": "saiife/box-b12",
             "diff_sha256": hx(&sha(b"diff")),
+            "shown": "all",
         },
         "nonce": hx(&std::array::from_fn::<u8, 32, _>(|i| 0xa0 + i as u8)),
         "expires_at": 1_800_000_000u64,
@@ -545,10 +668,43 @@ fn unsignable_land_action() -> Value {
         "fields": {
             "repo": "saiife-cli",
             "target_ref": "saiife/box-b13",
+            "shown": "all",
         },
         "nonce": hx(&[0xb0; 32]),
         "expires_at": 1_800_000_000u64,
     })
+}
+
+/// A land whose summary the daemon cut (M4): `shown = part`, so never
+/// app-signable even though every text is showable.
+fn land_part_action() -> Value {
+    let long = format!("land b14: 2 files (+2 -0); flagged: {}", "d".repeat(512));
+    let cut: String = long.chars().take(509).collect::<String>() + "...";
+    json!({
+        "instance_id": "000102030405060708090a0b0c0d0e0f",
+        "request_id": "44",
+        "class": "land",
+        "summary": cut,
+        "fields": {
+            "repo": "saiife-cli",
+            "base_commit": "0123456789abcdef0123456789abcdef01234567",
+            "target_ref": "saiife/box-b14",
+            "diff_sha256": hx(&sha(b"diff14")),
+            "shown": "part",
+        },
+        "nonce": hx(&[0xb4; 32]),
+        "expires_at": 1_800_000_000u64,
+    })
+}
+
+/// A guard approval whose target holds U+0131 (dotless i): a showable text,
+/// but a non-wide field must be ASCII (L19), so not app-signable.
+fn approval_homoglyph_action() -> Value {
+    let mut a = approval_action();
+    a["request_id"] = "9".into();
+    a["nonce"] = hx(&[0xc9; 32]).into();
+    a["fields"]["target"] = "POST https://api.str\u{131}pe.com/v1/refunds".into();
+    a
 }
 
 /// The body of the approval vector, and the SHA-256 of its bytes.
@@ -666,6 +822,8 @@ fn action_entries(touch: &EcdsaKeyPair, device_id: &str) -> Value {
         "touch": signed_entry(touch, device_id, land_action(), "authData counter is always 0 (StrongBox/TEE keys do not count). The daemon accepts this assertion every time it is verified; replay protection is the daemon's single-use challenge (nonce spend), expiry and epoch, never the counter. Verify with now < expires_at."),
         "unsignable": unsigned_entry(unsignable_land_action(), "The summary holds U+2190 (an arrow), outside the signable text set: the daemon sends app_signable false, the app must not sign it, and the daemon refuses an app-key touch for it (touch_not_signable). The machine and the web Workspace still approve it."),
         "approval": signed_entry(touch, device_id, approval_action(), "A guard approval (approval.approve of a connector call). The app shows every field: target is where it goes, body the exact body (masked as the approver sees it) whole, body_sha256 the SHA-256 of the bytes that will be sent; header.* and param.* what goes with it. shown = all: the fields show the whole call. The daemon sends only bytes that hash to body_sha256 (else body_changed)."),
+        "land_part": unsigned_entry(land_part_action(), "A land whose summary the daemon cut at 512 chars (a long path pushed the rest past the cut): shown = part. Only shown = all is app-signable (an allowlist): the daemon sends app_signable false and refuses an app-key touch (touch_not_signable); the machine or the web Workspace approves it."),
+        "approval_homoglyph": unsigned_entry(approval_homoglyph_action(), "A guard approval whose target holds U+0131 (dotless i). Every text is in the signable set, but only body, body_summary, input, project, scope, repo and param.* may hold letters beyond ASCII; every other field value is printable ASCII. So app_signable is false."),
         "approval_unsignable": unsigned_entry(approval_part_action(), "A guard approval whose body cannot be shown whole (over 512 chars, or chars outside the signable set): body_summary is a showable cut of it, body_sha256 the whole body's hash, and shown = part. An action with shown = part is never app-signable even though every text is showable: the daemon sends app_signable false and refuses an app-key touch (touch_not_signable); the app sends the approver to the web Workspace or the machine."),
     })
 }

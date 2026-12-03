@@ -12,6 +12,9 @@ path = "src/lib.rs"
 
 [features]
 fake = ["saiife-touch/soft"]
+# Tests only, never a release: trust a per-process test attestation root
+# (`attest::testing`) beside the pinned Google roots.
+test-attest = []
 
 [dependencies]
 # No new crates (2026-11-11): every version below is already in Cargo.lock.

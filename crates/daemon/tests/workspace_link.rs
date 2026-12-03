@@ -3555,6 +3555,101 @@ async fn pair_with_app_key_then_confirm_stores_credential() {
     assert_eq!(field(r, "app_key"), &json!(true), "{r}");
 }
 
+/// M3: an attested app key (a TEE key needing the biometric per use) is
+/// stored with its attestation; the device and the record say "hardware".
+#[tokio::test]
+async fn pair_with_attested_app_key_records_hardware() {
+    let (w, _link, _d, _tp) = paired_with_app_key().await;
+    let creds = w.ctx.touch.credentials_of(me());
+    let a = creds[0].app_attest.expect("attested");
+    assert_eq!(a.security, saiife_touch::KeySecurity::Tee);
+    assert!(a.user_auth);
+    assert_eq!(
+        w.ctx.workspace.devices()[0].touch_key.as_deref(),
+        Some("hardware")
+    );
+    let recs = records(&w);
+    let r = recs
+        .iter()
+        .find(|r| field(r, "action") == "pair_request")
+        .unwrap();
+    assert_eq!(field(r, "app_key_security"), "tee", "{r}");
+    assert_eq!(field(r, "app_key_user_auth"), &json!(true), "{r}");
+    let d = control(&w, saiife_ipc::msg::OP_WORKSPACE_DEVICES, json!({})).await;
+    assert_eq!(d["devices"][0]["touch_key"], "hardware", "{d}");
+}
+
+/// M3: an app key without a chain that verifies (an emulator, a software
+/// keystore) still pairs, labelled "not_hardware", and its touches cannot
+/// approve a class that needs UV, whatever its authData says.
+#[tokio::test]
+async fn unattested_app_key_pairs_without_uv() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    approvals_on(&w);
+    let mut kp = None;
+    let (b, args, d) = app_pair_args(&w, |pid, d| {
+        let (mut k, _, p) = app_key_for(pid, d);
+        k.attestation.clear();
+        kp = Some(p);
+        json!({"app_key": k})
+    })
+    .await;
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+    assert_eq!(f["ok"], true, "{f}");
+    let c = control(
+        &w,
+        OP_WORKSPACE_PAIR_CONFIRM,
+        json!({"pair_id": b["pair_id"], "accept": true}),
+    )
+    .await;
+    assert_eq!(c["ok"], true, "{c}");
+    let creds = w.ctx.touch.credentials_of(me());
+    assert_eq!(
+        creds[0].app_attest,
+        Some(saiife_touch::AppKeyAttestation::NONE)
+    );
+    assert_eq!(
+        w.ctx.workspace.devices()[0].touch_key.as_deref(),
+        Some("not_hardware")
+    );
+    let recs = records(&w);
+    let r = recs
+        .iter()
+        .find(|r| field(r, "action") == "pair_request")
+        .unwrap();
+    assert_eq!(field(r, "app_key_security"), "software", "{r}");
+    assert_eq!(
+        field(r, "app_key_attest_error"),
+        "no attestation chain",
+        "{r}"
+    );
+    let ph = AppPhone { d, kp: kp.unwrap() };
+    let req = make_request(&w, Some("deploy"));
+    let (rid, ch) = begin_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": req.id}),
+    )
+    .await;
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": req.id}),
+        ph.proof(rid, &ch),
+    )
+    .await;
+    assert_eq!(a["ok"], false, "{a}");
+    assert_eq!(
+        approval_state(&w, req.id),
+        saiife_daemon::approvals::State::Pending
+    );
+}
+
 #[tokio::test]
 async fn pair_with_app_key_reject_stores_nothing() {
     let w = world().await;
@@ -4279,6 +4374,18 @@ async fn app_signable_false_for_arrow_summary() {
     )
     .await;
     assert_eq!(t["error"], "forbidden", "{t}");
+    assert_eq!(t["rule"], "touch_not_signable", "{t}");
+    // L20: refused before the challenge is spent: the same begin answers
+    // `touch_not_signable` again, not "used before" or "expired".
+    let t = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        ph.proof(rid, &ch),
+    )
+    .await;
     assert_eq!(t["rule"], "touch_not_signable", "{t}");
     assert_eq!(
         approval_state(&w, r.id),

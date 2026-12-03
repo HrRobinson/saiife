@@ -311,17 +311,22 @@ async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     if has_passkey && has_app_key {
         return bad("a pairing takes a passkey or an app key, not both").answer(id);
     }
+    let mut attest_error = None;
     let passkey = match (&pr.passkey, &pr.app_key) {
         (Some(p), _) => match passkey_for(ctx, &pr, p, now).await {
             Ok(c) => Some(c),
             Err(r) => return r.answer(id),
         },
         (None, Some(k)) => match crate::workspace_app::app_key_credential(ctx, &pr, k, now).await {
-            Ok(c) => Some(c),
+            Ok((c, why)) => {
+                attest_error = why;
+                Some(c)
+            }
             Err(r) => return r.answer(id),
         },
         (None, None) => None,
     };
+    let app_attest = passkey.as_ref().and_then(|c| c.app_attest);
     let (device, short_code) = match ctx.workspace.finish_pair_with(&pr, passkey, now) {
         Ok(x) => x,
         Err(e) => {
@@ -344,6 +349,17 @@ async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     }
     if has_app_key {
         rec.extra.insert("app_key".into(), true.into());
+        // M3: what the machine attested about the touch key, and why not.
+        if let Some(a) = app_attest {
+            rec.extra
+                .insert("app_key_security".into(), json!(a.security));
+            rec.extra
+                .insert("app_key_user_auth".into(), a.user_auth.into());
+        }
+        if let Some(why) = &attest_error {
+            rec.extra
+                .insert("app_key_attest_error".into(), why.clone().into());
+        }
     }
     if let Err(e) = append(ctx, rec).await {
         return err(

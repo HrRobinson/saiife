@@ -202,6 +202,10 @@ impl FakeState {
         fields.insert("repo".to_string(), repo.to_string());
         fields.insert("base_commit".to_string(), diff.base_commit.clone());
         fields.insert("diff_sha256".to_string(), diff.diff_sha256.clone());
+        fields.insert(
+            saiife_touch::SHOWN.to_string(),
+            saiife_touch::SHOWN_ALL.to_string(),
+        );
         let request_id = self.next_counter();
         let record = ActionRecord {
             instance_id: INSTANCE_ID,

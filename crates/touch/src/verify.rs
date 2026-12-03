@@ -300,8 +300,14 @@ pub fn verify(
     }
     let c = challenge(a);
     let web = matches!(asr, Assertion::WebAuthn { .. });
-    let need_uv = a.class.needs_uv() || web || cred.kind == "webauthn";
-    let (flags, sign_count) = verify_parts(cred, asr, rp_id, &c, need_uv)?;
+    let credible = crate::app::uv_credible(cred);
+    let need_uv = a.class.needs_uv() || ((web || cred.kind == "webauthn") && credible);
+    let (flags, sign_count) = verify_parts(cred, asr, rp_id, &c, need_uv && credible)?;
+    // M3: a class that needs UV, from a key whose UV bit is the app's own
+    // claim: not verified, whatever the bit says.
+    if need_uv && !credible {
+        return Err(TouchError::NotVerified);
+    }
     let (client_data, client_data_hash) = match asr {
         Assertion::Ctap2 { .. } => (None, sha256(&c)),
         Assertion::WebAuthn {
@@ -311,7 +317,7 @@ pub fn verify(
     Ok(TouchEvidence {
         credential_id: b64(&cred.id),
         kind: asr.kind(),
-        user_verified: flags & UV != 0,
+        user_verified: credible && flags & UV != 0,
         sign_count,
         challenge_hex: hex(&c),
         label: cred.label.clone(),

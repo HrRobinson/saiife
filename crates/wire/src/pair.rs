@@ -119,6 +119,12 @@ pub struct AppKey {
     pub credential_id: String,
     pub pop_sig: String,
     pub device_sig: String,
+    /// The touch key's Android Key Attestation chain (M3): DER
+    /// certificates, base64url, leaf first, made with
+    /// [`crate::attest::attestation_challenge`]. Empty or absent: not
+    /// attested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attestation: Vec<String>,
 }
 
 /// The app's read key; both signatures raw 64 under the `READ_KEY_*` domains.
@@ -194,6 +200,22 @@ pub fn verify_app_key(
         .verify(&m, &pop)
         .map_err(|_| bad_key("app_key proof is wrong"))?;
     Ok(kp)
+}
+
+/// What the machine can attest about the app's touch key `key_pub` (from
+/// [`verify_app_key`]) for this pairing, against `roots`
+/// ([`crate::attest::trusted_roots`] outside tests): an
+/// [`AppKeyAttestation`](saiife_touch::AppKeyAttestation), and why it is
+/// [`NONE`](saiife_touch::AppKeyAttestation::NONE) when it is.
+pub fn attest_app_key(
+    pair_id: &str,
+    device_pub: &[u8; 65],
+    k: &AppKey,
+    key_pub: &[u8; 65],
+    roots: &[[u8; 32]],
+) -> (saiife_touch::AppKeyAttestation, Option<String>) {
+    let ch = crate::attest::attestation_challenge(pair_id, device_pub);
+    crate::attest::attest_or_none(&k.attestation, &ch, key_pub, roots)
 }
 
 /// Verifies the app's read key for this pairing; returns its public key.
@@ -423,6 +445,7 @@ impl Offers {
             added_at: now,
             touch_credentials: vec![],
             read_key: read_pub.map(|k| b64::enc(&k)),
+            touch_key: None,
         };
         entry.requested = Some(Requested {
             device: device.clone(),
@@ -802,6 +825,7 @@ mod tests {
                 added_at: 1,
                 touch_credentials: vec![],
                 read_key: None,
+                touch_key: None,
             });
             assert_eq!(
                 f.offers
@@ -822,6 +846,7 @@ mod tests {
             added_at: 1,
             touch_credentials: vec![],
             read_key: None,
+            touch_key: None,
         });
         assert!(f.offers.request(&req(&o, &d, "x"), &known, 101).is_ok());
     }
@@ -866,6 +891,7 @@ mod tests {
             credential_id: b64::enc(&saiife_touch::app_credential_id(&t.public())),
             pop_sig: b64::enc(&t.sign(APP_KEY_POP_DOMAIN, &msg)),
             device_sig: b64::enc(&d.sign_domain(APP_KEY_SIG_DOMAIN, &msg)),
+            attestation: vec![],
         }
     }
 

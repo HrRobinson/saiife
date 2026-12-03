@@ -836,10 +836,80 @@ mod app {
         (cred, asr)
     }
 
+    use crate::app::{AppKeyAttestation, KeySecurity};
+
+    fn attested(mut c: Credential, security: KeySecurity, user_auth: bool) -> Credential {
+        c.app_attest = Some(AppKeyAttestation {
+            security,
+            user_auth,
+        });
+        c
+    }
+
+    /// M3: an app key the machine has not attested (no chain, an emulator, a
+    /// software keystore) never counts as user verified, whatever its
+    /// authData says, and so cannot touch a class that needs UV.
+    #[test]
+    fn unattested_app_key_has_no_uv() {
+        let a = fixture();
+        assert!(a.class.needs_uv());
+        let (cred, asr) = app_assertion(&app_origin("dev1"), &a);
+        assert_eq!(cred.app_attest, None);
+        assert_eq!(
+            verify(std::slice::from_ref(&cred), &a, &asr, APP_RP_ID, NOW).unwrap_err(),
+            TouchError::NotVerified
+        );
+        let soft = attested(cred.clone(), KeySecurity::Software, true);
+        assert_eq!(
+            verify(&[soft], &a, &asr, APP_RP_ID, NOW).unwrap_err(),
+            TouchError::NotVerified
+        );
+        // A hardware key that does not need user authentication: no UV.
+        let hw = attested(cred.clone(), KeySecurity::Tee, false);
+        assert_eq!(
+            verify(&[hw], &a, &asr, APP_RP_ID, NOW).unwrap_err(),
+            TouchError::NotVerified
+        );
+        // A class that needs no UV: accepted, recorded without UV.
+        let low = action(TouchClass::EgressExternal);
+        let (cred, asr) = app_assertion(&app_origin("dev1"), &low);
+        let ev = verify(std::slice::from_ref(&cred), &low, &asr, APP_RP_ID, NOW).unwrap();
+        assert!(!ev.user_verified);
+        let audit = ev.to_audit();
+        assert_eq!(audit["uv"], false);
+        assert_eq!(reverify(&audit, &cred), Ok(()));
+        // A record claiming the UV the authData bit says: not what was verified.
+        assert_eq!(
+            reverify(&audit_of(&low, &asr), &cred),
+            Err(TouchError::Mismatch)
+        );
+    }
+
+    /// An attested hardware key that needs user authentication: UV as signed.
+    #[test]
+    fn attested_app_key_has_uv() {
+        let a = fixture();
+        for sec in [KeySecurity::Tee, KeySecurity::StrongBox] {
+            let (cred, asr) = app_assertion(&app_origin("dev1"), &a);
+            let cred = attested(cred, sec, true);
+            let ev = verify(std::slice::from_ref(&cred), &a, &asr, APP_RP_ID, NOW).unwrap();
+            assert!(ev.user_verified);
+            assert_eq!(reverify(&audit_of(&a, &asr), &cred), Ok(()));
+            // The auditor's anchor without the attestation: UV is not credible.
+            let mut bare = cred.clone();
+            bare.app_attest = None;
+            assert_eq!(
+                reverify(&audit_of(&a, &asr), &bare),
+                Err(TouchError::NotVerified)
+            );
+        }
+    }
+
     #[test]
     fn app_assertion_counter_zero_verifies_twice() {
         let a = fixture();
         let (cred, asr) = app_assertion(&app_origin("dev1"), &a);
+        let cred = attested(cred, KeySecurity::StrongBox, true);
         for _ in 0..2 {
             let ev = verify(std::slice::from_ref(&cred), &a, &asr, APP_RP_ID, NOW).unwrap();
             assert_eq!(ev.sign_count, 0);

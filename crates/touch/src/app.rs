@@ -22,6 +22,64 @@ pub fn app_credential_id(touch_pub: &[u8; 65]) -> Vec<u8> {
     sha256(touch_pub)[..16].to_vec()
 }
 
+/// Where an app key lives, as the machine verified it at pairing (M3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySecurity {
+    /// No verified Android Key Attestation (no chain, an emulator, a
+    /// software keystore, an unknown root): as far as the machine knows, a
+    /// key in the app's memory.
+    Software,
+    /// A Trusted Execution Environment key.
+    Tee,
+    /// A StrongBox (secure element) key.
+    #[serde(rename = "strongbox")]
+    StrongBox,
+}
+
+/// What the machine verified about an app key at pairing (M3): its
+/// [`KeySecurity`], and whether the keystore makes every signature need
+/// the user's biometric (`user_auth`). Only both make the key's UV
+/// credible ([`AppKeyAttestation::uv_bound`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppKeyAttestation {
+    pub security: KeySecurity,
+    pub user_auth: bool,
+}
+
+impl AppKeyAttestation {
+    /// Not attested: a software key, no user authentication.
+    pub const NONE: AppKeyAttestation = AppKeyAttestation {
+        security: KeySecurity::Software,
+        user_auth: false,
+    };
+
+    /// A hardware key (TEE or StrongBox) that needs user authentication for
+    /// every signature: its authData UV bit is the keystore's, not the app's.
+    pub fn uv_bound(&self) -> bool {
+        self.security != KeySecurity::Software && self.user_auth
+    }
+
+    /// `hardware` for a TEE or StrongBox key, else `not_hardware`: the
+    /// label the machine shows for a paired phone's touch key.
+    pub fn label(&self) -> &'static str {
+        if self.security == KeySecurity::Software {
+            "not_hardware"
+        } else {
+            "hardware"
+        }
+    }
+}
+
+/// Whether `cred`'s authData UV bit is credible. A browser or security key
+/// credential: as before (its authenticator sets it). An app credential:
+/// only with an attestation that is [`AppKeyAttestation::uv_bound`]; the
+/// app builds its authData itself, so the bit alone proves nothing.
+pub fn uv_credible(cred: &Credential) -> bool {
+    cred.rp_id != APP_RP_ID || cred.app_attest.is_some_and(|a| a.uv_bound())
+}
+
 /// P-256 field prime, big endian.
 const P256_P: [u8; 32] = [
     0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff,
@@ -61,6 +119,7 @@ pub fn app_credential(
         sign_count: 0,
         created: now_ts.into(),
         aaguid: "0".repeat(32),
+        app_attest: None,
     })
 }
 

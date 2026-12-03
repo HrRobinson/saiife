@@ -645,6 +645,14 @@ pub async fn verify_frame(
                     format!("request #{id} needs no touch"),
                 )
             })?;
+            // L20: an app-key touch only for what the app can show, checked
+            // before the challenge is spent (as for a land), so the browser
+            // can still approve it. Whether a record is signable does not
+            // depend on its nonce or expiry.
+            if app {
+                let probe = crate::approvals::action_record(&r, class, [0; 16], [0; 32], 0);
+                crate::workspace_app::check_app_signable(&probe)?;
+            }
             let key = IssueKey::Web {
                 device: v.device_id.clone(),
                 request_id: rid,

@@ -9,15 +9,19 @@ use saiife_touch::{ActionRecord, Credential};
 use saiife_wire::pair::{verify_app_key, AppKey, PairRequest};
 use std::sync::Arc;
 
-/// The checked credential of a pairing request's app key. The device id in
-/// its origin is derived from the device key the request is signed by, never
-/// from anything the phone claims.
+/// The checked credential of a pairing request's app key, with its
+/// attestation (M3), and why the key is not attested when it is not. The
+/// device id in its origin is derived from the device key the request is
+/// signed by, never from anything the phone claims. A key whose chain does
+/// not verify still pairs: its attestation is
+/// [`AppKeyAttestation::NONE`](saiife_touch::AppKeyAttestation::NONE), so it
+/// is labelled `not_hardware` and cannot touch a class that needs UV.
 pub(crate) async fn app_key_credential(
     ctx: &Arc<Ctx>,
     pr: &PairRequest,
     k: &AppKey,
     now: u64,
-) -> Result<Credential, Refused> {
+) -> Result<(Credential, Option<String>), Refused> {
     let device_pub = saiife_wire::b64::dec_n::<65>(&pr.device_pub)
         .map_err(|e| Refused::new(ErrorCode::BadRequest, e.rule(), e.to_string()))?;
     let owner = ctx.workspace.offer_owner(&pr.pair_id, now).ok_or_else(|| {
@@ -40,14 +44,23 @@ pub(crate) async fn app_key_credential(
     let touch_pub =
         verify_app_key(&pr.pair_id, &device_pub, k).map_err(|e| refuse(e.to_string()))?;
     let device_id = saiife_wire::sig::device_id_of(&device_pub);
-    saiife_touch::app_credential(
+    let mut cred = saiife_touch::app_credential(
         &touch_pub,
         &device_id,
         &pr.label,
         uid,
         &crate::ops::now_ts(),
     )
-    .map_err(|e| refuse(e.to_string()))
+    .map_err(|e| refuse(e.to_string()))?;
+    let (att, why) = saiife_wire::pair::attest_app_key(
+        &pr.pair_id,
+        &device_pub,
+        k,
+        &touch_pub,
+        &saiife_wire::attest::trusted_roots(),
+    );
+    cred.app_attest = Some(att);
+    Ok((cred, why))
 }
 
 /// Whether `origin` (from a verified frame's touch, already accepted by

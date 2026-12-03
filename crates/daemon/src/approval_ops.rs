@@ -3840,6 +3840,7 @@ pub(crate) mod touch_tests {
             added_at: 0,
             touch_credentials: Vec::new(),
             read_key: None,
+            touch_key: None,
         }
     }
 

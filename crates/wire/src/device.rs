@@ -26,6 +26,11 @@ pub struct Device {
     /// b64u of the phone's read key (CLI-K1 storage only; it authorises nothing yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_key: Option<String>,
+    /// The phone app's touch key as the machine attested it at pairing
+    /// (M3): `hardware` (TEE or StrongBox) or `not_hardware`; absent when
+    /// the device has no app touch key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_key: Option<String>,
 }
 
 impl Device {
@@ -119,6 +124,7 @@ mod tests {
             added_at: 5,
             touch_credentials: vec![],
             read_key: None,
+            touch_key: None,
         }
     }
 

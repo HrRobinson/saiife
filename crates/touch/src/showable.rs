@@ -29,6 +29,24 @@ pub fn showable_text(s: &str) -> bool {
     s.nfc().eq(s.chars()) && s.chars().all(|c| c == ' ' || shown(c))
 }
 
+/// The field keys whose values may hold the Latin letters beyond ASCII
+/// (L19): free text a person reads (`body`, `body_summary`, `input`,
+/// `param.*`) and the user's own paths (`project`, `scope`, `repo`). Every
+/// other value (ids, hashes, targets, headers, the bookkeeping fields) is
+/// printable ASCII, so a look-alike letter cannot pass for another there.
+pub fn wide_field(key: &str) -> bool {
+    matches!(
+        key,
+        "body" | "body_summary" | "input" | "project" | "scope" | "repo"
+    ) || key.starts_with("param.")
+}
+
+/// A field value the app may show and sign under `key`: a showable text,
+/// and printable ASCII unless [`wide_field`] says the key is free text.
+pub fn showable_field(key: &str, value: &str) -> bool {
+    showable_name(key) && showable_text(value) && (wide_field(key) || value.is_ascii())
+}
+
 /// A showable stand-in for `s`, at most `max` characters (`max` >= 4,
 /// clamped to [`MAX_TEXT`]): whitespace runs become one space, any other
 /// char outside the set becomes `?`, and a cut ends in ASCII `...`. It
@@ -58,6 +76,31 @@ pub fn showable_summary(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn showable_field_is_ascii_outside_wide_keys() {
+        use super::showable_field as f;
+        assert!(f("target", "POST https://api.example.com/v1"));
+        assert!(!f("target", "POST https://api.exampl\u{0131}.com"));
+        assert!(!f("header.host", "\u{0110}omain"));
+        assert!(!f("diff_sha256", "\u{017F}"));
+        assert!(!f("service", "caf\u{e9}"));
+        for k in [
+            "body",
+            "body_summary",
+            "input",
+            "project",
+            "scope",
+            "repo",
+            "param.memo",
+        ] {
+            assert!(f(k, "caf\u{e9}"), "{k}");
+        }
+        // still a showable text first
+        assert!(!f("param.memo", "a\u{202E}b"));
+        assert!(!f("Bad", "x"));
+        assert!(!f("paramx", "caf\u{e9}"));
+    }
+
     use super::*;
 
     #[test]
