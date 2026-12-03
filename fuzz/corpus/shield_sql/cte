@@ -1,0 +1,1 @@
+WITH t AS (SELECT i.customer_id, SUM(i.amount) AS total FROM invoices i GROUP BY i.customer_id) SELECT SUM(t.total) AS s FROM t JOIN customers c ON c.id = t.customer_id WHERE c.id = :p1
