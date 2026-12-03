@@ -192,6 +192,13 @@ pub fn run(
         steps.push(r);
     }
 
+    // The Data Shield offer: not a step, so it never fails setup. Text mode
+    // only; `--json` carries steps and `next_step` only.
+    #[cfg(target_os = "linux")]
+    if !args.json && blind_ready(&ctx.exe) {
+        outln!("try Data Shield: see examples/blind-demo/README.md");
+    }
+
     let next = next_line(&ctx, &steps);
     if args.json {
         let v = serde_json::json!({ "steps": steps, "next_step": next });
@@ -203,6 +210,39 @@ pub fn run(
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// `saiife blind status` exits 0: Data Shield is ready. Its output is
+/// discarded, and a status that does not exit within three seconds counts as
+/// not ready (the child is killed).
+#[cfg(target_os = "linux")]
+fn blind_ready(exe: &std::path::Path) -> bool {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let Ok(mut child) = Command::new(exe)
+        .args(["blind", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
     }
 }
 
