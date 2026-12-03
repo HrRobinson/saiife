@@ -246,6 +246,12 @@ impl Masker {
             // Back to the start of the escape (or byte) the cut falls in.
             cut = map[map.partition_point(|&s| s as usize <= cut) - 1] as usize;
         }
+        if cut == 0 {
+            // Nothing is safe to write yet (a tiny read, or the cut backed
+            // off to an escape at 0). Everything stays held, and so does
+            // `secret`: the bytes it covers are still at the front.
+            return Vec::new();
+        }
         let reach = spans
             .iter()
             .filter(|&&(s, _)| s < cut)
@@ -1296,6 +1302,48 @@ mod tests {
             let out = stream(&m, body.as_bytes(), &[first], usize::MAX);
             assert_eq!(out, whole, "first read {first}");
         }
+    }
+
+    #[test]
+    fn streamed_tiny_read_after_a_carried_match_does_not_panic() {
+        let m = Masker::new(&[SECRET]);
+        let body = format!("{}{SECRET}{}", "x".repeat(400), "y".repeat(2000));
+        let whole = m.mask_bytes(body.as_bytes());
+        let b = body.as_bytes();
+        // The value starts just before the cut, so the step leaves a carry.
+        let first = 405 + m.max_span() - 1;
+        let mut carry = Carry::default();
+        let mut out = m.mask_chunk(&mut carry, &b[..first], false);
+        assert!(carry.secret > 0, "{carry:?}");
+        // Reads too small to move the cut past 0.
+        out.extend(m.mask_chunk(&mut carry, b"", false));
+        out.extend(m.mask_chunk(&mut carry, &b[first..first + 1], false));
+        assert!(carry.secret > 0, "{carry:?}");
+        out.extend(m.mask_chunk(&mut carry, &b[first + 1..], true));
+        assert_eq!(out, whole, "{}", String::from_utf8_lossy(&out));
+        assert!(!contains(&out, b"0123456789abcdef"));
+    }
+
+    #[test]
+    fn streamed_escape_backoff_to_zero_with_a_carry_does_not_panic() {
+        let m = Masker::new(&["abcd"]);
+        assert_eq!(m.max_span(), 72);
+        // Step 1: the escaped value at 10..34, cut 17 backs off to 16,
+        // leaving a carry. Step 2: the cut (2) backs off to 0.
+        let body = format!(
+            "{}\\u0061\\u0062\\u0063\\u0064{}y",
+            "x".repeat(10),
+            "y".repeat(54)
+        );
+        assert_eq!(body.len(), 89);
+        let out = stream(&m, body.as_bytes(), &[88, 1], usize::MAX);
+        let expected = format!("{}{MASK}{}", "x".repeat(10), "y".repeat(55));
+        assert_eq!(
+            out,
+            expected.as_bytes(),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
     }
 
     #[test]
