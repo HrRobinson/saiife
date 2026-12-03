@@ -24,9 +24,9 @@ pub fn fresh(head: &Head, now: u64, max_age: u64) -> Result<(), OrgError> {
 /// credential's rp id is the app, CLI or Workspace one (never a hub
 /// sign-in passkey, `saiife.com`).
 ///
-/// It does not decide where the approval was made: for classes with quorum
-/// >= 2 only approvals made in installed binaries count (spec 7.2, evidence
-/// `via` `app` or `local`, not `web`). That rule is the caller's.
+/// It does not decide where the approval was made: for classes with a quorum
+/// of 2 or more, only approvals made in installed binaries count (spec 7.2,
+/// evidence `via` `app` or `local`, not `web`). That rule is the caller's.
 pub fn approver_for<'a>(head: &'a Head, cred_id: &[u8]) -> Option<(&'a Member, &'a Credential)> {
     head.statement.state.members.iter().find_map(|m| {
         if !matches!(m.role, Role::Approver | Role::Admin | Role::Owner) {
