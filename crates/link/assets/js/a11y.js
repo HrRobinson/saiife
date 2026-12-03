@@ -86,15 +86,17 @@ export function isBusy() {
 // A short code: grouped digits for the eye ("042 917", hidden from screen
 // readers) and a visually hidden copy as single digits ("0 4 2 9 1 7")
 // that a screen reader reads digit by digit. The digits are the code's
-// own; a code that is not all digits is shown once, as it came.
+// own; a code already grouped ("042 917", as the pair screen gets it) is
+// the same digits. A code that is not digits is shown once, as it came.
 export function codeNode(code, attrs = {}) {
   const v = visible(code);
-  if (!/^[0-9]+$/.test(v)) return h("span", { ...attrs, class: "code" }, v);
+  const digits = /^[0-9]{3}( [0-9]{3})*$/.test(v) ? v.replaceAll(" ", "") : v;
+  if (!/^[0-9]+$/.test(digits)) return h("span", { ...attrs, class: "code" }, v);
   return h(
     "span",
     { ...attrs, class: "code" },
-    h("span", { "aria-hidden": "true" }, grouped(code)),
-    h("span", { class: "sr-only" }, spaced(code)),
+    h("span", { "aria-hidden": "true" }, grouped(digits)),
+    h("span", { class: "sr-only" }, spaced(digits)),
   );
 }
 

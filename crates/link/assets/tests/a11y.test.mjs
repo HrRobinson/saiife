@@ -249,6 +249,25 @@ test("touch code is spaced digits with no aria-label", () => {
   assert.equal(find(node, (n) => n.tag === "h2").getAttribute("tabindex"), "-1");
 });
 
+test("codeNode takes a grouped pair code (\"042 917\") as digits", async () => {
+  const { codeNode } = await import("../js/a11y.js");
+  const code = codeNode("042 917");
+  const [eye, ear] = code.children;
+  assert.equal(eye.getAttribute("aria-hidden"), "true");
+  assert.equal(all(eye), "042 917");
+  assert.equal(ear.getAttribute("class"), "sr-only");
+  assert.equal(all(ear), "0 4 2 9 1 7");
+  // Not a digit code: shown once, as it came.
+  assert.equal(codeNode("04 2x").children.length, 0);
+  assert.equal(all(codeNode("04 2x")), "04 2x");
+  assert.equal(all(codeNode("0429 17")), "0429 17");
+});
+
+test("css: the code keeps its margin (inline-block)", () => {
+  const code = rule(".code");
+  assert.ok(code && code.includes("display:inline-block") && code.includes("margin:16px 0"), code);
+});
+
 test("notApproved offers Try again when it can", () => {
   let hit = 0;
   const node = notApproved({ action: "box.steer", id: "b-1", summary: "x" }, { retry: () => hit++ });

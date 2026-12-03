@@ -12,7 +12,6 @@ export const PROMPT_TIMEOUT_MS = 120000; // saiife_touch::PROMPT_TIMEOUT_SECS ×
 export const NOT_APPROVED = "Not approved";
 export const BEGIN = "workspace.touch.begin";
 
-
 const HEX32 = /^[0-9a-f]{64}$/;
 const SHORT_CODE = /^[0-9]{6}$/;
 const REQUEST_ID = /^[0-9]{1,20}$/;
