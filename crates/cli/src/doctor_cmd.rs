@@ -4,14 +4,18 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 #[cfg(unix)]
 use saiife_policy::{Directory, Getent};
 use saiife_system::doctor::{self, DoctorOptions, TouchSupport};
 use saiife_system::{host_for, Layout};
 
-use crate::next_step::{next_step, NextCtx, TouchState};
+use crate::next_step::{next_step, touch_state, NextCtx, TouchState};
 use crate::text::sanitize;
+
+/// How long the next step waits for the daemon or broker's `touch.list`.
+const TOUCH_PROBE: Duration = Duration::from_secs(2);
 
 pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode {
     let layout = root.map(Layout::under).unwrap_or_else(Layout::system);
@@ -68,13 +72,16 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
         saiife_policy::installed::read_installed(&layout.at(saiife_system::layout::INSTALLED)),
         Ok(None)
     );
-    let touch = match crate::touch_cmd::support() {
-        crate::touch_cmd::KeySupport::None => TouchState::NoSupport,
-        _ => TouchState::Unreachable,
-    };
     let guarded = std::env::current_dir()
         .map(|d| crate::next_step::guarded(&d))
         .unwrap_or(false);
+    // The key's state decides the next step only for a guarded project with
+    // no problem to fix; only then is the daemon or broker asked (bounded).
+    let touch = if guarded && report.first_problem().is_none() {
+        touch_state(None, TOUCH_PROBE)
+    } else {
+        TouchState::Unreachable
+    };
     let next = next_step(
         Some(&report),
         &NextCtx {

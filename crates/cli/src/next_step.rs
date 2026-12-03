@@ -2,13 +2,13 @@
 //! to fix, else the setup, touch or audit command that moves the user on.
 
 use std::path::Path;
+use std::time::Duration;
 
 use saiife_agents::config::CONFIG_REL;
 
 use crate::text::sanitize;
 
 /// What is known about the security key.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TouchState {
     /// This build or machine has no key support.
@@ -56,6 +56,58 @@ pub fn guarded(cwd: &Path) -> bool {
     root.join(CONFIG_REL).is_file() || crate::project::has_record(&root)
 }
 
+/// The security key's state for the next step and setup's approval step.
+/// `NoSupport` when this build or machine has no key support; else the
+/// `touch.list` call `saiife touch ls` makes, to the locked daemon or the
+/// personal broker (`system_config`: as `--system-config`), connect and
+/// answer both bounded by `timeout`: no answer is `Unreachable`, no device
+/// `NoKey`, one or more `Enrolled`. It never waits longer than `timeout`
+/// for the daemon.
+pub fn touch_state(system_config: Option<&Path>, timeout: Duration) -> TouchState {
+    if matches!(
+        crate::touch_cmd::support(),
+        crate::touch_cmd::KeySupport::None
+    ) {
+        return TouchState::NoSupport;
+    }
+    probe(system_config, timeout)
+}
+
+#[cfg(any(unix, windows))]
+fn probe(system_config: Option<&Path>, timeout: Duration) -> TouchState {
+    match crate::broker::resolve_here(system_config) {
+        Ok(t) => listed(&t, timeout),
+        Err(_) => TouchState::Unreachable,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn probe(_system_config: Option<&Path>, _timeout: Duration) -> TouchState {
+    TouchState::Unreachable
+}
+
+/// `touch.list {all: false}` on `t`, one deadline for the connect and the answer.
+#[cfg(any(unix, windows))]
+fn listed(t: &crate::broker::Target, timeout: Duration) -> TouchState {
+    use serde_json::{Map, Value};
+    let deadline = std::time::Instant::now() + timeout;
+    let Ok(mut c) = crate::broker::connect(t, deadline) else {
+        return TouchState::Unreachable;
+    };
+    let mut args = Map::new();
+    args.insert("all".into(), Value::Bool(false));
+    let Ok(ans) = c.call_answer(saiife_ipc::msg::OP_TOUCH_LIST, args, deadline) else {
+        return TouchState::Unreachable;
+    };
+    if ans.get("ok") != Some(&Value::Bool(true)) {
+        return TouchState::Unreachable;
+    }
+    match ans.get("credentials").and_then(Value::as_array) {
+        Some(items) if !items.is_empty() => TouchState::Enrolled,
+        _ => TouchState::NoKey,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +151,30 @@ mod tests {
         for t in [TouchState::Unreachable, TouchState::NoSupport] {
             assert_eq!(next_step(None, &ctx(false, true, t)), "saiife audit");
         }
+    }
+
+    /// A daemon that takes the connection but never answers: the probe
+    /// gives up at the deadline, as `Unreachable`, and never hangs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_silent_daemon_is_unreachable_within_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join(saiife_ipc::msg::SOCKET_NAME);
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let t = crate::broker::Target::Locked {
+            config: dir.path().join("config.toml"),
+            socket_dir: dir.path().to_path_buf(),
+            owner_uid: rustix::process::getuid().as_raw(),
+        };
+        let start = std::time::Instant::now();
+        let state = listed(&t, Duration::from_millis(500));
+        let took = start.elapsed();
+        assert_eq!(state, TouchState::Unreachable);
+        assert!(
+            took >= Duration::from_millis(400),
+            "it gave up early: {took:?}"
+        );
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 
     #[test]

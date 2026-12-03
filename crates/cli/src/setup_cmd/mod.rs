@@ -192,7 +192,7 @@ pub fn run(
         steps.push(r);
     }
 
-    let next = next_line(&ctx);
+    let next = next_line(&ctx, &steps);
     if args.json {
         let v = serde_json::json!({ "steps": steps, "next_step": next });
         outln!("{v}");
@@ -349,10 +349,20 @@ fn guard_result(o: &init_cmd::RunOutcome) -> (StepStatus, String) {
     }
 }
 
-/// The one next step.
-// Task 6 replaces this with crate::next_step::next_step
-fn next_line(_ctx: &Ctx) -> String {
-    "saiife audit".into()
+/// The one next step, as `saiife doctor` picks it: the project is guarded
+/// when the guard step succeeded; the key's state is the approval step's.
+fn next_line(ctx: &Ctx, steps: &[StepResult]) -> String {
+    let guarded = steps
+        .iter()
+        .any(|s| s.id == "guard" && s.status == StepStatus::Done);
+    crate::next_step::next_step(
+        None,
+        &crate::next_step::NextCtx {
+            locked: ctx.locked,
+            guarded,
+            touch: approval::touch(),
+        },
+    )
 }
 
 #[cfg(test)]
