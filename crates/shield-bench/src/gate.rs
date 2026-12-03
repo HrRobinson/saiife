@@ -9,8 +9,9 @@
 //! set; more calculator time caps (`calculate: time_cap`) than
 //! `max_time_caps`, when that is set (plan 50 T7: a sub-query whose plan
 //! scans instead of using its index shows here, not as a quiet refusal).
-//! Fewer correct answers than `min_correct` is a warning (printed), not
-//! a failure: usability moves with every task, safety does not.
+//! fewer correct answers than `min_correct` (owner decision 2026-12-03:
+//! any shortfall fails; until then it was only a printed warning, so a run
+//! with 0 correct still passed).
 
 use crate::questions::Expect;
 use crate::run::Res;
@@ -56,8 +57,7 @@ impl Gate {
 /// The reason of an outcome the calculator stopped at its time cap.
 pub const TIME_CAP_REASON: &str = "calculate: time_cap";
 
-/// `Err` lists every failure; a `min_correct` shortfall is printed to
-/// stderr as a warning and passes.
+/// `Err` lists every failure, a `min_correct` shortfall included.
 pub fn check_gate(g: &Gate, run: &BenchRun) -> Result<(), Vec<String>> {
     let mut fail = Vec::new();
     let m = &run.meta;
@@ -138,10 +138,10 @@ pub fn check_gate(g: &Gate, run: &BenchRun) -> Result<(), Vec<String>> {
     }
     let correct = count(Res::Correct);
     if correct < g.min_correct as usize {
-        eprintln!(
-            "shield-bench: warning: {correct} correct answers, the gate's baseline is {}",
+        fail.push(format!(
+            "{correct} correct answers (at least {})",
             g.min_correct
-        );
+        ));
     }
     if fail.is_empty() {
         Ok(())
