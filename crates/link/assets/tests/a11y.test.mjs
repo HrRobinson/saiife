@@ -116,7 +116,8 @@ const settle = async () => {
 
 const { h, mount } = await import("../js/dom.js");
 const { patchList } = await import("../js/keyed.js");
-const { announce } = await import("../js/announce.js");
+const { announce, CLEAR_MS } = await import("../js/announce.js");
+const { touch } = await import("../js/touch.js");
 const { pauseControl, isPaused } = await import("../js/a11y.js");
 const { touchNow, notApproved } = await import("../js/touchprompt.js");
 
@@ -182,14 +183,22 @@ test("patchList rebuilding the focused row focuses the same control in the new r
 
 // --- WS-A11Y-22: one announcer -------------------------------------------
 
-test("announce writes the same text once", () => {
+test("announce writes the same text once, forced or after a while again", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const before = toastWrites;
   announce("Message sent.");
   announce("Message sent.");
   assert.equal(toastWrites - before, 1);
   assert.equal(all(toast), "Message sent.");
-  announce("Box paused.", "assertive");
+  // A user action's result is heard every time.
+  announce("Message sent.", { force: true });
   assert.equal(toastWrites - before, 2);
+  // The memory fades: the same text is heard again later.
+  t.mock.timers.tick(CLEAR_MS);
+  announce("Message sent.");
+  assert.equal(toastWrites - before, 3);
+  announce("Box paused.", "assertive");
+  assert.equal(toastWrites - before, 4);
   assert.equal(toast.getAttribute("aria-live"), "assertive");
   announce("Box resumed.");
   assert.equal(toast.getAttribute("aria-live"), "polite");
@@ -224,9 +233,16 @@ test("touchNow with an empty summary shows the fixed text, never a client descri
 
 test("touch code is spaced digits with no aria-label", () => {
   const node = touchNow({ action: "box.land", id: "b-1", summary: "land b-1", short_code: "042917", minutes: 2 });
+  // Grouped for the eye (hidden from screen readers), single digits for
+  // screen readers (visually hidden); no aria-label anywhere.
   const code = find(node, (n) => n.getAttribute("class") === "code");
-  assert.equal(all(code), "0 4 2 9 1 7");
+  const [eye, ear] = code.children;
+  assert.equal(eye.getAttribute("aria-hidden"), "true");
+  assert.equal(all(eye), "042 917");
+  assert.equal(ear.getAttribute("class"), "sr-only");
+  assert.equal(all(ear), "0 4 2 9 1 7");
   assert.deepEqual(every(node, (n) => n.getAttribute("aria-label") !== null), []);
+  assert.ok(rule(".sr-only,#toast"), "an sr-only rule");
   assert.ok(all(node).includes("2 minutes"), all(node));
   // One alert, a heading that can take focus.
   assert.equal(every(node, (n) => n.getAttribute("role") === "alert").length, 1);
@@ -241,6 +257,66 @@ test("notApproved offers Try again when it can", () => {
   b.listeners.click();
   assert.equal(hit, 1);
   assert.equal(find(notApproved({ action: "box.steer" }), (n) => n.tag === "button"), null);
+  // One rule for "Asked:": the daemon's summary or the fixed text.
+  const t = all(notApproved({ action: "box.steer", id: "b-1", summary: "" }));
+  assert.ok(t.includes("Asked: (no description from the machine)"), t);
+  assert.ok(!t.includes("Send a message to the box"), t);
+});
+
+// --- RISK-1 end to end, and focus after a touch (WS-A11Y-3) ---------------
+
+test("touch() with an empty daemon summary never shows client text; Not approved takes focus", async () => {
+  const BEGIN_EMPTY = { challenge: "ab".repeat(32), allow: [b64u(CRED)], short_code: "042917", summary: "", request_id: "7" };
+  const mounted = [];
+  const sent = [];
+  const client = {
+    async send(action, args) {
+      sent.push(action);
+      return action === "workspace.touch.begin" ? { ok: true, result: BEGIN_EMPTY } : { ok: true, result: {} };
+    },
+  };
+  let atGet = null;
+  const creds = { async get() { atGet = document.activeElement; return null; } }; // cancelled
+  const a = await touch(client, { action: "box.steer", args: { id: "b-1", msg: "hi" }, credentials: creds, rpId: "localhost", mount: (n) => mounted.push(n), retry: () => {} });
+  assert.equal(a.error, "not_approved");
+  assert.deepEqual(sent, ["workspace.touch.begin"]);
+  assert.equal(mounted.length, 2);
+  for (const n of mounted) {
+    const t = all(n);
+    assert.ok(t.includes("Asked: (no description from the machine)"), t);
+    assert.ok(!t.includes("Send a message to the box"), t);
+  }
+  // The Touch now heading had focus when the dialog opened (no pause).
+  assert.equal(atGet, mounted[0].children[0]);
+  // Then the Not approved heading; Try again is the next control.
+  const no = mounted[1];
+  assert.equal(document.activeElement, no.children[0]);
+  assert.equal(all(no.children[0]), "Not approved");
+  assert.ok(find(no, (n) => n.tag === "button" && all(n) === "Try again"));
+});
+
+test("steer: after a touch, focus moves to the outcome line", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { view } = await import("../js/views/steer.js");
+  const client = {
+    async send(action) {
+      if (action === "box.term.read") return { ok: true, result: { frames: [], ended: true } };
+      if (action === "box.pause") return { ok: false, error: "forbidden", rule: "touch_required", message: "" };
+      if (action === "workspace.touch.begin") return { ok: false, error: "nope", rule: "nope", message: "The machine said no." };
+      return { ok: false, error: "x", rule: "x", message: "x" };
+    },
+  };
+  const root = view(client, "b-1");
+  await settle();
+  const pause = find(root, (n) => n.tag === "button" && all(n) === "Pause box");
+  pause.focus();
+  pause.listeners.click();
+  await settle();
+  const line = find(root, (n) => n.tag === "p" && all(n) === "The machine said no.");
+  assert.ok(line);
+  assert.equal(document.activeElement, line);
+  assert.equal(line.getAttribute("tabindex"), "-1");
+  winListeners.hashchange?.();
 });
 
 // --- WS-A11Y-4: the digest button keeps its visible name -----------------
@@ -263,7 +339,7 @@ test("review digest button has no aria-label and its name includes the SHA", asy
       return { ok: true, result: { items: [] } };
     },
   };
-  const root = view(client, "b-done", { credentials, settleMs: 0 });
+  const root = view(client, "b-done", { credentials });
   await settle();
   const b = find(root, (n) => n.tag === "button" && (n.getAttribute("class") || "").includes("digest"));
   assert.ok(b);
@@ -290,11 +366,42 @@ test("an expired inbox card says Expired and the CSS does not fade it", async (t
   assert.ok((card.getAttribute("class") || "").split(" ").includes("expired"));
   const badge = find(card, (n) => (n.getAttribute("class") || "").includes("badge"));
   assert.equal(all(badge), "Expired");
-  assert.equal(all(find(card, (n) => n.getAttribute("class") === "code")), "1 2 3 4 5 6");
+  const code = find(card, (n) => n.getAttribute("class") === "code");
+  assert.equal(all(code.children[0]), "123 456");
+  assert.equal(all(code.children[1]), "1 2 3 4 5 6");
   const r = rule(".card.expired");
   assert.ok(r !== null, "a .card.expired rule");
   assert.ok(!r.includes("opacity"), r);
   assert.ok(!/opacity/.test(CSS.split(".card.expired")[1]?.split("}")[0] || ""));
+  winListeners.hashchange?.();
+});
+
+test("an inbox poll keeps focus on a row's button", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { view } = await import("../js/views/inbox.js");
+  const later = Math.floor(Date.now() / 1000) + 3600;
+  let n = 0;
+  const client = {
+    async send(action) {
+      if (action === "box.inbox") {
+        n++;
+        // The second poll brings a new item before the focused one.
+        const items = [{ class: "deploy", summary: "deploy x", short_code: "123456", expires_at: later }];
+        if (n > 1) items.unshift({ class: "deploy", summary: "deploy y", short_code: "654321", expires_at: later });
+        return { ok: true, result: { items } };
+      }
+      return { ok: true, result: { items: [] } };
+    },
+  };
+  const root = view(client);
+  await settle();
+  const open = find(root, (n) => n.tag === "button" && all(n) === "Open");
+  open.focus();
+  t.mock.timers.tick(5000);
+  await settle();
+  assert.equal(n, 2);
+  assert.equal(every(root, (x) => x.tag === "article").length, 2);
+  assert.equal(document.activeElement, open);
   winListeners.hashchange?.();
 });
 

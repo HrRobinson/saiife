@@ -3,7 +3,7 @@
 // A box's land is approved on its Review screen, next to its diff; a v2
 // approval request is approved here, with a touch for exactly that request.
 import { h } from "../dom.js";
-import { visible, spaced } from "../format.js";
+import { visible } from "../format.js";
 import { ACTIONS } from "../actions.js";
 import { Client } from "../wire.js";
 import { className, promptAction, timeLeft } from "../inboxlogic.js";
@@ -13,7 +13,7 @@ import { poller } from "../poller.js";
 import { touch } from "../touch.js";
 import { patchList } from "../keyed.js";
 import { announce } from "../announce.js";
-import { pauseControl, isPaused, setText } from "../a11y.js";
+import { pauseControl, isPaused, setText, codeNode, showResult } from "../a11y.js";
 
 export const POLL_MS = 5000;
 const BOX_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -49,7 +49,7 @@ export function view(client) {
       h("h2", {}, visible(className(p.class)), t.expired ? " " : "", t.expired ? h("span", { class: "badge" }, "Expired") : ""),
       h("p", {}, visible(p.summary)),
       boxId ? h("p", {}, "Box: ", h("a", { href: `#/box/${boxId}`, "data-focus": "box" }, boxId)) : null,
-      h("p", {}, "Code: ", h("span", { class: "code" }, spaced(p.short_code))),
+      h("p", {}, "Code: ", codeNode(p.short_code)),
       h("p", { class: "muted" }, left),
     ];
     if (!t.expired && p.class === "land" && boxId) {
@@ -101,14 +101,15 @@ export function view(client) {
         }
         if (stopped || (await leaveIfUnpaired(a))) return;
         if (a.error === "not_approved") return; // the prompt says so
+        // The touch prompt had focus; the outcome takes it.
         if (a.ok) {
           const done = `Request #${n} approved.`;
-          prompt.replaceChildren(h("p", {}, done));
-          announce(done);
+          showResult(prompt, h("p", {}, done), true);
+          announce(done, { force: true });
           refresh.now();
           return;
         }
-        prompt.replaceChildren(h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")));
+        showResult(prompt, h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")), true);
       };
       kids.push(h("p", {}, h("button", { type: "button", class: "primary", "data-focus": "go", on: { click: approve } }, "Approve with touch")));
     } else {

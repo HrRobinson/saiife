@@ -159,10 +159,12 @@ export function render(files, h, { maxLines = MAX_LINES } = {}) {
   const nodes = [];
   let shown = 0;
   let hidden = 0;
-  for (const f of files) {
-    // h2: a file sits right under the Review screen's h1.
+  for (const [fi, f] of files.entries()) {
+    // h2: a file sits right under the Review screen's h1. The file is one
+    // region, labelled by its heading; its hunks are groups inside it.
     const name = title(f);
-    const kids = [h("h2", { class: "path" }, name)];
+    const headId = `diff-file-${fi}`;
+    const kids = [h("h2", { class: "path", id: headId }, name)];
     if (f.binary) kids.push(h("p", { class: "muted" }, "binary"));
     let cut = 0;
     for (const hk of f.hunks) {
@@ -178,11 +180,11 @@ export function render(files, h, { maxLines = MAX_LINES } = {}) {
       }
       shown += take;
       // A scroller the keyboard can reach and scroll (WS-A11Y-10).
-      kids.push(h("div", { class: "hunk", tabindex: 0, role: "region", "aria-label": `Changes in ${name}` }, h("pre", {}, rows)));
+      kids.push(h("div", { class: "hunk", tabindex: 0, role: "group", "aria-label": `Changes in ${name}` }, h("pre", {}, rows)));
     }
     if (cut > 0) kids.push(h("p", { class: "muted" }, `${plural(cut, "line")} not shown.`));
     hidden += cut;
-    nodes.push(h("section", { class: "diff" }, kids));
+    nodes.push(h("section", { class: "diff", role: "region", "aria-labelledby": headId }, kids));
   }
   if (hidden > 0) {
     const what = hidden === 1 ? "1 more line is" : `${hidden} more lines are`;

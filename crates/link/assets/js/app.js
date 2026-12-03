@@ -1,5 +1,5 @@
 // Hash router. An unpaired browser always lands on #/pair.
-import { mount, h } from "./dom.js";
+import { mount, h, APP_TITLE } from "./dom.js";
 import { loadDevice } from "./keystore.js";
 import { render as overview } from "./views/overview.js";
 import { render as review } from "./views/review.js";
@@ -67,7 +67,10 @@ async function route() {
   const r = fragment !== null ? { name: "pair", fragment, render: pair } : parse(location.hash);
   if (r.name !== "pair" && !(await paired())) {
     // The hashchange this triggers renders the pair screen.
-    if (mine === latest) location.hash = "#/pair";
+    if (mine === latest) {
+      document.title = `${titleFor({ name: "pair" })} · ${APP_TITLE}`;
+      location.hash = "#/pair";
+    }
     return;
   }
   if (mine !== latest) return;
@@ -76,7 +79,7 @@ async function route() {
   try {
     mount(r.render(r), { title: titleFor(r), focus });
   } catch {
-    mount(h("p", {}, "This page could not be shown."));
+    mount(h("p", {}, "This page could not be shown."), { title: "Page not shown" });
   }
   markNav(r.name);
 }

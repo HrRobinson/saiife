@@ -3,7 +3,8 @@
 // the "#pair=" fragment in `route.fragment` after clearing it from the
 // address bar; it lives only in this closure.
 import { h } from "../dom.js";
-import { visible, spaced } from "../format.js";
+import { visible } from "../format.js";
+import { codeNode } from "../a11y.js";
 import * as keystore from "../keystore.js";
 import { takeNotice, UNPAIRED, PAIR_AGAIN } from "../unpaired.js";
 import { NO_TOUCHES, pair, parseFragment, waitAndSave, checkLabel, DEFAULT_LABEL, MAX_LABEL_CHARS, WAIT_MS, FRAGMENT_INVALID } from "../pairing.js";
@@ -74,9 +75,10 @@ function waiting(root, code, device, made) {
   show(
     root,
     h("h1", {}, "Confirm on the machine"),
-    // A visible label and spaced digits, no aria-label (WS-A11Y-18).
+    // A visible label; grouped digits for the eye, single digits for a
+    // screen reader (codeNode), no aria-label (WS-A11Y-18).
     h("p", {}, "Short code"),
-    h("p", { class: "code" }, spaced(code)),
+    h("p", {}, codeNode(code)),
     h("p", {}, "Check that your machine shows the same code, then confirm there."),
     // The limit, stated up front (WS-A11Y-15).
     h("p", { class: "muted" }, "The code works for 5 minutes after you ran the pair command on the machine."),

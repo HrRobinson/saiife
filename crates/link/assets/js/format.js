@@ -53,3 +53,14 @@ export function spaced(code) {
   const v = visible(code);
   return /^[0-9]+$/.test(v) ? Array.from(v).join(" ") : v;
 }
+
+// A digit code in groups of three for the eye ("042917" -> "042 917"),
+// as the site's pair view shows it. Anything that is not all digits is
+// shown as it came (escaped).
+export function grouped(code) {
+  const v = visible(code);
+  if (!/^[0-9]+$/.test(v)) return v;
+  const out = [];
+  for (let i = 0; i < v.length; i += 3) out.push(v.slice(i, i + 3));
+  return out.join(" ");
+}

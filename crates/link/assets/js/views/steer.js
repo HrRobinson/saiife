@@ -11,7 +11,7 @@ import { leaveIfUnpaired } from "../unpaired.js";
 import { touch } from "../touch.js";
 import { poller, render as renderTerm, lines as termLines, ENDED, UNREADABLE } from "../term.js";
 import { announce } from "../announce.js";
-import { pauseControl, isPaused, setText } from "../a11y.js";
+import { pauseControl, isPaused, setText, showResult } from "../a11y.js";
 
 // The pane: one <pre> of text, no controls. Polled while the page is
 // visible and not paused, at most once per second; stops when the box's
@@ -64,23 +64,27 @@ export function view(client, id) {
 
   async function run(action, args, summary, okText) {
     out.replaceChildren(h("p", { class: "muted" }, "Working…"));
+    // After a touch, focus goes to the outcome (the prompt it was on is gone).
+    let touched = false;
+    const result = (node) => showResult(out, node, touched);
     let a = await client.send(action, args);
     if (await leaveIfUnpaired(a)) return;
     if (outcome(a) === "needs_touch") {
       // No open steer window: ask this browser's passkey.
+      touched = true;
       a = await touch(client, { action, args, mount: (n) => out.replaceChildren(n), retry: () => run(action, args, summary, okText) });
       if (await leaveIfUnpaired(a)) return;
       if (a.error === "not_approved") return; // the prompt says "Not approved"
-      if (a.rule === "touch_unavailable") return out.replaceChildren(show(a, { action, id, summary }));
+      if (a.rule === "touch_unavailable") return result(show(a, { action, id, summary }));
     }
     const o = outcome(a);
-    if (o === "needs_touch") return out.replaceChildren(show(a, { action, id, summary }));
+    if (o === "needs_touch") return result(show(a, { action, id, summary }));
     if (o === "done") {
-      out.replaceChildren(h("p", {}, okText));
-      announce(okText);
+      result(h("p", {}, okText));
+      announce(okText, { force: true });
       return;
     }
-    out.replaceChildren(h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")));
+    result(h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")));
   }
 
   let over = false;

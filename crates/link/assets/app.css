@@ -36,7 +36,7 @@ label{display:block;margin:12px 0 4px;color:var(--muted)}
 .diff pre,.hunk pre{margin:0;padding:4px 8px;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre}
 .diff .add{color:var(--ok)}
 .diff .del{color:var(--bad)}
-#toast{position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap}
+.sr-only,#toast{position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap}
 .code{font:700 2.4rem/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;margin:16px 0}
 .diff .path{font:600 .95rem/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere;margin:16px 0 4px}
 .diff .hh{color:var(--accent)}

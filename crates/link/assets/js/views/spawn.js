@@ -8,6 +8,7 @@ import { show } from "../touchprompt.js";
 import { leaveIfUnpaired } from "../unpaired.js";
 import { touch } from "../touch.js";
 import { announce } from "../announce.js";
+import { showResult } from "../a11y.js";
 
 export function view(client) {
   const select = h("select", { id: "spawn-template", name: "template" });
@@ -83,12 +84,16 @@ export function view(client) {
     buttons(false);
     out.replaceChildren(h("p", { class: "muted" }, "Working…"));
     const args = spawnArgs(select.value, repo.value, task.value, startNow);
+    // After a touch, focus goes to the outcome (the prompt it was on is gone).
+    let touched = false;
+    const result = (node) => showResult(out, node, touched);
     let a;
     try {
       a = await client.send(ACTIONS.spawn, args);
       // A template with secrets or egress: this browser's passkey, with the
       // daemon's summary (shown through visible(): a repo may carry bidi).
       if (outcome(a) === "needs_touch") {
+        touched = true;
         a = await touch(client, { action: ACTIONS.spawn, args, mount: (n) => out.replaceChildren(n), retry: () => go(startNow) });
       }
     } finally {
@@ -103,9 +108,9 @@ export function view(client) {
       return;
     }
     if (o === "needs_touch" || a.rule === "touch_unavailable") {
-      return out.replaceChildren(show(a, { action: ACTIONS.spawn, id: "", summary: `Start a box from ${visible(args.template)} for ${visible(args.repo)}` }));
+      return result(show(a, { action: ACTIONS.spawn, id: "", summary: `Start a box from ${visible(args.template)} for ${visible(args.repo)}` }));
     }
-    out.replaceChildren(h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")));
+    result(h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")));
   }
 
   select.addEventListener("change", describe);

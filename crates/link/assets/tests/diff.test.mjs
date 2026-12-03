@@ -159,16 +159,24 @@ test("diff render keeps hostile text inert", () => {
   // No element but the renderer's own, no link, no attribute but the
   // renderer's own: class, and the hunk scroller's a11y attributes.
   for (const tag of tags(r.nodes)) assert.ok(["section", "h2", "div", "pre", "span", "p"].includes(tag), tag);
-  const ATTRS = ["class", "tabindex", "role", "aria-label", "aria-hidden"];
+  const ATTRS = ["class", "id", "tabindex", "role", "aria-label", "aria-labelledby", "aria-hidden"];
   for (const n of r.nodes) walk(n, (x) => { if (x.attrs) for (const k of Object.keys(x.attrs)) assert.ok(ATTRS.includes(k), k); });
-  // A hunk is a labelled region the keyboard can scroll; its label is the
+  // A file is one region labelled by its heading.
+  for (const sec of r.nodes) {
+    if (sec.tag !== "section") continue;
+    assert.equal(sec.attrs.role, "region");
+    const head = sec.children[0];
+    assert.equal(head.tag, "h2");
+    assert.equal(sec.attrs["aria-labelledby"], head.attrs.id);
+  }
+  // A hunk is a labelled group the keyboard can scroll; its label is the
   // escaped path, as text.
   const hunks = [];
   for (const n of r.nodes) walk(n, (x) => { if (x.attrs && x.attrs.class === "hunk") hunks.push(x); });
   assert.ok(hunks.length > 0);
   for (const hk of hunks) {
     assert.equal(hk.attrs.tabindex, "0");
-    assert.equal(hk.attrs.role, "region");
+    assert.equal(hk.attrs.role, "group");
     assert.ok(hk.attrs["aria-label"].startsWith("Changes in "), hk.attrs["aria-label"]);
   }
   assert.ok(hunks.some((x) => x.attrs["aria-label"] === "Changes in <img src=x onerror=alert(1)>.md (new)"));

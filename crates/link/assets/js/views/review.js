@@ -10,6 +10,7 @@ import { show } from "../touchprompt.js";
 import { leaveIfUnpaired } from "../unpaired.js";
 import { touch, pendingLand } from "../touch.js";
 import { announce } from "../announce.js";
+import { showResult } from "../a11y.js";
 
 const message = (a) => visible(a.message || "That did not work.");
 
@@ -66,9 +67,8 @@ function digest(sha) {
   return b;
 }
 
-// `credentials` is navigator.credentials unless a test hands in a fake;
-// `settleMs` is touch()'s pause before the passkey dialog (tests pass 0).
-export function view(client, id, { credentials, settleMs } = {}) {
+// `credentials` is navigator.credentials unless a test hands in a fake.
+export function view(client, id, { credentials } = {}) {
   const head = h("div", {}, h("p", { role: "status", "aria-live": "polite" }, "Loading the diff…"));
   const body = h("div", {});
   // A plain container: what goes in it carries its own role (one alert).
@@ -90,6 +90,9 @@ export function view(client, id, { credentials, settleMs } = {}) {
   let loaded = false; // the diff is on the page (Reject needs it)
   let inFlight = false; // one request at a time
   let left = false;
+  // A touch prompt had focus during the last request: its outcome takes it.
+  let touched = false;
+  const result = (node) => showResult(out, node, touched);
 
   // Approve needs the digest, Reject the diff; nothing while a request runs.
   const buttons = () => {
@@ -110,12 +113,13 @@ export function view(client, id, { credentials, settleMs } = {}) {
     buttons();
     out.replaceChildren(h("p", { class: "muted" }, "Working…"));
     let a;
+    touched = false;
     const mount = (n) => {
+      touched = true;
       if (!left) out.replaceChildren(n);
     };
     const opts = {
       ...(credentials ? { credentials } : {}),
-      ...(settleMs !== undefined ? { settleMs } : {}),
       retry: () => run(action, args, summary, onDone),
     };
     try {
@@ -140,20 +144,20 @@ export function view(client, id, { credentials, settleMs } = {}) {
     if (left) return;
     if (await leaveIfUnpaired(a)) return;
     if (a.error === "not_approved") return; // the prompt says "Not approved"
-    if (a.rule === "touch_unavailable") return out.replaceChildren(show(a, { action, id, summary }));
+    if (a.rule === "touch_unavailable") return result(show(a, { action, id, summary }));
     const o = outcome(a);
     // A touch-level action is never shown as done here.
-    if (o === "needs_touch") return out.replaceChildren(show(a, { action, id, summary }));
+    if (o === "needs_touch") return result(show(a, { action, id, summary }));
     if (o === "done") return onDone();
-    out.replaceChildren(h("p", { class: "error", role: "alert" }, message(a)));
+    result(h("p", { class: "error", role: "alert" }, message(a)));
   }
 
   approve.addEventListener("click", () => {
     if (sha === null) return;
     run(ACTIONS.land, { id, diff_sha256: sha }, "Land the box's changes", () => {
       const done = "The machine accepted the request.";
-      out.replaceChildren(h("p", {}, done));
-      announce(done);
+      result(h("p", {}, done));
+      announce(done, { force: true });
     });
   });
   reject.addEventListener("click", () => {
@@ -174,8 +178,8 @@ export function view(client, id, { credentials, settleMs } = {}) {
     if (comment.trim() === "") return;
     run(ACTIONS.revise, { id, comment }, "Send the box back with a comment", () => {
       const done = "The box is working on it.";
-      out.replaceChildren(h("p", {}, done));
-      announce(done);
+      result(h("p", {}, done));
+      announce(done, { force: true });
     });
   });
 
