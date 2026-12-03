@@ -1,0 +1,343 @@
+//! Break-glass recovery: the raw P-256 path, the 72 h window and cancel.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use saiife_org::recovery::{Applied, Chain, RECOVERY_DELAY};
+use saiife_org::verify::{verify_next, Head, RP_CLI};
+use saiife_org::{Kind, Member, OrgError, OrgSig, OrgState, Role, SignedStatement, Statement};
+use saiife_touch::soft::SoftAuthenticator;
+use saiife_touch::Credential;
+
+const NOW: u64 = 1_800_000_000;
+const WEEK: u64 = 7 * 86_400;
+
+/// A CLI touch key and its roster credential.
+struct Key {
+    soft: SoftAuthenticator,
+    cred: Credential,
+}
+
+fn key() -> Key {
+    let soft = SoftAuthenticator::new_es256();
+    let cred = soft.credential(RP_CLI, 0, "k");
+    Key { soft, cred }
+}
+
+/// A recovery key pair and its base64url SEC1 public key.
+struct RecoveryKey {
+    pair: EcdsaKeyPair,
+    public: String,
+}
+
+fn recovery_key() -> RecoveryKey {
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let pair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let public = URL_SAFE_NO_PAD.encode(pair.public_key().as_ref());
+    RecoveryKey { pair, public }
+}
+
+fn member(id: &str, role: Role, k: &Key) -> Member {
+    Member {
+        id: id.into(),
+        name: id.into(),
+        role,
+        credentials: vec![k.cred.clone()],
+        device_keys: vec![format!("dk_{id}")],
+    }
+}
+
+fn state(members: Vec<Member>, recovery_pub: &str) -> OrgState {
+    let mut members = members;
+    members.sort_by(|a, b| a.id.cmp(&b.id));
+    OrgState {
+        root_threshold: 1,
+        policy_threshold: 1,
+        members,
+        recovery_pub: recovery_pub.into(),
+        policy_sha256: None,
+        audit_key: None,
+    }
+}
+
+/// `st` signed by touch keys.
+fn touch(st: Statement, signers: &[(&str, &Key)]) -> SignedStatement {
+    let ch = st.challenge();
+    let sigs = signers
+        .iter()
+        .map(|(m, k)| OrgSig::Touch {
+            member: (*m).into(),
+            assertion: k.soft.assert_ctap(&k.cred.rp_id, &ch),
+        })
+        .collect();
+    SignedStatement {
+        statement: st,
+        sigs,
+    }
+}
+
+/// `st` signed by the recovery key alone.
+fn recover(st: Statement, rk: &RecoveryKey) -> SignedStatement {
+    let sig = rk.pair.sign(&SystemRandom::new(), &st.preimage()).unwrap();
+    SignedStatement {
+        statement: st,
+        sigs: vec![OrgSig::Recovery {
+            signature: sig.as_ref().to_vec(),
+        }],
+    }
+}
+
+/// An org: owner o1 (cli), its recovery key, and the chain at seq 5.
+struct Org {
+    o1: Key,
+    rk: RecoveryKey,
+    chain: Chain,
+}
+
+fn org() -> Org {
+    let o1 = key();
+    let rk = recovery_key();
+    let st = Statement {
+        org: "org_t".into(),
+        seq: 5,
+        prev: "sha256:prev".into(),
+        kind: Kind::Root,
+        state: state(vec![member("o1", Role::Owner, &o1)], &rk.public),
+        issued_at: NOW - 100,
+        valid_from: NOW - 100,
+        valid_until: NOW + WEEK,
+    };
+    let head = Head {
+        org_id: "sha256:genesis".into(),
+        hash: st.hash(),
+        statement: st,
+    };
+    Org {
+        o1,
+        rk,
+        chain: Chain::new(head),
+    }
+}
+
+/// The recovery after `head`: owner n1 replaces the owners, with a new
+/// recovery key, issued at NOW and valid from NOW + RECOVERY_DELAY.
+fn recovery_statement(head: &Head, n1: &Key, new_recovery: &str) -> Statement {
+    Statement {
+        org: head.statement.org.clone(),
+        seq: head.statement.seq + 1,
+        prev: head.hash.clone(),
+        kind: Kind::Root,
+        state: state(vec![member("n1", Role::Owner, n1)], new_recovery),
+        issued_at: NOW,
+        valid_from: NOW + RECOVERY_DELAY,
+        valid_until: NOW + RECOVERY_DELAY + WEEK,
+    }
+}
+
+/// A root statement after `head` that only rotates the recovery key.
+fn rotate_recovery(head: &Head, new_recovery: &str) -> Statement {
+    let mut state = head.statement.state.clone();
+    state.recovery_pub = new_recovery.into();
+    Statement {
+        org: head.statement.org.clone(),
+        seq: head.statement.seq + 1,
+        prev: head.hash.clone(),
+        kind: Kind::Root,
+        state,
+        issued_at: NOW,
+        valid_from: NOW,
+        valid_until: head.statement.valid_until,
+    }
+}
+
+#[test]
+fn recovery_pending_until_delay() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2) = (key(), recovery_key());
+    let rec = recover(recovery_statement(&before, &n1, &rk2.public), &o.rk);
+    assert_eq!(
+        o.chain.apply(rec.clone(), NOW),
+        Ok(Applied::PendingRecovery)
+    );
+    // Not the head yet.
+    assert_eq!(o.chain.head, before);
+    assert_eq!(o.chain.pending_recovery, Some(rec));
+    for t in [NOW, NOW + RECOVERY_DELAY - 1] {
+        assert_eq!(o.chain.tick(t), None, "t {t}");
+    }
+    assert_eq!(o.chain.head, before);
+    assert!(o.chain.pending_recovery.is_some());
+}
+
+#[test]
+fn recovery_activates_after_delay() {
+    let mut o = org();
+    let (n1, rk2) = (key(), recovery_key());
+    let st = recovery_statement(&o.chain.head, &n1, &rk2.public);
+    let rec = recover(st.clone(), &o.rk);
+    assert_eq!(o.chain.apply(rec, NOW), Ok(Applied::PendingRecovery));
+
+    let at = NOW + RECOVERY_DELAY;
+    assert_eq!(o.chain.tick(at), Some(Applied::RecoveryActivated));
+    assert_eq!(o.chain.head.statement, st);
+    assert_eq!(o.chain.head.hash, st.hash());
+    assert_eq!(o.chain.head.org_id, "sha256:genesis");
+    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.tick(at), None);
+
+    // The new owner signs forward from the recovered head.
+    let next = Statement {
+        org: st.org.clone(),
+        seq: st.seq + 1,
+        prev: st.hash(),
+        kind: Kind::Roster,
+        state: st.state.clone(),
+        issued_at: at,
+        valid_from: at,
+        valid_until: st.valid_until,
+    };
+    assert_eq!(
+        o.chain.apply(touch(next, &[("n1", &n1)]), at),
+        Ok(Applied::Advanced)
+    );
+}
+
+#[test]
+fn owner_statement_cancels_recovery() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2, rk3) = (key(), recovery_key(), recovery_key());
+    let rec = recover(recovery_statement(&before, &n1, &rk2.public), &o.rk);
+    assert_eq!(
+        o.chain.apply(rec.clone(), NOW),
+        Ok(Applied::PendingRecovery)
+    );
+
+    // Within the 72 h the owner signs a root statement (rotating the code).
+    let cancel = touch(rotate_recovery(&before, &rk3.public), &[("o1", &o.o1)]);
+    assert_eq!(
+        o.chain.apply(cancel.clone(), NOW + 3600),
+        Ok(Applied::RecoveryCancelled)
+    );
+    assert_eq!(o.chain.head.statement, cancel.statement);
+    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.tick(NOW + RECOVERY_DELAY + 1), None);
+    assert_eq!(o.chain.head.statement, cancel.statement);
+
+    // The cancelled recovery no longer chains.
+    assert_eq!(o.chain.apply(rec, NOW + 3600), Err(OrgError::Chain));
+}
+
+#[test]
+fn owner_statement_after_delay_does_not_cancel() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2, rk3) = (key(), recovery_key(), recovery_key());
+    let st = recovery_statement(&before, &n1, &rk2.public);
+    assert_eq!(
+        o.chain.apply(recover(st.clone(), &o.rk), NOW),
+        Ok(Applied::PendingRecovery)
+    );
+    // Too late: apply activates the recovery first, so this no longer chains.
+    let late = touch(rotate_recovery(&before, &rk3.public), &[("o1", &o.o1)]);
+    assert_eq!(
+        o.chain.apply(late, NOW + RECOVERY_DELAY),
+        Err(OrgError::Chain)
+    );
+    assert_eq!(o.chain.head.statement, st);
+    assert_eq!(o.chain.pending_recovery, None);
+}
+
+#[test]
+fn recovery_delay_too_short_malformed() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2) = (key(), recovery_key());
+    let mut st = recovery_statement(&before, &n1, &rk2.public);
+    st.valid_from = st.issued_at + RECOVERY_DELAY - 1;
+    assert_eq!(
+        o.chain.apply(recover(st, &o.rk), NOW),
+        Err(OrgError::Malformed)
+    );
+    assert_eq!(o.chain.head, before);
+    assert_eq!(o.chain.pending_recovery, None);
+}
+
+#[test]
+fn recovery_must_rotate_recovery_pub() {
+    let mut o = org();
+    let n1 = key();
+    let st = recovery_statement(&o.chain.head, &n1, &o.rk.public);
+    assert_eq!(
+        o.chain.apply(recover(st, &o.rk), NOW),
+        Err(OrgError::Malformed)
+    );
+    assert_eq!(o.chain.pending_recovery, None);
+}
+
+#[test]
+fn recovery_bad_signature_threshold() {
+    let mut o = org();
+    let (n1, rk2) = (key(), recovery_key());
+    let st = recovery_statement(&o.chain.head, &n1, &rk2.public);
+
+    // Signed by a key that is not the head's recovery key.
+    assert_eq!(
+        o.chain.apply(recover(st.clone(), &rk2), NOW),
+        Err(OrgError::Threshold)
+    );
+    // Signed over other bytes.
+    let mut other = st.clone();
+    other.valid_until -= 1;
+    let mut forged = recover(other, &o.rk);
+    forged.statement = st.clone();
+    assert_eq!(o.chain.apply(forged, NOW), Err(OrgError::Threshold));
+    // Garbage bytes.
+    let junk = SignedStatement {
+        statement: st.clone(),
+        sigs: vec![OrgSig::Recovery {
+            signature: vec![1, 2, 3],
+        }],
+    };
+    assert_eq!(o.chain.apply(junk, NOW), Err(OrgError::Threshold));
+    // A good recovery signature next to a touch: not the recovery path.
+    let mut mixed = recover(st.clone(), &o.rk);
+    mixed.sigs.extend(touch(st.clone(), &[("o1", &o.o1)]).sigs);
+    assert_eq!(o.chain.apply(mixed, NOW), Err(OrgError::Threshold));
+    assert_eq!(o.chain.pending_recovery, None);
+
+    // verify_next never takes a recovery signature, even a good one.
+    let good = recover(st, &o.rk);
+    assert_eq!(
+        verify_next(&o.chain.head, &good, NOW),
+        Err(OrgError::Threshold)
+    );
+}
+
+#[test]
+fn second_recovery_while_pending_malformed() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, n2, rk2, rk3) = (key(), key(), recovery_key(), recovery_key());
+    let rec = recover(recovery_statement(&before, &n1, &rk2.public), &o.rk);
+    assert_eq!(
+        o.chain.apply(rec.clone(), NOW),
+        Ok(Applied::PendingRecovery)
+    );
+    let again = recover(recovery_statement(&before, &n2, &rk3.public), &o.rk);
+    assert_eq!(o.chain.apply(again, NOW), Err(OrgError::Malformed));
+    assert_eq!(o.chain.pending_recovery, Some(rec));
+}
+
+#[test]
+fn recovery_must_be_root_kind() {
+    let mut o = org();
+    let (n1, rk2) = (key(), recovery_key());
+    let mut st = recovery_statement(&o.chain.head, &n1, &rk2.public);
+    st.kind = Kind::Roster;
+    assert_eq!(o.chain.apply(recover(st, &o.rk), NOW), Err(OrgError::Kind));
+}
