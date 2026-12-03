@@ -132,26 +132,29 @@ impl Statement {
     }
 
     /// `saiife-org-v1` || org (u16 BE length + utf8) || seq (u64 BE) || SHA-256(canonical).
-    pub fn preimage(&self) -> Vec<u8> {
+    /// `Malformed` when `check` fails (an org id over 65535 bytes, as an
+    /// untrusted hub proposal may carry).
+    pub fn preimage(&self) -> Result<Vec<u8>, OrgError> {
+        self.check()?;
         let org = self.org.as_bytes();
+        let len = u16::try_from(org.len()).map_err(|_| OrgError::Malformed)?;
         let mut p = Vec::with_capacity(DOMAIN.len() + 2 + org.len() + 8 + 32);
         p.extend_from_slice(DOMAIN);
-        let len = u16::try_from(org.len()).expect("checked by Statement::check");
         p.extend_from_slice(&len.to_be_bytes());
         p.extend_from_slice(org);
         p.extend_from_slice(&self.seq.to_be_bytes());
         p.extend_from_slice(&sha256(self.canonical().as_bytes()));
-        p
+        Ok(p)
     }
 
-    /// What every signer's touch is bound to.
-    pub fn challenge(&self) -> [u8; 32] {
-        sha256(&self.preimage())
+    /// What every signer's touch is bound to (`Malformed` as `preimage`).
+    pub fn challenge(&self) -> Result<[u8; 32], OrgError> {
+        Ok(sha256(&self.preimage()?))
     }
 
-    /// The six-digit code both screens show.
-    pub fn short_code(&self) -> String {
-        saiife_touch::short_code(&self.challenge())
+    /// The six-digit code both screens show (`Malformed` as `preimage`).
+    pub fn short_code(&self) -> Result<String, OrgError> {
+        Ok(saiife_touch::short_code(&self.challenge()?))
     }
 }
 
@@ -196,14 +199,14 @@ mod tests {
 
     #[test]
     fn preimage_layout() {
-        let p = fixed().preimage();
+        let p = fixed().preimage().unwrap();
         assert_eq!(p.len(), 13 + 2 + 5 + 8 + 32);
         assert!(p.starts_with(b"saiife-org-v1"));
         assert_eq!(&p[13..15], &[0, 5]);
         assert_eq!(&p[15..20], b"org_t");
         assert_eq!(&p[20..28], &1u64.to_be_bytes());
         assert_eq!(p[28..], sha256(fixed().canonical().as_bytes()));
-        assert_eq!(fixed().challenge(), sha256(&p));
+        assert_eq!(fixed().challenge(), Ok(sha256(&p)));
     }
 
     #[test]
@@ -217,8 +220,20 @@ mod tests {
     }
 
     #[test]
+    fn oversized_org_id_challenge_is_malformed_not_panic() {
+        let mut s = fixed();
+        s.org = "a".repeat(u16::MAX as usize + 1);
+        assert_eq!(s.preimage(), Err(OrgError::Malformed));
+        assert_eq!(s.challenge(), Err(OrgError::Malformed));
+        assert_eq!(s.short_code(), Err(OrgError::Malformed));
+        s.org = "a".repeat(u16::MAX as usize);
+        assert_eq!(s.preimage().unwrap().len(), 13 + 2 + 65_535 + 8 + 32);
+        assert!(s.short_code().is_ok());
+    }
+
+    #[test]
     fn short_code_is_six_digits() {
-        let c = fixed().short_code();
+        let c = fixed().short_code().unwrap();
         assert_eq!(c.len(), 6);
         assert!(c.bytes().all(|b| b.is_ascii_digit()));
     }

@@ -35,7 +35,9 @@ fn genesis() -> Head {
             root_threshold: 1,
             policy_threshold: 1,
             members: vec![owner],
-            recovery_pub: "R".into(),
+            // base64url of 0x04 and 64 zero bytes: validate's shape.
+            recovery_pub: "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .into(),
             policy_sha256: None,
             audit_key: None,
         },
@@ -46,6 +48,7 @@ fn genesis() -> Head {
     let hash = statement.hash();
     Head {
         org_id: hash.clone(),
+        renewed_at: statement.issued_at,
         statement,
         hash,
     }

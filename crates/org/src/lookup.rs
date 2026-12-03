@@ -2,23 +2,31 @@
 //! credential, who owns a device key.
 
 use crate::error::OrgError;
+use crate::rp::{RP_APP, RP_CLI, RP_WEB};
 use crate::state::{Member, Role};
 use crate::verify::Head;
 use saiife_touch::Credential;
 
 /// `Ok` while the head's roster is current: `now` is not past `valid_until`
-/// and the statement is at most `max_age` seconds old. Otherwise `Expired`
-/// (rule `org_roster_stale`). A clock before `issued_at` counts as age 0.
+/// and the roster was renewed at most `max_age` seconds ago
+/// (`Head::renewed_at`, which a power-removing statement never moves).
+/// Otherwise `Expired` (rule `org_roster_stale`). A clock before
+/// `renewed_at` counts as age 0.
 pub fn fresh(head: &Head, now: u64, max_age: u64) -> Result<(), OrgError> {
-    let st = &head.statement;
-    if now > st.valid_until || now.saturating_sub(st.issued_at) > max_age {
+    if now > head.statement.valid_until || now.saturating_sub(head.renewed_at) > max_age {
         return Err(OrgError::Expired);
     }
     Ok(())
 }
 
 /// The member and credential for `cred_id`, only when the member is an
-/// approver, admin or owner. A plain member never approves.
+/// approver, admin or owner (a plain member never approves) and the
+/// credential's rp id is the app, CLI or Workspace one (never a hub
+/// sign-in passkey, `saiife.com`).
+///
+/// It does not decide where the approval was made: for classes with quorum
+/// >= 2 only approvals made in installed binaries count (spec 7.2, evidence
+/// `via` `app` or `local`, not `web`). That rule is the caller's.
 pub fn approver_for<'a>(head: &'a Head, cred_id: &[u8]) -> Option<(&'a Member, &'a Credential)> {
     head.statement.state.members.iter().find_map(|m| {
         if !matches!(m.role, Role::Approver | Role::Admin | Role::Owner) {
@@ -26,7 +34,7 @@ pub fn approver_for<'a>(head: &'a Head, cred_id: &[u8]) -> Option<(&'a Member, &
         }
         m.credentials
             .iter()
-            .find(|c| c.id == cred_id)
+            .find(|c| c.id == cred_id && matches!(c.rp_id.as_str(), RP_APP | RP_CLI | RP_WEB))
             .map(|c| (m, c))
     })
 }
@@ -84,10 +92,10 @@ mod tests {
                 root_threshold: 1,
                 policy_threshold: 1,
                 members: vec![
-                    member("own", Role::Owner, 1, "k-own"),
                     member("adm", Role::Admin, 2, "k-adm"),
                     member("apr", Role::Approver, 3, "k-apr"),
                     member("mem", Role::Member, 4, "k-mem"),
+                    member("own", Role::Owner, 1, "k-own"),
                 ],
                 recovery_pub: "R".into(),
                 policy_sha256: None,
@@ -102,6 +110,7 @@ mod tests {
             org_id: hash.clone(),
             statement,
             hash,
+            renewed_at: 1000,
         }
     }
 
@@ -129,6 +138,55 @@ mod tests {
         let e = fresh(&h, 2001, 1000).unwrap_err();
         assert_eq!(e, OrgError::Expired);
         assert_eq!(e.rule(), "org_roster_stale");
+    }
+
+    #[test]
+    fn fresh_with_clock_before_issued_at() {
+        let h = head();
+        // A clock behind renewed_at (1000) counts as age 0.
+        assert_eq!(fresh(&h, 0, 0), Ok(()));
+        assert_eq!(fresh(&h, 999, 0), Ok(()));
+        assert_eq!(fresh(&h, 1000, 0), Ok(()));
+        assert_eq!(fresh(&h, 1001, 0), Err(OrgError::Expired));
+    }
+
+    #[test]
+    fn fresh_counts_from_renewed_at_not_issued_at() {
+        let mut h = head();
+        // A later power-removing statement: issued later, not renewed.
+        h.statement.issued_at = 4000;
+        assert_eq!(fresh(&h, 2001, 1000), Err(OrgError::Expired));
+        h.renewed_at = 4000;
+        assert_eq!(fresh(&h, 2001, 1000), Ok(()));
+    }
+
+    /// `head()` with approver `apr`'s credential (id 3) under rp id `rp`.
+    fn apr_with_rp(rp: &str) -> Head {
+        let mut h = head();
+        let apr = h
+            .statement
+            .state
+            .members
+            .iter_mut()
+            .find(|m| m.id == "apr")
+            .unwrap();
+        apr.credentials[0].rp_id = rp.into();
+        h
+    }
+
+    #[test]
+    fn hub_credential_never_approves() {
+        assert!(approver_for(&apr_with_rp("saiife.com"), &[3]).is_none());
+        assert!(approver_for(&apr_with_rp("example.com"), &[3]).is_none());
+        // App, CLI and Workspace credentials do approve (`via` is the caller's rule).
+        for rp in [
+            "app.saiife.local",
+            "org.saiife.local",
+            "workspace.saiife.com",
+        ] {
+            let h = apr_with_rp(rp);
+            assert_eq!(approver_for(&h, &[3]).unwrap().0.id, "apr", "{rp}");
+        }
     }
 
     #[test]

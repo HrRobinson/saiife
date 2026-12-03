@@ -9,7 +9,9 @@
 //! 2. the diff fits the kind (`Kind`);
 //! 3. every signature: the signer and credential are looked up in the
 //!    **head** state, so a key added by this statement can't sign it; rp id
-//!    `saiife.com` is always refused (`HubRp`), `workspace.saiife.com` only
+//!    `saiife.com` is always refused (`HubRp`; `OrgState::validate` already
+//!    keeps it out of every head, so this is defence in depth),
+//!    `workspace.saiife.com` only
 //!    signs a `roster` statement that grants nothing (`WebGrant`; spec 6.5:
 //!    any root, policy or audit_key statement is app or CLI only), then the
 //!    touch itself with UV (`Touch`);
@@ -21,8 +23,8 @@
 //! and `recovery::Chain` holds it for `RECOVERY_DELAY`. Daemons must go
 //! through `Chain::apply` and `Chain::tick`, never call `verify_next`
 //! directly while a recovery may be pending (only an owner cancel may move
-//! the head then), and must persist the whole `Chain` (`head`,
-//! `pending_recovery`, `pending_since`) atomically.
+//! the head then), and must persist the whole `Chain` (`head` and
+//! `pending`) atomically; `Chain` and `Head` are serde types for that.
 //!
 //! Self-removal: `Diff::self_removal_of` is set both when a member leaves and
 //! when a member only trims their own credentials or device keys. Either way
@@ -45,14 +47,39 @@ use crate::recovery::RECOVERY_DELAY;
 pub use crate::rp::{RP_APP, RP_CLI, RP_HUB, RP_WEB};
 use crate::state::{Kind, Member, OrgState, Role};
 use crate::statement::{OrgSig, SignedStatement, Statement};
+use serde::{Deserialize, Serialize};
 
 /// A verified head: the statement a machine holds and verifies forward from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Head {
     /// Hash of the genesis statement.
     pub org_id: String,
     pub statement: Statement,
     pub hash: String,
+    /// The `issued_at` of the last statement that renewed the roster:
+    /// genesis, a pin, a grant (renewals included: they are app or CLI
+    /// only), an owner cancel or an activated recovery. A statement that
+    /// only removes power (a Workspace removal, a member's own trim) keeps
+    /// the previous value, so it can't extend `lookup::fresh` (spec 8.2).
+    pub renewed_at: u64,
+}
+
+impl Head {
+    /// The head a machine trusts at join or repin (spec 5.2, 6.1), after its
+    /// local root confirmed the short code: `Statement::check` and
+    /// `OrgState::validate` (`Malformed`), then the hash. `renewed_at` is
+    /// the statement's `issued_at`. No signature or window check: the local
+    /// confirmation is the trust; freshness still applies (`lookup::fresh`).
+    pub fn pin(statement: Statement, org_id: String) -> Result<Head, OrgError> {
+        check_shape(&statement)?;
+        Ok(Head {
+            org_id,
+            hash: statement.hash(),
+            renewed_at: statement.issued_at,
+            statement,
+        })
+    }
 }
 
 /// The longest `valid_until - issued_at`.
@@ -158,7 +185,7 @@ pub fn verify_genesis(s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
     if st.kind != Kind::Root {
         return Err(OrgError::Kind);
     }
-    let challenge = st.challenge();
+    let challenge = st.challenge()?;
     let mut signed = BTreeSet::new();
     for sig in &s.sigs {
         match sig {
@@ -191,6 +218,7 @@ pub fn verify_genesis(s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
         org_id: hash.clone(),
         statement: st.clone(),
         hash,
+        renewed_at: st.issued_at,
     })
 }
 
@@ -199,8 +227,10 @@ pub fn verify_genesis(s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
 ///
 /// Not for daemons on its own: they go through `recovery::Chain::apply` and
 /// `tick`, which refuse everything but an owner cancel while a recovery is
-/// pending, and persist the whole `Chain` (`head`, `pending_recovery`,
-/// `pending_since`) atomically.
+/// pending, and persist the whole `Chain` (`head`, `pending`) atomically.
+///
+/// The new head's `renewed_at` is `issued_at` when the statement grants
+/// (`Diff::grants`), else the old head's.
 pub fn verify_next(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
     let st = &s.statement;
     let prev = &head.statement;
@@ -218,7 +248,7 @@ pub fn verify_next(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, O
 
     // Spec 6.5: the Workspace signs only roster statements that remove power.
     let web_ok = st.kind == Kind::Roster && !d.grants;
-    let challenge = st.challenge();
+    let challenge = st.challenge()?;
     let mut signers = BTreeMap::new();
     for sig in &s.sigs {
         match sig {
@@ -242,6 +272,11 @@ pub fn verify_next(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, O
         org_id: head.org_id.clone(),
         statement: st.clone(),
         hash: st.hash(),
+        renewed_at: if d.grants {
+            st.issued_at
+        } else {
+            head.renewed_at
+        },
     })
 }
 
@@ -255,7 +290,8 @@ pub fn verify_next(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, O
 ///    within 72 h of issue, so a stale or already-cancelled recovery can't be
 ///    replayed much later to a machine that missed the cancel (`Malformed`).
 ///    A recovery received late inside that bound (an offline machine) is
-///    accepted: `Chain` counts the delay from receipt (`pending_since`);
+///    accepted: `Chain` counts the delay from receipt (the time it keeps in
+///    `pending`);
 /// 2. kind `root` (`Kind`), and a `recovery_pub` different from the head's,
 ///    so the used code is retired (`Malformed`);
 /// 3. exactly one signature, a `Recovery` one: ASN.1 DER ECDSA P-256 SHA-256
@@ -263,6 +299,7 @@ pub fn verify_next(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, O
 /// 4. freshness (`Expired`).
 ///
 /// The recovery key alone replaces the state, whatever `root_threshold` is.
+/// The returned head's `renewed_at` is the statement's `issued_at`.
 pub fn verify_recovery(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
     let st = &s.statement;
     let prev = &head.statement;
@@ -295,7 +332,7 @@ pub fn verify_recovery(head: &Head, s: &SignedStatement, now: u64) -> Result<Hea
         .decode(&prev.state.recovery_pub)
         .map_err(|_| OrgError::Threshold)?;
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public)
-        .verify(&st.preimage(), signature)
+        .verify(&st.preimage()?, signature)
         .map_err(|_| OrgError::Threshold)?;
 
     if now > st.valid_until {
@@ -305,6 +342,7 @@ pub fn verify_recovery(head: &Head, s: &SignedStatement, now: u64) -> Result<Hea
         org_id: head.org_id.clone(),
         statement: st.clone(),
         hash: st.hash(),
+        renewed_at: st.issued_at,
     })
 }
 
@@ -320,12 +358,17 @@ pub fn verify_recovery(head: &Head, s: &SignedStatement, now: u64) -> Result<Hea
 /// 1. shape, chain and window, as in `verify_next` (`Malformed`, `Chain`),
 ///    plus `valid_from <= now + MAX_SKEW` (`Malformed`);
 /// 2. every signature is a touch from a head member through the app or CLI
-///    rp (`HubRp`, `WebGrant`, `Touch`; a recovery signature: `Threshold`);
+///    rp (`HubRp`, `WebGrant`, `Touch`; a recovery signature: `Threshold`).
+///    A head can't hold a hub credential (`OrgState::validate`), and the
+///    cancel carries the head's members, so a cancel naming one is already
+///    `Malformed` at step 1;
 /// 3. distinct current owners among the signers (`Threshold`): one is
 ///    enough for a cancel whose state equals the head's exactly, whatever
 ///    `root_threshold` is; a cancel that rotates `recovery_pub` needs
 ///    `root_threshold` of them, as any root change does;
 /// 4. freshness (`Expired`).
+///
+/// The returned head's `renewed_at` is the cancel's `issued_at`.
 pub fn verify_cancel(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
     let st = &s.statement;
     let prev = &head.statement;
@@ -344,7 +387,7 @@ pub fn verify_cancel(head: &Head, s: &SignedStatement, now: u64) -> Result<Head,
         return Err(OrgError::Malformed);
     }
 
-    let challenge = st.challenge();
+    let challenge = st.challenge()?;
     let mut owners = BTreeSet::new();
     for sig in &s.sigs {
         match sig {
@@ -374,5 +417,6 @@ pub fn verify_cancel(head: &Head, s: &SignedStatement, now: u64) -> Result<Head,
         org_id: head.org_id.clone(),
         statement: st.clone(),
         hash: st.hash(),
+        renewed_at: st.issued_at,
     })
 }
