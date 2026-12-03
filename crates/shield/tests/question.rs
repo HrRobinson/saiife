@@ -2054,6 +2054,16 @@ fn draft_text_is_nfc_with_plain_spaces() {
     assert_eq!(text_form_bad(&d.text), None);
     let d = ready(run(&f, "what\u{2007}does Søren Ærø\u{3000}owe", &none()));
     assert_eq!(d.text, "what does :p1 owe");
+    // Owner decision 2026-12-03 (signable allowlist): the only whitespace
+    // that leaves is ' ', so a tab, a line break, the Ogham space and the
+    // line separator are folded like any other space.
+    let d = ready(run(
+        &f,
+        "what\tdoes\u{1680}Søren Ærø\nowe\r\u{2028}?",
+        &none(),
+    ));
+    assert_eq!(d.text, "what does :p1 owe  ?");
+    assert_eq!(text_form_bad(&d.text), None);
 }
 
 /// A character the firewall would refuse is refused here, with a local
@@ -2077,6 +2087,15 @@ fn odd_characters_refuse_locally() {
         ("Hvad skylder ꓝꓲꓣꓢꓔ kunde?", "ꓝ"),
         ("Who is the δεύτερος customer?", "δ"),
         ("what does Søren Ærø owe in kΩ", "Ω"),
+        // Owner decision 2026-12-03: outgoing text is exactly the signable
+        // charset, so symbols and punctuation outside it refuse too.
+        ("what does Søren Ærø owe in €", "€"),
+        ("what does Søren Ærø owe – today", "–"),
+        ("what does Søren Ærø owe at 5 °C", "°"),
+        ("what does Søren Ærø owe in «kroner»", "«"),
+        ("what does Søren Ærø owe in 5 × 2", "×"),
+        ("what does Søren Ærø owe in 5 ¢", "¢"),
+        ("what does Søren Ærø owe in ¿", "¿"),
     ] {
         match run_on(&f, q, "2026-11-18") {
             Step::Refuse(Refusal::BadLiteral { span, why }) => {
@@ -3036,6 +3055,22 @@ fn first_or_last_n_needs_an_order() {
         let d = ready(parameterize(q, Some(lang), &aliased, &f.lex, &none()).unwrap());
         assert_eq!(d.params[0].role, Some(ParamRole::RowCount), "{q}");
     }
+    // Owner decision 2026-12-03 (review M5): only names the cloud schema
+    // shows count. An aliased column's own name is hidden from the cloud
+    // (it sees the alias), so ordering by it refuses.
+    aliased.tables[0].columns[2].alias = Some("surname".into());
+    for (q, lang) in [
+        ("Vis de 10 første kunder efter segment", Lang::Da),
+        ("Show the first 10 customers by segment", Lang::En),
+        ("Show the first 3 customers by last name", Lang::En),
+        ("Show the first 3 customers by last_name", Lang::En),
+    ] {
+        let step = parameterize(q, Some(lang), &aliased, &f.lex, &none()).unwrap();
+        assert_eq!(bad_literal_why(step), ROW_ORDER_MISSING, "{q}");
+    }
+    let q = "Show the first 3 customers by surname";
+    let d = ready(parameterize(q, Some(Lang::En), &aliased, &f.lex, &none()).unwrap());
+    assert_eq!(d.params[0].role, Some(ParamRole::RowCount), "{q}");
     // top/bottom and `the N largest` need no order word.
     for (q, lang) in [
         ("Show the top 5 cities", Lang::En),

@@ -2020,14 +2020,11 @@ fn format_and_script_tricks_block() {
         let d = draft(lang, text, vec![]);
         assert!(question_kinds(&f, lang, &d).contains(&TEXT_FORM), "{text}");
     }
-    // Ordinary text passes the form check: Danish letters, a tab.
-    for text in ["Hvad skylder Søren Ærø i Århus?", "Hvad\tskylder kunden?"] {
-        let d = draft(Lang::Da, text, vec![]);
-        assert!(
-            !question_kinds(&f, Lang::Da, &d).contains(&TEXT_FORM),
-            "{text}"
-        );
-    }
+    // Ordinary text passes the form check: Danish letters. (A tab is a
+    // hit since owner decision 2026-12-03: `' '` is the only whitespace in
+    // the signable charset; the parameterizer folds a tab to it.)
+    let d = draft(Lang::Da, "Hvad skylder Søren Ærø i Århus?", vec![]);
+    assert!(!question_kinds(&f, Lang::Da, &d).contains(&TEXT_FORM));
 }
 
 /// T4 drafts are NFKC: units are folded, fractions are parameters.
@@ -2109,6 +2106,18 @@ fn invisible_and_look_alike_letters_block() {
         "Hvad skylder ª kunde?",
         "Hvad skylder º kunde?",
         "Hvad skylder µ kunde?",
+        // Owner decision 2026-12-03: exactly the signable charset, so no
+        // symbol, punctuation or whitespace outside it (allowlist).
+        "Hvad skylder kunden €5?",
+        "Hvad skylder kunden 2–5?",
+        "Hvad skylder kunden ved 5 °C?",
+        "Hvad skylder «kunden»?",
+        "Hvad skylder kunden 5 × 2?",
+        "Hvad\tskylder kunden?",
+        "Hvad\nskylder kunden?",
+        "Hvad\u{a0}skylder kunden?",
+        "Hvad\u{1680}skylder kunden?",
+        "Hvad\u{2028}skylder kunden?",
     ];
     for text in bad {
         let d = draft(Lang::Da, text, vec![]);
@@ -2121,7 +2130,7 @@ fn invisible_and_look_alike_letters_block() {
     for text in [
         "Hvad skylder Søren Ærø i Århus?",
         "Hvad skylder café é ü ß ÿ Ø þ ð?",
-        "Hvad\tskylder kunden?",
+        "Hvad skylder kunden 5 % og 2 kr. (ca.)?",
         // Owner decision 5: Latin Extended-A letters leave.
         "Hvad skylder Œuvre?",
         "Hvad skylder œ kunde?",
@@ -2222,22 +2231,23 @@ fn signable_ranges_match_showable() {
             ('\u{F8}', '\u{17F}'),
         ]
     );
-    for c in (0..=0x2FFFu32).filter_map(char::from_u32) {
+    // Owner decision 2026-12-03: char_form_ok is an allowlist, the
+    // showable text charset (`shown` plus the plain space) less the
+    // look-alikes and the characters NFKC changes, over every code point.
+    for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
         assert_eq!(signable_char(c), shown(c), "{c:?}");
-        if c.is_alphabetic() {
-            let nfkc_same = unicode_normalization::UnicodeNormalization::nfkc(std::iter::once(c))
-                .eq(std::iter::once(c));
-            let want = shown(c)
-                && !matches!(c, '\u{131}' | '\u{138}')
-                && nfkc_same
-                && !unicode_normalization::char::is_combining_mark(c);
-            assert_eq!(char_form_ok(c), want, "{c:?} U+{:04X}", c as u32);
-        }
+        let nfkc_same = unicode_normalization::UnicodeNormalization::nfkc(std::iter::once(c))
+            .eq(std::iter::once(c));
+        let want = c == ' ' || (shown(c) && !matches!(c, '\u{131}' | '\u{138}') && nfkc_same);
+        assert_eq!(char_form_ok(c), want, "{c:?} U+{:04X}", c as u32);
     }
     for c in ['Œ', 'œ', 'Ł', 'ł', 'Ÿ', 'Š', 'ő', 'İ'] {
         assert!(char_form_ok(c), "{c}");
     }
-    for c in ['ı', 'ĸ', 'ſ', '\u{430}', '\u{410}', 'ẞ', 'ƀ', 'ª', 'µ'] {
+    for c in [
+        'ı', 'ĸ', 'ſ', '\u{430}', '\u{410}', 'ẞ', 'ƀ', 'ª', 'µ', '€', '\u{1680}', '\u{a0}', '–',
+        '°', '«', '\t', '\n', '\r', '×', '÷',
+    ] {
         assert!(!char_form_ok(c), "{c}");
     }
 }
