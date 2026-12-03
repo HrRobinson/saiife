@@ -1,6 +1,6 @@
 # Approvals
 
-Locked mode (Linux and macOS). An `ask` rule does not allow or deny a call. It parks the
+Locked mode or the personal broker (Linux, macOS, Windows). An `ask` rule does not allow or deny a call. It parks the
 call until a person you named decides. Two kinds of call can wait:
 
 - a connector request, when its capability is in a service's `ask` list;

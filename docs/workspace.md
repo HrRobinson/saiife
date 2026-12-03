@@ -279,7 +279,7 @@ your machine over the hub, so it works away from your desk.
   signed out and brings you back.
 - Run `saiife workspace serve --hub <wss url>` on the machine, so it is
   connected to the hub.
-- Run `saiife workspace pair` (without `--local`). It shows a QR code and a
+- Run `saiife workspace pair --hosted`. It shows a QR code and a
   link that starts with `https://workspace.saiife.com/#pair=`. Open it in the
   browser you want to pair. The check of the short code and the accept in the
   terminal are the same as on localhost.
@@ -289,14 +289,14 @@ your machine over the hub, so it works away from your desk.
 - The Workspace over the internet needs Pro. The 14-day trial has no card.
   When it ends, the page says so. The Workspace on localhost stays free.
 - Touches from this page need its origin in the machine's config. When it
-  is missing, `saiife workspace pair` says so before the QR code and prints
+  is missing, `saiife workspace pair --hosted` says so before the QR code and prints
   the line to add to your `[workspace]` table:
 
   ```toml
   origins = ["http://localhost:47810", "https://workspace.saiife.com"]
   ```
 
-  Add it, reload the daemon, then run `saiife workspace pair` again. A
+  Add it, reload the daemon, then run `saiife workspace pair --hosted` again. A
   pairing made without it has no touches: the touch passkey is checked
   against the origins when the pairing finishes. The built-in default stays
   `http://localhost:47810`; nothing is added without you. The WebAuthn RP id

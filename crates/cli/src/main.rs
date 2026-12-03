@@ -415,7 +415,7 @@ enum Cmd {
         #[arg(long)]
         note: Option<String>,
     },
-    /// Locked mode or the personal broker (Linux, macOS, Windows, admin or approver): `on` denies every connector
+    /// Locked mode (Linux, macOS, Windows, admin or approver): `on` denies every connector
     /// request (`--scope connectors`) or also every hook call (`--scope
     /// all`); `off` lifts it; no subcommand shows the state.
     Lockdown {
@@ -434,9 +434,9 @@ enum Cmd {
         #[command(subcommand)]
         action: workspace_cmd::WorkspaceAction,
     },
-    /// Check and test a policy kept in a file (`check`, `test`), or show
-    /// and reload the one in force (`show`, `reload`: locked mode or the
-    /// personal broker).
+    /// Check and test a policy kept in a file (`check`, `test`), show the
+    /// one in force (`show`: locked mode, else the system config file), or
+    /// reload it (`reload`: locked mode or the personal broker).
     Policy {
         /// The system config (default /etc/saiife/config.toml).
         #[arg(long = "system-config", hide = true, global = true)]
