@@ -36,6 +36,10 @@ const SSL_REQUEST: u32 = 80_877_103;
 /// Protocol 3.0, the start of a StartupMessage's body.
 const PROTO_3: u32 = 196_608;
 
+/// The timeout seam is process-wide: a test that connects holds this for
+/// reading, the one that sets the seam for writing.
+static SEAM: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 fn scratch() -> tempfile::TempDir {
     let base = std::env::var_os("SAIIFE_TEST_TMP")
         .map(PathBuf::from)
@@ -289,6 +293,7 @@ fn fixed_texts() {
 /// closes, which is the fixed "connection ended" text, never a library's.
 #[tokio::test]
 async fn verified_tls_reaches_startup() {
+    let _seam = SEAM.read().await;
     let t = scratch();
     let c = ctx(t.path(), Mode::Personal);
     let ca = ca();
@@ -311,6 +316,7 @@ async fn verified_tls_reaches_startup() {
 /// would be) is untrusted: no system roots, no StartupMessage.
 #[tokio::test]
 async fn public_roots_are_not_trusted() {
+    let _seam = SEAM.read().await;
     let t = scratch();
     let c = ctx(t.path(), Mode::Personal);
     let (pinned, other) = (ca(), ca());
@@ -329,6 +335,7 @@ async fn public_roots_are_not_trusted() {
 /// is untrusted unless `server_name` names it.
 #[tokio::test]
 async fn ip_host_needs_server_name() {
+    let _seam = SEAM.read().await;
     let t = scratch();
     let c = ctx(t.path(), Mode::Personal);
     let ca = ca();
@@ -358,6 +365,7 @@ async fn ip_host_needs_server_name() {
 /// follows its login request: no password is sent.
 #[tokio::test]
 async fn server_without_scram_plus_refused() {
+    let _seam = SEAM.read().await;
     let t = scratch();
     let c = ctx(t.path(), Mode::Personal);
     let ca = ca();
@@ -386,6 +394,7 @@ async fn server_without_scram_plus_refused() {
 /// A server that answers `N`: refused, nothing (no password) sent in clear.
 #[tokio::test]
 async fn plaintext_server_refused() {
+    let _seam = SEAM.read().await;
     let t = scratch();
     let c = ctx(t.path(), Mode::Personal);
     let ca = ca();
@@ -405,6 +414,7 @@ async fn plaintext_server_refused() {
 /// hang, and no StartupMessage.
 #[tokio::test]
 async fn stalled_handshake_times_out() {
+    let _seam = SEAM.write().await;
     let t = scratch();
     let c = ctx(t.path(), Mode::Personal);
     let ca = ca();
@@ -464,6 +474,22 @@ async fn empty_ca_file_refused() {
     assert_eq!(pg_tls::load_ca(&good, false).unwrap().len(), 1);
 }
 
+/// Only a regular file: a directory or a FIFO is refused, and the FIFO's
+/// open never blocks.
+#[test]
+fn non_regular_ca_file_refused() {
+    let t = scratch();
+    assert_eq!(pg_tls::load_ca(t.path(), false).unwrap_err(), CA_BAD);
+    let fifo = t.path().join("ca.fifo");
+    let ok = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "mkfifo");
+    assert_eq!(pg_tls::load_ca(&fifo, false).unwrap_err(), CA_BAD);
+}
+
 /// At most 64 KiB and 32 certificates.
 #[test]
 fn oversized_ca_file_refused() {
@@ -490,6 +516,11 @@ fn oversized_ca_file_refused() {
 /// before connecting, though the same file serves in personal mode.
 #[tokio::test]
 async fn locked_ca_file_must_be_root_owned() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: as root the test's own file is root-owned");
+        return;
+    }
+    let _seam = SEAM.read().await;
     let t = scratch();
     let ca = ca();
     let ca_file = write_ca(t.path(), &ca.pem);
