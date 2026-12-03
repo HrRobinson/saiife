@@ -4,6 +4,16 @@ In locked mode the audit is written by the daemon to `/var/log/saiife/audit`
 (`YYYY-MM.jsonl`, owned by `saiife:saiife-audit`, mode 0640 in a 2750
 directory). The agent cannot read or write it.
 
+The auditor group differs per platform:
+
+| Platform | Audit directory | Auditor group |
+|---|---|---|
+| Linux | `/var/log/saiife/audit` | `saiife-audit` |
+| macOS | `/var/log/saiife/audit` | `_saiifeaudit` ([install](install.md#install-macos)) |
+| Windows | `C:\ProgramData\saiife\log\audit` | the local group `saiife-audit` (read access in the directory's access list; see [Windows](windows.md#locked-mode)) |
+
+The examples below use the Linux names.
+
 ## Two kinds of readers
 
 | Reader | How | Sees |
