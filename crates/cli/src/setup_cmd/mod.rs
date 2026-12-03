@@ -57,12 +57,20 @@ pub trait Asker {
 pub type Judge = Box<dyn Fn(&str) -> Option<String>>;
 
 /// What every step may read.
+///
+/// Output rule for steps: print previews and prompts only when
+/// `interactive` (which already implies `!json`). In non-interactive text
+/// mode (`--yes` or no TTY) a step may print its preview lines to stdout
+/// only when `!json`. With `json`, nothing goes to stdout: everything the
+/// step has to say goes into its `StepResult::line`.
 // Some fields are read only by the steps Tasks 3-6 fill in.
 #[allow(dead_code)]
 pub struct Ctx {
     pub cwd: PathBuf,
     /// stdin is a TTY, and neither `--yes` nor `--json` was given.
     pub interactive: bool,
+    /// `--json`: stdout carries only the one JSON object.
+    pub json: bool,
     pub locked: bool,
     pub system_root: Option<PathBuf>,
     /// `std::env::current_exe()`.
@@ -151,6 +159,7 @@ pub fn run(
     let ctx = Ctx {
         cwd,
         interactive: std::io::stdin().is_terminal() && !args.yes && !args.json,
+        json: args.json,
         locked,
         system_root,
         exe: std::env::current_exe().unwrap_or_default(),
@@ -330,6 +339,7 @@ mod tests {
         Ctx {
             cwd: PathBuf::from("."),
             interactive: false,
+            json: false,
             locked: false,
             system_root: None,
             exe: PathBuf::new(),
