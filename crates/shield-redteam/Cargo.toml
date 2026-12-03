@@ -1,0 +1,27 @@
+[package]
+name = "saiife-shield-redteam"
+description = "Data Shield red-team runner: adversarial questions from a JSON file through the shield bench pipeline (dev only, never shipped)."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "saiife_shield_redteam"
+path = "src/lib.rs"
+
+[[bin]]
+name = "shield-redteam"
+path = "src/main.rs"
+
+[dependencies]
+saiife-shield = { path = "../shield" }
+saiife-shield-bench = { path = "../shield-bench" }
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-normalization = "=0.1.25"
+
+[lints]
+workspace = true
