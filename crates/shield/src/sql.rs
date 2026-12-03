@@ -470,6 +470,13 @@ pub struct Validated {
     /// An empty column is a table read with no column named (the table of
     /// a `COUNT(*)` scalar sub-query).
     pub columns_read: Vec<(String, String)>,
+    /// Security review (bench scalar_cmp-05/06): every GROUP BY key, in any
+    /// block, that the validator itself resolved to a plain snapshot column
+    /// read straight from a base table, as that `(table, column)`; first-seen
+    /// order, no duplicates. Fail closed: a key that names a SELECT alias
+    /// (unqualified), a CTE column, or anything but a plain column is not
+    /// listed. `bind.rs` derives an entity's grain from this set only.
+    pub group_keys_resolved: Vec<(String, String)>,
     /// The outermost block returns exactly one row: it aggregates without
     /// GROUP BY, or it has no FROM (red-team F-10).
     pub one_row: bool,
@@ -678,6 +685,7 @@ fn validate_cols(
         sub_halves: Vec::new(),
         scalar_block: false,
         read: RefCell::new(Vec::new()),
+        group_keys: Vec::new(),
         one_row: false,
     };
     let out = w.query(&mut q, true)?;
@@ -789,6 +797,15 @@ fn validate_cols(
                     }
                 }
                 read
+            },
+            group_keys_resolved: {
+                let mut keys: Vec<(String, String)> = Vec::new();
+                for k in w.group_keys {
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+                keys
             },
             one_row: w.one_row,
         },
@@ -1254,6 +1271,8 @@ struct Walk<'a> {
     scalar_block: bool,
     /// Every snapshot column a reference resolved to ([`Validated::columns_read`]).
     read: RefCell<Vec<(String, String)>>,
+    /// [`Validated::group_keys_resolved`].
+    group_keys: Vec<(String, String)>,
     /// [`Validated::one_row`].
     one_row: bool,
 }
@@ -1526,9 +1545,18 @@ impl<'a> Walk<'a> {
         match group_by {
             GroupByExpr::Expressions(es, mods) if mods.is_empty() => {
                 for e in es {
+                    // An unqualified key that names a SELECT alias is the
+                    // alias's expression, not a column: never a grain key.
+                    let via_alias = matches!(e, Expr::Identifier(id)
+                        if sc.aliases.iter().any(|(a, _, _)| a.eq_ignore_ascii_case(&id.value)));
                     let it = self.term(e, &sc, true)?;
                     if !it.is_col() {
                         return construct();
+                    }
+                    if !via_alias && it.kind == Kind::Col && it.base {
+                        if let Some(o) = &it.origin {
+                            self.group_keys.push(o.clone());
+                        }
                     }
                     groups.push((it.src, it.fp));
                 }

@@ -188,6 +188,48 @@ fn f10_grouped_key_reads_its_entity() {
     let g = "WITH t AS (SELECT i.status AS st, COUNT(*) AS k FROM invoices i \
              GROUP BY i.status) SELECT COUNT(*) AS n FROM t";
     assert!(bound(g, "{int(n)} customers.").is_err());
+    // The honest key is the validator's own resolution.
+    assert_eq!(
+        v(m, &[]).group_keys_resolved,
+        vec![("invoices".to_string(), "customer_id".to_string())]
+    );
+}
+
+#[test]
+fn f10_grouped_key_spoofs_refuse() {
+    // Security review (MEDIUM): a GROUP BY key that only looks like a
+    // declared key by name grants no entity grain. Each reads the real
+    // `invoices.customer_id` somewhere and groups by a look-alike.
+    let spoofs = [
+        // A table alias: the CTE `t` is aliased `i` like the invoices table,
+        // and its `customer_id` is really the status.
+        "WITH t AS (SELECT i.customer_id AS cid, i.status AS customer_id FROM invoices i), \
+         u AS (SELECT i.customer_id AS s, COUNT(*) AS k FROM t i GROUP BY i.customer_id) \
+         SELECT COUNT(*) AS n FROM u",
+        // A SELECT alias: the bare key names the item's alias, not a column.
+        "WITH t AS (SELECT i.customer_id AS cid, i.status AS st FROM invoices i), \
+         u AS (SELECT t.st AS customer_id, COUNT(*) AS k FROM t GROUP BY customer_id) \
+         SELECT COUNT(*) AS n FROM u",
+        // A CTE column named like the key.
+        "WITH t AS (SELECT i.customer_id AS cid, i.status AS customer_id FROM invoices i), \
+         u AS (SELECT t.customer_id AS s, COUNT(*) AS k FROM t GROUP BY t.customer_id) \
+         SELECT COUNT(*) AS n FROM u",
+    ];
+    for m in spoofs {
+        let method = v(m, &[]);
+        assert!(method.group_keys_resolved.is_empty(), "{m}");
+        assert!(
+            method
+                .columns_read
+                .contains(&("invoices".to_string(), "customer_id".to_string())),
+            "{m}"
+        );
+        assert!(bound(m, "{int(n)} customers.").is_err(), "{m}");
+        assert!(
+            bound(m, "{int(n)} customers have been invoiced.").is_err(),
+            "{m}"
+        );
+    }
 }
 
 // ---- F-4: units and scale ----
