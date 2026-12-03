@@ -8,6 +8,8 @@ use crate::state::{Kind, Member, OrgState, Role};
 pub struct Diff {
     pub grants: bool,
     pub touches_root: bool,
+    /// Any member added, removed or changed.
+    pub touches_roster: bool,
     pub touches_policy: bool,
     pub touches_audit: bool,
     pub self_removal_of: Option<String>,
@@ -89,32 +91,37 @@ pub fn diff(prev: &OrgState, next: &OrgState, prev_until: u64, next_until: u64) 
         next.policy_sha256 != prev.policy_sha256 || next.policy_threshold != prev.policy_threshold;
     let touches_audit = next.audit_key != prev.audit_key;
 
+    let mut touches_roster = false;
     for n in &next.members {
         match find(prev, &n.id) {
             None => {
                 grants = true;
+                touches_roster = true;
                 touches_root |= is_root_role(n.role);
             }
             Some(p) => {
-                if rank(n.role) > rank(p.role) {
-                    grants = true;
+                if n != p {
+                    touches_roster = true;
                 }
                 if n.role != p.role && (is_root_role(n.role) || is_root_role(p.role)) {
                     touches_root = true;
                 }
-                if n.credentials
-                    .iter()
-                    .any(|c| !p.credentials.iter().any(|o| o.id == c.id))
-                    || n.device_keys.iter().any(|k| !p.device_keys.contains(k))
-                {
+                // Full equality: a same-id credential with any changed field is new.
+                let gains = n.credentials.iter().any(|c| !p.credentials.contains(c))
+                    || n.device_keys.iter().any(|k| !p.device_keys.contains(k));
+                if gains && (is_root_role(n.role) || is_root_role(p.role)) {
+                    touches_root = true;
+                }
+                if gains || rank(n.role) > rank(p.role) || n.name != p.name {
                     grants = true;
                 }
             }
         }
     }
     for p in &prev.members {
-        if find(next, &p.id).is_none() && is_root_role(p.role) {
-            touches_root = true;
+        if find(next, &p.id).is_none() {
+            touches_roster = true;
+            touches_root |= is_root_role(p.role);
         }
     }
 
@@ -126,19 +133,23 @@ pub fn diff(prev: &OrgState, next: &OrgState, prev_until: u64, next_until: u64) 
     Diff {
         grants,
         touches_root,
+        touches_roster,
         touches_policy,
         touches_audit,
         self_removal_of,
     }
 }
 
-/// Whether a statement of this kind may carry this change.
+/// Whether a statement of this kind may carry this change. A member's own
+/// removal fits `Roster` even when it touches root (spec 6.3: leaving needs
+/// only their own signature); the verifier keeps owners >= root_threshold.
 pub fn kind_matches(kind: Kind, d: &Diff) -> bool {
     match kind {
         Kind::Root => true,
+        Kind::Roster if d.self_removal_of.is_some() => true,
         Kind::Roster => !d.touches_root && !d.touches_policy && !d.touches_audit,
-        Kind::Policy => !d.touches_root && !d.touches_audit,
-        Kind::AuditKey => !d.touches_root && !d.touches_policy,
+        Kind::Policy => !d.touches_root && !d.touches_audit && !d.touches_roster,
+        Kind::AuditKey => !d.touches_root && !d.touches_policy && !d.touches_roster,
     }
 }
 
@@ -358,13 +369,99 @@ mod tests {
         n.members[1].device_keys.clear();
         let r = d(&p, &n);
         assert!(kind_matches(Kind::Roster, &r));
-        assert!(kind_matches(Kind::Policy, &r));
-        assert!(kind_matches(Kind::AuditKey, &r));
+        assert!(!kind_matches(Kind::Policy, &r));
+        assert!(!kind_matches(Kind::AuditKey, &r));
         let mut n = base();
         n.root_threshold = 3;
         let r = d(&p, &n);
         assert!(!kind_matches(Kind::Roster, &r));
         assert!(!kind_matches(Kind::Policy, &r));
         assert!(kind_matches(Kind::Root, &r));
+    }
+
+    fn is_grant(mutate: impl FnOnce(&mut OrgState)) -> bool {
+        let mut n = base();
+        mutate(&mut n);
+        d(&base(), &n).grants
+    }
+
+    #[test]
+    fn same_id_new_public_key_is_grant() {
+        assert!(is_grant(
+            |n| n.members[1].credentials[0].public_key = CoseKey::Ed25519 { x: [99; 32] }
+        ));
+    }
+
+    #[test]
+    fn same_id_new_rp_id_is_grant() {
+        assert!(is_grant(
+            |n| n.members[1].credentials[0].rp_id = "saiife.com".into()
+        ));
+    }
+
+    #[test]
+    fn same_id_added_origin_is_grant() {
+        assert!(is_grant(|n| n.members[1].credentials[0]
+            .origins
+            .push("https://x".into())));
+    }
+
+    #[test]
+    fn rename_member_is_grant() {
+        assert!(is_grant(|n| n.members[1].name = "Other".into()));
+    }
+
+    fn root_after(idx: usize, mutate: impl FnOnce(&mut OrgState)) -> bool {
+        let mut p = base();
+        p.members[1].role = Role::Admin;
+        let mut n = p.clone();
+        n.members[idx].device_keys.push("new".into());
+        mutate(&mut n);
+        diff(&p, &n, 100, 100).touches_root
+    }
+
+    #[test]
+    fn key_added_to_owner_touches_root() {
+        assert!(root_after(0, |_| {}));
+    }
+
+    #[test]
+    fn key_added_to_admin_touches_root() {
+        assert!(root_after(1, |_| {}));
+        // Also when the same change demotes the admin.
+        assert!(root_after(1, |n| n.members[1].role = Role::Member));
+    }
+
+    #[test]
+    fn key_added_to_approver_does_not_touch_root() {
+        assert!(!root_after(2, |_| {}));
+    }
+
+    #[test]
+    fn owner_self_removal_matches_roster_kind() {
+        let p = base();
+        let mut n = base();
+        n.members.retain(|m| m.id != "a");
+        let r = d(&p, &n);
+        assert!(r.touches_root);
+        assert_eq!(r.self_removal_of.as_deref(), Some("a"));
+        assert!(kind_matches(Kind::Roster, &r));
+        // A non-self change touching root is still refused.
+        let mut n = base();
+        n.members[1].role = Role::Admin;
+        assert!(!kind_matches(Kind::Roster, &d(&p, &n)));
+    }
+
+    #[test]
+    fn policy_kind_refuses_roster_change() {
+        let p = base();
+        let mut n = base();
+        n.policy_sha256 = Some("p2".into());
+        n.members[2].role = Role::Member;
+        let r = d(&p, &n);
+        assert!(r.touches_roster && r.touches_policy);
+        assert!(!kind_matches(Kind::Policy, &r));
+        assert!(!kind_matches(Kind::AuditKey, &r));
+        assert!(kind_matches(Kind::Root, &r) && !kind_matches(Kind::Roster, &r));
     }
 }
