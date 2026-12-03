@@ -360,7 +360,7 @@ fn next_line(ctx: &Ctx, steps: &[StepResult]) -> String {
         &crate::next_step::NextCtx {
             locked: ctx.locked,
             guarded,
-            touch: approval::touch(),
+            touch: approval::touch(ctx),
         },
     )
 }
@@ -422,11 +422,14 @@ mod tests {
 
     #[test]
     fn later_steps_keep_their_order_and_no_demo_skips_the_demo() {
+        // Hermetic: developer mode (no system config read) and no key
+        // support, so the approval step probes no daemon or broker.
         let steps = later_steps(&ctx(), true, &mut Defaults);
         let ids: Vec<&str> = steps.iter().map(|s| s.id).collect();
         assert_eq!(ids, ["packs", "rules", "demo", "approval"]);
         assert_eq!(steps[2].status, StepStatus::Skipped);
         assert_eq!(steps[2].line, "skipped (--no-demo)");
+        assert_eq!(steps[3].status, StepStatus::Skipped);
     }
 
     fn outcome(

@@ -56,18 +56,30 @@ pub fn guarded(cwd: &Path) -> bool {
     root.join(CONFIG_REL).is_file() || crate::project::has_record(&root)
 }
 
+/// Whether a security key can be used here: in-process or a working helper
+/// is yes; a broken or missing helper is no. `saiife setup` and `saiife
+/// doctor` both decide by this, so they never disagree.
+pub(crate) fn key_usable(s: &crate::touch_cmd::KeySupport) -> bool {
+    use crate::touch_cmd::KeySupport;
+    match s {
+        KeySupport::Soft | KeySupport::InProcess | KeySupport::Helper { .. } => true,
+        KeySupport::HelperBroken(_) | KeySupport::None => false,
+    }
+}
+
 /// The security key's state for the next step and setup's approval step.
-/// `NoSupport` when this build or machine has no key support; else the
+/// `NoSupport` when `has_support` is false ([`key_usable`]); else the
 /// `touch.list` call `saiife touch ls` makes, to the locked daemon or the
 /// personal broker (`system_config`: as `--system-config`), connect and
 /// answer both bounded by `timeout`: no answer is `Unreachable`, no device
 /// `NoKey`, one or more `Enrolled`. It never waits longer than `timeout`
 /// for the daemon.
-pub fn touch_state(system_config: Option<&Path>, timeout: Duration) -> TouchState {
-    if matches!(
-        crate::touch_cmd::support(),
-        crate::touch_cmd::KeySupport::None
-    ) {
+pub(crate) fn touch_state_for(
+    has_support: bool,
+    system_config: Option<&Path>,
+    timeout: Duration,
+) -> TouchState {
+    if !has_support {
         return TouchState::NoSupport;
     }
     probe(system_config, timeout)
@@ -175,6 +187,22 @@ mod tests {
             "it gave up early: {took:?}"
         );
         assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn no_usable_support_never_probes() {
+        let start = std::time::Instant::now();
+        let s = touch_state_for(false, None, Duration::from_secs(30));
+        assert_eq!(s, TouchState::NoSupport);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_broken_helper_is_no_support() {
+        use crate::touch_cmd::KeySupport;
+        assert!(key_usable(&KeySupport::InProcess));
+        assert!(!key_usable(&KeySupport::HelperBroken("old".into())));
+        assert!(!key_usable(&KeySupport::None));
     }
 
     #[test]

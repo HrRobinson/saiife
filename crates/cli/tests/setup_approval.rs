@@ -50,7 +50,7 @@ fn setup_without_daemon_prints_row4_or_enrol_never() {
         );
         assert!(!text.contains("touch enrol"), "{soft:?}: {text}");
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(60),
+            start.elapsed() < std::time::Duration::from_secs(10),
             "{:?}",
             start.elapsed()
         );

@@ -9,10 +9,7 @@ pub fn key_support() -> bool {
 }
 
 fn supported(s: &KeySupport) -> bool {
-    match s {
-        KeySupport::Soft | KeySupport::InProcess | KeySupport::Helper { .. } => true,
-        KeySupport::HelperBroken(_) | KeySupport::None => false,
-    }
+    crate::next_step::key_usable(s)
 }
 
 /// `linux · developer mode · security key support: yes`.

@@ -17,7 +17,7 @@ use saiife_system::layout::CONFIG;
 use saiife_system::Layout;
 
 use super::{Asker, Ctx, StepResult, StepStatus};
-use crate::next_step::{touch_state, TouchState};
+use crate::next_step::{touch_state_for, TouchState};
 
 /// How long the daemon or broker has to answer `touch.list`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -42,10 +42,11 @@ pub fn row(locked_approver_ask: bool, touch: TouchState) -> u8 {
 }
 
 /// The key's state, probed once per run: the step and setup's `Next:`
-/// line share it, so setup waits for the daemon at most once.
-pub fn touch() -> TouchState {
+/// line share it, so setup waits for the daemon at most once. Without key
+/// support (the `platform` step's answer) nothing is probed.
+pub fn touch(ctx: &Ctx) -> TouchState {
     static STATE: OnceLock<TouchState> = OnceLock::new();
-    *STATE.get_or_init(|| touch_state(None, PROBE_TIMEOUT))
+    *STATE.get_or_init(|| touch_state_for(ctx.key_support, None, PROBE_TIMEOUT))
 }
 
 pub fn step(ctx: &Ctx, ask: &mut dyn Asker) -> StepResult {
@@ -54,7 +55,7 @@ pub fn step(ctx: &Ctx, ask: &mut dyn Asker) -> StepResult {
     let state = if approver {
         TouchState::NoSupport
     } else {
-        touch()
+        touch(ctx)
     };
     step_for(ctx, ask, row(approver, state), &touch_test)
 }

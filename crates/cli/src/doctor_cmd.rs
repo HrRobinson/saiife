@@ -11,7 +11,7 @@ use saiife_policy::{Directory, Getent};
 use saiife_system::doctor::{self, DoctorOptions, TouchSupport};
 use saiife_system::{host_for, Layout};
 
-use crate::next_step::{next_step, touch_state, NextCtx, TouchState};
+use crate::next_step::{next_step, touch_state_for, NextCtx, TouchState};
 use crate::text::sanitize;
 
 /// How long the next step waits for the daemon or broker's `touch.list`.
@@ -57,6 +57,9 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
     // The profile comes from the registry by SID: the environment is the caller's.
     #[cfg(windows)]
     let home = None;
+    // Read once: on Linux it may start the key helper (seconds when it is slow).
+    let support = crate::touch_cmd::support();
+    let key_usable = crate::next_step::key_usable(&support);
     let report = doctor::run(
         &layout,
         host.as_ref(),
@@ -64,7 +67,7 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
         &DoctorOptions {
             user,
             home,
-            touch: touch_support(),
+            touch: touch_support(support),
             boxes_enabled: cfg!(feature = "boxes"),
         },
     );
@@ -78,7 +81,7 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
     // The key's state decides the next step only for a guarded project with
     // no problem to fix; only then is the daemon or broker asked (bounded).
     let touch = if guarded && report.first_problem().is_none() {
-        touch_state(None, TOUCH_PROBE)
+        touch_state_for(key_usable, None, TOUCH_PROBE)
     } else {
         TouchState::Unreachable
     };
@@ -102,9 +105,9 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
 }
 
 /// The key support the `touch-*` checks report (plan 41 Task 4).
-fn touch_support() -> TouchSupport {
+fn touch_support(support: crate::touch_cmd::KeySupport) -> TouchSupport {
     use crate::touch_cmd::KeySupport;
-    match crate::touch_cmd::support() {
+    match support {
         KeySupport::Soft | KeySupport::InProcess => TouchSupport::InProcess,
         KeySupport::Helper { version, .. } => TouchSupport::Helper { version },
         KeySupport::HelperBroken(why) => TouchSupport::HelperBroken(why),
