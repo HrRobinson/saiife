@@ -72,11 +72,18 @@ pub struct ResolvedImage {
     /// The image is a Data Shield calculator image (capability
     /// `shield-calc`, plan 52): it boots a calculator VM only.
     pub shield_calc: bool,
+    /// The id of the pinned key a `shield-calc` image's manifest verified
+    /// against (M2). Set only by a resolver that verified the signature;
+    /// the driver boots no calculator VM without it.
+    pub calc_key: Option<String>,
 }
 
 /// A calculator VM (`VmSpec.data` set) on an image without `shield-calc`.
 pub const NOT_SHIELD_IMAGE: &str =
     "this image is not a Data Shield calculator image (it lacks shield-calc)";
+/// A `shield-calc` image whose manifest is unsigned, malformed, tampered
+/// or signed by a key that is not pinned (M2). One text for every case.
+pub const UNTRUSTED_CALC_IMAGE: &str = "the calculator image is not signed by a trusted key";
 /// An agent box on a `shield-calc` image.
 pub const SHIELD_IMAGE_FOR_AGENT: &str = "a Data Shield calculator image cannot run a coding agent";
 /// A calculator VM is never snapshotted.
@@ -414,7 +421,10 @@ impl ChVmmInit {
     /// locked 2770 so the VMM user's group gets in; setgid keeps the group);
     /// an existing one must be a real dir of this uid. Its root is made
     /// 0700 in personal mode; locked, `system install --boxes` made it.
-    fn runtime_dir(&self, paths: &BoxPaths) -> Result<(), String> {
+    /// Locked: 2770, and 3770 for a calculator VM (`data`): with the sticky
+    /// bit the VMM group cannot rename or unlink the daemon's `data.img`
+    /// between `check_data_disk` and the VMM's open by name (PR #54 Low).
+    fn runtime_dir(&self, paths: &BoxPaths, data: bool) -> Result<(), String> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         let dir = &paths.dir;
         let me = rustix::process::geteuid().as_raw();
@@ -445,7 +455,8 @@ impl ChVmmInit {
             Err(e) => return Err(format!("box runtime dir {}: {e}", dir.display())),
         }
         if self.layout.locked {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o2770))
+            let mode = if data { 0o3770 } else { 0o2770 };
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
                 .map_err(|e| format!("box runtime dir {}: {e}", dir.display()))?;
         }
         Ok(())
@@ -651,6 +662,9 @@ impl ChVmmInit {
         let data = v.get("data_sha256").is_some();
         if data && !resolved.shield_calc {
             return Err(NOT_SHIELD_IMAGE.into());
+        }
+        if resolved.shield_calc && resolved.calc_key.is_none() {
+            return Err(UNTRUSTED_CALC_IMAGE.into());
         }
         if !data && resolved.shield_calc {
             return Err(SHIELD_IMAGE_FOR_AGENT.into());
@@ -990,7 +1004,12 @@ impl Vmm for ChVmm {
         match (&spec.data, image.shield_calc) {
             (Some(_), false) => return Err(VmmError::Failed(NOT_SHIELD_IMAGE.into())),
             (None, true) => return Err(VmmError::Failed(SHIELD_IMAGE_FOR_AGENT.into())),
-            (Some(_), true) => {}
+            (Some(_), true) => {
+                // M2: only an image a pinned key signed (the resolver checked)
+                if image.calc_key.is_none() {
+                    return Err(VmmError::Failed(UNTRUSTED_CALC_IMAGE.into()));
+                }
+            }
             (None, false) => {
                 if !image.agents.iter().any(|a| a == spec.agent.name()) {
                     if spec.agent == AgentKind::ClaudeCode {
@@ -1013,7 +1032,9 @@ impl Vmm for ChVmm {
                 ));
             }
         }
-        inner.runtime_dir(&paths).map_err(VmmError::Failed)?;
+        inner
+            .runtime_dir(&paths, spec.data.is_some())
+            .map_err(VmmError::Failed)?;
         // The data disk is hashed here, once, through the fd that gives the
         // identity `boot` compares (R52-2). A runtime dir that already holds
         // `data.img` is the daemon's own step before `create`.

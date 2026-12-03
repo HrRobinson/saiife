@@ -12,7 +12,7 @@
 
 use super::{parse_image_id, Manifest, ManifestBoot};
 use crate::launch::Boot;
-use crate::vmm::{ImageResolver, ResolvedImage};
+use crate::vmm::{ImageResolver, ResolvedImage, UNTRUSTED_CALC_IMAGE};
 use rustix::fs::{FileType, Mode, OFlags};
 use saiife_boxes::template::ImageRef;
 use std::fs::{self, File, OpenOptions};
@@ -32,6 +32,10 @@ pub struct Store {
     /// The firmware a firmware-booting image boots with
     /// (`<vmm>/CLOUDHV.fd`); see `with_firmware`.
     fw: Option<PathBuf>,
+    /// The ed25519 public keys a `shield-calc` image must be signed by
+    /// (M2, D52-1); see `with_calc_keys`. Empty: no calculator image
+    /// resolves.
+    calc_keys: Vec<[u8; 32]>,
 }
 
 /// Fails unless `p` is a regular file itself (not a symlink to one).
@@ -169,6 +173,7 @@ impl Store {
             records,
             images,
             fw: None,
+            calc_keys: Vec::new(),
         })
     }
 
@@ -177,6 +182,16 @@ impl Store {
     pub fn with_firmware(self, fw: PathBuf) -> Store {
         Store {
             fw: Some(fw),
+            ..self
+        }
+    }
+
+    /// The pinned keys of calculator images (plan 53 passes `[blind.calc]
+    /// image_keys`). A `shield-calc` image resolves only when its manifest
+    /// verifies against one of them; without any, none resolves.
+    pub fn with_calc_keys(self, keys: Vec<[u8; 32]>) -> Store {
+        Store {
+            calc_keys: keys,
             ..self
         }
     }
@@ -407,7 +422,9 @@ impl ImageResolver for Store {
     /// The default or a pinned image, as the driver boots it. The raw disk
     /// and the kernel must be regular files in the store (no symlinks); the
     /// kernel is re-hashed against the manifest, the raw disk is not (it
-    /// was hashed on insert and is large).
+    /// was hashed on insert and is large). A `shield-calc` image must be
+    /// signed by a pinned key (M2), checked on every resolve, so at every
+    /// create and boot; any failure is the one text `UNTRUSTED_CALC_IMAGE`.
     fn resolve(&self, r: &ImageRef) -> Result<ResolvedImage, String> {
         let id = match r {
             ImageRef::Default => self
@@ -419,6 +436,14 @@ impl ImageResolver for Store {
             }
         };
         let m = self.get(&id)?;
+        let shield_calc = m.is_shield_calc();
+        let calc_key = if shield_calc {
+            let key = super::sign::verify(&m, &self.calc_keys)
+                .map_err(|_| UNTRUSTED_CALC_IMAGE.to_string())?;
+            Some(key)
+        } else {
+            None
+        };
         let raw = self.path(&id, "raw");
         regular_file(&raw)?;
         let boot = match &m.boot {
@@ -447,7 +472,6 @@ impl ImageResolver for Store {
             }
         };
         let agents = m.agent_names();
-        let shield_calc = m.is_shield_calc();
         Ok(ResolvedImage {
             id,
             raw,
@@ -456,6 +480,7 @@ impl ImageResolver for Store {
             boot,
             agents,
             shield_calc,
+            calc_key,
         })
     }
 }
@@ -731,6 +756,7 @@ mod tests {
                 },
                 agents: vec!["claude-code".into()],
                 shield_calc: false,
+                calc_key: None,
             }
         );
         assert_eq!(store.resolve(&ImageRef::Pinned(a.id.clone())).unwrap(), got);
@@ -858,6 +884,7 @@ mod tests {
                 },
                 agents: vec!["claude-code".into()],
                 shield_calc: false,
+                calc_key: None,
             }
         );
     }
@@ -888,6 +915,107 @@ mod tests {
         // A missing kernel is an error.
         fs::remove_file(&kp).unwrap();
         assert!(w.store.resolve(&ImageRef::Pinned(m.id.clone())).is_err());
+    }
+
+    const SEED: [u8; 32] = [7u8; 32];
+
+    /// Inserts a kernel-booting `shield-calc` image of `content`, its
+    /// manifest signed by `seed` when given; returns the manifest.
+    fn add_shield(w: &W, content: &str, seed: Option<&[u8; 32]>) -> Manifest {
+        use crate::image::{sign, ManifestPin, SHIELD_CALC};
+        let (p, mut m) = src(w, &format!("{content}.raw"), content);
+        let k = w.root.join(format!("{content}.vmlinuz"));
+        fs::write(&k, "kernel").unwrap();
+        m.boot = ManifestBoot::Kernel {
+            kernel: format!("{}.vmlinuz", m.id),
+            sha256: sha256_file(&k).unwrap(),
+            cmdline: "console=ttyS0".into(),
+        };
+        m.capabilities = vec![SHIELD_CALC.into()];
+        m.claude = ManifestPin {
+            version: "none".into(),
+            sha256: "none".into(),
+        };
+        if let Some(seed) = seed {
+            sign::sign(&mut m, seed);
+        }
+        w.store
+            .insert(&File::open(&p).unwrap(), &m, Some(&File::open(&k).unwrap()))
+            .unwrap();
+        m
+    }
+
+    /// M2: a `shield-calc` image resolves only when its manifest verifies
+    /// against a pinned key; anything else gets one fixed text.
+    #[test]
+    fn shield_image_resolves_only_when_signed_by_a_pinned_key() {
+        use crate::image::sign::{key_id, public_key};
+        use crate::vmm::UNTRUSTED_CALC_IMAGE;
+        let w = world();
+        let pinned = public_key(&SEED);
+        let store = w.store.clone().with_calc_keys(vec![pinned]);
+        // good: signed by the pinned key
+        let good = add_shield(&w, "good", Some(&SEED));
+        let got = store.resolve(&ImageRef::Pinned(good.id.clone())).unwrap();
+        assert!(got.shield_calc);
+        assert_eq!(got.calc_key, Some(key_id(&pinned)));
+        // no pinned key at all: refused (fail closed)
+        let e = w
+            .store
+            .resolve(&ImageRef::Pinned(good.id.clone()))
+            .unwrap_err();
+        assert_eq!(e, UNTRUSTED_CALC_IMAGE);
+        // missing signature
+        let unsigned = add_shield(&w, "unsigned", None);
+        let e = store
+            .resolve(&ImageRef::Pinned(unsigned.id.clone()))
+            .unwrap_err();
+        assert_eq!(e, UNTRUSTED_CALC_IMAGE);
+        // wrong key: signed, but by a key that is not pinned
+        let other = add_shield(&w, "other", Some(&[9u8; 32]));
+        let e = store
+            .resolve(&ImageRef::Pinned(other.id.clone()))
+            .unwrap_err();
+        assert_eq!(e, UNTRUSTED_CALC_IMAGE);
+        // malformed signature
+        let mut bad = add_shield(&w, "bad", None);
+        bad.signature = Some("ed25519:zz:AAAA".into());
+        let jp = w.store.records_dir().join(format!("{}.json", bad.id));
+        set_mode(&jp, 0o600).unwrap();
+        fs::write(&jp, bad.to_json()).unwrap();
+        let e = store
+            .resolve(&ImageRef::Pinned(bad.id.clone()))
+            .unwrap_err();
+        assert_eq!(e, UNTRUSTED_CALC_IMAGE);
+        // tampered: the stored manifest changed after it was signed
+        let mut t = good.clone();
+        t.built_at = "2030-01-01T00:00:00Z".into();
+        let jp = w.store.records_dir().join(format!("{}.json", good.id));
+        set_mode(&jp, 0o600).unwrap();
+        fs::write(&jp, t.to_json()).unwrap();
+        let e = store
+            .resolve(&ImageRef::Pinned(good.id.clone()))
+            .unwrap_err();
+        assert_eq!(e, UNTRUSTED_CALC_IMAGE);
+        assert_eq!(
+            UNTRUSTED_CALC_IMAGE,
+            "the calculator image is not signed by a trusted key"
+        );
+    }
+
+    /// An agent image needs no signature, and carries no calc key.
+    #[test]
+    fn agent_image_needs_no_signature() {
+        let w = world();
+        let a = add(&w, "a.raw", "image-a\n");
+        let store = w
+            .store
+            .clone()
+            .with_firmware(w.root.join("fw"))
+            .with_calc_keys(vec![crate::image::sign::public_key(&SEED)]);
+        let got = store.resolve(&ImageRef::Pinned(a.id.clone())).unwrap();
+        assert!(!got.shield_calc);
+        assert_eq!(got.calc_key, None);
     }
 
     #[test]
