@@ -123,9 +123,10 @@ impl Masker {
             if v.len() < MIN_VALUE_LEN {
                 continue;
             }
-            // A percent-form byte is 3 bytes (`%XX`); a JSON-escaped one up
-            // to 6 (`\u00XX`).
-            max_span = max_span.max(v.len().saturating_mul(6));
+            // A percent-regex match is up to 3 bytes per value byte (`%XX`),
+            // and it also runs over the JSON-unescaped view, where each of
+            // those bytes may be up to 6 input bytes (`\u00XX`).
+            max_span = max_span.max(v.len().saturating_mul(18));
             // The pattern is generated and always valid; a size-limit error
             // (a huge value) leaves the exact percent forms in `ac` below.
             // regex errors for size never quote the pattern.
@@ -186,53 +187,85 @@ impl Masker {
     /// cut by the reader). Overlapping hits are merged into one mask.
     pub fn mask_bytes(&self, b: &[u8]) -> Vec<u8> {
         match self.spans(b) {
-            Some(spans) => apply_spans(b, spans),
+            Some((spans, _)) => apply_spans(b, spans),
             // Far above any read limit; fail closed rather than map it.
             None => MASK.as_bytes().to_vec(),
         }
     }
 
-    /// Every span of `b` that holds a masked form (`None`: `b` is too long
-    /// to map).
-    fn spans(&self, b: &[u8]) -> Option<Vec<(usize, usize)>> {
+    /// Every span of `b` that holds a masked form, and the unescape map
+    /// when `b` holds a backslash (`None`: `b` is too long to map).
+    #[allow(clippy::type_complexity)]
+    fn spans(&self, b: &[u8]) -> Option<(Vec<(usize, usize)>, Option<Vec<u32>>)> {
         let mut spans = Vec::new();
         self.collect_spans(b, &mut spans);
-        if b.contains(&b'\\') {
-            u32::try_from(b.len()).ok()?;
-            let (decoded, map) = json_unescape(b);
-            let mut inner = Vec::new();
-            self.collect_spans(&decoded, &mut inner);
-            spans.extend(
-                inner
-                    .into_iter()
-                    .map(|(s, e)| (map[s] as usize, orig_span(&map, b.len(), e - 1).1)),
-            );
+        if !b.contains(&b'\\') {
+            return Some((spans, None));
         }
-        Some(spans)
+        u32::try_from(b.len()).ok()?;
+        let (decoded, map) = json_unescape(b);
+        let mut inner = Vec::new();
+        self.collect_spans(&decoded, &mut inner);
+        spans.extend(
+            inner
+                .into_iter()
+                .map(|(s, e)| (map[s] as usize, orig_span(&map, b.len(), e - 1).1)),
+        );
+        Some((spans, Some(map)))
     }
 
-    /// One step of masking a stream. `buf` is the bytes held back from the
-    /// last step followed by the new read. Returns the masked bytes that
-    /// are safe to write and how many bytes of `buf` they cover; the caller
-    /// keeps `buf[consumed..]` and puts the next read after it. Nothing is
-    /// held back when `last`. At most `max_span() - 1` bytes (plus a match
-    /// that straddles that edge) are kept, so a value split across reads is
-    /// masked whole.
-    pub fn mask_chunk(&self, buf: &[u8], last: bool) -> (Vec<u8>, usize) {
-        let Some(spans) = self.spans(buf) else {
-            return (MASK.as_bytes().to_vec(), buf.len());
+    /// One step of masking a stream: `read` goes after the bytes `carry`
+    /// held back, and the masked bytes that are safe to write are returned.
+    /// Nothing is held back when `last`.
+    ///
+    /// Every match that starts before the cut is whole in the buffer (no
+    /// span is longer than `max_span()`), so it is masked now; its part past
+    /// the cut is remembered in `carry` and masked at the next step. A match
+    /// that starts at or after the cut is looked for again with the next
+    /// read. The cut never splits a JSON escape, so the held bytes decode as
+    /// they do in the whole stream. `carry` holds at most `max_span() - 1`
+    /// bytes plus 11 (one escape kept whole).
+    pub fn mask_chunk(&self, carry: &mut Carry, read: &[u8], last: bool) -> Vec<u8> {
+        carry.held.extend_from_slice(read);
+        let buf = &carry.held[..];
+        let Some((mut spans, map)) = self.spans(buf) else {
+            carry.held.clear();
+            carry.secret = 0;
+            return MASK.as_bytes().to_vec();
         };
+        let continued = carry.secret > 0;
+        if continued {
+            spans.push((0, carry.secret));
+        }
         let mut cut = if last {
             buf.len()
         } else {
             buf.len().saturating_sub(self.max_span.saturating_sub(1))
         };
-        // A match across the edge is held back whole.
-        while let Some(&(s, _)) = spans.iter().find(|&&(s, e)| s < cut && e > cut) {
-            cut = s;
+        if let (Some(map), true) = (&map, cut < buf.len()) {
+            // Back to the start of the escape (or byte) the cut falls in.
+            cut = map[map.partition_point(|&s| s as usize <= cut) - 1] as usize;
         }
-        let inside: Vec<(usize, usize)> = spans.into_iter().filter(|&(_, e)| e <= cut).collect();
-        (apply_spans(&buf[..cut], inside), cut)
+        let reach = spans
+            .iter()
+            .filter(|&&(s, _)| s < cut)
+            .map(|&(_, e)| e)
+            .fold(carry.secret, usize::max);
+        let inside: Vec<(usize, usize)> = spans
+            .into_iter()
+            .filter(|&(s, _)| s < cut)
+            .map(|(s, e)| (s, e.min(cut)))
+            .collect();
+        let mut out = apply_spans(&buf[..cut], inside);
+        if continued {
+            // The run at 0 goes on from a mask the last step already wrote
+            // (it ended at that step's cut), so it is not written twice.
+            debug_assert!(out.starts_with(MASK.as_bytes()));
+            out.drain(..MASK.len());
+        }
+        carry.held.drain(..cut);
+        carry.secret = reach.saturating_sub(cut);
+        out
     }
 
     fn collect_spans(&self, b: &[u8], spans: &mut Vec<(usize, usize)>) {
@@ -269,6 +302,31 @@ impl Masker {
                 .map(|(k, v)| (self.mask_text(k), self.mask_text(v)))
                 .collect(),
         )
+    }
+}
+
+/// What a stream keeps between [`Masker::mask_chunk`] steps: the bytes held
+/// back, and how many of them (from the start) belong to a match already
+/// found. `Debug` prints only lengths.
+#[derive(Default)]
+pub struct Carry {
+    held: Vec<u8>,
+    secret: usize,
+}
+
+impl Carry {
+    /// Bytes held back for the next step.
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
+}
+
+impl std::fmt::Debug for Carry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Carry")
+            .field("held", &self.held.len())
+            .field("secret", &self.secret)
+            .finish()
     }
 }
 
@@ -1178,5 +1236,76 @@ mod tests {
         )
         .unwrap();
         assert!(f.truncated);
+    }
+
+    /// `body` through `mask_chunk` in reads of `sizes` (the rest of the body
+    /// goes in a final `last` read). Panics as soon as more than `bound`
+    /// bytes are held between reads.
+    fn stream(m: &Masker, body: &[u8], sizes: &[usize], bound: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut carry = Carry::default();
+        let mut at = 0;
+        for &n in sizes {
+            out.extend_from_slice(&m.mask_chunk(&mut carry, &body[at..at + n], false));
+            at += n;
+            assert!(carry.held() <= bound, "held {} > {bound}", carry.held());
+        }
+        out.extend_from_slice(&m.mask_chunk(&mut carry, &body[at..], true));
+        out
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn streamed_value_double_encoded_as_json_escaped_percent_masked() {
+        let m = Masker::new(&["abcd"]);
+        // 4 value bytes, each up to `%XX` with every char as `\u00XX`.
+        assert_eq!(m.max_span(), 72);
+        // `%61%62%63%64` with every character written as `\u00XX`.
+        let body: String = "%61%62%63%64"
+            .bytes()
+            .map(|c| format!("\\u{c:04x}"))
+            .collect();
+        assert_eq!(body.len(), 72);
+        assert_eq!(m.mask_bytes(body.as_bytes()), MASK.as_bytes());
+        let out = stream(&m, body.as_bytes(), &[60], usize::MAX);
+        assert_eq!(out, MASK.as_bytes(), "{}", String::from_utf8_lossy(&out));
+    }
+
+    #[test]
+    fn streamed_cut_never_splits_a_backslash_escape() {
+        let m = Masker::new(&["abcd"]);
+        // `\\` then `abcd`: the value, after an escaped backslash.
+        let body = format!("{}\\\\\\u0061bcd{}", "x".repeat(10), "y".repeat(100));
+        assert!(!contains(&m.mask_bytes(body.as_bytes()), b"bcd"));
+        // The first read ends so that the cut falls between the two `\`.
+        let first = 11 + m.max_span() - 1;
+        let out = stream(&m, body.as_bytes(), &[first], usize::MAX);
+        assert!(!contains(&out, b"bcd"), "{}", String::from_utf8_lossy(&out));
+    }
+
+    #[test]
+    fn streamed_value_across_the_cut_masked_once() {
+        let m = Masker::new(&[SECRET]);
+        let body = format!("{}{SECRET}{}", "x".repeat(400), "y".repeat(2000));
+        let whole = m.mask_bytes(body.as_bytes());
+        for split in 400..400 + SECRET.len() {
+            let first = split + m.max_span() - 1;
+            let out = stream(&m, body.as_bytes(), &[first], usize::MAX);
+            assert_eq!(out, whole, "first read {first}");
+        }
+    }
+
+    #[test]
+    fn streamed_carry_stays_bounded_on_a_long_run() {
+        let m = Masker::new(&["aaaa"]);
+        let body = vec![b'a'; 1 << 20];
+        let sizes = vec![4096; (1 << 20) / 4096 - 1];
+        // `max_span() - 1`, plus at most one JSON escape (12 bytes) kept whole.
+        let bound = m.max_span() - 1 + 11;
+        let out = stream(&m, &body, &sizes, bound);
+        assert!(!out.contains(&b'a'), "a raw byte of the value survived");
     }
 }
