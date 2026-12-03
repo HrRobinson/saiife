@@ -70,8 +70,8 @@ pub enum BlindRecord {
         snapshot_sha256: String,
         ms: u64,
         rows_band: String,
-        /// `calc::Calculator::label`: `calculator box`, `calculator box
-        /// (unsigned image)` or `CALC_LABEL` (R53-8).
+        /// `calc::Calculator::label`: `calculator box` or `CALC_LABEL`
+        /// (R53-8, security review M2).
         calculator: &'static str,
         /// The box's image id; none for the process.
         image: Option<String>,
@@ -579,10 +579,16 @@ pub async fn write(
     if !kept.iter().any(|(n, _)| *n == "dataset") {
         rec.extra.insert("dataset".into(), dataset.into());
     }
-    for (name, v) in kept {
-        // `session` and `reason` are fields of the record itself; a second
-        // key of the same name in `extra` would write a line that cannot be
-        // read back.
+    put(&mut rec, kept);
+    ctx.writer.append(rec).await?;
+    Ok(())
+}
+
+/// Sets `fields` on `rec`. `session` and `reason` are fields of the record
+/// itself; a second key of the same name in `extra` would write a line that
+/// cannot be read back.
+fn put(rec: &mut saiife_audit::Record, fields: Vec<(&str, Value)>) {
+    for (name, v) in fields {
         if name == "session" {
             rec.session = v.as_str().map(str::to_string);
         } else if name == "reason" {
@@ -591,8 +597,20 @@ pub async fn write(
             rec.extra.insert(name.into(), v);
         }
     }
-    ctx.writer.append(rec).await?;
-    Ok(())
+}
+
+/// Sets the fields of `r`, a record with no free-text field (nothing to
+/// scrub), on `rec`: for a writer without a [`Ctx`] (the calculator box
+/// reaper writes `blind_calc_box` this way, plan 53), so the record has one
+/// shape. A record with a free-text field is not set (and fails in debug
+/// builds): it must go through [`write`].
+#[cfg_attr(not(all(target_os = "linux", feature = "calc-box")), allow(dead_code))]
+pub(crate) fn put_fixed(rec: &mut saiife_audit::Record, r: BlindRecord) {
+    if !free_text(&r).is_empty() {
+        debug_assert!(false, "{} has free text: use audit::write", r.kind());
+        return;
+    }
+    put(rec, fields(r).1);
 }
 
 #[cfg(test)]

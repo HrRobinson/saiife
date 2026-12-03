@@ -40,7 +40,7 @@
 //! no `runtime_error`. The calculator itself is unchanged (it opens the
 //! path once, checks SQLite holds that inode, hashes through its fd).
 
-use super::calcbox::{BoxError, BoxRun, BOX_LABEL, BOX_UNSIGNED_LABEL, IMAGE_STALE_TEXT};
+use super::calcbox::{BoxError, BoxRun, BOX_LABEL, IMAGE_STALE_TEXT};
 use crate::ops::{Ctx, Mode};
 use saiife_policy::blind::CalcMode;
 use saiife_shield::calc::ResultSet;
@@ -274,20 +274,20 @@ pub const CLASS_BOX_UNAVAILABLE: &str = "box_unavailable";
 /// first one for its later runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Calculator {
-    /// A calculator box on the image `image` (an image id); `signed`: it
-    /// verified against `[blind.calc] image_keys`.
-    Box { image: String, signed: bool },
+    /// A calculator box on the image `image` (an image id). It verified
+    /// against `[blind.calc] image_keys`: a box runs no other image
+    /// (security review M2).
+    Box { image: String },
     /// The stage-1 sandboxed process ([`CALC_LABEL`], weaker).
     Process,
 }
 
 impl Calculator {
     /// The label every answer footer, `blind_run` record and `status`
-    /// shows: [`BOX_LABEL`], [`BOX_UNSIGNED_LABEL`] or [`CALC_LABEL`].
+    /// shows: [`BOX_LABEL`] or [`CALC_LABEL`].
     pub fn label(&self) -> &'static str {
         match self {
-            Calculator::Box { signed: true, .. } => BOX_LABEL,
-            Calculator::Box { signed: false, .. } => BOX_UNSIGNED_LABEL,
+            Calculator::Box { .. } => BOX_LABEL,
             Calculator::Process => CALC_LABEL,
         }
     }
@@ -384,22 +384,21 @@ pub async fn run(
         CalcMode::Process => process(ctx, held, job).await,
         CalcMode::Box => {
             let guess = match boxes.usable(ctx) {
-                Ok((image, signed)) => Calculator::Box { image, signed },
+                Ok((image, _key)) => Calculator::Box { image },
                 // `run` refuses (and records the refused start).
                 Err(_) => Calculator::Box {
                     image: String::new(),
-                    signed: false,
                 },
             };
             in_box(ctx, dataset, held, job, guess).await
         }
         CalcMode::Auto => {
-            let Ok((image, signed)) = boxes.usable(ctx) else {
+            let Ok((image, _key)) = boxes.usable(ctx) else {
                 return process(ctx, held, job).await;
             };
             match boxes.run(ctx, dataset, held, job.clone()).await {
                 Ok(b) => Ok(from_box(b)),
-                Err(BoxError::TimeCap) => Ok(time_cap(Calculator::Box { image, signed })),
+                Err(BoxError::TimeCap) => Ok(time_cap(Calculator::Box { image })),
                 // The first decision: the labelled process (R53-1).
                 Err(BoxError::Stale | BoxError::Unavailable(_)) => process(ctx, held, job).await,
             }
@@ -426,10 +425,7 @@ async fn in_box(
 fn from_box(b: BoxRun) -> Ran {
     Ran {
         answer: b.answer,
-        calculator: Calculator::Box {
-            image: b.image,
-            signed: b.signed,
-        },
+        calculator: Calculator::Box { image: b.image },
     }
 }
 

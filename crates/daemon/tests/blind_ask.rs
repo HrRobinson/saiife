@@ -83,6 +83,10 @@ fn scratch() -> tempfile::TempDir {
 }
 
 struct Fx {
+    /// A test that builds a context outside the box tests holds the
+    /// environment shared, so no box test's seams change under it.
+    #[cfg(feature = "calc-box")]
+    _env: Option<calcbox_fx::EnvHold>,
     ctx: Arc<Ctx>,
     audit: PathBuf,
     root: PathBuf,
@@ -305,6 +309,9 @@ async fn fx_full(
     extra: &str,
     calc: Option<&str>,
 ) -> Fx {
+    // the box tests (`fx_calc`) hold the environment exclusively already
+    #[cfg(feature = "calc-box")]
+    let env = calc.is_none().then(calcbox_fx::env_shared);
     let audit = root.join("audit");
     std::fs::create_dir_all(&audit).unwrap();
     let state = root.join("state");
@@ -337,6 +344,8 @@ async fn fx_full(
     calc_seam();
     let sqlite = fixture_sqlite(root);
     let f = Fx {
+        #[cfg(feature = "calc-box")]
+        _env: env,
         ctx,
         audit,
         root: root.to_path_buf(),
@@ -2183,11 +2192,6 @@ async fn approved_method_footer() {
 
 // ------------------------------------- plan 53: the calculator of an answer
 
-/// The calculator box seams are process-wide: the box tests run one at a
-/// time (the other tests here never read them).
-#[cfg(feature = "calc-box")]
-static BOX_SEAMS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 const CALC_LABEL: &str = saiife_system::sandbox::CALC_LABEL;
 
 /// Anna Berg of Aarhus, asked and run: the answer step. `f`'s planner
@@ -2215,10 +2219,11 @@ fn assert_process_answer(f: &Fx, step: &Value) {
 #[cfg(feature = "calc-box")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn box_mode_answers_from_box() {
-    let _g = BOX_SEAMS.lock().await;
+    // the box seams are process-wide: no other test runs meanwhile
+    let _hold = calcbox_fx::env_exclusive();
     let t = scratch();
     let root = std::fs::canonicalize(t.path()).unwrap();
-    calcbox_fx::seams(&root);
+    let _env = calcbox_fx::seams(&root);
     let calc = format!("mode = \"box\"\n{}", calcbox_fx::trust_seed());
     let f = fx_calc(&root, &[balance()], &calc).await;
     if no_calc("box_mode_answers_from_box") {
@@ -2256,15 +2261,15 @@ async fn box_mode_answers_from_box() {
 #[cfg(feature = "calc-box")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_without_kvm_is_labelled() {
-    let _g = BOX_SEAMS.lock().await;
+    // the box seams are process-wide: no other test runs meanwhile
+    let _hold = calcbox_fx::env_exclusive();
     let t = scratch();
     let root = std::fs::canonicalize(t.path()).unwrap();
-    calcbox_fx::seams(&root);
-    std::env::set_var(saiife_daemon::blind::calcbox::NO_KVM_SEAM, "1");
+    let env = calcbox_fx::seams(&root);
+    env.set(saiife_daemon::blind::calcbox::NO_KVM_SEAM, "1");
     let calc = format!("mode = \"auto\"\n{}", calcbox_fx::trust_seed());
     let f = fx_calc(&root, &[balance()], &calc).await;
     if no_calc("auto_without_kvm_is_labelled") {
-        std::env::remove_var(saiife_daemon::blind::calcbox::NO_KVM_SEAM);
         return;
     }
     let state = root.join("state");
@@ -2275,8 +2280,9 @@ async fn auto_without_kvm_is_labelled() {
         Some(calcbox_fx::SEED),
     );
     let step = run_anna(&f).await;
-    std::env::remove_var(saiife_daemon::blind::calcbox::NO_KVM_SEAM);
     assert_process_answer(&f, &step);
+    // no box was started or refused: `usable` sent the run to the process
+    assert!(records(&f, "blind_calc_box").is_empty());
     assert!(f.ctx.blind.calcboxes.status().is_empty());
     assert_eq!(calcbox_fx::box_dirs(&state), Vec::<String>::new());
 }
@@ -2286,15 +2292,15 @@ async fn auto_without_kvm_is_labelled() {
 #[cfg(feature = "calc-box")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_image_falls_back_labelled() {
-    let _g = BOX_SEAMS.lock().await;
+    // the box seams are process-wide: no other test runs meanwhile
+    let _hold = calcbox_fx::env_exclusive();
     let t = scratch();
     let root = std::fs::canonicalize(t.path()).unwrap();
-    calcbox_fx::seams(&root);
-    std::env::set_var("FAKE_CH_CALC_PONG_BUMP", "1");
+    let env = calcbox_fx::seams(&root);
+    env.set("FAKE_CH_CALC_PONG_BUMP", "1");
     let calc = format!("mode = \"auto\"\n{}", calcbox_fx::trust_seed());
     let f = fx_calc(&root, &[balance()], &calc).await;
     if no_calc("stale_image_falls_back_labelled") {
-        std::env::remove_var("FAKE_CH_CALC_PONG_BUMP");
         return;
     }
     let state = root.join("state");
@@ -2305,7 +2311,6 @@ async fn stale_image_falls_back_labelled() {
         Some(calcbox_fx::SEED),
     );
     let step = run_anna(&f).await;
-    std::env::remove_var("FAKE_CH_CALC_PONG_BUMP");
     assert_process_answer(&f, &step);
     let refused = records(&f, "blind_calc_box");
     assert_eq!(refused.len(), 1, "{refused:?}");
@@ -2322,10 +2327,11 @@ async fn stale_image_falls_back_labelled() {
 #[cfg(feature = "calc-box")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn box_mode_refuses_without_box() {
-    let _g = BOX_SEAMS.lock().await;
+    // the box seams are process-wide: no other test runs meanwhile
+    let _hold = calcbox_fx::env_exclusive();
     let t = scratch();
     let root = std::fs::canonicalize(t.path()).unwrap();
-    calcbox_fx::seams(&root);
+    let _env = calcbox_fx::seams(&root);
     let calc = format!("mode = \"box\"\n{}", calcbox_fx::trust_seed());
     let f = fx_calc(&root, &[balance()], &calc).await;
     let step = run_anna(&f).await;
@@ -2335,6 +2341,63 @@ async fn box_mode_refuses_without_box() {
         calcbox_fx::box_dirs(&root.join("state")),
         Vec::<String>::new()
     );
+}
+
+/// M2 (supersedes R53-5's personal clause): a personal daemon never runs
+/// an unsigned or unknown-key image. `"box"` refuses with the store's
+/// fixed text and a `blind_calc_box {action: refused}` record, before any
+/// VMM starts.
+#[cfg(feature = "calc-box")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn box_mode_refuses_untrusted_image_personal() {
+    for signer in [None, Some(calcbox_fx::OTHER_SEED)] {
+        let _hold = calcbox_fx::env_exclusive();
+        let t = scratch();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let _env = calcbox_fx::seams(&root);
+        let calc = format!("mode = \"box\"\n{}", calcbox_fx::trust_seed());
+        let f = fx_calc(&root, &[balance()], &calc).await;
+        let state = root.join("state");
+        calcbox_fx::add_image(&root, &image_paths(&state), "shield\n", signer);
+        let step = run_anna(&f).await;
+        assert_box_refused(&f, &step, saiife_boxhost::vmm::UNTRUSTED_CALC_IMAGE);
+        let boxes = records(&f, "blind_calc_box");
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        assert_eq!(boxes[0]["action"], "refused");
+        assert_eq!(
+            boxes[0]["reason"],
+            saiife_boxhost::vmm::UNTRUSTED_CALC_IMAGE
+        );
+        assert!(!state.join("blind/calc-ids").exists(), "an id was taken");
+        assert!(!state.join("calc-run").exists(), "a box dir was made");
+        assert!(f.ctx.blind.calcboxes.status().is_empty());
+    }
+}
+
+/// M2 in `"auto"`: an unsigned or unknown-key image is no usable image;
+/// the answer comes from the labelled process and nothing says "calculator
+/// box".
+#[cfg(feature = "calc-box")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_untrusted_image_is_labelled_personal() {
+    for signer in [None, Some(calcbox_fx::OTHER_SEED)] {
+        let _hold = calcbox_fx::env_exclusive();
+        let t = scratch();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let _env = calcbox_fx::seams(&root);
+        let calc = format!("mode = \"auto\"\n{}", calcbox_fx::trust_seed());
+        let f = fx_calc(&root, &[balance()], &calc).await;
+        if no_calc("auto_untrusted_image_is_labelled_personal") {
+            return;
+        }
+        let state = root.join("state");
+        calcbox_fx::add_image(&root, &image_paths(&state), "shield\n", signer);
+        let step = run_anna(&f).await;
+        assert_process_answer(&f, &step);
+        assert!(records(&f, "blind_calc_box").is_empty());
+        assert!(f.ctx.blind.calcboxes.status().is_empty());
+        assert_eq!(calcbox_fx::box_dirs(&state), Vec::<String>::new());
+    }
 }
 
 /// A `box_unavailable` refusal: no `blind_run`, a `blind_check_refused`

@@ -31,7 +31,7 @@ impl CalcBoxes {
 
     pub async fn prewarm(&self, _ctx: &Ctx, _dataset: &DatasetName, _held: &HeldSnapshot) {}
 
-    pub fn usable(&self, _ctx: &Ctx) -> Result<(String, bool), &'static str> {
+    pub fn usable(&self, _ctx: &Ctx) -> Result<(String, String), &'static str> {
         Err(NOT_BUILT_TEXT)
     }
 

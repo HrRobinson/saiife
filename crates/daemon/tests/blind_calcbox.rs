@@ -20,10 +20,10 @@ use calcbox_fx::{add_image, public_hex, seams, shield_manifest, OTHER_SEED, SEED
 use saiife_audit::{ChainWriter, WriterOptions};
 use saiife_boxhost::image::sign;
 use saiife_boxhost::pins::sha256_file;
+use saiife_boxhost::vmm::UNTRUSTED_CALC_IMAGE;
 use saiife_daemon::blind::calc::{self, Calculator, HeldSnapshot};
 use saiife_daemon::blind::calcbox::{
-    BoxError, BOX_UNAVAILABLE_TEXT, BOX_UNSIGNED_LABEL, IDLE_SEAM, IMAGE_STALE_TEXT,
-    UNSIGNED_LOCKED_TEXT, WAIT_SEAM,
+    BoxError, BOX_LABEL, BOX_UNAVAILABLE_TEXT, IDLE_SEAM, IMAGE_STALE_TEXT, WAIT_SEAM,
 };
 use saiife_daemon::box_images::ImagePaths;
 use saiife_daemon::ops::{Ctx, CtxInit, Mode, PolicyState};
@@ -60,6 +60,9 @@ fn landlock() -> bool {
 }
 
 struct World {
+    /// Restores the seams when the world goes (declared first: dropped
+    /// first, before the scratch dir).
+    _env: calcbox_fx::EnvGuard,
     _tmp: tempfile::TempDir,
     root: PathBuf,
     state: PathBuf,
@@ -91,7 +94,7 @@ impl Default for Opts {
 fn world(o: Opts) -> World {
     let tmp = scratch();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
-    seams(&root);
+    let env = seams(&root);
     let audit = root.join("audit");
     let state = root.join("state");
     std::fs::create_dir_all(&audit).unwrap();
@@ -124,7 +127,7 @@ fn world(o: Opts) -> World {
         Mode::Personal => rustix::process::getuid().as_raw(),
     };
     if o.mode == Mode::Locked {
-        std::env::set_var("SAIIFE_TEST_BOX_ROOT", root.join("lockroot"));
+        env.set("SAIIFE_TEST_BOX_ROOT", root.join("lockroot"));
     }
     let ctx = Arc::new(Ctx::new(CtxInit {
         audit_dir: audit.clone(),
@@ -145,6 +148,7 @@ fn world(o: Opts) -> World {
         PolicyState::from_loaded(&l, &[], saiife_broker::Catalog::new(&[], vec![]));
     let image = add_image(&root, &paths, "shield image\n", o.signer);
     World {
+        _env: env,
         _tmp: tmp,
         root,
         state,
@@ -156,6 +160,24 @@ fn world(o: Opts) -> World {
 }
 
 impl World {
+    /// The seams of this world (restored when it goes).
+    fn env(&self) -> &calcbox_fx::EnvGuard {
+        &self._env
+    }
+
+    /// Loads a new `[blind.calc]` (after `mode = "box"`).
+    fn set_calc(&self, calc: &str) {
+        let conf = self.root.join("config.toml");
+        std::fs::write(
+            &conf,
+            format!("version = 2\n\n[blind.calc]\nmode = \"box\"\n{calc}"),
+        )
+        .unwrap();
+        let l = saiife_policy::load_system(&conf).unwrap();
+        *self.ctx.policy.lock().unwrap() =
+            PolicyState::from_loaded(&l, &[], saiife_broker::Catalog::new(&[], vec![]));
+    }
+
     /// The dataset's dir, as the daemon keeps it.
     fn dataset_dir(&self, name: &str) -> PathBuf {
         self.state.join("blind/datasets").join(name)
@@ -303,7 +325,9 @@ async fn first_run_boots_and_answers() {
     let w = world(Opts::default());
     let held = w.held("crm", "a", 0);
     let b = w.run(&held, job(10_000)).await.unwrap();
-    assert!(b.signed, "{b:?}");
+    // M2: a box runs a signed image only; it names the key that verified
+    assert_eq!(b.key, seed_key(), "{b:?}");
+    assert_eq!(b.label(), BOX_LABEL);
     assert_eq!(b.image, w.image);
     assert!(matches!(b.answer, CalcAnswer::Ok { .. }), "{b:?}");
     // the same answer as stage 1's process on the same snapshot
@@ -330,6 +354,7 @@ async fn first_run_boots_and_answers() {
     assert_eq!(st.len(), 1);
     assert_eq!(st[0].state, "running");
     assert_eq!(st[0].dataset, "crm");
+    assert_eq!(st[0].key, seed_key());
     assert!(st[0].data_bytes > 0);
     w.done().await;
 }
@@ -416,7 +441,7 @@ async fn idle_box_stops() {
     need_landlock!("idle_box_stops");
     let _g = SEAMS.lock().await;
     let w = world(Opts::default());
-    std::env::set_var(IDLE_SEAM, "1000");
+    w.env().set(IDLE_SEAM, "1000");
     let held = w.held("crm", "a", 0);
     w.run(&held, job(10_000)).await.unwrap();
     wait_until("the idle stop", Duration::from_secs(10), || {
@@ -439,7 +464,7 @@ async fn max_boxes_respected() {
     let mut o = Opts::default();
     o.calc.push_str("max_boxes = 1\n");
     let w = world(o);
-    std::env::set_var(WAIT_SEAM, "1500");
+    w.env().set(WAIT_SEAM, "1500");
     let a = w.held("crm", "a", 0);
     w.run(&a, job(10_000)).await.unwrap();
     // a second dataset: waits for room, then refused
@@ -493,14 +518,14 @@ async fn stop_deletes_box_dir() {
     })
     .await;
     // idle
-    std::env::set_var(IDLE_SEAM, "800");
+    w.env().set(IDLE_SEAM, "800");
     let b = w.held("crm", "b", 10);
     w.run(&b, job(10_000)).await.unwrap();
     assert!(w.calc_run().join("c2/data.img").exists());
     wait_until("the idle stop", Duration::from_secs(10), || gone("c2")).await;
-    std::env::remove_var(IDLE_SEAM);
+    w.env().remove(IDLE_SEAM);
     // a failed ping (a wedged guest)
-    std::env::set_var("FAKE_CH_CALC_HANG_JOB", "1");
+    w.env().set("FAKE_CH_CALC_HANG_JOB", "1");
     let r = w.run(&b, job(200)).await;
     assert_eq!(r.unwrap_err(), BoxError::TimeCap);
     wait_until("the failed-ping stop", Duration::from_secs(15), || {
@@ -540,79 +565,122 @@ async fn leftover_dirs_swept_at_start() {
 
 // ------------------------------------------------------------- verification
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn locked_unsigned_refused() {
-    let _g = SEAMS.lock().await;
-    let w = world(Opts {
-        mode: Mode::Locked,
-        signer: None,
-        ..Opts::default()
-    });
+/// The key id of [`SEED`], as the store's resolver names it.
+fn seed_key() -> String {
+    sign::key_id(&sign::public_key(&SEED))
+}
+
+/// M2: an image that does not verify against `[blind.calc] image_keys` is
+/// refused in `"box"` mode, in every mode of the daemon: the fixed text
+/// `UNTRUSTED_CALC_IMAGE`, one `blind_calc_box {action: refused}` record,
+/// and nothing started (no id taken, no calc dir, no box dir, no VMM).
+async fn assert_untrusted_refused(o: Opts) {
+    let locked = o.mode == Mode::Locked;
+    let w = world(o);
     let held = w.held("crm", "a", 0);
     assert_eq!(
         w.ctx.blind.calcboxes.usable(&w.ctx),
-        Err(UNSIGNED_LOCKED_TEXT)
+        Err(UNTRUSTED_CALC_IMAGE)
     );
     let r = w.run(&held, job(10_000)).await;
-    assert_eq!(r.unwrap_err(), BoxError::Unavailable(UNSIGNED_LOCKED_TEXT));
+    assert_eq!(r.unwrap_err(), BoxError::Unavailable(UNTRUSTED_CALC_IMAGE));
     let refused = w.actions("refused");
     assert_eq!(refused.len(), 1, "{refused:?}");
-    assert_eq!(refused[0]["reason"], UNSIGNED_LOCKED_TEXT);
+    assert_eq!(refused[0]["reason"], UNTRUSTED_CALC_IMAGE);
+    assert!(refused[0]["image"].is_null(), "{}", refused[0]);
     assert!(w.actions("start").is_empty());
     // before any VMM start: no id taken, no calc dir, no box dir
     assert!(!w.state.join("blind/calc-ids").exists());
-    assert!(!w.root.join("lockroot/var/lib/saiife-box/calc").exists());
+    assert!(!w.state.join("blind/calc-records").exists());
+    if locked {
+        assert!(!w.root.join("lockroot/var/lib/saiife-box/calc").exists());
+    } else {
+        assert!(!w.calc_run().exists());
+    }
     assert!(w.ctx.blind.calcboxes.status().is_empty());
     w.done().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unknown_key_refused_locked() {
+async fn locked_unsigned_refused() {
     let _g = SEAMS.lock().await;
-    let w = world(Opts {
+    assert_untrusted_refused(Opts {
         mode: Mode::Locked,
-        signer: Some(OTHER_SEED),
+        signer: None,
         ..Opts::default()
-    });
-    let held = w.held("crm", "a", 0);
-    let r = w.run(&held, job(10_000)).await;
-    assert_eq!(r.unwrap_err(), BoxError::Unavailable(UNSIGNED_LOCKED_TEXT));
-    assert_eq!(w.actions("refused")[0]["reason"], UNSIGNED_LOCKED_TEXT);
-    assert!(!w.state.join("blind/calc-ids").exists());
-    w.done().await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unsigned_runs_personal_labelled() {
-    need_landlock!("unsigned_runs_personal_labelled");
+async fn unknown_key_refused_locked() {
     let _g = SEAMS.lock().await;
-    let w = world(Opts {
-        calc: String::new(),
+    assert_untrusted_refused(Opts {
+        mode: Mode::Locked,
+        signer: Some(OTHER_SEED),
+        ..Opts::default()
+    })
+    .await;
+}
+
+/// M2 supersedes R53-5's personal clause: personal mode never runs an
+/// unsigned image either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn personal_unsigned_refused() {
+    let _g = SEAMS.lock().await;
+    assert_untrusted_refused(Opts {
         signer: None,
         ..Opts::default()
-    });
-    assert_eq!(
-        w.ctx.blind.calcboxes.usable(&w.ctx),
-        Ok((w.image.clone(), false))
-    );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn personal_unknown_key_refused() {
+    let _g = SEAMS.lock().await;
+    assert_untrusted_refused(Opts {
+        signer: Some(OTHER_SEED),
+        ..Opts::default()
+    })
+    .await;
+}
+
+/// No `image_keys` at all: no image is trusted, a signed one neither
+/// (fail closed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_image_keys_refuses_signed() {
+    let _g = SEAMS.lock().await;
+    assert_untrusted_refused(Opts {
+        calc: String::new(),
+        ..Opts::default()
+    })
+    .await;
+}
+
+/// M2: the store a box boots through pins `[blind.calc] image_keys` as
+/// they are now: a new key set is used at the next start, and an image
+/// only the old set trusted is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_keys_change_takes_effect() {
+    need_landlock!("image_keys_change_takes_effect");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
     let held = w.held("crm", "a", 0);
+    assert_eq!(w.run(&held, job(10_000)).await.unwrap().key, seed_key());
+    w.ctx.blind.calcboxes.stop_all().await;
+    let paths = calcbox_fx::image_paths(&w.state);
+    let other = add_image(&w.root, &paths, "other shield image\n", Some(OTHER_SEED));
+    let other_keys = format!("image_keys = [\"{}\"]\n", public_hex(&OTHER_SEED));
+    w.set_calc(&format!("image = \"{other}\"\n{other_keys}"));
     let b = w.run(&held, job(10_000)).await.unwrap();
-    assert!(!b.signed);
-    assert_eq!(b.label(), BOX_UNSIGNED_LABEL);
-    assert!(matches!(b.answer, CalcAnswer::Ok { .. }), "{b:?}");
-    // also an image signed by an unknown key
-    let w2 = {
-        drop(held);
-        w.done().await;
-        world(Opts {
-            calc: String::new(),
-            signer: Some(OTHER_SEED),
-            ..Opts::default()
-        })
-    };
-    let held = w2.held("crm", "a", 0);
-    assert!(!w2.run(&held, job(10_000)).await.unwrap().signed);
-    w2.done().await;
+    assert_eq!(b.image, other);
+    assert_eq!(b.key, sign::key_id(&sign::public_key(&OTHER_SEED)));
+    w.ctx.blind.calcboxes.stop_all().await;
+    // the first image: its key is no longer pinned
+    w.set_calc(&format!("image = \"{}\"\n{other_keys}", w.image));
+    let r = w.run(&held, job(10_000)).await;
+    assert_eq!(r.unwrap_err(), BoxError::Unavailable(UNTRUSTED_CALC_IMAGE));
+    w.done().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -620,7 +688,7 @@ async fn stale_image_refused() {
     need_landlock!("stale_image_refused");
     let _g = SEAMS.lock().await;
     let w = world(Opts::default());
-    std::env::set_var("FAKE_CH_CALC_PONG_BUMP", "1");
+    w.env().set("FAKE_CH_CALC_PONG_BUMP", "1");
     let held = w.held("crm", "a", 0);
     let r = w.run(&held, job(10_000)).await;
     assert_eq!(r.unwrap_err(), BoxError::Stale);
@@ -639,7 +707,7 @@ async fn hung_guest_restarts() {
     need_landlock!("hung_guest_restarts");
     let _g = SEAMS.lock().await;
     let w = world(Opts::default());
-    std::env::set_var("FAKE_CH_CALC_HANG_JOB", "1");
+    w.env().set("FAKE_CH_CALC_HANG_JOB", "1");
     let held = w.held("crm", "a", 0);
     let t0 = Instant::now();
     let r = w.run(&held, job(200)).await;
@@ -654,7 +722,7 @@ async fn hung_guest_restarts() {
     })
     .await;
     // the next run boots a new VMM
-    std::env::remove_var("FAKE_CH_CALC_HANG_JOB");
+    w.env().remove("FAKE_CH_CALC_HANG_JOB");
     let b = w.run(&held, job(10_000)).await.unwrap();
     assert!(matches!(b.answer, CalcAnswer::Ok { .. }), "{b:?}");
     assert_eq!(w.box_dirs(), vec!["c2"]);
@@ -667,14 +735,14 @@ async fn data_disk_checked_each_boot() {
     need_landlock!("data_disk_checked_each_boot");
     let _g = SEAMS.lock().await;
     let w = world(Opts::default());
-    std::env::set_var(IDLE_SEAM, "800");
+    w.env().set(IDLE_SEAM, "800");
     let held = w.held("crm", "a", 0);
     let first = w.run(&held, job(10_000)).await.unwrap();
     wait_until("the idle stop", Duration::from_secs(10), || {
         w.box_dirs().is_empty()
     })
     .await;
-    std::env::remove_var(IDLE_SEAM);
+    w.env().remove(IDLE_SEAM);
     // a changed data.img where the next box of the same key will be
     let next = w.calc_run().join("c2");
     std::fs::create_dir_all(&next).unwrap();
@@ -702,7 +770,7 @@ async fn calc_box_only_build_imports_images() {
     let _g = SEAMS.lock().await;
     let tmp = scratch();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
-    seams(&root);
+    let _env = seams(&root);
     let state = root.join("state");
     std::fs::create_dir_all(&state).unwrap();
     let audit = root.join("audit");
@@ -804,8 +872,8 @@ async fn status_reason_has_no_ch_log() {
     let _g = SEAMS.lock().await;
     let w = world(Opts::default());
     const MARKER: &str = "p53-ch-log-marker-Østergård";
-    std::env::set_var("FAKE_CH_STDERR", MARKER);
-    std::env::set_var("FAKE_CH_EXIT_AT_START", "3");
+    w.env().set("FAKE_CH_STDERR", MARKER);
+    w.env().set("FAKE_CH_EXIT_AT_START", "3");
     let held = w.held("crm", "a", 0);
     let r = w.run(&held, job(10_000)).await;
     let e = r.unwrap_err();

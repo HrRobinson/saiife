@@ -503,8 +503,9 @@ async fn process_mode_unchanged() {
     let d = scratch();
     let root = std::fs::canonicalize(d.path()).unwrap();
     #[cfg(feature = "calc-box")]
+    let _env = calcbox_fx::seams(&root);
+    #[cfg(feature = "calc-box")]
     let ctx = {
-        calcbox_fx::seams(&root);
         let paths = calcbox_fx::image_paths(&root.join("state"));
         let c = ctx_with(&root, Some(paths.clone()));
         calcbox_fx::add_image(&root, &paths, "shield image\n", Some(calcbox_fx::SEED));
@@ -595,7 +596,7 @@ async fn choice_kept_within_ask() {
     }
     let d = scratch();
     let root = std::fs::canonicalize(d.path()).unwrap();
-    calcbox_fx::seams(&root);
+    let env = calcbox_fx::seams(&root);
     let state = root.join("state");
     let paths = calcbox_fx::image_paths(&state);
     let ctx = ctx_with(&root, Some(paths.clone()));
@@ -615,15 +616,14 @@ async fn choice_kept_within_ask() {
     assert_eq!(
         kept,
         Calculator::Box {
-            image: image.clone(),
-            signed: true
+            image: image.clone()
         }
     );
     assert_eq!(kept.label(), "calculator box");
     assert!(matches!(calc::outcome(&first.answer), Outcome::Ran { .. }));
     // The box goes and no new one can start (no /dev/kvm now).
     ctx.blind.calcboxes.stop_all().await;
-    std::env::set_var(saiife_daemon::blind::calcbox::NO_KVM_SEAM, "1");
+    env.set(saiife_daemon::blind::calcbox::NO_KVM_SEAM, "1");
     let marker = root.join("started");
     let fake = script(
         &root,
@@ -650,7 +650,6 @@ async fn choice_kept_within_ask() {
         .unwrap();
     assert_eq!(r.calculator, Calculator::Process);
     assert_eq!(r.calculator.label(), CALC_LABEL);
-    std::env::remove_var(saiife_daemon::blind::calcbox::NO_KVM_SEAM);
     drop(h);
     ctx.blind.calcboxes.stop_all().await;
     assert_eq!(calcbox_fx::box_dirs(&state), Vec::<String>::new());

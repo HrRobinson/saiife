@@ -2,15 +2,20 @@
 //! live snapshot, keyed by (dataset, `snapshot_sha256`), that runs the
 //! checked methods instead of the stage-1 process calculator.
 //!
-//! **Start** (R53-2, R53-5): the image is chosen and verified at every
-//! start ([`CalcBoxes::usable`]: `[blind.calc] image` or the newest store
-//! image with `shield-calc`; locked mode needs a signature by a key in
-//! `[blind.calc] image_keys`, personal mode runs an unsigned image and says
-//! so). Within the limits (at most [`MAX_BOXES_PER_DATASET`] per dataset and
+//! **Start** (R53-2, R53-5 as security review M2 rules it): the image is
+//! chosen and verified at every start ([`CalcBoxes::usable`]: `[blind.calc]
+//! image` or the newest store image with `shield-calc`). In every mode it
+//! must be signed by a key in `[blind.calc] image_keys`: the image store
+//! opened with those keys (`Store::with_calc_keys`) verifies it on every
+//! resolve, so at `create` and `boot`; `usable` runs the same check with the
+//! same keys first, so an untrusted image is refused
+//! ([`UNTRUSTED_CALC_IMAGE`]) before an id or a dir is taken. Within the
+//! limits (at most [`MAX_BOXES_PER_DATASET`] per dataset and
 //! `[blind.calc] max_boxes` in all; a start over them waits up to 30 s for
 //! a box to stop, then is refused) the box gets a fresh id `c<n>` (a
 //! counter under `<state>/blind/calc-ids`, never reused), a fresh 0700
-//! (locked 2770) runtime dir, a data image built from the ask's
+//! (locked 3770: the VMM group cannot swap the daemon's `data.img`) runtime
+//! dir, a data image built from the ask's
 //! [`HeldSnapshot`] file (a copy, plan 52 R52-3), then `ChVmm::create`
 //! (which hashes `data.img`) and `boot`. It is usable once its guest answers
 //! `PING` with this saiife's protocol, job version and version, the
@@ -32,11 +37,13 @@
 //! are not in the box store; `box ls` never sees them.
 //!
 //! **Records** (R53-8): `blind_calc_box {dataset, action, image,
-//! data_sha256, reason}` on each start, stop and refused start; `reason` is
-//! a fixed text or label. No VMM log line (`ch.log`, `serial.log`) ever
+//! data_sha256, reason}` on each start, stop and refused start, shaped by
+//! `audit::BlindRecord::CalcBox`; `reason` is a fixed text or label. No
+//! VMM log line (`ch.log`, `serial.log`) ever
 //! reaches a record, a refusal or the status; the daemon log gets the first
 //! line of a box-layer error only.
 
+use super::audit::BlindRecord;
 use super::calc::HeldSnapshot;
 use crate::box_images::ImagePaths;
 use crate::ops::{Ctx, Mode};
@@ -50,6 +57,7 @@ use saiife_boxhost::launch::{ChildLauncher, Launcher, UnitLauncher};
 use saiife_boxhost::layout::Layout;
 use saiife_boxhost::paths::BoxPaths;
 use saiife_boxhost::tools::Tools;
+pub use saiife_boxhost::vmm::UNTRUSTED_CALC_IMAGE;
 use saiife_boxhost::vmm::{ChVmm, ChVmmInit, StopTimes};
 use saiife_boxproto::calc::{Pong, CALC_PORT, GUEST_SNAPSHOT, PROTO_CALC};
 use saiife_policy::blind::CalcCfg;
@@ -221,10 +229,12 @@ fn calc_vmm_uid(layout: &Layout, mode: Mode) -> Result<u32, String> {
     }
 }
 
-/// What a box is started with: the image, verified, and the store.
+/// What a box is started with: the image, verified against `keys`
+/// (`[blind.calc] image_keys`) by `key`, and the store.
 struct Usable {
     manifest: Manifest,
-    signed: bool,
+    key: String,
+    keys: Vec<[u8; 32]>,
     paths: ImagePaths,
 }
 
@@ -236,6 +246,8 @@ struct Driver {
     records: PathBuf,
     tools: Tools,
     vmm_uid: u32,
+    /// The pinned calculator image keys its store verifies with (M2).
+    keys: Vec<[u8; 32]>,
 }
 
 fn build_driver(
@@ -243,11 +255,15 @@ fn build_driver(
     blind_root: &Path,
     mode: Mode,
     paths: &ImagePaths,
+    keys: Vec<[u8; 32]>,
 ) -> Result<Driver, String> {
     let layout = calc_layout(state, mode, &env)?;
     let tools = Tools::system(&layout.vmm).with_env(&env);
+    // M2: the store's resolver verifies a calculator image against these
+    // keys at every `create` and `boot`; with none, no image resolves.
     let images = ImageStore::open(paths.records.clone(), paths.images.clone())?
-        .with_firmware(layout.vmm.join("CLOUDHV.fd"));
+        .with_firmware(layout.vmm.join("CLOUDHV.fd"))
+        .with_calc_keys(keys.clone());
     saiife_boxhost::vault::ensure(&layout.vault)?;
     let vmm_uid = calc_vmm_uid(&layout, mode)?;
     let launcher: Arc<dyn Launcher> = match test_ch() {
@@ -283,6 +299,7 @@ fn build_driver(
         records,
         tools,
         vmm_uid,
+        keys,
     })
 }
 
@@ -330,12 +347,17 @@ impl Sink {
         if let Ok(ts) = time::OffsetDateTime::now_utc().format(fmt) {
             r.ts = ts;
         }
-        r.extra
-            .insert("dataset".into(), self.dataset.clone().into());
-        r.extra.insert("action".into(), action.into());
-        r.extra.insert("image".into(), image.into());
-        r.extra.insert("data_sha256".into(), data_sha256.into());
-        r.reason = reason.map(str::to_string);
+        // The one shape of the record (no free text: nothing to scrub).
+        super::audit::put_fixed(
+            &mut r,
+            BlindRecord::CalcBox {
+                dataset: self.dataset.clone(),
+                action,
+                image: image.map(str::to_string),
+                data_sha256: data_sha256.map(str::to_string),
+                reason,
+            },
+        );
         if let Err(e) = self.writer.append(r).await {
             eprintln!("saiifed: warning: cannot write a {KIND} record: {e}");
         }
@@ -373,7 +395,7 @@ struct Ready {
     handle: VmHandle,
     paths: BoxPaths,
     image: String,
-    signed: bool,
+    key: String,
     data_sha256: String,
     driver: Arc<Driver>,
 }
@@ -390,7 +412,7 @@ enum Phase {
 struct View {
     state: &'static str,
     image: String,
-    signed: bool,
+    key: String,
     data_bytes: u64,
 }
 
@@ -525,7 +547,7 @@ impl CalcBoxes {
         let done = |answer| BoxRun {
             answer,
             image: ready.image.clone(),
-            signed: ready.signed,
+            key: ready.key.clone(),
         };
         match talk {
             Talk::Answer(a) => Ok(done(a)),
@@ -562,11 +584,12 @@ impl CalcBoxes {
         let _ = self.acquire(ctx, dataset, held).await;
     }
 
-    /// The image a new box would start from and whether it verified, or
-    /// the fixed reason no box can start (no image, an unsigned image on a
-    /// locked host, no `/dev/kvm`).
-    pub fn usable(&self, ctx: &Ctx) -> Result<(String, bool), &'static str> {
-        usable_with(ctx, &calc_cfg(ctx)).map(|u| (u.manifest.id, u.signed))
+    /// The image a new box would start from and the id of the
+    /// `[blind.calc] image_keys` key it verified against, or the fixed
+    /// reason no box can start (no image, an image no trusted key signed:
+    /// [`UNTRUSTED_CALC_IMAGE`], in every mode; no `/dev/kvm`).
+    pub fn usable(&self, ctx: &Ctx) -> Result<(String, String), &'static str> {
+        usable_with(ctx, &calc_cfg(ctx)).map(|u| (u.manifest.id, u.key))
     }
 
     /// Stops every box of `dataset`, waits for each VMM to exit and removes
@@ -611,7 +634,7 @@ impl CalcBoxes {
                     dataset: b.key.0.clone(),
                     state: v.state,
                     image: v.image.clone(),
-                    signed: v.signed,
+                    key: v.key.clone(),
                     idle_s,
                     data_bytes: v.data_bytes,
                 }
@@ -805,7 +828,7 @@ impl CalcBoxes {
                             view: Mutex::new(View {
                                 state: "starting",
                                 image: u.manifest.id.clone(),
-                                signed: u.signed,
+                                key: u.key.clone(),
                                 data_bytes: 0,
                             }),
                             sink,
@@ -837,22 +860,32 @@ impl CalcBoxes {
         Ok(Some(active))
     }
 
+    /// The box layer, built on first use and again when `[blind.calc]
+    /// image_keys` changed (its image store pins the keys; boxes already
+    /// running keep the driver they started with).
     async fn driver(&self, ctx: &Ctx, u: &Usable) -> Result<Arc<Driver>, String> {
         if let Some(d) = lock(&self.inner.driver).as_ref() {
-            return Ok(Arc::clone(d));
+            if d.keys == u.keys {
+                return Ok(Arc::clone(d));
+            }
         }
-        let (state, root, mode, paths) = (
+        let (state, root, mode, paths, keys) = (
             state_dir(ctx),
             ctx.blind.root.clone(),
             ctx.mode,
             u.paths.clone(),
+            u.keys.clone(),
         );
-        let d = tokio::task::spawn_blocking(move || build_driver(&state, &root, mode, &paths))
-            .await
-            .map_err(|_| "the driver build failed".to_string())??;
+        let d =
+            tokio::task::spawn_blocking(move || build_driver(&state, &root, mode, &paths, keys))
+                .await
+                .map_err(|_| "the driver build failed".to_string())??;
         let d = Arc::new(d);
         let mut g = lock(&self.inner.driver);
-        Ok(Arc::clone(g.get_or_insert(d)))
+        match g.as_ref() {
+            Some(cur) if cur.keys == d.keys => Ok(Arc::clone(cur)),
+            _ => Ok(Arc::clone(g.insert(d))),
+        }
     }
 
     /// The next box id `c<n>` from the counter under the blind root (never
@@ -912,7 +945,10 @@ fn dir_names(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Verifies the image a new box would boot (R53-5) and the host.
+/// Verifies the image a new box would boot (R53-5, M2) and the host. The
+/// signature check is the store resolver's (`with_calc_keys`), done again
+/// at `create` and `boot`; this pure pre-check with the same keys and the
+/// same text refuses an untrusted image before an id or a dir is taken.
 fn usable_with(ctx: &Ctx, cfg: &CalcCfg) -> Result<Usable, &'static str> {
     let paths = ctx.box_images.clone().ok_or(NO_IMAGE_TEXT)?;
     let store =
@@ -932,12 +968,8 @@ fn usable_with(ctx: &Ctx, cfg: &CalcCfg) -> Result<Usable, &'static str> {
             .max_by(|a, b| (&a.built_at, &a.id).cmp(&(&b.built_at, &b.id)))
             .ok_or(NO_IMAGE_TEXT)?,
     };
-    let signed = match sign::verify(&manifest, &cfg.keys()) {
-        Ok(_) => true,
-        Err(sign::SignError::BadSignature(_)) => return Err(UNSIGNED_LOCKED_TEXT),
-        Err(_) if ctx.mode == Mode::Locked => return Err(UNSIGNED_LOCKED_TEXT),
-        Err(_) => false,
-    };
+    let keys = cfg.keys();
+    let key = sign::verify(&manifest, &keys).map_err(|_| UNTRUSTED_CALC_IMAGE)?;
     if (cfg!(debug_assertions) && env(NO_KVM_SEAM).is_some_and(|v| v == "1"))
         || std::fs::metadata(crate::box_vmm::kvm_path(&env)).is_err()
     {
@@ -945,7 +977,8 @@ fn usable_with(ctx: &Ctx, cfg: &CalcCfg) -> Result<Usable, &'static str> {
     }
     Ok(Usable {
         manifest,
-        signed,
+        key,
+        keys,
         paths,
     })
 }
@@ -1066,7 +1099,7 @@ async fn boot(
             handle,
             paths,
             image: u.manifest.id.clone(),
-            signed: u.signed,
+            key: u.key.clone(),
             data_sha256: img.sha256,
             driver: Arc::clone(driver),
         },
@@ -1129,7 +1162,13 @@ fn make_vm(
     let fail = |what: &str, e: &str| {
         log(id.as_str(), what, e);
         remove_dirs(d, id);
-        unavailable()
+        // fixed texts only: the store's own refusal of an untrusted image
+        // (M2), else the generic one (never a `ch.log` tail)
+        if e == UNTRUSTED_CALC_IMAGE {
+            BoxError::Unavailable(UNTRUSTED_CALC_IMAGE)
+        } else {
+            unavailable()
+        }
     };
     let paths = d.layout.box_paths(id);
     runtime_root(&d.layout).map_err(|e| fail("the calc dir", &e))?;
@@ -1142,8 +1181,12 @@ fn make_vm(
         .create(&paths.dir)
         .map_err(|e| fail("the box dir", &e.to_string()))?;
     if d.layout.locked {
-        // saiife:saiife-calc 2770 (the calc dir's setgid gives the group)
-        std::fs::set_permissions(&paths.dir, std::fs::Permissions::from_mode(0o2770))
+        // saiife:saiife-calc 3770 (the calc dir's setgid gives the group;
+        // sticky: the VMM group cannot rename or unlink the daemon's
+        // `data.img`, plan 52 M2). `data.img` itself is never chmod-ed or
+        // chown-ed: `build` leaves it the daemon's, 0640, as `create` and
+        // `boot` require.
+        std::fs::set_permissions(&paths.dir, std::fs::Permissions::from_mode(0o3770))
             .map_err(|e| fail("the box dir", &e.to_string()))?;
     }
     let img = data_image::build(&d.tools, Imager::from_env(&env), file, bytes, &paths.dir)

@@ -2,7 +2,9 @@
 //! through `#[path]` (each includer also has `mod bins`): the debug seams
 //! that boot `saiife-fake-ch` with the debug `--stdio` guest, and shield
 //! images in a test image store. The seams are environment variables, so
-//! an includer runs its box tests one at a time.
+//! an includer runs its box tests one at a time, and every change goes
+//! through an [`EnvGuard`] that undoes it when the test ends (an assertion
+//! failure too).
 #![allow(dead_code)]
 
 use saiife_boxhost::image::ubuntu::UBUNTU_CLOUD_FPR;
@@ -14,6 +16,8 @@ use saiife_boxhost::pins::sha256_file;
 use saiife_daemon::blind::calc::CALC_SEAM;
 use saiife_daemon::blind::calcbox::{CH_SEAM, IDLE_SEAM, NO_KVM_SEAM, WAIT_SEAM};
 use saiife_daemon::box_images::ImagePaths;
+use std::cell::RefCell;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -51,19 +55,112 @@ pub fn trust_seed() -> String {
     format!("image_keys = [\"{}\"]\n", public_hex(&SEED))
 }
 
-/// The seams of every test, pointed into `root`.
-pub fn seams(root: &Path) {
-    for k in KNOBS {
+/// Process-wide environment changes, each variable's first value saved
+/// and put back (or removed) on drop, so a box test's seams never outlive
+/// it, even when it panics.
+#[must_use = "the seams are undone when the guard drops"]
+#[derive(Default)]
+pub struct EnvGuard {
+    saved: RefCell<Vec<(String, Option<OsString>)>>,
+}
+
+impl EnvGuard {
+    fn save(&self, k: &str) {
+        let mut s = self.saved.borrow_mut();
+        if !s.iter().any(|(n, _)| n == k) {
+            s.push((k.to_string(), std::env::var_os(k)));
+        }
+    }
+
+    pub fn set(&self, k: &str, v: impl AsRef<OsStr>) {
+        self.save(k);
+        std::env::set_var(k, v);
+    }
+
+    pub fn remove(&self, k: &str) {
+        self.save(k);
         std::env::remove_var(k);
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in self.saved.get_mut().drain(..).rev() {
+            match v {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
+        }
+    }
+}
+
+/// Who holds the seams: `(shared holders, exclusive held)`.
+static ENV_LOCK: std::sync::Mutex<(usize, bool)> = std::sync::Mutex::new((0, false));
+static ENV_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// A hold on the process environment: shared by the tests that build a
+/// daemon context or run a calculator while the box seams are not theirs,
+/// exclusive for a box test that changes them. A shared hold never waits
+/// for a queued exclusive one, so a test may take two (two contexts).
+pub struct EnvHold {
+    exclusive: bool,
+}
+
+fn env_lock() -> std::sync::MutexGuard<'static, (usize, bool)> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A shared hold: waits while a box test holds the seams.
+pub fn env_shared() -> EnvHold {
+    let mut g = env_lock();
+    while g.1 {
+        g = ENV_FREED.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    g.0 += 1;
+    EnvHold { exclusive: false }
+}
+
+/// The exclusive hold of a box test: waits until no other test holds the
+/// environment. Blocks the thread (each test has its own).
+pub fn env_exclusive() -> EnvHold {
+    let mut g = env_lock();
+    while g.1 || g.0 > 0 {
+        g = ENV_FREED.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    g.1 = true;
+    EnvHold { exclusive: true }
+}
+
+impl Drop for EnvHold {
+    fn drop(&mut self) {
+        let mut g = env_lock();
+        if self.exclusive {
+            g.1 = false;
+        } else {
+            g.0 -= 1;
+        }
+        drop(g);
+        ENV_FREED.notify_all();
+    }
+}
+
+/// The seams of every test, pointed into `root`; undone when the guard
+/// drops. `CALC_SEAM` is the one exception: it is the debug `saiife` in
+/// every test of a binary (what the other tests set it to as well), so it
+/// is set and left.
+pub fn seams(root: &Path) -> EnvGuard {
+    let g = EnvGuard::default();
+    for k in KNOBS {
+        g.remove(k);
     }
     let fake_ch = crate::bins::built(
         "saiife-fake-ch",
         "cargo build -p saiife-boxhost --features fake --bin saiife-fake-ch",
     );
-    std::env::set_var(CH_SEAM, &fake_ch);
-    std::env::set_var("FAKE_CH_CALC_GUEST", crate::bins::saiife());
+    g.set(CH_SEAM, &fake_ch);
+    g.set("FAKE_CH_CALC_GUEST", crate::bins::saiife());
     std::env::set_var(CALC_SEAM, crate::bins::saiife());
-    std::env::set_var("SAIIFE_TEST_CALCBOX_RAW_DATA", "1");
+    g.set("SAIIFE_TEST_CALCBOX_RAW_DATA", "1");
     let t = root.join("tools");
     std::fs::create_dir_all(&t).unwrap();
     let qemu = t.join("qemu-img");
@@ -73,14 +170,15 @@ pub fn seams(root: &Path) {
     )
     .unwrap();
     std::fs::set_permissions(&qemu, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::env::set_var("SAIIFE_TOOL_QEMU_IMG", &qemu);
+    g.set("SAIIFE_TOOL_QEMU_IMG", &qemu);
     let kvm = root.join("kvm");
     std::fs::write(&kvm, b"").unwrap();
-    std::env::set_var("SAIIFE_TEST_KVM", &kvm);
+    g.set("SAIIFE_TEST_KVM", &kvm);
     let data = root.join("data");
     std::fs::create_dir_all(data.join("saiife/vmm")).unwrap();
     std::fs::write(data.join("saiife/vmm/CLOUDHV.fd"), b"fw").unwrap();
-    std::env::set_var("XDG_DATA_HOME", &data);
+    g.set("XDG_DATA_HOME", &data);
+    g
 }
 
 /// The image store paths under a daemon state dir.

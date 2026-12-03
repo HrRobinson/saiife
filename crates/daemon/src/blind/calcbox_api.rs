@@ -12,22 +12,17 @@ pub const IMAGE_STALE_TEXT: &str =
     "the calculator image is older than this saiife: build or pull a new shield image";
 /// This saiife has no `calc-box` feature.
 pub const NOT_BUILT_TEXT: &str = "this saiife was built without calculator boxes";
-/// Locked mode: the image does not verify against `[blind.calc] image_keys`
-/// (R53-5). Also a bad signature of a trusted key, in both modes.
-pub const UNSIGNED_LOCKED_TEXT: &str =
-    "the calculator image is not signed by a key in [blind.calc] image_keys";
 /// [`CalcBoxes::usable`]'s reason when the store has no calculator image
 /// (none with `shield-calc`, or `[blind.calc] image` is not one).
 pub const NO_IMAGE_TEXT: &str = "no Data Shield calculator image is in the image store";
 /// [`CalcBoxes::usable`]'s reason when the host has no `/dev/kvm`.
 pub const NO_KVM_TEXT: &str = "this host has no /dev/kvm for calculator boxes";
 
-/// The label of an answer from a box on a verified (or personal-mode
-/// signed) image.
+/// The label of an answer from a box. A box runs only an image signed by
+/// a key in `[blind.calc] image_keys`, in every mode (security review M2);
+/// an image that does not verify is refused with the box layer's
+/// `UNTRUSTED_CALC_IMAGE`.
 pub const BOX_LABEL: &str = "calculator box";
-/// The label of an answer from a box on an unsigned or unknown-key image
-/// (personal mode only, R53-5).
-pub const BOX_UNSIGNED_LABEL: &str = "calculator box (unsigned image)";
 
 /// At most this many boxes per dataset (R53-2).
 pub const MAX_BOXES_PER_DATASET: usize = 2;
@@ -44,23 +39,19 @@ pub const IDLE_SEAM: &str = "SAIIFE_TEST_CALCBOX_IDLE_MS";
 /// 30 s.
 pub const WAIT_SEAM: &str = "SAIIFE_TEST_CALCBOX_WAIT_MS";
 
-/// A method's answer from a box, and which box: the image id and whether
-/// it verified ([`BOX_LABEL`] or [`BOX_UNSIGNED_LABEL`]). `Debug` prints
-/// no value (an answer holds real aggregates).
+/// A method's answer from a box, and which box: the image id and the id
+/// of the `[blind.calc] image_keys` key its signature verified against.
+/// `Debug` prints no value (an answer holds real aggregates).
 pub struct BoxRun {
     pub answer: saiife_shield::calc_proto::CalcAnswer,
     pub image: String,
-    pub signed: bool,
+    pub key: String,
 }
 
 impl BoxRun {
-    /// The label of the calculator this answer came from.
+    /// The label of the calculator this answer came from: [`BOX_LABEL`].
     pub fn label(&self) -> &'static str {
-        if self.signed {
-            BOX_LABEL
-        } else {
-            BOX_UNSIGNED_LABEL
-        }
+        BOX_LABEL
     }
 }
 
@@ -69,7 +60,7 @@ impl std::fmt::Debug for BoxRun {
         f.debug_struct("BoxRun")
             .field("answer", &super::calc::outcome(&self.answer))
             .field("image", &self.image)
-            .field("signed", &self.signed)
+            .field("key", &self.key)
             .finish()
     }
 }
@@ -95,7 +86,9 @@ pub struct BoxStatus {
     /// `starting`, `running` or `stopping`.
     pub state: &'static str,
     pub image: String,
-    pub signed: bool,
+    /// The id of the key the image verified against (`blind status`:
+    /// "signed by <key>").
+    pub key: String,
     /// Seconds since its last job ended (0 while one runs).
     pub idle_s: u64,
     /// The size of its data image.
