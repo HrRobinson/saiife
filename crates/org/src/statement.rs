@@ -1,5 +1,6 @@
 //! The signed org statement, its canonical bytes and its touch challenge.
 
+use crate::error::OrgError;
 use crate::state::{Kind, OrgState};
 use ring::digest;
 use saiife_touch::Assertion;
@@ -107,12 +108,19 @@ fn write_sorted(v: &Value, out: &mut String) {
 }
 
 impl Statement {
+    /// Refuses what `preimage` cannot encode. Verifiers call this first.
+    pub fn check(&self) -> Result<(), OrgError> {
+        if self.org.len() > u16::MAX as usize {
+            return Err(OrgError::Malformed);
+        }
+        Ok(())
+    }
+
     /// Compact JSON, sorted keys, members sorted by id.
     pub fn canonical(&self) -> String {
         let mut s = self.clone();
         s.state.members.sort_by(|a, b| a.id.cmp(&b.id));
-        // Plain data structs always serialise.
-        let v = serde_json::to_value(&s).unwrap_or(Value::Null);
+        let v = serde_json::to_value(&s).expect("plain data always serialises");
         let mut out = String::new();
         write_sorted(&v, &mut out);
         out
@@ -128,7 +136,8 @@ impl Statement {
         let org = self.org.as_bytes();
         let mut p = Vec::with_capacity(DOMAIN.len() + 2 + org.len() + 8 + 32);
         p.extend_from_slice(DOMAIN);
-        p.extend_from_slice(&(org.len() as u16).to_be_bytes());
+        let len = u16::try_from(org.len()).expect("checked by Statement::check");
+        p.extend_from_slice(&len.to_be_bytes());
         p.extend_from_slice(org);
         p.extend_from_slice(&self.seq.to_be_bytes());
         p.extend_from_slice(&sha256(self.canonical().as_bytes()));
@@ -195,6 +204,16 @@ mod tests {
         assert_eq!(&p[20..28], &1u64.to_be_bytes());
         assert_eq!(p[28..], sha256(fixed().canonical().as_bytes()));
         assert_eq!(fixed().challenge(), sha256(&p));
+    }
+
+    #[test]
+    fn oversized_org_id_is_malformed() {
+        let mut s = fixed();
+        assert_eq!(s.check(), Ok(()));
+        s.org = "a".repeat(u16::MAX as usize + 1);
+        assert_eq!(s.check(), Err(OrgError::Malformed));
+        s.org = "a".repeat(u16::MAX as usize);
+        assert_eq!(s.check(), Ok(()));
     }
 
     #[test]
