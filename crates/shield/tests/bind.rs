@@ -356,9 +356,12 @@ fn abbreviation_dots_end_no_sentence() {
 
 #[test]
 fn abbreviation_dot_before_lower_case_ends_no_sentence() {
-    // Security review 2: `ekskl. moms` is one sentence.
+    // Security review 2: `dvs. i alt` is one sentence, so `alt` (SUM)
+    // finds the SUM slot printed before the abbreviation's dot. (A
+    // qualifier such as `ekskl. moms` needs a column named for it, which
+    // this fixture lacks.)
     let m = "SELECT SUM(i.amount) AS revenue FROM invoices i";
-    bound(m, "Omsætningen ekskl. moms er {money(revenue)}.").unwrap();
+    bound(m, "{money(revenue)} er omsætningen, dvs. i alt.").unwrap();
 }
 
 #[test]
@@ -393,7 +396,9 @@ fn english_min_needs_a_min() {
 #[test]
 fn danish_min_is_a_possessive() {
     // Security review 2: Danish `min` (my) is no MIN word.
-    let m = "SELECT SUM(i.amount) AS revenue FROM invoices i";
+    // The method reads customers, so `kunde` names data it reads.
+    let m = "SELECT SUM(i.amount) AS revenue FROM invoices i \
+             JOIN customers c ON c.id = i.customer_id";
     let method = v(m, &[]);
     bind_lang(
         &method,
