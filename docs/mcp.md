@@ -16,14 +16,14 @@ a load error: "the MCP gateway needs locked mode: in personal broker mode
 its servers would run as you". `saiife mcp` itself works against the locked
 daemon and the personal broker; the connector tools are the same.
 
-**The MCP gateway is Linux only in v2.1.** Its children are confined with
+**The MCP gateway is Linux only.** Its children are confined with
 Landlock, which macOS does not have, and `sandbox-exec` is deprecated, so it
 is not used. On macOS `[mcp.<name>]` is a load error in every mode:
 "the MCP gateway needs Linux (Landlock) in this version". `saiife mcp` works on macOS
 (locked daemon or personal broker), with the connector tools; it lists no
 gateway tools there.
 
-The gateway is Linux only on Windows too (v2.2, plan 19b). Windows has no
+The gateway is not on Windows either (v2.2, plan 19b). Windows has no
 Landlock, and saiife uses no AppContainer or job-object sandbox yet, so
 `[mcp.<name>]` is the same load error there. `saiife mcp` works on Windows over
 the control pipe, against the locked daemon or the personal broker, with the

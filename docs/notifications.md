@@ -5,6 +5,10 @@ approval waits, a limit is hit, the audit chain is broken, lockdown changes. It
 sends to a webhook, an SMTP server or a local command. Sending never delays or
 blocks the request that caused it.
 
+For a content-free alert on your phone through the saiife hub, see
+[`[workspace] push`](workspace.md#workspace-push). That is separate from the
+targets on this page.
+
 ## Config
 
 In `/etc/saiife/config.toml`:
@@ -13,7 +17,7 @@ In `/etc/saiife/config.toml`:
 [notify]
 # Which events are sent. The seven before `box_waiting` when this line is absent;
 # list `box_waiting` to get it.
-on = ["approval_created", "limit_reached", "error_denied_burst", "chain_break", "lockdown", "refresh_failed", "box_waiting"]
+on = ["approval_created", "limit_reached", "error_denied_burst", "chain_break", "forward_failing", "lockdown", "refresh_failed", "box_waiting"]
 
 # A webhook: the URL is https, and may hold a token, so it can live in the vault.
 [notify.targets.chat]
@@ -67,7 +71,7 @@ left out. `refresh_failed` also has `reason`.
 | `limit_reached` | a connector call hits a limit; the first per window for each user, service and limit |
 | `error_denied_burst` | 10 or more `error_denied` guard records from one user within 60 seconds; at most once per user per 10 minutes |
 | `chain_break` | the daemon's check of the audit chain at start fails |
-| `forward_failing` | defined for audit-log forwarding; nothing sends it yet |
+| `forward_failing` | an audit-log forwarding target has been failing for more than 5 minutes; once per outage (see [forwarding](forwarding.md)) |
 | `lockdown` | lockdown is turned on or off |
 | `box_waiting` | (only when listed in `on`) a box waits for your approval in the Workspace inbox. It is sent once per finished run of a box, when the daemon first offers that run's result in the inbox; a land request offered again under a new id after it expires sends no second one. It carries `box` and the 6-digit code to match in the inbox. It has no link and no request id: nothing in it approves anything. See [Workspace](workspace.md) |
 | `refresh_failed` | the daemon could not refresh an `oauth2` secret's access token; at most once per secret per hour. It carries `reason`: `http_<status>`, `network`, `bad_response`, `instance_mismatch` or `persist` |
