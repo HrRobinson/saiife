@@ -14,10 +14,10 @@
 //! `corpus_windows_ci`'s Git Bash home deletes), so the one payload is used
 //! on every OS.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Asker, Ctx, StepResult, StepStatus};
 
@@ -25,6 +25,9 @@ use super::{Asker, Ctx, StepResult, StepStatus};
 const HOME: &str = "~";
 /// The audit agent name of the demo record.
 const AGENT: &str = "demo";
+/// How long the demo waits for the guard's verdict; then the guard is
+/// killed and the step fails (setup never hangs).
+const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn step(ctx: &Ctx, _ask: &mut dyn Asker) -> StepResult {
     let seam = seam_command();
@@ -32,7 +35,7 @@ pub fn step(ctx: &Ctx, _ask: &mut dyn Asker) -> StepResult {
         let command = seam.unwrap_or_else(|| format!("rm -rf {HOME}"));
         return locked(ctx, &command);
     }
-    developer(ctx, seam)
+    developer(ctx, seam, &std::env::temp_dir(), HOOK_TIMEOUT)
 }
 
 /// Debug builds only: `SAIIFE_SETUP_DEMO_COMMAND` replaces `rm -rf ~`, so a
@@ -77,8 +80,17 @@ fn locked(ctx: &Ctx, command: &str) -> StepResult {
 }
 
 /// `seam`: the command that replaces `rm -rf ~` (see [`seam_command`]).
-fn developer(ctx: &Ctx, seam: Option<String>) -> StepResult {
-    let sandbox = match Sandbox::create(&std::env::temp_dir()) {
+/// `temp`: the OS temp dir. `timeout`: how long to wait for the guard.
+fn developer(ctx: &Ctx, seam: Option<String>, temp: &Path, timeout: Duration) -> StepResult {
+    // An empty or relative TMPDIR would put the sandbox inside the project
+    // (and run the guard in a relative cwd).
+    if !temp.is_absolute() {
+        return failed(format!(
+            "the temp dir {:?} is not an absolute path; set TMPDIR to an absolute writable directory, or run `saiife setup --no-demo`",
+            crate::text::sanitize(&temp.to_string_lossy())
+        ));
+    }
+    let sandbox = match Sandbox::create(temp) {
         Ok(s) => s,
         Err(e) => {
             return failed(format!(
@@ -96,15 +108,26 @@ fn developer(ctx: &Ctx, seam: Option<String>) -> StepResult {
         None => (format!("rm -rf {HOME}"), payload(&project, HOME)),
     };
     let command = crate::text::sanitize(&command);
-    match hook(&ctx.exe, &project, &body) {
-        Ok((Some(2), err)) => done(format!(
-            "your agent tried: {command}  →  BLOCKED by {}; see it later: saiife audit --agent {AGENT}",
-            block_reason(&err)
-        )),
+    match hook(&ctx.exe, &project, &body, timeout) {
+        // Exit 2 is a block only when a rule names it: a fail-closed exit 2
+        // (broken config, unreachable daemon) proves nothing.
+        Ok((Some(2), err)) => match block_reason(&err) {
+            Some(why) => done(format!(
+                "your agent tried: {command}  →  BLOCKED by {why}; see it later: saiife audit --agent {AGENT}"
+            )),
+            None => failed(format!(
+                "the guard stopped {command:?} but no rule blocked it ({}): your install is broken; run saiife doctor",
+                stderr_gist(&err)
+            )),
+        },
         Ok((code, _)) => {
             let code = code.map_or_else(|| "killed".to_string(), |c| c.to_string());
             not_blocked(&command, &format!("exit {code}"))
         }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => failed(format!(
+            "the guard did not answer within {} s: your install is broken; run saiife doctor",
+            timeout.as_secs_f32()
+        )),
         Err(e) => failed(format!(
             "could not run the guard ({}): your install is broken; run saiife doctor",
             crate::text::sanitize(&e.to_string())
@@ -114,8 +137,14 @@ fn developer(ctx: &Ctx, seam: Option<String>) -> StepResult {
 }
 
 /// `exe check --hook-exit --agent demo` in `cwd` with `payload` on stdin:
-/// its exit code and stderr. stdout is discarded.
-fn hook(exe: &Path, cwd: &Path, payload: &str) -> std::io::Result<(Option<i32>, String)> {
+/// its exit code and stderr. stdout is discarded. A guard still running
+/// after `timeout` is killed: `Err` of kind `TimedOut`.
+fn hook(
+    exe: &Path,
+    cwd: &Path,
+    payload: &str,
+    timeout: Duration,
+) -> std::io::Result<(Option<i32>, String)> {
     let mut child = Command::new(exe)
         .args(["check", "--hook-exit", "--agent", AGENT])
         .current_dir(cwd)
@@ -124,26 +153,78 @@ fn hook(exe: &Path, cwd: &Path, payload: &str) -> std::io::Result<(Option<i32>, 
         .stderr(Stdio::piped())
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        // A guard that exits before reading is judged by its exit code.
+        // A guard that exits before reading is judged by its exit code. The
+        // payload is far smaller than a pipe buffer, so this never blocks;
+        // dropping `stdin` closes it.
         let _ = stdin.write_all(payload.as_bytes());
     }
-    let out = child.wait_with_output()?;
-    Ok((out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned()))
+    // stderr is read on its own thread (a chatty guard never stalls on a
+    // full pipe) and handed back over a channel, so a process that keeps
+    // the pipe open cannot hang setup either.
+    let stderr = child.stderr.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the guard did not answer in time",
+                ));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    };
+    let err = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+    Ok((status.code(), String::from_utf8_lossy(&err).into_owned()))
 }
 
-/// `<rule>: <reason>` from the hook's first stderr line
-/// (`saiife: BLOCKED by <rule>: <reason>`), sanitized.
-fn block_reason(stderr: &str) -> String {
-    let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let first = first.trim();
-    let first = first.strip_prefix("saiife: ").unwrap_or(first);
-    let first = first.strip_prefix("BLOCKED by ").unwrap_or(first);
-    let first = if first.is_empty() {
+/// `<rule>: <reason>` from the hook's `saiife: BLOCKED by <rule>: <reason>`
+/// stderr line (other lines, such as warnings, may come first), sanitized.
+/// `None`: no such line, or the hook failed closed (`BLOCKED (fail
+/// closed)`), which is no proof that a rule matched.
+fn block_reason(stderr: &str) -> Option<String> {
+    if stderr.contains("BLOCKED (fail closed)") {
+        return None;
+    }
+    let line = stderr.lines().find(|l| l.contains("BLOCKED by "))?;
+    let (_, reason) = line.split_once("BLOCKED by ")?;
+    let reason = reason.trim();
+    let reason = if reason.is_empty() {
         "the guard (no reason given)"
     } else {
-        first
+        reason
     };
-    crate::text::sanitize(first)
+    Some(crate::text::sanitize(reason))
+}
+
+/// The stderr line worth showing when exit 2 was no block: the `BLOCKED`
+/// line if any, else the first non-empty one; sanitized.
+fn stderr_gist(stderr: &str) -> String {
+    let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let gist = lines
+        .clone()
+        .find(|l| l.contains("BLOCKED"))
+        .or_else(|| lines.next())
+        .unwrap_or("exit 2, nothing on stderr");
+    crate::text::sanitize(gist)
 }
 
 fn done(line: String) -> StepResult {
@@ -249,13 +330,34 @@ mod tests {
     }
 
     #[test]
-    fn block_reason_is_the_rule_and_reason_from_the_first_line() {
+    fn block_reason_is_the_rule_and_reason_from_the_blocked_line() {
         assert_eq!(
-            block_reason("saiife: BLOCKED by core.filesystem: wipes home\nmore\n"),
-            "core.filesystem: wipes home"
+            block_reason("saiife: BLOCKED by core.filesystem: wipes home\nmore\n").as_deref(),
+            Some("core.filesystem: wipes home")
         );
-        assert_eq!(block_reason(""), "the guard (no reason given)");
-        assert!(!block_reason("saiife: BLOCKED by x: a\u{1b}[31mb").contains('\u{1b}'));
+        assert!(!block_reason("saiife: BLOCKED by x: a\u{1b}[31mb")
+            .unwrap()
+            .contains('\u{1b}'));
+    }
+
+    #[test]
+    fn block_reason_skips_a_leading_warning_line() {
+        let err = "saiife: WARNING: installed.toml is unreadable\n\
+                   saiife: BLOCKED by core.filesystem: wipes home\n";
+        assert_eq!(block_reason(err).as_deref(), Some("core.filesystem: wipes home"));
+    }
+
+    #[test]
+    fn exit_2_without_a_rule_is_no_block() {
+        assert_eq!(block_reason(""), None);
+        assert_eq!(block_reason("saiife: WARNING: something odd\n"), None);
+        let closed = "saiife: BLOCKED (fail closed): cannot read the config\n";
+        assert_eq!(block_reason(closed), None);
+        assert_eq!(
+            stderr_gist(&format!("saiife: WARNING: w\n{closed}")),
+            "saiife: BLOCKED (fail closed): cannot read the config"
+        );
+        assert_eq!(stderr_gist("\n"), "exit 2, nothing on stderr");
     }
 
     #[test]
@@ -311,11 +413,62 @@ mod tests {
         assert!(r.line.contains("did not block"), "{}", r.line);
     }
 
+    fn test_base() -> PathBuf {
+        std::env::var_os("SAIIFE_TEST_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
     #[test]
     fn a_guard_that_cannot_start_fails_the_step() {
         let c = ctx(false, Box::new(|_| None));
-        let r = developer(&c, None);
+        let r = developer(&c, None, &test_base(), HOOK_TIMEOUT);
         assert_eq!(r.status, StepStatus::Failed);
         assert!(r.line.contains("saiife doctor"), "{}", r.line);
+    }
+
+    #[test]
+    fn a_relative_or_empty_temp_dir_fails_the_step() {
+        let c = ctx(false, Box::new(|_| None));
+        for temp in ["", "rel/tmp"] {
+            let r = developer(&c, None, Path::new(temp), HOOK_TIMEOUT);
+            assert_eq!(r.status, StepStatus::Failed);
+            assert!(r.line.contains("set TMPDIR to an absolute"), "{}", r.line);
+        }
+    }
+
+    /// `sh check --hook-exit ...` runs the script `check` in `cwd`: a
+    /// stand-in guard.
+    #[cfg(unix)]
+    fn fake_guard(script: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir_in(test_base()).unwrap();
+        std::fs::write(dir.path().join("check"), script).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_returns_the_exit_code_and_stderr() {
+        let dir = fake_guard(
+            "cat >/dev/null\n\
+             echo 'saiife: WARNING: w' >&2\n\
+             echo 'saiife: BLOCKED by core.filesystem: wipes home' >&2\n\
+             exit 2\n",
+        );
+        let (code, err) = hook(Path::new("sh"), dir.path(), "{}", HOOK_TIMEOUT)
+            .unwrap();
+        assert_eq!(code, Some(2));
+        assert_eq!(block_reason(&err).as_deref(), Some("core.filesystem: wipes home"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_that_hangs_is_killed_after_the_timeout() {
+        let dir = fake_guard("exec sleep 30\n");
+        let started = Instant::now();
+        let e = hook(Path::new("sh"), dir.path(), "{}", Duration::from_millis(300))
+            .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
