@@ -10,7 +10,7 @@
 #     41's packaged helper. Without one `saiife box land` exits 5 with the
 #     Workspace pointer: the landing checks record land_ok=skipped_no_key and
 #     the rest (diff, protected_flagged, hostile_refused) still run.
-#   - web_land_applied also needs a paired phone (`saiife workspace pair`).
+#   - web_land_applied also needs a paired phone (`saiife workspace pair --hosted`).
 #
 # The land checks use a throwaway git repo under $SMOKE_WORK, never your
 # repo. Landing only moves refs/heads/saiife/box-<id> there; nothing is
@@ -385,7 +385,7 @@ smoke_land() {
   if p39_have_pairing; then
     p39_step web_land_applied "Workspace-approved land written by saiife box apply" p39_check_web_land
   else
-    p39_log "no paired phone (saiife workspace pair): web_land_applied skipped"
+    p39_log "no paired phone (saiife workspace pair --hosted): web_land_applied skipped"
     p39_skip web_land_applied no_pairing
   fi
 

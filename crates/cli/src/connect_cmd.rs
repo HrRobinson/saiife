@@ -2,7 +2,8 @@
 //! service (spec §6.8.3, §8.1). It stores the secret through the daemon
 //! (the `secret add` flow) and writes `<config dir>/policy.d/<service>.toml`
 //! with every operation listed but commented out, so the service starts
-//! deny-all. Linux and macOS. Exit codes as `saiife secret`.
+//! deny-all. Linux, macOS and Windows, locked mode or the personal broker.
+//! Exit codes as `saiife secret`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -141,7 +142,16 @@ mod linux {
 
         // 1. The manifest.
         if connector == HTTP_CONNECTOR {
-            return refuse("the http connector is configured by hand: see docs/connectors/http.md");
+            return refuse(format!(
+                "the http connector is configured by hand: write [services.{service}] with \
+                 connector = \"http\", base_url, secret and its operations into {}, \
+                 then store the secret with saiife secret add (the Generic HTTP connector \
+                 page of the saiife docs has an example)",
+                conf_dir
+                    .join("policy.d")
+                    .join(format!("{service}.toml"))
+                    .display()
+            ));
         }
         let manifest = find_manifest(&connector, conf_dir, owner)?;
         // 2. The parameters.

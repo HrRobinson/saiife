@@ -171,10 +171,11 @@ history was not rewritten.
 - **Retries.** Exponential backoff from 1 s to 60 s, forever. A send that
   neither succeeds nor fails within 60 s (a target that hangs) counts as a
   failure too; an HTTPS batch gets 60 s for each POST it takes.
-- **Backlog limit.** The backlog is the audit itself, so nothing is lost
-  until retention (`[audit] retention_months`) deletes a month file the
-  cursor still needs. Then one `backlog_dropped` record names the range of
-  `seq` that was never delivered.
+- **Backlog limit.** The backlog is the audit itself, and saiife never
+  deletes a month file (`[audit] retention_months` is refused at load:
+  deleting old files would break `saiife audit verify`), so nothing is lost.
+  If a month file the cursor still needs was deleted by hand, one
+  `backlog_dropped` record names the range of `seq` that was never delivered.
 
 ### What the audit records
 
@@ -186,7 +187,7 @@ name and an `event`:
 | `connected` | the first successful delivery after the target's worker started (daemon start, or a reload that added or changed the target) |
 | `failing` | delivery has been failing for more than 30 s |
 | `recovered` | the next delivery succeeded after `failing` |
-| `backlog_dropped` | retention deleted records the target had not received; `from_seq` and `to_seq` name them |
+| `backlog_dropped` | a month file holding records the target had not received was deleted; `from_seq` and `to_seq` name them |
 
 Individual batches are not recorded (that would feed back into the log). A
 `forward_failing` notification (see [notifications](notifications.md)) is

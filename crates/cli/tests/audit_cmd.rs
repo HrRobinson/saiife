@@ -187,3 +187,37 @@ fn unreadable_audit_dir_is_an_error_not_an_empty_log() {
         .code(1)
         .stderr(predicate::str::contains("cannot be read"));
 }
+
+/// The daemon records a hook call that ended without a verdict as kind `hook`
+/// (doctor's `hooks.no-verdict` points here): `--kind hook` shows only those.
+#[test]
+fn kind_hook_filters_hook_records() {
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path());
+    let mut r = Record::new(
+        NewRecord {
+            agent: "claude",
+            project: "",
+            session: None,
+            tool: "Bash",
+            input: "",
+            decision: DecisionKind::NoVerdict,
+            pack: None,
+            rule: None,
+            reason: Some("hook-ended-without-verdict"),
+            mode: "locked",
+            policy: None,
+            permission_mode: None,
+        },
+        "0.1.0",
+    );
+    r.kind = Some("hook".into());
+    append(dir.path(), &r).unwrap();
+    saiife_audit(dir.path())
+        .args(["--kind", "hook"])
+        .env(DIR_ENV, dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("hook-ended-without-verdict"))
+        .stdout(predicate::str::contains("rm -rf /").not());
+}

@@ -23,9 +23,15 @@ mod test_host;
 pub enum RulesAction {
     /// Propose rules from these files and confirm each one.
     Import {
+        /// Rules files to read (default: CLAUDE.md, AGENTS.md and GEMINI.md in
+        /// the project root).
         files: Vec<PathBuf>,
+        /// Also send the never-lines the rules could not use (not the whole
+        /// file) to `claude -p`, with your own Claude Code login (opt-in).
         #[arg(long)]
         llm: bool,
+        /// Name the pack `user.<SLUG>` (one file only); by default the id is
+        /// made from the file name and a hash of its path.
         #[arg(long, value_name = "SLUG")]
         name: Option<String>,
     },
@@ -33,11 +39,14 @@ pub enum RulesAction {
     ///
     /// Only the pack(s) named by the global `--pack <ID>` when given.
     Sync {
+        /// Also send new never-lines the rules could not use to `claude -p`, as
+        /// `import --llm` does (opt-in).
         #[arg(long)]
         llm: bool,
     },
     /// List the rules, where they apply and what is not enforced (the default).
     List {
+        /// Machine-readable output.
         #[arg(long)]
         json: bool,
     },

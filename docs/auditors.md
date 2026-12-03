@@ -41,7 +41,7 @@ with a single chain.)
 
 ```sh
 saiife audit                         # table of recent records
-saiife audit --kind connector        # connector, approval or guard
+saiife audit --kind connector        # connector, approval, guard or hook
 saiife audit --service shopify
 saiife audit --report report.html    # the same data as one HTML file
 saiife audit verify                  # chain check of the local log

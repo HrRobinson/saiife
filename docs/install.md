@@ -23,7 +23,7 @@ saiife --version
 Set `SAIIFE_VERSION` to install a specific release:
 
 ```sh
-curl -fsSL https://github.com/HrRobinson/saiife/releases/latest/download/install.sh | SAIIFE_VERSION=0.2.0 sh
+curl -fsSL https://github.com/HrRobinson/saiife/releases/latest/download/install.sh | SAIIFE_VERSION=0.1.1 sh
 ```
 
 To use another folder, set `SAIIFE_INSTALL_DIR`.

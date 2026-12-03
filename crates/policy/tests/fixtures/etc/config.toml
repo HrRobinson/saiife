@@ -20,7 +20,6 @@ allow_servers = []               # MCP servers allowed in locked mode, unbrokere
 
 [audit]
 dir = "/var/log/saiife/audit"
-retention_months = 24            # older month files are deleted by the daemon, with a record
 checkpoint_every = 1000
 checkpoint_interval = "15m"
 min_free_mb = 512

@@ -27,7 +27,7 @@ it, for example `next: since_id=42`.
 | 0 | done |
 | 1 | the upstream answered with status 400 or higher (the body is still on stdout), or the upstream failed |
 | 2 | denied (`saiife: denied (<rule>)`) |
-| 3 | pending approval (plan 11) |
+| 3 | pending approval: the request id is printed ([approvals](../approvals.md#connector-requests)) |
 | 4 | a limit was reached (`saiife: limit reached (<limit>)`) |
 | 5 | saiife is unavailable (no daemon, no locked config) |
 
@@ -44,7 +44,9 @@ never touch the network, so a denied call costs no upstream request.
 5. **Policy.** Any `deny` wins, then `ask`, then `allow`. Nothing matching
    means deny.
 6. **Limits.** Rate, count and amount limits apply.
-7. **Ask.** Until plan 11, `ask` is a deny with rule `approval_not_available`.
+7. **Ask.** A call that matched `ask` becomes a request for an approver
+   (exit 3); it goes upstream only once it is approved. See
+   [approvals](../approvals.md#connector-requests).
 8. **Send.** The request goes upstream with the vault credential. The client
    always sends `Accept-Encoding: identity`, and a compressed answer is
    refused.
@@ -65,7 +67,6 @@ never touch the network, so a denied call costs no upstream request.
 | `bad_amount` | an operation that moves money, without a readable amount |
 | `deny:<pattern>` | a `deny` pattern matched |
 | `default_deny` | no `allow` matched |
-| `approval_not_available` | the call matched `ask` (approvals come with plan 11) |
 | `policy_invalid` | the daemon has no valid policy, or a service config is broken |
 | `vault_unavailable` | the vault key is missing, or the vault cannot be decrypted |
 | `upstream_unavailable` | the daemon could not build its HTTPS client at start (no trusted roots) |
