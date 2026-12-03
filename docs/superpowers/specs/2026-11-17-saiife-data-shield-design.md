@@ -227,6 +227,8 @@ It then runs in the **calculator**, after the method preview (§2.3.6). The snap
 - **Stage 1 (MVP):** a **Landlock-sandboxed process on Linux**: a separate `saiife-calc` process started by the daemon, with Landlock allowing read-only access to the one snapshot file and nothing else, a seccomp filter with no socket calls, a fresh empty network namespace where unprivileged user namespaces are allowed, and rlimits for time and memory. Shown in `status` and in every `blind_run` record as **"calculator not in a box (weaker)"**, the same pattern as v3 §7.9. The method is still validated; only the second wall is thinner.
 - **Stage 2:** a **dedicated calculator box** (v3 §7) with no network card and, unlike agent boxes, **no gateway listeners at all** (§5.4). The weaker label goes away.
 
+Stage 2 picks the calculator by policy, `[blind.calc] mode` (plan 53 R53-1): `"auto"` (default) runs the box when the host has a signed calculator image and `/dev/kvm`, else the stage-1 process with its weaker label; `"box"` runs only the box and refuses otherwise; `"process"` keeps stage 1. The choice is made once per ask and kept; a failure never switches silently. Only an image signed by a key in `[blind.calc] image_keys` runs, in every mode (security review M2). **[call: coordinator, 2026-12-03, plan 53]**
+
 Errors go back to the planner **as an error class only** ("unknown column", "syntax error near ORDER"), never with row counts or values. Retries are capped (3 [call]).
 
 Native macOS and Windows calculators, with their platform sandboxes and later their own boxes, come in a later stage (§8). Until then those machines don't run Data Shield's computing path; their users ask the Linux server. **[owner]**

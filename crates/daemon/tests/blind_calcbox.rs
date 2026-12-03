@@ -1205,3 +1205,94 @@ async fn refresh_without_box_starts_none() {
     assert_eq!(w.box_dirs(), Vec::<String>::new());
     w.done().await;
 }
+
+// ------------------------------------------------------------------ status
+
+/// Task 5: `blind status` shows the running box: the image, the id of the
+/// key it verified against, its data image size; no path, no value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_box_line() {
+    need_landlock!("status_box_line");
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    w.build_live().await;
+    let snap = w.live();
+    w.prewarm(snap.held()).await;
+    let v = w
+        .call(
+            saiife_ipc::msg::OP_BLIND_STATUS,
+            serde_json::json!({}),
+            vec![],
+        )
+        .await;
+    ok(&v);
+    let c = &v["calculator"];
+    assert_eq!(c["mode"], "box");
+    assert_eq!(c["box"], "ready");
+    assert_eq!(c["label"], BOX_LABEL);
+    assert_eq!(c["image"], w.image.as_str());
+    assert_eq!(c["key"], seed_key());
+    let boxes = c["boxes"].as_array().unwrap();
+    assert_eq!(boxes.len(), 1, "{c}");
+    assert_eq!(boxes[0]["dataset"], "crm");
+    assert_eq!(boxes[0]["state"], "running");
+    assert_eq!(boxes[0]["image"], w.image.as_str());
+    assert_eq!(boxes[0]["key"], seed_key());
+    assert!(boxes[0]["data_bytes"].as_u64().unwrap() > 0);
+    let all = v.to_string();
+    assert!(!all.contains(w.root.to_str().unwrap()), "{all}");
+    assert!(!all.contains("calc-run") && !all.contains("data.img"), "{all}");
+    drop(snap);
+    w.done().await;
+}
+
+/// Task 5: `"auto"` on a host without `/dev/kvm`: the weaker label and the
+/// fixed reason; with KVM back, the box (none running yet).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_weaker_line_names_reason() {
+    use saiife_daemon::blind::calcbox::{NO_KVM_SEAM, NO_KVM_TEXT};
+    let _g = SEAMS.lock().await;
+    let w = world(Opts::default());
+    let conf = w.root.join("config.toml");
+    std::fs::write(
+        &conf,
+        format!(
+            "version = 2\n\n[blind.calc]\nmode = \"auto\"\n{}",
+            calcbox_fx::trust_seed()
+        ),
+    )
+    .unwrap();
+    let l = saiife_policy::load_system(&conf).unwrap();
+    *w.ctx.policy.lock().unwrap() =
+        PolicyState::from_loaded(&l, &[], saiife_broker::Catalog::new(&[], vec![]));
+    w.env().set(NO_KVM_SEAM, "1");
+    let v = w
+        .call(
+            saiife_ipc::msg::OP_BLIND_STATUS,
+            serde_json::json!({}),
+            vec![],
+        )
+        .await;
+    ok(&v);
+    let c = &v["calculator"];
+    assert_eq!(c["mode"], "auto");
+    assert_eq!(c["box"], "unavailable");
+    assert_eq!(c["label"], saiife_system::sandbox::CALC_LABEL);
+    assert_eq!(c["reason"], NO_KVM_TEXT);
+    assert!(c.get("image").is_none() && c.get("key").is_none(), "{c}");
+    assert_eq!(c["boxes"], serde_json::json!([]));
+    w.env().remove(NO_KVM_SEAM);
+    let v = w
+        .call(
+            saiife_ipc::msg::OP_BLIND_STATUS,
+            serde_json::json!({}),
+            vec![],
+        )
+        .await;
+    let c = &v["calculator"];
+    assert_eq!(c["box"], "ready", "{c}");
+    assert_eq!(c["label"], BOX_LABEL);
+    assert_eq!(c["key"], seed_key());
+    assert_eq!(c["boxes"], serde_json::json!([]));
+    w.done().await;
+}

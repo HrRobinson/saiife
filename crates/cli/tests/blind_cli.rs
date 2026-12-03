@@ -370,6 +370,13 @@ fn status_prints_weaker_label() {
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["calculator"]["label"], WEAKER);
     assert_eq!(v["datasets"][0]["name"], "crm");
+    // plan 53: mode "auto" with no calculator image (or no `calc-box`
+    // build): the weaker line says why no box runs
+    assert_eq!(v["calculator"]["mode"], "auto");
+    assert_eq!(v["calculator"]["box"], "unavailable");
+    assert_eq!(v["calculator"]["boxes"], json!([]));
+    let why = v["calculator"]["reason"].as_str().unwrap();
+    assert!(out.contains(&format!("  ! no calculator box: {why}")), "{out}");
 }
 
 #[test]

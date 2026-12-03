@@ -52,8 +52,9 @@ Honest limits:
   still blocks every value that is in the dataset.
 - The shape of a question can leak ("which customer in Tromsø over 90 owes the
   most?"). k-guard bounds this; it does not remove it.
-- The calculator is a sandboxed process (Landlock, no sockets), not a box yet.
-  `saiife blind status` and every run record say so with the label
+- Without a calculator box (see [Calculator box](#calculator-box)) the
+  calculator is a sandboxed process (Landlock, no sockets). `saiife blind
+  status`, the answer footer and every run record say so with the label
   "calculator not in a box (weaker)".
 
 ## What leaves in exact mode
@@ -182,7 +183,7 @@ after an answer. Only on the local socket.
 ## Other commands
 
 ```
-saiife blind status [--json]                 # datasets, calculator label, name detector, cloud key, warnings
+saiife blind status [--json]                 # datasets, calculator (box or weaker label), name detector, cloud key, warnings
 saiife blind audit [--since 7d] [--user u] [--sent <sha256>] [--json]
 saiife blind keys rotate [--dataset d]       # touch (blind:keys)
 saiife blind keys delete --dataset d         # crypto-shredding, touch, you type the name
@@ -229,11 +230,91 @@ recorded only as a keyed MAC (`answer_mac`, keyed with the dataset's own key),
 not as a plain hash, so a guessed answer cannot be checked against the log. A
 kept name is recorded the same way, by keyed hash.
 
+## Calculator box
+
+Stage 2 runs each checked method in a calculator box: a small Cloud
+Hypervisor VM with no network, started by the daemon itself. It is not an
+agent box: `saiife box ls` never lists it, and a coding agent can never boot
+on its image.
+
+**Not in release builds yet.** The box is behind the `calc-box` build feature,
+which the release packages leave off until the owner's hardware smoke test
+passes. Build from source with `cargo build --release -p saiife --features
+calc-box` to use it. Without it, `"box"` mode refuses with "this saiife was
+built without calculator boxes" and `"auto"` uses the process calculator.
+
+- **One box per live snapshot.** The first ask on a dataset starts its box;
+  later asks reuse it. The box reads a copy of the snapshot on a read-only
+  data disk. A `data refresh` starts a box for the new snapshot (prewarmed
+  when the old one had a box); the old box stops when no ask still holds the
+  old snapshot. An idle box stops after `idle_minutes`. At most 2 boxes per
+  dataset and `max_boxes` in all; a start over the limit waits up to 30 s.
+- **The image.** The calculator image carries the `shield-calc` capability
+  and runs only if its manifest is signed by a key in `[blind.calc]
+  image_keys`, in personal and locked mode alike. An unsigned image, or one
+  signed by another key, never runs. The owner builds, signs and imports it:
+
+  ```
+  saiife box image build --shield --out <dir>
+  saiife box image sign <dir>/base-<sha256>.raw --key <ed25519 seed file, mode 0600>
+  saiife box image import <dir>/base-<sha256>.raw
+  ```
+
+  Without `[blind.calc] image`, the newest signed `shield-calc` image in the
+  store is used. An image whose calculator is older than this saiife is
+  refused ("build or pull a new shield image"); rebuild it for each release.
+- **Disk.** Each box keeps its own copy of the snapshot in an ext4 data image,
+  so a dataset with a box uses about twice its snapshot's size (three times
+  for a moment during a refresh). `saiife blind status` shows the total.
+  `data rm` stops the dataset's boxes and deletes their data images before it
+  answers; leftovers from a crash are removed when the daemon starts.
+- **Needs.** Linux with `/dev/kvm` and the VMM (as for agent boxes).
+
+Policy, with the defaults:
+
+```toml
+[blind.calc]
+mode = "auto"            # "auto", "box" or "process"
+# image = "base-<64 hex>"  # a shield-calc image in the store; default: the newest signed one
+image_keys = ["<64 hex ed25519 public key>"]
+vcpus = 2                # 1..=2
+mem_mib = 2048           # 1024..=4096
+idle_minutes = 15        # 1..=240
+max_boxes = 4            # 1..=16
+```
+
+Which calculator answers (chosen once per ask, at its first run, and kept for
+its retries; a box that stops working later in that ask refuses, it never
+switches silently):
+
+| mode | box usable | no usable box (no image, unsigned image, no `/dev/kvm`, stale image) |
+|---|---|---|
+| `"auto"` (default) | the box, labelled "calculator box" | the process, labelled "calculator not in a box (weaker)" |
+| `"box"` | the box | refused with the fixed reason (`status` shows it); nothing runs |
+| `"process"` | the process, labelled weaker | the process, labelled weaker |
+
+Every answer footer, every `blind_run` record and `saiife blind status` name
+the calculator that answered. Set `"box"` if you want refusals instead of
+weaker answers. `status` shows the box line, or the weaker line and why no box
+runs:
+
+```
+calculator: box (image base-ab12cd…, signed by 1f2e…) · 1 running, 2.1 GB of data images
+calculator: calculator not in a box (weaker) (Landlock: filesystem+scopes)
+  ! no calculator box: this host has no /dev/kvm for calculator boxes
+```
+
+`status --json` gives `calculator.mode`, `box` (`ready`, `unavailable` or
+`off`), `label`, `image` and `key` (the id of the signing key) when ready,
+`reason` when unavailable, and `boxes` (dataset, state, image, key, idle
+seconds, data image bytes). It never holds a path or a value.
+
 ## What stage 1 does not do
 
 - No judgment mode and no local composer (a later stage).
 - No Workspace Ask screen, no phone use.
-- No calculator box; the calculator is a sandboxed process.
+- Stage 1 had no calculator box; stage 2 adds one (see
+  [Calculator box](#calculator-box)).
 - No touch-gated reveal of Identifier values (a later release).
 - No macOS or Windows host: those users ask the Linux server.
 - No subscription login for the planner: API keys only.

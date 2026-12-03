@@ -2,13 +2,14 @@
 //! has no remote surface (R47-3). Tasks 2 to 6 and plan 48 fill in the ops;
 //! until then each answers [`not_yet`].
 
+use super::calcbox::{BoxStatus, BOX_LABEL};
 use super::keys::KeyError;
 use super::ner::NerState;
 use super::{DatasetState, Refusal};
 use crate::ops::{Conn, Ctx, Mode};
 use saiife_ipc::msg::{ErrorCode, Request};
 use saiife_ipc::peer::PeerCred;
-use saiife_policy::blind::BlindDataset;
+use saiife_policy::blind::{BlindDataset, CalcMode};
 use saiife_shield::dataset::{snapshot_index_columns, MANIFEST_VERSION};
 use saiife_shield::methods::{MethodStatus, MethodStore};
 use saiife_shield::schema::DatasetName;
@@ -203,6 +204,73 @@ pub(crate) fn calculator(s: Strength) -> Value {
     Value::Object(m)
 }
 
+/// The calculator's line with the box (plan 53): `mode`, then `box`:
+/// `ready` (`label` [`BOX_LABEL`], `image`, and `key`, the id of the
+/// `[blind.calc] image_keys` key it verified against), `unavailable` (the
+/// fixed `reason` from [`CalcBoxes::usable`]; `label` [`CALC_LABEL`] in
+/// `"auto"`, [`BOX_LABEL`] in `"box"`, which refuses) or `off` (mode
+/// `"process"`); `boxes`, the running boxes; `landlock` and `gap` for the
+/// process. No path, no value.
+///
+/// [`CalcBoxes::usable`]: super::calcbox::CalcBoxes::usable
+pub(crate) fn calculator_line(
+    mode: CalcMode,
+    usable: Result<(String, String), &str>,
+    boxes: Vec<BoxStatus>,
+    s: Strength,
+) -> Value {
+    let mut m = match calculator(s) {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    let name = match mode {
+        CalcMode::Auto => "auto",
+        CalcMode::Box => "box",
+        CalcMode::Process => "process",
+    };
+    m.insert("mode".into(), name.into());
+    match (mode, usable) {
+        (CalcMode::Process, _) => {
+            m.insert("box".into(), "off".into());
+        }
+        (_, Ok((image, key))) => {
+            m.insert("box".into(), "ready".into());
+            m.insert("label".into(), BOX_LABEL.into());
+            m.insert("image".into(), image.into());
+            m.insert("key".into(), key.into());
+        }
+        (_, Err(why)) => {
+            m.insert("box".into(), "unavailable".into());
+            if mode == CalcMode::Box {
+                m.insert("label".into(), BOX_LABEL.into());
+            }
+            m.insert("reason".into(), why.into());
+        }
+    }
+    let boxes = serde_json::to_value(boxes).unwrap_or_else(|_| json!([]));
+    m.insert("boxes".into(), boxes);
+    Value::Object(m)
+}
+
+/// `status`'s calculator line for a caller who sees the datasets `seen`
+/// (only their boxes are listed); blocking (`usable` reads the image
+/// store).
+fn calc_status(ctx: &Ctx, seen: &BTreeSet<String>) -> Value {
+    let mode = ctx
+        .policy()
+        .system
+        .and_then(|s| s.blind.calc.clone())
+        .unwrap_or_default()
+        .mode();
+    let boxes = &ctx.blind.calcboxes;
+    let shown = boxes
+        .status()
+        .into_iter()
+        .filter(|b| seen.contains(&b.dataset))
+        .collect();
+    calculator_line(mode, boxes.usable(ctx), shown, super::calc::strength())
+}
+
 /// The `ner` part of `status`: the detector's state, or while a fetch runs
 /// (or after one failed) the fetch's: `fetching` with `file`, `bytes_done`
 /// and `bytes_total` (when the upstream announced it), or `failed` with
@@ -378,11 +446,15 @@ fn lacks_indexes(
 /// admins see all.
 async fn status(ctx: &Arc<Ctx>, peer: &PeerCred) -> Result<Value, Refusal> {
     let list = visible(ctx, peer).await;
+    let seen: BTreeSet<String> = list.iter().map(|(n, _)| n.as_str().to_string()).collect();
     let c = Arc::clone(ctx);
-    let datasets = tokio::task::spawn_blocking(move || {
-        list.into_iter()
+    let (datasets, calc) = tokio::task::spawn_blocking(move || {
+        let calc = calc_status(&c, &seen);
+        let datasets = list
+            .into_iter()
             .map(|(n, r)| dataset_json(&c, &n, r))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (datasets, calc)
     })
     .await
     .map_err(|_| Refusal::new(ErrorCode::Internal, "status failed"))?;
@@ -395,7 +467,7 @@ async fn status(ctx: &Arc<Ctx>, peer: &PeerCred) -> Result<Value, Refusal> {
     let yours = super::lock(&ctx.blind.sessions).count_for(peer.uid);
     Ok(json!({
         "datasets": datasets,
-        "calculator": calculator(super::calc::strength()),
+        "calculator": calc,
         "ner": ner_json(&ctx.blind.ner),
         "cloud": {"secret_present": secret_present, "model": model},
         "sessions": {"yours": yours},
@@ -768,5 +840,57 @@ qa:x:2002:gil
             calculator(Strength::FilesystemAndScopes),
             json!({"label": CALC_LABEL, "landlock": "filesystem+scopes"})
         );
+    }
+
+    #[test]
+    fn calculator_line_box_ready() {
+        let b = BoxStatus {
+            dataset: "crm".into(),
+            state: "running",
+            image: "shield-ab12".into(),
+            key: "1f2e".into(),
+            idle_s: 3,
+            data_bytes: 2_100_000_000,
+        };
+        let v = calculator_line(
+            CalcMode::Auto,
+            Ok(("shield-ab12".into(), "1f2e".into())),
+            vec![b],
+            Strength::FilesystemAndScopes,
+        );
+        assert_eq!(
+            v,
+            json!({"mode": "auto", "box": "ready", "label": BOX_LABEL,
+                   "image": "shield-ab12", "key": "1f2e",
+                   "landlock": "filesystem+scopes",
+                   "boxes": [{"dataset": "crm", "state": "running", "image": "shield-ab12",
+                              "key": "1f2e", "idle_s": 3, "data_bytes": 2_100_000_000u64}]})
+        );
+    }
+
+    #[test]
+    fn calculator_line_weaker_refused_and_off() {
+        let no_kvm = super::super::calcbox::NO_KVM_TEXT;
+        let v = calculator_line(CalcMode::Auto, Err(no_kvm), vec![], Strength::None);
+        assert_eq!(v["label"], CALC_LABEL);
+        assert_eq!(v["box"], "unavailable");
+        assert_eq!(v["reason"], no_kvm);
+        assert_eq!(v["boxes"], json!([]));
+        assert!(v.get("image").is_none() && v.get("key").is_none());
+        assert!(v.get("gap").is_some());
+        // "box" refuses: the box's label, and why it cannot run
+        let v = calculator_line(CalcMode::Box, Err(no_kvm), vec![], Strength::None);
+        assert_eq!(v["label"], BOX_LABEL);
+        assert_eq!(v["reason"], no_kvm);
+        // "process": the weaker label, no box asked for
+        let v = calculator_line(
+            CalcMode::Process,
+            Ok(("shield-ab12".into(), "1f2e".into())),
+            vec![],
+            Strength::FilesystemAndScopes,
+        );
+        assert_eq!(v["label"], CALC_LABEL);
+        assert_eq!(v["box"], "off");
+        assert!(v.get("image").is_none() && v.get("reason").is_none());
     }
 }
