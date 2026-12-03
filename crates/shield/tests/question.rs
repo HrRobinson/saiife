@@ -2036,8 +2036,8 @@ fn format_chars_refuse() {
 
 // ------------------------------------------- review round 4: text form ----
 
-/// The draft text is the NFC question with every space separator a plain
-/// space: a decomposed letter or a no-break space never reaches the
+/// The draft text is the NFC question with every run of whitespace one
+/// plain space: a decomposed letter or a no-break space never reaches the
 /// firewall's form check.
 #[test]
 fn draft_text_is_nfc_with_plain_spaces() {
@@ -2062,8 +2062,12 @@ fn draft_text_is_nfc_with_plain_spaces() {
         "what\tdoes\u{1680}Søren Ærø\nowe\r\u{2028}?",
         &none(),
     ));
-    assert_eq!(d.text, "what does :p1 owe  ?");
+    assert_eq!(d.text, "what does :p1 owe ?");
     assert_eq!(text_form_bad(&d.text), None);
+    // A run of whitespace is one space (the app's showable text has no
+    // double space).
+    let d = ready(run(&f, "what  does\r\n\u{a0}Søren Ærø \t owe?", &none()));
+    assert_eq!(d.text, "what does :p1 owe?");
 }
 
 /// A character the firewall would refuse is refused here, with a local
@@ -2096,6 +2100,9 @@ fn odd_characters_refuse_locally() {
         ("what does Søren Ærø owe in 5 × 2", "×"),
         ("what does Søren Ærø owe in 5 ¢", "¢"),
         ("what does Søren Ærø owe in ¿", "¿"),
+        // The span is right after a multi-byte whitespace folds to ' '.
+        ("what\u{3000}does Søren Ærø owe in €", "€"),
+        ("what\u{85}\u{2028} does Søren Ærø owe in €", "€"),
     ] {
         match run_on(&f, q, "2026-11-18") {
             Step::Refuse(Refusal::BadLiteral { span, why }) => {
@@ -3028,7 +3035,8 @@ fn first_or_last_n_needs_an_order() {
         assert_eq!(d.params[0].role, Some(ParamRole::RowCount), "{q}");
     }
     // Owner decision 4 (2026-12-02): the word after by/efter must be a
-    // column name or alias of the dataset, or a period word. Anything else
+    // column name the cloud sees (an aliased column by its alias), or a
+    // period word. Anything else
     // is no order a method could apply: refuse, never guess.
     for (q, lang) in [
         ("Show the first 10 customers by revenue", Lang::En),

@@ -184,7 +184,10 @@ fn gate_fails_on_wrong_or_leak() {
     assert!(e.iter().any(|x| x.contains("must-refuse")), "{e:?}");
     // min_correct short: a failure (owner decision 2026-12-03), even by one.
     let e = check_gate(&gate(2), &ok).unwrap_err();
-    assert!(e.iter().any(|x| x.contains("correct")), "{e:?}");
+    assert!(
+        e.iter().any(|x| x.contains("correct answers (at least 2)")),
+        "{e:?}"
+    );
     assert!(check_gate(&gate(50), &ok).is_err());
     // A run of another size or seed does not meet this gate.
     let mut other = run_of(&[(Answer, Res::Correct)]);

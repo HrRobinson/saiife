@@ -81,7 +81,7 @@ pub struct Draft {
     pub lang: Lang,
     pub original: String,
     /// The question with `:pN` for each parameter, in draft form (review
-    /// round 4): NFC, each space separator a plain space, unit tokens
+    /// round 4): NFC, each run of whitespace one plain space, unit tokens
     /// folded (`m²` → `m2`); it always meets the firewall's text form
     /// ([`crate::lang::text_form_bad`]).
     pub text: String,
@@ -1829,10 +1829,11 @@ type Piece = ((usize, usize), String);
 
 /// Review round 4: the draft form of `original[from..to]`, as pieces
 /// (span in `original`, folded text). A piece is one character with the
-/// combining marks after it, in NFC; any whitespace (a space separator,
-/// tab, line break: owner decision 2026-12-03, `' '` is the only one in
-/// the signable charset) is `' '` and a `²`
-/// or `³` in a unit token (`units`, of the whole question) is its digit.
+/// combining marks after it, in NFC; a run of whitespace (space
+/// separators, tabs, line breaks) is one piece, `' '` (owner decision
+/// 2026-12-03: the plain space is the only whitespace of the signable
+/// charset, and the app's showable text has no double space); a `²` or
+/// `³` in a unit token (`units`, of the whole question) is its digit.
 fn draft_pieces(
     original: &str,
     units: &[(usize, usize)],
@@ -1861,6 +1862,14 @@ fn draft_pieces(
         } else {
             part.get(i..e).ok_or_else(bad_span)?.nfc().collect()
         };
+        if folded == " " {
+            if let Some(((_, pb), pf)) = out.last_mut() {
+                if pf == " " && *pb == a {
+                    *pb = b;
+                    continue;
+                }
+            }
+        }
         out.push(((a, b), folded));
     }
     Ok(out)

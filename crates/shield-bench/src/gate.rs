@@ -8,8 +8,8 @@
 //! a build phase over `max_build_rss_mib`, or not measured, when that is
 //! set; more calculator time caps (`calculate: time_cap`) than
 //! `max_time_caps`, when that is set (plan 50 T7: a sub-query whose plan
-//! scans instead of using its index shows here, not as a quiet refusal).
-//! fewer correct answers than `min_correct` (owner decision 2026-12-03:
+//! scans instead of using its index shows here, not as a quiet refusal);
+//! or fewer correct answers than `min_correct` (owner decision 2026-12-03:
 //! any shortfall fails; until then it was only a printed warning, so a run
 //! with 0 correct still passed).
 
