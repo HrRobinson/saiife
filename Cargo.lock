@@ -2751,6 +2751,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "saiife-org"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "ring",
+ "saiife-touch",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "saiife-policy"
 version = "0.2.0"
 dependencies = [

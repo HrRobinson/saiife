@@ -1,0 +1,11 @@
+//! saiife Team org statements. Pure and sans-IO: no tokio, no files, no network.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod state;
+pub mod statement;
+
+pub use error::OrgError;
+pub use state::{Kind, Member, OrgState, Role};
+pub use statement::{OrgSig, SignedStatement, Statement};
