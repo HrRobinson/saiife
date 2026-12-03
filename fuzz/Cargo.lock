@@ -1699,6 +1699,7 @@ dependencies = [
  "libfuzzer-sys",
  "ring",
  "saiife-audit",
+ "saiife-boxes",
  "saiife-boxproto",
  "saiife-broker",
  "saiife-daemon",
@@ -1710,6 +1711,7 @@ dependencies = [
  "saiife-touch",
  "saiife-wire",
  "serde_json",
+ "sha2 0.10.9",
  "toml",
 ]
 

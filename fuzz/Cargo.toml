@@ -26,6 +26,10 @@ serde_json = "=1.0.150"
 toml = "=0.8.23"
 # wire_seal: MachineHandshake::new takes a ring SecureRandom (already in the tree via saiife-wire).
 ring = "=0.17.14"
+# boxproto_delta: content hashes for seeds the fuzzer mutates.
+sha2 = "=0.10.9"
+# box_connect: egress::allowed takes saiife_boxes::template::EgressRule.
+saiife-boxes = { path = "../crates/boxes" }
 
 # Its own project: not part of the workspace (the root Cargo.toml excludes it).
 [workspace]
