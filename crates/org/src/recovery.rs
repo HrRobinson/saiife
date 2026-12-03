@@ -70,7 +70,8 @@ impl Chain {
     ///   `recovery_pub`. It becomes the head and drops
     ///   the recovery (`RecoveryCancelled`). Anything else is refused:
     ///   `Chain` for another kind or state, `Threshold` without an owner
-    ///   signer, `WebGrant`/`HubRp` for a web or hub credential.
+    ///   signer or with fewer than `root_threshold` owners on a rotating
+    ///   cancel, `WebGrant`/`HubRp` for a web or hub credential.
     /// - With nothing pending, a statement must pass `verify_next` against
     ///   the head and becomes the head (`Advanced`).
     ///

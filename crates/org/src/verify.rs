@@ -258,7 +258,10 @@ pub fn verify_next(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, O
 /// 0. shape: `Statement::check` and `OrgState::validate` (`Malformed`);
 /// 1. chain, as in `verify_next` (`Chain`); the validity window, as in
 ///    `verify_next`, plus `valid_from >= issued_at + RECOVERY_DELAY`
-///    (`Malformed`). A recovery received late (an offline machine) is still
+///    and `now <= issued_at + RECOVERY_DELAY`: it must reach the machine
+///    within 72 h of issue, so a stale or already-cancelled recovery can't be
+///    replayed much later to a machine that missed the cancel (`Malformed`).
+///    A recovery received late inside that bound (an offline machine) is
 ///    accepted: `Chain` counts the delay from receipt (`pending_since`);
 /// 2. kind `root` (`Kind`), and a `recovery_pub` different from the head's,
 ///    so the used code is retired (`Malformed`);
@@ -280,7 +283,7 @@ pub fn verify_recovery(head: &Head, s: &SignedStatement, now: u64) -> Result<Hea
         .issued_at
         .checked_add(RECOVERY_DELAY)
         .ok_or(OrgError::Malformed)?;
-    if st.valid_from < earliest {
+    if st.valid_from < earliest || now > earliest {
         return Err(OrgError::Malformed);
     }
 

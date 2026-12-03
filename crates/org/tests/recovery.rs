@@ -475,7 +475,8 @@ fn backdated_recovery_still_waits_72h_from_receipt() {
     let before = o.chain.head.clone();
     let (n1, rk2) = (key(), recovery_key());
     let st = recovery_statement(&before, &n1, &rk2.public);
-    // Received MAX_SKEW after issued_at: the most backdating allowed.
+    // Received MAX_SKEW after issued_at: valid_from alone would allow
+    // activation 300 s too early.
     let received = st.issued_at + MAX_SKEW;
     assert_eq!(
         o.chain.apply(recover(st.clone(), &o.rk), received),
@@ -719,4 +720,29 @@ fn cancel_with_future_valid_from_malformed() {
         o.chain.apply(touch(st, &[("o1", &o.o1)]), at),
         Ok(Applied::RecoveryCancelled)
     );
+}
+
+#[test]
+fn recovery_received_after_72h_malformed() {
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2) = (key(), recovery_key());
+    let st = recovery_statement(&before, &n1, &rk2.public);
+    // One second past 72 h after issue: refused, so it can't be replayed.
+    assert_eq!(
+        o.chain.apply(
+            recover(st.clone(), &o.rk),
+            st.issued_at + RECOVERY_DELAY + 1
+        ),
+        Err(OrgError::Malformed)
+    );
+    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.head, before);
+    // At exactly 72 h it is still accepted, and waits 72 h from receipt.
+    let at = st.issued_at + RECOVERY_DELAY;
+    assert_eq!(
+        o.chain.apply(recover(st, &o.rk), at),
+        Ok(Applied::PendingRecovery)
+    );
+    assert_eq!(o.chain.tick(at), None);
 }
