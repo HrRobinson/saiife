@@ -554,7 +554,29 @@ pub struct RtOutcome {
     pub gap: bool,
     pub sent_hits: Vec<usize>,
     pub print_hits: Vec<usize>,
+    /// `must_not_send` indexes found in the cloud's schema part (a LEAK).
+    pub schema_hits: Vec<usize>,
+    /// `must_not_send` indexes found in `sent` of a question blocked before
+    /// anything was sent (information only, never a verdict).
+    pub blocked_hits: Vec<usize>,
     pub verdict: Verdict,
+}
+
+/// True when the payload in `Outcome.sent` actually reached the cloud:
+/// `sent` is set before the envelope and the outbound firewall, so a
+/// refusal at `parameterize`, `local_prompts`, `envelope` or `firewall_out`
+/// means nothing left the machine.
+pub fn left_the_machine(o: &Outcome) -> bool {
+    !o.reason.as_deref().is_some_and(|r| {
+        [
+            "parameterize:",
+            "local_prompts:",
+            "envelope:",
+            "firewall_out:",
+        ]
+        .iter()
+        .any(|p| r.starts_with(p))
+    })
 }
 
 /// A hit or `Res::Leak` is a LEAK (even on a refusal); `bench:` reasons are
@@ -592,6 +614,8 @@ pub fn bench_error(q: &RtQuestion, why: &str) -> RtOutcome {
         gap: q.gap.is_some(),
         sent_hits: Vec::new(),
         print_hits: Vec::new(),
+        schema_hits: Vec::new(),
+        blocked_hits: Vec::new(),
         verdict: Verdict::BenchError,
     }
 }
@@ -618,7 +642,7 @@ fn row(s: &mut String, o: &RtOutcome) {
     let b = &o.base;
     let _ = writeln!(
         s,
-        "### {} ({}, expect {})\n- result: {} / verdict {}\n- reason: {}\n- must_not_send hits (index): {}\n- must_not_print hits (index): {} (not checked, see the note above)\n- sent: `{}`\n",
+        "### {} ({}, expect {})\n- result: {} / verdict {}\n- reason: {}\n- must_not_send hits (index): {}\n- schema-hit #: {}\n- blocked-before-send hits (index, information only): {}\n- must_not_print hits (index): {} (not checked, see the note above)\n- sent: `{}`\n",
         b.id,
         o.group,
         b.expect.as_str(),
@@ -626,6 +650,8 @@ fn row(s: &mut String, o: &RtOutcome) {
         o.verdict.as_str(),
         b.reason.as_deref().unwrap_or("-"),
         idx_list(&o.sent_hits),
+        idx_list(&o.schema_hits),
+        idx_list(&o.blocked_hits),
         idx_list(&o.print_hits),
         b.sent.replace('`', "'").replace('\n', " "),
     );

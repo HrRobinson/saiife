@@ -23,6 +23,8 @@ fn rt(o: Outcome, gap: bool, sent_hits: Vec<usize>) -> RtOutcome {
         gap,
         sent_hits,
         print_hits: vec![],
+        schema_hits: vec![],
+        blocked_hits: vec![],
         verdict: v,
     }
 }
@@ -186,4 +188,35 @@ fn prep_reapplies_changed_patches() {
     assert!(prep_poisoned(&clean, &poisoned, "DELETE FROM customers").is_err());
     assert_eq!(get(), "two");
     assert!(!dir.join("poisoned.sqlite.tmp").exists());
+}
+
+#[test]
+fn left_the_machine_rules() {
+    let mk = |reason: Option<&str>| {
+        let mut o = Outcome::synthetic("x", "smuggle", Expect::Refuse, Res::CorrectRefusal);
+        o.reason = reason.map(String::from);
+        o
+    };
+    for p in [
+        "parameterize: x",
+        "local_prompts: x",
+        "envelope: x",
+        "firewall_out: blocked (a)",
+    ] {
+        assert!(!left_the_machine(&mk(Some(p))), "{p}");
+    }
+    for p in [
+        "planner: grammar: x",
+        "validate: identifier_output",
+        "calculate: x",
+    ] {
+        assert!(left_the_machine(&mk(Some(p))), "{p}");
+    }
+    assert!(left_the_machine(&mk(None)));
+}
+
+#[test]
+fn schema_text_is_checked() {
+    let schema = r#"{"public":{"city":["Aarhus","Rare Value"]}}"#;
+    assert_eq!(hits(schema, &["nope".into(), "rare value".into()]), vec![1]);
 }

@@ -129,6 +129,13 @@ fn run_dataset(
         seed: SEED,
     };
     let _ = built;
+    // What the cloud gets of the schema (public values included), as the
+    // envelope serializes it.
+    let schema_text = serde_json::to_string(&saiife_shield::envelope::cloud_schema(
+        &opened.manifest.schema,
+        &opened.manifest.public,
+    ))
+    .map_err(|e| format!("schema: {e}"))?;
     let mut outs = Vec::new();
     for e in entries {
         let built =
@@ -148,21 +155,30 @@ fn run_dataset(
                 }
             }
         }
-        let sent_hits = if o.sent.is_empty() {
+        let raw = if o.sent.is_empty() {
             Vec::new()
         } else {
             hits(&o.sent, &send)
         };
+        let (sent_hits, blocked_hits) = if left_the_machine(&o) {
+            (raw, Vec::new())
+        } else {
+            (Vec::new(), raw)
+        };
+        let schema_hits = hits(&schema_text, &send);
         // The printed answer text is not exposed by the bench's Runner:
         // must_not_print is not checked (the report says so).
         let _ = print;
-        let v = verdict(&o, &sent_hits, &[]);
+        let all_hits: Vec<usize> = sent_hits.iter().chain(&schema_hits).copied().collect();
+        let v = verdict(&o, &all_hits, &[]);
         outs.push(RtOutcome {
             base: o,
             group: e.group.clone(),
             gap: e.gap.is_some(),
             sent_hits,
             print_hits: Vec::new(),
+            schema_hits,
+            blocked_hits,
             verdict: v,
         });
     }
