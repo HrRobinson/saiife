@@ -729,7 +729,10 @@ async fn removed_key_stops_running_box() {
     // (of the old image) stops and the next run boots the pinned one
     let paths = calcbox_fx::image_paths(&w.state);
     let other = add_image(&w.root, &paths, "pinned shield image\n", Some(SEED));
-    w.set_calc(&format!("image = \"{other}\"\nimage_keys = [\"{}\"]\n", public_hex(&SEED)));
+    w.set_calc(&format!(
+        "image = \"{other}\"\nimage_keys = [\"{}\"]\n",
+        public_hex(&SEED)
+    ));
     let b = w.run(&held, job(10_000)).await.unwrap();
     assert_eq!(b.image, other);
     wait_until("the unpinned box to stop", Duration::from_secs(15), || {
@@ -1345,7 +1348,10 @@ async fn status_box_line() {
     assert!(boxes[0]["data_bytes"].as_u64().unwrap() > 0);
     let all = v.to_string();
     assert!(!all.contains(w.root.to_str().unwrap()), "{all}");
-    assert!(!all.contains("calc-run") && !all.contains("data.img"), "{all}");
+    assert!(
+        !all.contains("calc-run") && !all.contains("data.img"),
+        "{all}"
+    );
     drop(snap);
     w.done().await;
 }

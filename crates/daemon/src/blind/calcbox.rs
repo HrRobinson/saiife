@@ -765,7 +765,10 @@ impl CalcBoxes {
             let found = lock(&self.inner.boxes).get(&key).map(Active::new);
             let active = match found {
                 Some(a) => a,
-                None => match self.start(ctx, dataset, held, holder.as_ref(), &key).await? {
+                None => match self
+                    .start(ctx, dataset, held, holder.as_ref(), &key)
+                    .await?
+                {
                     Some(a) => a,
                     None => {
                         // Over the limits: stop what can stop, then wait.

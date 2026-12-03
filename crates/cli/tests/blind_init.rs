@@ -257,7 +257,10 @@ fn init_scripted_end_to_end() {
     let calc_at = out
         .find("              calculator:      calculator ")
         .unwrap_or_else(|| panic!("no calculator line:\n{out}"));
-    assert!(calc_at > out.find("              answer:   ").unwrap(), "{out}");
+    assert!(
+        calc_at > out.find("              answer:   ").unwrap(),
+        "{out}"
+    );
     // The policy files, each with the marker.
     let g = w.dropin_dir().join("blind.toml");
     let d = w.dropin_dir().join("blind-crm.toml");

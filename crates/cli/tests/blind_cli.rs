@@ -376,7 +376,10 @@ fn status_prints_weaker_label() {
     assert_eq!(v["calculator"]["box"], "unavailable");
     assert_eq!(v["calculator"]["boxes"], json!([]));
     let why = v["calculator"]["reason"].as_str().unwrap();
-    assert!(out.contains(&format!("  ! no calculator box: {why}")), "{out}");
+    assert!(
+        out.contains(&format!("  ! no calculator box: {why}")),
+        "{out}"
+    );
 }
 
 #[test]

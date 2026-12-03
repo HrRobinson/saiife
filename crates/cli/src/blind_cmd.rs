@@ -813,8 +813,10 @@ mod imp {
             calculator_lines(&c, &mut l);
             assert_eq!(
                 l,
-                ["calculator: box (image shield-ab12…, signed by 1f2e…) · 1 running, \
-                  2.1 GB of data images"]
+                [
+                    "calculator: box (image shield-ab12…, signed by 1f2e…) · 1 running, \
+                  2.1 GB of data images"
+                ]
             );
             // "auto" with no box: the weaker line and why
             let c = json!({"mode": "auto", "box": "unavailable",
@@ -838,8 +840,10 @@ mod imp {
             calculator_lines(&c, &mut l);
             assert_eq!(
                 l,
-                ["calculator: box not available: no Data Shield calculator image is in the \
-                  image store (mode \"box\": asks are refused)"]
+                [
+                    "calculator: box not available: no Data Shield calculator image is in the \
+                  image store (mode \"box\": asks are refused)"
+                ]
             );
             // "process": no box asked for
             let c = json!({"mode": "process", "box": "off",
