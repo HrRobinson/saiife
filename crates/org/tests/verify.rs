@@ -1,5 +1,8 @@
 //! verify_genesis / verify_next with real soft-authenticator assertions.
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use saiife_org::lookup::fresh;
 use saiife_org::verify::{
     verify_genesis, verify_next, Head, MAX_VALIDITY, RP_APP, RP_CLI, RP_HUB, RP_WEB,
 };
@@ -37,6 +40,13 @@ fn member(id: &str, role: Role, keys: &[&Key]) -> Member {
     }
 }
 
+/// A well-formed recovery key: base64url of `0x04` and 64 bytes of `n`.
+fn rpub(n: u8) -> String {
+    let mut b = vec![n; 65];
+    b[0] = 0x04;
+    URL_SAFE_NO_PAD.encode(b)
+}
+
 fn state(members: Vec<Member>, root_threshold: u8) -> OrgState {
     let mut members = members;
     members.sort_by(|a, b| a.id.cmp(&b.id));
@@ -44,7 +54,7 @@ fn state(members: Vec<Member>, root_threshold: u8) -> OrgState {
         root_threshold,
         policy_threshold: 1,
         members,
-        recovery_pub: "RECOVERY".into(),
+        recovery_pub: rpub(1),
         policy_sha256: None,
         audit_key: None,
     }
@@ -64,7 +74,7 @@ fn statement(seq: u64, prev: &str, kind: Kind, state: OrgState, valid_until: u64
 }
 
 fn sign(st: Statement, signers: &[(&str, &Key)]) -> SignedStatement {
-    let ch = st.challenge();
+    let ch = st.challenge().unwrap();
     let sigs = signers
         .iter()
         .map(|(m, k)| {
@@ -85,10 +95,13 @@ fn sign(st: Statement, signers: &[(&str, &Key)]) -> SignedStatement {
     }
 }
 
+/// A head built by hand, without `validate` (tests that need an impossible
+/// head use this too).
 fn head_of(st: Statement) -> Head {
     Head {
         org_id: "sha256:genesis".into(),
         hash: st.hash(),
+        renewed_at: st.issued_at,
         statement: st,
     }
 }
@@ -104,28 +117,21 @@ fn next(h: &Head, kind: Kind, state: OrgState) -> Statement {
     )
 }
 
-/// An org: owner o1 (cli), admin a1 (app + web + hub), member m1 (cli).
+/// An org: owner o1 (cli), admin a1 (app + web), member m1 (cli).
 struct Org {
     o1: Key,
     a1: Key,
     a1_web: Key,
-    a1_hub: Key,
     m1: Key,
     head: Head,
 }
 
 fn org() -> Org {
-    let (o1, a1, a1_web, a1_hub, m1) = (
-        key(RP_CLI),
-        key(RP_APP),
-        key(RP_WEB),
-        key(RP_HUB),
-        key(RP_CLI),
-    );
+    let (o1, a1, a1_web, m1) = (key(RP_CLI), key(RP_APP), key(RP_WEB), key(RP_CLI));
     let s = state(
         vec![
             member("o1", Role::Owner, &[&o1]),
-            member("a1", Role::Admin, &[&a1, &a1_web, &a1_hub]),
+            member("a1", Role::Admin, &[&a1, &a1_web]),
             member("m1", Role::Member, &[&m1]),
         ],
         1,
@@ -135,10 +141,16 @@ fn org() -> Org {
         o1,
         a1,
         a1_web,
-        a1_hub,
         m1,
         head,
     }
+}
+
+/// `s` with member `id` changed by `f`.
+fn edit(s: &OrgState, id: &str, f: impl FnOnce(&mut Member)) -> OrgState {
+    let mut s = s.clone();
+    f(s.members.iter_mut().find(|m| m.id == id).unwrap());
+    s
 }
 
 fn without(s: &OrgState, id: &str) -> OrgState {
@@ -194,12 +206,18 @@ fn genesis_from_web_rp_refused() {
         Err(OrgError::WebGrant)
     );
 
+    // A hub sign-in passkey can't even be listed: validate refuses the
+    // state before any signature is looked at.
     let o = key(RP_HUB);
     let s = state(vec![member("o", Role::Owner, &[&c, &o])], 1);
     let st = statement(0, "", Kind::Root, s, NOW + WEEK);
     assert_eq!(
-        verify_genesis(&sign(st, &[("o", &o)]), NOW),
-        Err(OrgError::HubRp)
+        verify_genesis(&sign(st.clone(), &[("o", &o)]), NOW),
+        Err(OrgError::Malformed)
+    );
+    assert_eq!(
+        verify_genesis(&sign(st, &[("o", &c)]), NOW),
+        Err(OrgError::Malformed)
     );
 }
 
@@ -315,7 +333,7 @@ fn same_owner_two_creds_counts_once() {
     );
     let head = head_of(statement(3, "sha256:p", Kind::Root, s.clone(), NOW + WEEK));
     let mut ns = s;
-    ns.recovery_pub = "NEW".into();
+    ns.recovery_pub = rpub(2);
     let st = next(&head, Kind::Root, ns);
     assert_eq!(
         verify_next(&head, &sign(st.clone(), &[("o1", &k1), ("o1", &k2)]), NOW),
@@ -367,26 +385,65 @@ fn web_rp_renewal_is_web_grant() {
 }
 
 #[test]
-fn hub_rp_always_refused() {
+fn hub_rp_credential_in_state_malformed() {
     let org = org();
-    let st = next(
-        &org.head,
-        Kind::Roster,
-        without(&org.head.statement.state, "m1"),
-    );
+    let hub = key(RP_HUB);
+    // Added to the admin: refused by validate, before any signature.
+    let s = edit(&org.head.statement.state, "a1", |m| {
+        m.credentials.push(hub.cred.clone())
+    });
+    assert_eq!(s.validate(), Err(OrgError::Malformed));
+    let st = next(&org.head, Kind::Root, s);
     assert_eq!(
-        verify_next(&org.head, &sign(st.clone(), &[("a1", &org.a1_hub)]), NOW),
+        verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW),
+        Err(OrgError::Malformed)
+    );
+    // The same root statement with an app key in its place is fine.
+    let app = key(RP_APP);
+    let s = edit(&org.head.statement.state, "a1", |m| {
+        m.credentials.push(app.cred.clone())
+    });
+    let st = next(&org.head, Kind::Root, s);
+    assert!(verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW).is_ok());
+    // An unknown rp id is refused the same way.
+    let odd = key("example.com");
+    let s = edit(&org.head.statement.state, "a1", |m| {
+        m.credentials.push(odd.cred.clone())
+    });
+    assert_eq!(s.validate(), Err(OrgError::Malformed));
+}
+
+/// No verified head can hold a hub credential (validate refused it on the
+/// way in), so a hub-signed statement can't arise. Defence in depth: on a
+/// hand-built head that holds one, the signature is still `HubRp`.
+#[test]
+fn hub_rp_always_refused() {
+    let hub = key(RP_HUB);
+    let org = org_with_key("a1", &hub);
+    assert_eq!(
+        org.head.statement.state.validate(),
+        Err(OrgError::Malformed)
+    );
+    // A valid next state: a1 trims the hub key again (its own removal).
+    let s = edit(&org.head.statement.state, "a1", |m| {
+        m.credentials.retain(|c| c.rp_id != RP_HUB)
+    });
+    let st = next(&org.head, Kind::Roster, s);
+    assert_eq!(
+        verify_next(&org.head, &sign(st.clone(), &[("a1", &hub)]), NOW),
         Err(OrgError::HubRp)
     );
     // Even next to a valid signature.
     assert_eq!(
         verify_next(
             &org.head,
-            &sign(st, &[("a1", &org.a1), ("a1", &org.a1_hub)]),
+            &sign(st.clone(), &[("a1", &org.a1), ("a1", &hub)]),
             NOW
         ),
         Err(OrgError::HubRp)
     );
+    // The app key alone carries it.
+    assert!(verify_next(&org.head, &sign(st, &[("a1", &org.a1)]), NOW).is_ok());
 }
 
 #[test]
@@ -879,15 +936,16 @@ fn web_signed_threshold_raise_is_web_grant() {
     );
 }
 
+/// As `hub_rp_always_refused`: an unknown rp id can't reach a verified head;
+/// on a hand-built one its signature is still refused.
 #[test]
 fn unknown_rp_id_is_touch_mismatch() {
     let odd = key("example.com");
     let org = org_with_key("a1", &odd);
-    let st = next(
-        &org.head,
-        Kind::Roster,
-        without(&org.head.statement.state, "m1"),
-    );
+    let s = edit(&org.head.statement.state, "a1", |m| {
+        m.credentials.retain(|c| c.rp_id != "example.com")
+    });
+    let st = next(&org.head, Kind::Roster, s);
     assert_eq!(
         verify_next(&org.head, &sign(st, &[("a1", &odd)]), NOW),
         Err(OrgError::Touch(TouchError::Mismatch))
@@ -946,4 +1004,266 @@ fn root_can_lower_policy_threshold_and_remove_admin() {
         verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW),
         Err(OrgError::Threshold)
     );
+}
+
+// ---- final fix wave ----
+
+#[test]
+fn unsorted_members_malformed() {
+    let org = org();
+    let mut s = org.head.statement.state.clone();
+    s.members.reverse();
+    assert_eq!(s.validate(), Err(OrgError::Malformed));
+    // canonical() sorts, so the same signed bytes could carry either order:
+    // only the sorted one is accepted.
+    let st = next(&org.head, Kind::Roster, s.clone());
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("a1", &org.a1)]), NOW),
+        Err(OrgError::Malformed)
+    );
+    s.members.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(s.validate(), Ok(()));
+}
+
+#[test]
+fn bad_recovery_pub_malformed() {
+    let org = org();
+    let mut wrong_tag = vec![0u8; 65];
+    wrong_tag[0] = 0x02;
+    for bad in [
+        String::new(),
+        "RECOVERY".to_string(),
+        "!!".to_string(),
+        URL_SAFE_NO_PAD.encode([4u8; 64]),
+        URL_SAFE_NO_PAD.encode([4u8; 66]),
+        URL_SAFE_NO_PAD.encode(&wrong_tag),
+    ] {
+        let mut s = org.head.statement.state.clone();
+        s.recovery_pub = bad.clone();
+        assert_eq!(s.validate(), Err(OrgError::Malformed), "{bad:?}");
+    }
+    // Through verify_next, on an owner's root statement.
+    let mut s = org.head.statement.state.clone();
+    s.recovery_pub = "RECOVERY".into();
+    let st = next(&org.head, Kind::Root, s);
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW),
+        Err(OrgError::Malformed)
+    );
+    // A well-formed new one is fine.
+    let mut s = org.head.statement.state.clone();
+    s.recovery_pub = rpub(2);
+    let st = next(&org.head, Kind::Root, s);
+    assert!(verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW).is_ok());
+}
+
+#[test]
+fn duplicate_public_key_malformed() {
+    let org = org();
+    // m1's public key under a new credential id, on a new member.
+    let mut dup = org.m1.cred.clone();
+    dup.id = vec![0xAB; 16];
+    let mut nm = member("n1", Role::Member, &[]);
+    nm.credentials = vec![dup];
+    let s = with(&org.head.statement.state, nm);
+    assert_eq!(s.validate(), Err(OrgError::Malformed));
+    let st = next(&org.head, Kind::Roster, s);
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("a1", &org.a1)]), NOW),
+        Err(OrgError::Malformed)
+    );
+    // The same key twice on one member.
+    let mut dup = org.a1.cred.clone();
+    dup.id = vec![0xCD; 16];
+    let s = edit(&org.head.statement.state, "a1", |m| m.credentials.push(dup));
+    assert_eq!(s.validate(), Err(OrgError::Malformed));
+}
+
+#[test]
+fn pin_refuses_invalid_state() {
+    let org = org();
+    let st = org.head.statement.clone();
+    let h = Head::pin(st.clone(), "sha256:genesis".into()).unwrap();
+    assert_eq!(h.hash, st.hash());
+    assert_eq!(h.renewed_at, st.issued_at);
+    assert_eq!(h, org.head);
+
+    let mut bad = st.clone();
+    bad.state.root_threshold = 0;
+    assert_eq!(
+        Head::pin(bad, "sha256:genesis".into()),
+        Err(OrgError::Malformed)
+    );
+    let mut bad = st.clone();
+    bad.state.members.reverse();
+    assert_eq!(
+        Head::pin(bad, "sha256:genesis".into()),
+        Err(OrgError::Malformed)
+    );
+    let mut bad = st;
+    bad.org = "a".repeat(u16::MAX as usize + 1);
+    assert_eq!(
+        Head::pin(bad, "sha256:genesis".into()),
+        Err(OrgError::Malformed)
+    );
+}
+
+#[test]
+fn web_removal_with_later_issued_at_does_not_extend_fresh() {
+    let org = org();
+    assert_eq!(org.head.renewed_at, NOW - 100);
+    let mut st = next(
+        &org.head,
+        Kind::Roster,
+        without(&org.head.statement.state, "m1"),
+    );
+    st.issued_at = NOW;
+    let h = verify_next(&org.head, &sign(st, &[("a1", &org.a1_web)]), NOW).unwrap();
+    assert_eq!(h.statement.issued_at, NOW);
+    assert_eq!(h.renewed_at, NOW - 100);
+    // Age counts from NOW - 100: stale past NOW + 900 with max_age 1000.
+    assert_eq!(fresh(&h, NOW + 900, 1000), Ok(()));
+    assert_eq!(fresh(&h, NOW + 901, 1000), Err(OrgError::Expired));
+
+    // An app renewal (a grant) does move it.
+    let mut st = next(&h, Kind::Roster, h.statement.state.clone());
+    st.issued_at = NOW;
+    st.valid_until += 86_400;
+    let h2 = verify_next(&h, &sign(st, &[("a1", &org.a1)]), NOW).unwrap();
+    assert_eq!(h2.renewed_at, NOW);
+    assert_eq!(fresh(&h2, NOW + 901, 1000), Ok(()));
+}
+
+#[test]
+fn self_trim_does_not_extend_fresh() {
+    let org = org();
+    let s = edit(&org.head.statement.state, "m1", |m| m.device_keys.clear());
+    let mut st = next(&org.head, Kind::Roster, s);
+    st.issued_at = NOW;
+    let h = verify_next(&org.head, &sign(st, &[("m1", &org.m1)]), NOW).unwrap();
+    assert_eq!(h.statement.issued_at, NOW);
+    assert_eq!(h.renewed_at, NOW - 100);
+    assert_eq!(fresh(&h, NOW + 901, 1000), Err(OrgError::Expired));
+}
+
+#[test]
+fn admin_strips_owner_key_needs_owner() {
+    let org = org();
+    // a1 strips o1's device key: a root change unless o1 signs it.
+    let s = edit(&org.head.statement.state, "o1", |m| m.device_keys.clear());
+    let st = next(&org.head, Kind::Roster, s);
+    assert_eq!(
+        verify_next(&org.head, &sign(st.clone(), &[("a1", &org.a1)]), NOW),
+        Err(OrgError::Threshold)
+    );
+    // o1's own trim is still cheap.
+    assert!(verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW).is_ok());
+
+    // a1 renames o1: never a roster statement, and a root one needs o1.
+    let s = edit(&org.head.statement.state, "o1", |m| {
+        m.name = "Mallory".into()
+    });
+    let st = next(&org.head, Kind::Roster, s.clone());
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("a1", &org.a1)]), NOW),
+        Err(OrgError::Kind)
+    );
+    let st = next(&org.head, Kind::Root, s);
+    assert_eq!(
+        verify_next(&org.head, &sign(st.clone(), &[("a1", &org.a1)]), NOW),
+        Err(OrgError::Threshold)
+    );
+    assert!(verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW).is_ok());
+
+    // An admin trimming their own web key: their own signature is enough.
+    let s = edit(&org.head.statement.state, "a1", |m| {
+        m.credentials.retain(|c| c.rp_id != RP_WEB)
+    });
+    let st = next(&org.head, Kind::Roster, s);
+    assert!(verify_next(&org.head, &sign(st, &[("a1", &org.a1)]), NOW).is_ok());
+}
+
+#[test]
+fn audit_key_signing_rule() {
+    let org = org();
+    let mut s = org.head.statement.state.clone();
+    s.audit_key = Some("audit-pub".into());
+    let st = next(&org.head, Kind::AuditKey, s.clone());
+    // One admin through the app.
+    assert!(verify_next(&org.head, &sign(st.clone(), &[("a1", &org.a1)]), NOW).is_ok());
+    // A member: no admin among the signers.
+    assert_eq!(
+        verify_next(&org.head, &sign(st.clone(), &[("m1", &org.m1)]), NOW),
+        Err(OrgError::Threshold)
+    );
+    // The Workspace: an audit_key statement is app or CLI only.
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("a1", &org.a1_web)]), NOW),
+        Err(OrgError::WebGrant)
+    );
+    // A roster statement can't carry it.
+    let st = next(&org.head, Kind::Roster, s);
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("a1", &org.a1)]), NOW),
+        Err(OrgError::Kind)
+    );
+}
+
+#[test]
+fn owner_self_removal_from_web_ok() {
+    let (k1, k2, w2) = (key(RP_CLI), key(RP_CLI), key(RP_WEB));
+    let s = state(
+        vec![
+            member("o1", Role::Owner, &[&k1]),
+            member("o2", Role::Owner, &[&k2, &w2]),
+        ],
+        1,
+    );
+    let head = head_of(statement(3, "sha256:p", Kind::Root, s.clone(), NOW + WEEK));
+    // Leaving is a roster statement that grants nothing: the web may sign it.
+    let st = next(&head, Kind::Roster, without(&s, "o2"));
+    let h = verify_next(&head, &sign(st, &[("o2", &w2)]), NOW).unwrap();
+    assert!(h.statement.state.members.iter().all(|m| m.id != "o2"));
+    // The same removal carried as a root statement is app or CLI only.
+    let st = next(&head, Kind::Root, without(&s, "o2"));
+    assert_eq!(
+        verify_next(&head, &sign(st, &[("o2", &w2)]), NOW),
+        Err(OrgError::WebGrant)
+    );
+}
+
+#[test]
+fn policy_kind_lowering_threshold_needs_policy_threshold_admins() {
+    let mut org = org();
+    org.head.statement.state.policy_threshold = 2;
+    org.head = head_of(org.head.statement.clone());
+    let mut s = org.head.statement.state.clone();
+    s.policy_threshold = 1;
+    let st = next(&org.head, Kind::Policy, s);
+    // One admin, or one owner: the owners' repair shortcut is root-kind only.
+    assert_eq!(
+        verify_next(&org.head, &sign(st.clone(), &[("a1", &org.a1)]), NOW),
+        Err(OrgError::Threshold)
+    );
+    assert_eq!(
+        verify_next(&org.head, &sign(st.clone(), &[("o1", &org.o1)]), NOW),
+        Err(OrgError::Threshold)
+    );
+    // Lowering a threshold grants: never from the web.
+    assert_eq!(
+        verify_next(
+            &org.head,
+            &sign(st.clone(), &[("a1", &org.a1_web), ("o1", &org.o1)]),
+            NOW
+        ),
+        Err(OrgError::WebGrant)
+    );
+    // policy_threshold (2) admins and owners.
+    let h = verify_next(
+        &org.head,
+        &sign(st, &[("a1", &org.a1), ("o1", &org.o1)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(h.statement.state.policy_threshold, 1);
 }

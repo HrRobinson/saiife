@@ -5,7 +5,7 @@ use base64::Engine as _;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use saiife_org::recovery::{Applied, Chain, RECOVERY_DELAY};
-use saiife_org::verify::{verify_next, Head, MAX_SKEW, RP_CLI, RP_WEB};
+use saiife_org::verify::{verify_next, Head, MAX_SKEW, RP_CLI, RP_HUB, RP_WEB};
 use saiife_org::{Kind, Member, OrgError, OrgSig, OrgState, Role, SignedStatement, Statement};
 use saiife_touch::soft::SoftAuthenticator;
 use saiife_touch::Credential;
@@ -30,6 +30,13 @@ fn key() -> Key {
 fn web_key() -> Key {
     let soft = SoftAuthenticator::new_es256();
     let cred = soft.web_credential(RP_WEB, ORIGIN, 0);
+    Key { soft, cred }
+}
+
+/// A hub sign-in passkey (rp `saiife.com`).
+fn hub_key() -> Key {
+    let soft = SoftAuthenticator::new_es256();
+    let cred = soft.credential(RP_HUB, 0, "k");
     Key { soft, cred }
 }
 
@@ -73,7 +80,7 @@ fn state(members: Vec<Member>, recovery_pub: &str) -> OrgState {
 
 /// `st` signed by touch keys.
 fn touch(st: Statement, signers: &[(&str, &Key)]) -> SignedStatement {
-    let ch = st.challenge();
+    let ch = st.challenge().unwrap();
     let sigs = signers
         .iter()
         .map(|(m, k)| {
@@ -96,7 +103,10 @@ fn touch(st: Statement, signers: &[(&str, &Key)]) -> SignedStatement {
 
 /// `st` signed by the recovery key alone.
 fn recover(st: Statement, rk: &RecoveryKey) -> SignedStatement {
-    let sig = rk.pair.sign(&SystemRandom::new(), &st.preimage()).unwrap();
+    let sig = rk
+        .pair
+        .sign(&SystemRandom::new(), &st.preimage().unwrap())
+        .unwrap();
     SignedStatement {
         statement: st,
         sigs: vec![OrgSig::Recovery {
@@ -127,6 +137,7 @@ fn chain_at(state: OrgState) -> Chain {
     Chain::new(Head {
         org_id: "sha256:genesis".into(),
         hash: st.hash(),
+        renewed_at: st.issued_at,
         statement: st,
     })
 }
@@ -195,12 +206,12 @@ fn recovery_pending_until_delay() {
     );
     // Not the head yet.
     assert_eq!(o.chain.head, before);
-    assert_eq!(o.chain.pending_recovery, Some(rec));
+    assert_eq!(o.chain.pending, Some((rec, NOW)));
     for t in [NOW, NOW + RECOVERY_DELAY - 1] {
         assert_eq!(o.chain.tick(t), None, "t {t}");
     }
     assert_eq!(o.chain.head, before);
-    assert!(o.chain.pending_recovery.is_some());
+    assert!(o.chain.pending.is_some());
 }
 
 #[test]
@@ -216,7 +227,7 @@ fn recovery_activates_after_delay() {
     assert_eq!(o.chain.head.statement, st);
     assert_eq!(o.chain.head.hash, st.hash());
     assert_eq!(o.chain.head.org_id, "sha256:genesis");
-    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.pending, None);
     assert_eq!(o.chain.tick(at), None);
 
     // The new owner signs forward from the recovered head.
@@ -254,7 +265,7 @@ fn owner_statement_cancels_recovery() {
         Ok(Applied::RecoveryCancelled)
     );
     assert_eq!(o.chain.head.statement, cancel.statement);
-    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.pending, None);
     assert_eq!(o.chain.tick(NOW + RECOVERY_DELAY + 1), None);
     assert_eq!(o.chain.head.statement, cancel.statement);
 
@@ -302,7 +313,7 @@ fn admin_statement_while_pending_refused() {
         Err(OrgError::Threshold)
     );
     assert_eq!(chain.head, before);
-    assert_eq!(chain.pending_recovery, Some(rec));
+    assert_eq!(chain.pending, Some((rec, NOW)));
 }
 
 #[test]
@@ -331,7 +342,7 @@ fn single_owner_noop_root_cancels_recovery() {
         Ok(Applied::RecoveryCancelled)
     );
     assert_eq!(chain.head.statement, cancel.statement);
-    assert_eq!(chain.pending_recovery, None);
+    assert_eq!(chain.pending, None);
 }
 
 #[test]
@@ -351,7 +362,7 @@ fn owner_cancel_from_web_refused() {
         Err(OrgError::WebGrant)
     );
     assert_eq!(chain.head, before);
-    assert_eq!(chain.pending_recovery, Some(rec));
+    assert_eq!(chain.pending, Some((rec, NOW)));
     // The same owner through the CLI cancels.
     assert_eq!(
         chain.apply(touch(noop_root(&before), &[("o1", &o1)]), NOW + 3600),
@@ -376,7 +387,7 @@ fn owner_statement_after_delay_does_not_cancel() {
         Err(OrgError::Chain)
     );
     assert_eq!(o.chain.head.statement, st);
-    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.pending, None);
 }
 
 #[test]
@@ -391,7 +402,7 @@ fn recovery_delay_too_short_malformed() {
         Err(OrgError::Malformed)
     );
     assert_eq!(o.chain.head, before);
-    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.pending, None);
 }
 
 #[test]
@@ -403,7 +414,7 @@ fn recovery_must_rotate_recovery_pub() {
         o.chain.apply(recover(st, &o.rk), NOW),
         Err(OrgError::Malformed)
     );
-    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.pending, None);
 }
 
 #[test]
@@ -435,7 +446,7 @@ fn recovery_bad_signature_threshold() {
     let mut mixed = recover(st.clone(), &o.rk);
     mixed.sigs.extend(touch(st.clone(), &[("o1", &o.o1)]).sigs);
     assert_eq!(o.chain.apply(mixed, NOW), Err(OrgError::Threshold));
-    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.pending, None);
 
     // verify_next never takes a recovery signature, even a good one.
     let good = recover(st, &o.rk);
@@ -457,7 +468,7 @@ fn second_recovery_while_pending_malformed() {
     );
     let again = recover(recovery_statement(&before, &n2, &rk3.public), &o.rk);
     assert_eq!(o.chain.apply(again, NOW), Err(OrgError::Malformed));
-    assert_eq!(o.chain.pending_recovery, Some(rec));
+    assert_eq!(o.chain.pending, Some((rec, NOW)));
 }
 
 #[test]
@@ -482,7 +493,7 @@ fn backdated_recovery_still_waits_72h_from_receipt() {
         o.chain.apply(recover(st.clone(), &o.rk), received),
         Ok(Applied::PendingRecovery)
     );
-    assert_eq!(o.chain.pending_since, received);
+    assert_eq!(o.chain.pending.as_ref().unwrap().1, received);
     // valid_from is reached, but not 72 h since this machine received it.
     assert_eq!(o.chain.tick(st.valid_from), None);
     assert_eq!(o.chain.tick(received + RECOVERY_DELAY - 1), None);
@@ -506,7 +517,7 @@ fn late_received_recovery_waits_72h_from_receipt() {
         o.chain.apply(recover(st.clone(), &o.rk), received),
         Ok(Applied::PendingRecovery)
     );
-    assert_eq!(o.chain.pending_since, received);
+    assert_eq!(o.chain.pending.as_ref().unwrap().1, received);
     assert_eq!(o.chain.tick(st.valid_from), None);
     assert_eq!(o.chain.tick(received + RECOVERY_DELAY - 1), None);
     assert_eq!(o.chain.head, before);
@@ -538,7 +549,7 @@ fn late_received_recovery_waits_72h_from_receipt() {
 }
 
 #[test]
-fn expired_pending_recovery_is_dropped() {
+fn expired_pending_is_dropped() {
     let mut o = org();
     let before = o.chain.head.clone();
     let (n1, rk2) = (key(), recovery_key());
@@ -550,7 +561,7 @@ fn expired_pending_recovery_is_dropped() {
     );
     // Nobody ticked inside the window: dropped, never activated.
     assert_eq!(o.chain.tick(st.valid_until + 1), None);
-    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.pending, None);
     assert_eq!(o.chain.head, before);
     assert_eq!(o.chain.tick(st.valid_until + 2), None);
     assert_eq!(o.chain.head, before);
@@ -574,7 +585,7 @@ fn owner_cancel_can_rotate_recovery_pub() {
     );
     assert_eq!(o.chain.head.statement, cancel.statement);
     assert_eq!(o.chain.head.statement.state.recovery_pub, rk3.public);
-    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.pending, None);
 }
 
 #[test]
@@ -610,7 +621,7 @@ fn cancel_changing_other_fields_refused() {
         Err(OrgError::Chain)
     );
     assert_eq!(o.chain.head, before);
-    assert_eq!(o.chain.pending_recovery, Some(rec));
+    assert_eq!(o.chain.pending, Some((rec, NOW)));
 }
 
 #[test]
@@ -634,7 +645,7 @@ fn old_recovery_code_after_rotating_cancel_threshold() {
         o.chain.apply(recover(st.clone(), &o.rk), at),
         Err(OrgError::Threshold)
     );
-    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.pending, None);
     assert_eq!(o.chain.head, head);
     // The new code still works.
     assert_eq!(
@@ -669,14 +680,14 @@ fn single_owner_rotating_cancel_threshold() {
     let cancel = touch(rotate_recovery(&before, &rk3.public), &[("o1", &o1)]);
     assert_eq!(chain.apply(cancel, NOW + 3600), Err(OrgError::Threshold));
     assert_eq!(chain.head, before);
-    assert!(chain.pending_recovery.is_some());
+    assert!(chain.pending.is_some());
     // The same owner's twin signature does not count twice.
     let cancel = touch(
         rotate_recovery(&before, &rk3.public),
         &[("o1", &o1), ("o1", &o1)],
     );
     assert_eq!(chain.apply(cancel, NOW + 3600), Err(OrgError::Threshold));
-    assert!(chain.pending_recovery.is_some());
+    assert!(chain.pending.is_some());
 }
 
 #[test]
@@ -694,7 +705,7 @@ fn two_owner_rotating_cancel_ok() {
     );
     assert_eq!(chain.head.statement, cancel.statement);
     assert_eq!(chain.head.statement.state.recovery_pub, rk3.public);
-    assert_eq!(chain.pending_recovery, None);
+    assert_eq!(chain.pending, None);
 }
 
 #[test]
@@ -712,7 +723,7 @@ fn cancel_with_future_valid_from_malformed() {
         o.chain.apply(touch(st, &[("o1", &o.o1)]), at),
         Err(OrgError::Malformed)
     );
-    assert!(o.chain.pending_recovery.is_some());
+    assert!(o.chain.pending.is_some());
     // Within the skew is fine.
     let mut st = noop_root(&before);
     st.valid_from = at + MAX_SKEW;
@@ -736,7 +747,7 @@ fn recovery_received_after_72h_malformed() {
         ),
         Err(OrgError::Malformed)
     );
-    assert_eq!(o.chain.pending_recovery, None);
+    assert_eq!(o.chain.pending, None);
     assert_eq!(o.chain.head, before);
     // At exactly 72 h it is still accepted, and waits 72 h from receipt.
     let at = st.issued_at + RECOVERY_DELAY;
@@ -745,4 +756,79 @@ fn recovery_received_after_72h_malformed() {
         Ok(Applied::PendingRecovery)
     );
     assert_eq!(o.chain.tick(at), None);
+}
+
+// ---- final fix wave ----
+
+#[test]
+fn unactivatable_recovery_refused() {
+    // Received an hour after issue, valid only until its earliest valid_from:
+    // receipt + 72 h is past valid_until, so it could never activate.
+    let mut o = org();
+    let before = o.chain.head.clone();
+    let (n1, rk2) = (key(), recovery_key());
+    let mut st = recovery_statement(&before, &n1, &rk2.public);
+    st.valid_until = st.valid_from;
+    let at = NOW + 3600;
+    assert_eq!(
+        o.chain.apply(recover(st.clone(), &o.rk), at),
+        Err(OrgError::Expired)
+    );
+    assert_eq!(o.chain.pending, None);
+    assert_eq!(o.chain.head, before);
+    // Received at issue it activates exactly at valid_until: accepted.
+    assert_eq!(
+        o.chain.apply(recover(st.clone(), &o.rk), NOW),
+        Ok(Applied::PendingRecovery)
+    );
+    assert_eq!(
+        o.chain.tick(st.valid_until),
+        Some(Applied::RecoveryActivated)
+    );
+    assert_eq!(o.chain.head.statement, st);
+    assert_eq!(o.chain.head.renewed_at, st.issued_at);
+}
+
+#[test]
+fn chain_round_trips_json() {
+    let mut o = org();
+    let (n1, rk2) = (key(), recovery_key());
+    let rec = recover(recovery_statement(&o.chain.head, &n1, &rk2.public), &o.rk);
+    assert_eq!(o.chain.apply(rec, NOW), Ok(Applied::PendingRecovery));
+    let json = serde_json::to_string(&o.chain).unwrap();
+    let back: Chain = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, o.chain);
+    // Nothing pending round-trips too.
+    let idle = Chain::new(o.chain.head.clone());
+    let back: Chain = serde_json::from_str(&serde_json::to_string(&idle).unwrap()).unwrap();
+    assert_eq!(back, idle);
+    // Unknown fields are refused, on the chain and on the head.
+    let mut v = serde_json::to_value(&o.chain).unwrap();
+    v["extra"] = serde_json::Value::Bool(true);
+    assert!(serde_json::from_value::<Chain>(v).is_err());
+    let mut v = serde_json::to_value(&o.chain.head).unwrap();
+    v["extra"] = serde_json::Value::Bool(true);
+    assert!(serde_json::from_value::<Head>(v).is_err());
+}
+
+#[test]
+fn cancel_signed_with_hub_credential_refused() {
+    // A hand-built head whose owner also lists a hub passkey (validate keeps
+    // that out of every real head). The cancel must carry the head's state,
+    // so validate refuses it before the hub signature is even looked at.
+    let (o1, hub, n1) = (key(), hub_key(), key());
+    let (rk, rk2) = (recovery_key(), recovery_key());
+    let mut chain = chain_at(state(
+        vec![member("o1", Role::Owner, &[&o1, &hub])],
+        &rk.public,
+    ));
+    let before = chain.head.clone();
+    let rec = recover(recovery_statement(&before, &n1, &rk2.public), &rk);
+    assert_eq!(chain.apply(rec.clone(), NOW), Ok(Applied::PendingRecovery));
+    assert_eq!(
+        chain.apply(touch(noop_root(&before), &[("o1", &hub)]), NOW + 3600),
+        Err(OrgError::Malformed)
+    );
+    assert_eq!(chain.head, before);
+    assert_eq!(chain.pending, Some((rec, NOW)));
 }
