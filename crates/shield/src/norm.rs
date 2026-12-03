@@ -108,6 +108,64 @@ pub fn tokens(s: &str) -> Vec<String> {
     token_spans(s).into_iter().map(|t| t.0).collect()
 }
 
+/// Red-team F-6: the look-alike letters that fold to one base letter in the
+/// skeleton, before [`tokens`]: the Nordic and German near-twins (`æ`/`ä`,
+/// `ø`/`ö`, `å`) and the signable letters of Latin-1 and Latin Extended-A
+/// that NFKD leaves alone or splits (`ł`, `đ`, `ð`, `ħ`, `ı`, `ĸ`, `ŀ`,
+/// `ŉ`, `ŋ`, `œ`, `ŧ`).
+fn skeleton_letter(c: char) -> Option<char> {
+    Some(match c {
+        'æ' | 'Æ' | 'ä' | 'Ä' | 'å' | 'Å' => 'a',
+        'ø' | 'Ø' | 'ö' | 'Ö' | 'œ' | 'Œ' => 'o',
+        'ł' | 'Ł' | 'ŀ' | 'Ŀ' => 'l',
+        'đ' | 'Đ' | 'ð' | 'Ð' => 'd',
+        'ħ' | 'Ħ' => 'h',
+        'ı' => 'i',
+        'ĸ' => 'k',
+        'ŉ' | 'ŋ' | 'Ŋ' => 'n',
+        'ŧ' | 'Ŧ' => 't',
+        _ => return None,
+    })
+}
+
+/// Red-team F-6: the look-alike skeleton of `s`, as tokens. The letters of
+/// [`skeleton_letter`] fold to their base letter, then the text is
+/// tokenized like [`tokens`], then in each token the typed spellings of
+/// those letters fold too: `ae` → `a`, `oe` → `o`, `aa` → `a`. So `Kjær`,
+/// `Kjär`, `Kjaer` and `Kjar` are all `kjar`; `Søren`, `Sören` and `Soeren`
+/// are `soren`; `Åse` and `Aase` are `ase`. The skeleton only ever adds
+/// matches (it is one more form, never the only one), and both sides of a
+/// known-value lookup use it.
+pub fn skeleton_tokens(s: &str) -> Vec<String> {
+    let s: String = s.nfc().collect();
+    let pre: String = s.chars().map(|c| skeleton_letter(c).unwrap_or(c)).collect();
+    tokens(&pre)
+        .into_iter()
+        .map(|t| {
+            let b: Vec<char> = t.chars().collect();
+            let mut out = String::with_capacity(t.len());
+            let mut i = 0;
+            while i < b.len() {
+                match (b[i], b.get(i + 1)) {
+                    ('a', Some('e')) | ('a', Some('a')) => {
+                        out.push('a');
+                        i += 2;
+                    }
+                    ('o', Some('e')) => {
+                        out.push('o');
+                        i += 2;
+                    }
+                    (c, _) => {
+                        out.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            out
+        })
+        .collect()
+}
+
 /// The tokens sorted and joined by one space: the name-order-free key.
 pub fn sorted_key(s: &str) -> String {
     let mut t = tokens(s);
@@ -130,5 +188,36 @@ mod tests {
         assert_eq!(token_spans(s), vec![("zelie".to_string(), 0, s.len())]);
         assert_eq!(normalize("İstanbul"), "istanbul");
         assert_eq!(normalize("ﬁsk"), "fisk");
+    }
+
+    #[test]
+    fn skeleton_folds_lookalikes() {
+        let sk = |s: &str| skeleton_tokens(s).join(" ");
+        for (a, b) in [
+            ("Kjær", "Kjär"),
+            ("Kjær", "Kjaer"),
+            ("Kjær", "Kjar"),
+            ("Søren", "Sören"),
+            ("Søren", "Soeren"),
+            ("Søren", "Soren"),
+            ("Lykkeøe", "Lykkeöe"),
+            ("Lykkeøe", "Lykkeoe"),
+            ("Åse", "Aase"),
+            ("Åse", "Ase"),
+            ("Åse", "Äse"),
+            ("Łukasz", "Lukasz"),
+            ("Ŀukasz", "Lukasz"),
+            ("Đorđe", "Dorde"),
+            ("Ħans", "Hans"),
+            ("Bıørn", "Biorn"),
+            ("Œrsted", "Orsted"),
+            ("Ŋiels", "Niels"),
+            ("Ŧove", "Tove"),
+            ("Ka\u{308}rsten", "Karsten"),
+        ] {
+            assert_eq!(sk(a), sk(b), "{a} / {b}");
+        }
+        assert_ne!(sk("Hansen"), sk("Jensen"));
+        assert_eq!(sk("Ærø Kjær"), "aro kjar");
     }
 }

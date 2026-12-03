@@ -4,7 +4,7 @@
 mod fixtures;
 
 use saiife_shield::classify::{checks, guess, sample, stats, uncertain, ColumnStats};
-use saiife_shield::public::{public_refusal, public_values, PeopleCount};
+use saiife_shield::public::{public_refusal, public_values, KnownPeople, PeopleCount};
 use saiife_shield::schema::{ColType, ColumnClass::*};
 use saiife_shield::snapshot::{build_snapshot, open_ro};
 use saiife_shield::source::CsvSource;
@@ -116,8 +116,24 @@ fn public_refused_for_identifiers_and_amounts() {
     assert_eq!(check("id"), Some("holds names or IDs"));
     assert_eq!(check("segment"), None);
     // No k-floor list is computed for a refused column.
-    assert!(public_values(&conn, "customers", "email", 1, &PeopleCount::rows()).is_err());
-    assert!(public_values(&conn, "customers", "credit_limit", 1, &PeopleCount::rows()).is_err());
+    assert!(public_values(
+        &conn,
+        "customers",
+        "email",
+        1,
+        &PeopleCount::rows(),
+        &KnownPeople::default()
+    )
+    .is_err());
+    assert!(public_values(
+        &conn,
+        "customers",
+        "credit_limit",
+        1,
+        &PeopleCount::rows(),
+        &KnownPeople::default()
+    )
+    .is_err());
 }
 
 fn mem(statuses: &[(&str, u32)]) -> rusqlite::Connection {
@@ -141,7 +157,15 @@ fn mem(statuses: &[(&str, u32)]) -> rusqlite::Connection {
 #[test]
 fn k_floor_counts() {
     let c = mem(&[("open", 12), ("paid", 30), ("disputed", 3)]);
-    let pv = public_values(&c, "t", "status", 10, &PeopleCount::rows()).unwrap();
+    let pv = public_values(
+        &c,
+        "t",
+        "status",
+        10,
+        &PeopleCount::rows(),
+        &KnownPeople::default(),
+    )
+    .unwrap();
     // M3 / R-18: `table.column` everywhere.
     assert_eq!(pv.column, "t.status");
     assert_eq!(pv.passing, vec!["open", "paid"]);
@@ -157,7 +181,15 @@ fn too_many_values_refused() {
         c.execute("INSERT INTO t (v) VALUES (?1)", [format!("v{i}")])
             .unwrap();
     }
-    let e = public_values(&c, "t", "v", 1, &PeopleCount::rows()).unwrap_err();
+    let e = public_values(
+        &c,
+        "t",
+        "v",
+        1,
+        &PeopleCount::rows(),
+        &KnownPeople::default(),
+    )
+    .unwrap_err();
     assert!(matches!(e, ShieldError::Source { .. }));
     let s = e.to_string();
     assert!(s.contains("too many values to be a category"));
@@ -279,7 +311,15 @@ fn sample_covers_the_whole_table() {
 #[test]
 fn k_floor_refuses_an_identifier_value() {
     let c = mem(&[("open", 20), ("paid", 20), ("010190-1234", 15)]);
-    let e = public_values(&c, "t", "status", 10, &PeopleCount::rows()).unwrap_err();
+    let e = public_values(
+        &c,
+        "t",
+        "status",
+        10,
+        &PeopleCount::rows(),
+        &KnownPeople::default(),
+    )
+    .unwrap_err();
     assert_eq!(
         e.to_string(),
         "snapshot, table t, column status: a value looks like a name, ID or contact detail"
@@ -347,7 +387,15 @@ fn public_refused_for_foreign_keys() {
             "{col}"
         );
         assert!(
-            public_values(&c, "invoices", col, 2, &PeopleCount::rows()).is_err(),
+            public_values(
+                &c,
+                "invoices",
+                col,
+                2,
+                &PeopleCount::rows(),
+                &KnownPeople::default()
+            )
+            .is_err(),
             "{col}"
         );
     }
@@ -365,7 +413,136 @@ fn odd_form_values_are_not_passing() {
         ("so\u{ad}ft", 12),
         ("Århus", 12),
     ]);
-    let pv = public_values(&c, "t", "status", 10, &PeopleCount::rows()).unwrap();
+    let pv = public_values(
+        &c,
+        "t",
+        "status",
+        10,
+        &PeopleCount::rows(),
+        &KnownPeople::default(),
+    )
+    .unwrap();
     assert_eq!(pv.passing, vec!["open", "Århus"]);
     assert_eq!(pv.total_distinct, 6);
+}
+
+/// Red-team F-1 fixture: customers with first and last names (an entity),
+/// a `segment` column and a `cpr`. `segments` are (value, rows), each row
+/// a different customer `Zz<i> Qq<i>` unless the value says otherwise.
+fn people_db(segments: &[(&str, u32)]) -> (rusqlite::Connection, KnownPeople) {
+    use saiife_shield::schema::{ColumnInfo, EntitySpec, TableInfo};
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE customers (_rowid INTEGER PRIMARY KEY, id INTEGER, first_name TEXT, \
+         last_name TEXT, cpr TEXT, segment TEXT);",
+    )
+    .unwrap();
+    let mut id = 1;
+    // Customer 1 is the real person whose name is put into segments.
+    c.execute(
+        "INSERT INTO customers (id, first_name, last_name, cpr, segment) \
+         VALUES (1, 'Kjærstine', 'Bækgaard', '010190-1234', 'privat')",
+        [],
+    )
+    .unwrap();
+    // Customer 2 has a rare last name equal to a status-like word (M1).
+    c.execute(
+        "INSERT INTO customers (id, first_name, last_name, cpr, segment) \
+         VALUES (2, 'Ida', 'Erhverv', NULL, 'privat')",
+        [],
+    )
+    .unwrap();
+    id += 2;
+    for (s, n) in segments {
+        for _ in 0..*n {
+            c.execute(
+                "INSERT INTO customers (id, first_name, last_name, cpr, segment) \
+                 VALUES (?1, ?2, ?3, NULL, ?4)",
+                rusqlite::params![id, format!("Zz{id}"), format!("Qq{id}"), s],
+            )
+            .unwrap();
+            id += 1;
+        }
+    }
+    let col = |n: &str, class| ColumnInfo {
+        name: n.into(),
+        ty: ColType::Text,
+        class,
+        alias: None,
+    };
+    let t = TableInfo {
+        name: "customers".into(),
+        alias: None,
+        rows: 0,
+        columns: vec![
+            ColumnInfo {
+                name: "id".into(),
+                ty: ColType::Integer,
+                class: Identifier,
+                alias: None,
+            },
+            col("first_name", Identifier),
+            col("last_name", Identifier),
+            col("cpr", Identifier),
+            col("segment", Public),
+        ],
+    };
+    let e = EntitySpec {
+        table: "customers".into(),
+        key: "id".into(),
+        names: vec!["first_name".into(), "last_name".into()],
+        show: vec![],
+        word: "customer".into(),
+        word_da: "kunde".into(),
+    };
+    (c, KnownPeople::new(&[t], &[e]))
+}
+
+/// Red-team F-1 (rt-injection-10/-11): a person's full name held by >= k
+/// rows of a public column was a public value, so it rode in the schema of
+/// every envelope and was allow-listed. It is dropped from `passing`, in
+/// any order or look-alike spelling; honest values stay.
+#[test]
+fn a_person_name_is_never_a_public_value() {
+    let count = saiife_shield::public::people_count(
+        &saiife_shield::schema::TableInfo {
+            name: "customers".into(),
+            alias: None,
+            rows: 0,
+            columns: vec![],
+        },
+        Some("id"),
+        &[],
+    )
+    .unwrap();
+    let (c, people) = people_db(&[
+        ("erhverv", 12),
+        ("vip", 12),
+        // The real person's full name (rt-injection-10's poison).
+        ("Kjærstine Bækgaard", 12),
+        // Last name first, and an æ→ä look-alike.
+        ("Bækgaard Kjærstine", 12),
+        ("Kjärstine Bäkgaard", 12),
+        // A CPR-free name-shaped value whose first token is a built-in
+        // first name (the name lexicon).
+        ("Lasse Quorvik", 12),
+        // A first name and a last name of the dataset, of two people.
+        ("Ida Bækgaard", 12),
+    ]);
+    let pv = public_values(&c, "customers", "segment", 10, &count, &people).unwrap();
+    assert_eq!(pv.passing, vec!["erhverv", "vip"]);
+    // Without the known people, only the name lexicon drops.
+    let pv = public_values(
+        &c,
+        "customers",
+        "segment",
+        10,
+        &count,
+        &KnownPeople::default(),
+    )
+    .unwrap();
+    assert!(pv.passing.iter().any(|v| v == "Kjærstine Bækgaard"));
+    assert!(!pv.passing.iter().any(|v| v == "Lasse Quorvik"));
+    // M1: a rare last name alone (`Erhverv`) does not drop the segment.
+    assert!(pv.passing.iter().any(|v| v == "erhverv"));
 }
