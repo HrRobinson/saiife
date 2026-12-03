@@ -1522,9 +1522,10 @@ async fn ask_keeps_its_snapshot_across_a_swap() {
     build_live(&f, &[]).await;
     // The ask begins: its snapshot is fixed now.
     let snap = data::live_snapshot(&f.ctx, &crm()).unwrap();
-    let before = calc::run(&f.ctx, &*snap, totals_job(&snap.manifest))
+    let before = calc::run(&f.ctx, &crm(), &*snap, totals_job(&snap.manifest), None)
         .await
-        .unwrap();
+        .unwrap()
+        .answer;
     let Outcome::Ran { result: old, .. } = calc::outcome(&before) else {
         panic!("{before:?}");
     };
@@ -1540,17 +1541,19 @@ async fn ask_keeps_its_snapshot_across_a_swap() {
         "the old build is unlinked"
     );
     // The ask's method runs after the swap: the old data, not a mismatch.
-    let after = calc::run(&f.ctx, &*snap, totals_job(&snap.manifest))
+    let after = calc::run(&f.ctx, &crm(), &*snap, totals_job(&snap.manifest), None)
         .await
-        .unwrap();
+        .unwrap()
+        .answer;
     let Outcome::Ran { result, .. } = calc::outcome(&after) else {
         panic!("{after:?}");
     };
     assert_eq!(result.rows, old.rows);
     // A new ask reads the new data.
-    let fresh = calc::run(&f.ctx, &*now, totals_job(&now.manifest))
+    let fresh = calc::run(&f.ctx, &crm(), &*now, totals_job(&now.manifest), None)
         .await
-        .unwrap();
+        .unwrap()
+        .answer;
     let Outcome::Ran { result, .. } = calc::outcome(&fresh) else {
         panic!("{fresh:?}");
     };

@@ -70,8 +70,11 @@ pub enum BlindRecord {
         snapshot_sha256: String,
         ms: u64,
         rows_band: String,
-        /// `CALC_LABEL`.
+        /// `calc::Calculator::label`: `calculator box`, `calculator box
+        /// (unsigned image)` or `CALC_LABEL` (R53-8).
         calculator: &'static str,
+        /// The box's image id; none for the process.
+        image: Option<String>,
         landlock_abi: u32,
         seccomp: bool,
         netns: bool,
@@ -84,6 +87,18 @@ pub enum BlindRecord {
         ask: String,
         /// A class or a checker reason.
         reason: String,
+    },
+    /// A calculator box start, stop or refused start (R53-8).
+    CalcBox {
+        dataset: String,
+        /// `start`, `stop` or `refused`.
+        action: &'static str,
+        /// The image id.
+        image: Option<String>,
+        /// The data image's sha256.
+        data_sha256: Option<String>,
+        /// A fixed text (a calcbox text or a stop label).
+        reason: Option<&'static str>,
     },
     Approve {
         method: String,
@@ -146,6 +161,7 @@ impl BlindRecord {
             BlindRecord::Receive { .. } => "blind_receive",
             BlindRecord::Run { .. } => "blind_run",
             BlindRecord::CheckRefused { .. } => "blind_check_refused",
+            BlindRecord::CalcBox { .. } => "blind_calc_box",
             BlindRecord::Approve { .. } => "blind_approve",
             BlindRecord::Keys { .. } => "blind_keys",
             BlindRecord::Refresh { .. } => "blind_refresh",
@@ -272,6 +288,7 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
             ms,
             rows_band,
             calculator,
+            image,
             landlock_abi,
             seccomp,
             netns,
@@ -285,6 +302,7 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
                 ("ms", json!(ms)),
                 ("rows_band", json!(rows_band)),
                 ("calculator", json!(calculator)),
+                ("image", json!(image)),
                 ("landlock_abi", json!(landlock_abi)),
                 ("seccomp", json!(seccomp)),
                 ("netns", json!(netns)),
@@ -294,6 +312,22 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
         BlindRecord::CheckRefused { ask, reason } => (
             "blind_check_refused",
             vec![("ask", json!(ask)), ("reason", json!(reason))],
+        ),
+        BlindRecord::CalcBox {
+            dataset,
+            action,
+            image,
+            data_sha256,
+            reason,
+        } => (
+            "blind_calc_box",
+            vec![
+                ("dataset", json!(dataset)),
+                ("action", json!(action)),
+                ("image", json!(image)),
+                ("data_sha256", json!(data_sha256)),
+                ("reason", json!(reason)),
+            ],
         ),
         BlindRecord::Approve {
             method,
@@ -450,6 +484,7 @@ fn free_text(r: &BlindRecord) -> &'static [&'static str] {
         BlindRecord::Receive { .. } => &["stop_reason"],
         BlindRecord::Run { .. } => &[],
         BlindRecord::CheckRefused { .. } => &["reason"],
+        BlindRecord::CalcBox { .. } => &[],
         BlindRecord::Approve { .. } => &["touch"],
         BlindRecord::Keys { .. } => &["touch"],
         BlindRecord::Refresh { .. } => &["rows", "suspended"],

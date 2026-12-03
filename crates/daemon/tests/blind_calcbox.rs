@@ -11,19 +11,18 @@
 
 #[path = "common/bins.rs"]
 mod bins;
+#[path = "common/calcbox.rs"]
+mod calcbox_fx;
 #[path = "../../shield/tests/common/mod.rs"]
 mod common;
 
+use calcbox_fx::{add_image, public_hex, seams, shield_manifest, OTHER_SEED, SEED};
 use saiife_audit::{ChainWriter, WriterOptions};
-use saiife_boxhost::image::ubuntu::UBUNTU_CLOUD_FPR;
-use saiife_boxhost::image::{
-    image_id, sign, Manifest, ManifestBoot, ManifestPin, ManifestUbuntu, ManifestVmm,
-    Store as ImageStore, SHIELD_CALC,
-};
+use saiife_boxhost::image::sign;
 use saiife_boxhost::pins::sha256_file;
-use saiife_daemon::blind::calc::{self, HeldSnapshot, CALC_SEAM};
+use saiife_daemon::blind::calc::{self, Calculator, HeldSnapshot};
 use saiife_daemon::blind::calcbox::{
-    BoxError, BOX_UNAVAILABLE_TEXT, BOX_UNSIGNED_LABEL, CH_SEAM, IDLE_SEAM, IMAGE_STALE_TEXT,
+    BoxError, BOX_UNAVAILABLE_TEXT, BOX_UNSIGNED_LABEL, IDLE_SEAM, IMAGE_STALE_TEXT,
     UNSIGNED_LOCKED_TEXT, WAIT_SEAM,
 };
 use saiife_daemon::box_images::ImagePaths;
@@ -35,34 +34,15 @@ use saiife_shield::calc_proto::{CalcAnswer, CalcJob, CALC_JOB_VERSION};
 use saiife_shield::schema::DatasetName;
 use saiife_shield::snapshot::hash_file;
 use serde_json::Value;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BALANCE: &str = "SELECT SUM(i.amount) AS owed, c.credit_limit FROM invoices i \
     JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1 AND i.status = 'open'";
 
-/// The release key of these tests (plan 52's test seed).
-const SEED: [u8; 32] = [7u8; 32];
-/// A key nobody trusts.
-const OTHER_SEED: [u8; 32] = [9u8; 32];
-
 /// The env seams are process-wide: one test at a time.
 static SEAMS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Every knob a test may set, cleared before each.
-const KNOBS: &[&str] = &[
-    "FAKE_CH_CALC_PONG_BUMP",
-    "FAKE_CH_CALC_HANG_JOB",
-    "FAKE_CH_EXIT_AT_START",
-    "FAKE_CH_STDERR",
-    IDLE_SEAM,
-    WAIT_SEAM,
-    "SAIIFE_TEST_CALCBOX_NO_KVM",
-    "SAIIFE_TEST_BOX_ROOT",
-    "SAIIFE_TEST_BLIND_NO_LANDLOCK",
-];
 
 fn scratch() -> tempfile::TempDir {
     let base = std::env::var_os("SAIIFE_TEST_TMP")
@@ -77,17 +57,6 @@ fn scratch() -> tempfile::TempDir {
 
 fn landlock() -> bool {
     saiife_system::sandbox::landlock_abi() > 0
-}
-
-fn hex(c: char) -> String {
-    c.to_string().repeat(64)
-}
-
-fn public_hex(seed: &[u8; 32]) -> String {
-    sign::public_key(seed)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 struct World {
@@ -116,78 +85,6 @@ impl Default for Opts {
             calc: format!("image_keys = [\"{}\"]\n", public_hex(&SEED)),
             signer: Some(SEED),
         }
-    }
-}
-
-/// The seams of every test, pointed into `root`.
-fn seams(root: &Path) {
-    for k in KNOBS {
-        std::env::remove_var(k);
-    }
-    let fake_ch = bins::built(
-        "saiife-fake-ch",
-        "cargo build -p saiife-boxhost --features fake --bin saiife-fake-ch",
-    );
-    std::env::set_var(CH_SEAM, &fake_ch);
-    std::env::set_var("FAKE_CH_CALC_GUEST", bins::saiife());
-    std::env::set_var(CALC_SEAM, bins::saiife());
-    std::env::set_var("SAIIFE_TEST_CALCBOX_RAW_DATA", "1");
-    let t = root.join("tools");
-    std::fs::create_dir_all(&t).unwrap();
-    let qemu = t.join("qemu-img");
-    std::fs::write(
-        &qemu,
-        "#!/bin/sh\nfor a in \"$@\"; do prev=$last; last=$a; done\necho qcow > \"$prev\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&qemu, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::env::set_var("SAIIFE_TOOL_QEMU_IMG", &qemu);
-    let kvm = root.join("kvm");
-    std::fs::write(&kvm, b"").unwrap();
-    std::env::set_var("SAIIFE_TEST_KVM", &kvm);
-    let data = root.join("data");
-    std::fs::create_dir_all(data.join("saiife/vmm")).unwrap();
-    std::fs::write(data.join("saiife/vmm/CLOUDHV.fd"), b"fw").unwrap();
-    std::env::set_var("XDG_DATA_HOME", &data);
-}
-
-/// A shield-calc manifest for a raw image with digest `sha`.
-fn shield_manifest(sha: &str, built_at: &str) -> Manifest {
-    let none = || ManifestPin {
-        version: "none".into(),
-        sha256: "none".into(),
-    };
-    Manifest {
-        version: 1,
-        id: image_id(sha),
-        sha256: sha.to_string(),
-        virtual_gib: 2,
-        actual_bytes: 13,
-        built_at: built_at.into(),
-        builder: "saiife 0.0.0".into(),
-        recipe_sha256: hex('d'),
-        ubuntu: ManifestUbuntu {
-            release: "release-20261017".into(),
-            image_sha256: hex('e'),
-            sums_signer: UBUNTU_CLOUD_FPR.into(),
-        },
-        vmm: ManifestVmm {
-            ch_version: "v0".into(),
-            ch_sha256: hex('1'),
-            fw_version: "v0".into(),
-            fw_sha256: hex('2'),
-        },
-        saiife: ManifestPin {
-            version: "0.0.0".into(),
-            sha256: hex('3'),
-        },
-        claude: none(),
-        agents: Default::default(),
-        capabilities: vec![SHIELD_CALC.into()],
-        packages: Vec::new(),
-        images: Vec::new(),
-        boot: ManifestBoot::Firmware,
-        signature: None,
     }
 }
 
@@ -256,21 +153,6 @@ fn world(o: Opts) -> World {
         image,
         ds: "crm".parse().unwrap(),
     }
-}
-
-/// A shield image in the store; its id.
-fn add_image(root: &Path, paths: &ImagePaths, content: &str, signer: Option<[u8; 32]>) -> String {
-    let raw = root.join("shield.raw");
-    std::fs::write(&raw, content).unwrap();
-    let mut m = shield_manifest(&sha256_file(&raw).unwrap(), "2026-12-01T00:00:00Z");
-    if let Some(seed) = signer {
-        sign::sign(&mut m, &seed);
-    }
-    let store = ImageStore::open(paths.records.clone(), paths.images.clone()).unwrap();
-    store
-        .insert(&std::fs::File::open(&raw).unwrap(), &m, None)
-        .unwrap();
-    m.id
 }
 
 impl World {
@@ -425,8 +307,17 @@ async fn first_run_boots_and_answers() {
     assert_eq!(b.image, w.image);
     assert!(matches!(b.answer, CalcAnswer::Ok { .. }), "{b:?}");
     // the same answer as stage 1's process on the same snapshot
-    let p = calc::run(&w.ctx, &held, job(10_000)).await.unwrap();
-    assert_eq!(norm(&b.answer), norm(&p));
+    let p = calc::run(
+        &w.ctx,
+        &w.ds,
+        &held,
+        job(10_000),
+        Some(&Calculator::Process),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p.calculator, Calculator::Process);
+    assert_eq!(norm(&b.answer), norm(&p.answer));
     let starts = w.actions("start");
     assert_eq!(starts.len(), 1, "{starts:?}");
     assert_eq!(starts[0]["dataset"], "crm");

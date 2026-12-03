@@ -221,11 +221,19 @@ fn every_variant() -> Vec<BlindRecord> {
             snapshot_sha256: sha('1'),
             ms: 12,
             rows_band: "10-99".into(),
-            calculator: "exact-decimal",
+            calculator: "calculator box",
+            image: Some(IMAGE.into()),
             landlock_abi: 4,
             seccomp: true,
             netns: true,
             answer_mac: Some(audit::answer_mac(&key(), ANSWER)),
+        },
+        BlindRecord::CalcBox {
+            dataset: "crm".into(),
+            action: "start",
+            image: Some(IMAGE.into()),
+            data_sha256: Some(sha('9')),
+            reason: None,
         },
         BlindRecord::CheckRefused {
             ask: "a1".into(),
@@ -288,6 +296,7 @@ async fn records_have_no_values() {
         "blind_send",
         "blind_receive",
         "blind_run",
+        "blind_calc_box",
         "blind_check_refused",
         "blind_approve",
         "blind_keys",
@@ -328,6 +337,60 @@ async fn records_have_no_values() {
         assert!(!raw.contains(&plain_sha256(t)), "a bare hash of {t:?}");
     }
 }
+
+/// R53-8: `blind_run` names its calculator and image; `blind_calc_box`
+/// holds the dataset, the action, the image, the data image's hash and a
+/// fixed reason: no path, no value, no method.
+#[tokio::test]
+async fn calculator_records() {
+    let t = scratch();
+    let f = fx(t.path());
+    for r in every_variant() {
+        audit::write(&f.ctx, 1000, "crm", r, Some(&f.index))
+            .await
+            .unwrap();
+    }
+    audit::write(
+        &f.ctx,
+        1000,
+        "crm",
+        BlindRecord::CalcBox {
+            dataset: "crm".into(),
+            action: "refused",
+            image: None,
+            data_sha256: None,
+            reason: Some("the calculator box is not available: saiife blind status says why"),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let recs = all_records(&f.audit, Scope::All);
+    let run = recs.iter().find(|r| r["kind"] == "blind_run").unwrap();
+    assert_eq!(run["calculator"], "calculator box");
+    assert_eq!(run["image"], IMAGE);
+    let boxes: Vec<_> = recs
+        .iter()
+        .filter(|r| r["kind"] == "blind_calc_box")
+        .collect();
+    assert_eq!(boxes.len(), 2, "{boxes:?}");
+    assert_eq!(boxes[0]["input"], "blind_calc_box crm");
+    assert_eq!(boxes[0]["dataset"], "crm");
+    assert_eq!(boxes[0]["action"], "start");
+    assert_eq!(boxes[0]["image"], IMAGE);
+    assert_eq!(boxes[0]["data_sha256"], sha('9'));
+    assert!(boxes[0]["reason"].is_null(), "{}", boxes[0]);
+    // A fixed reason is kept even with no index to scan it against.
+    assert_eq!(boxes[1]["action"], "refused");
+    assert!(boxes[1]["image"].is_null());
+    assert_eq!(
+        boxes[1]["reason"],
+        "the calculator box is not available: saiife blind status says why"
+    );
+    assert!(!recs.iter().any(|r| r["kind"] == "blind_log_scrubbed"));
+}
+
+const IMAGE: &str = "base-1111111111111111111111111111111111111111111111111111111111111111";
 
 /// An answer and a preview as the audit fixture keys them.
 const ANSWER: &str = "Quillfeather Brandvold owes 18,420.00 NOK across 3 open invoices.";

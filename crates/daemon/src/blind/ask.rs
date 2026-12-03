@@ -600,6 +600,9 @@ pub struct AskState {
     /// planned (the session's and this ask's): approve refuses a method
     /// that holds one (plan 48 T3 review I1).
     planned_released: Vec<String>,
+    /// The calculator the ask's first run chose, kept for its later runs
+    /// (plan 53 R53-1).
+    calculator: Option<super::calc::Calculator>,
 }
 
 /// What `methods approve` takes from an answered ask (plan 48 T3).
@@ -1125,6 +1128,7 @@ pub async fn begin(
         template: None,
         reused: None,
         planned_released: Vec::new(),
+        calculator: None,
     };
     let q = args.question;
     let lang = args.lang;

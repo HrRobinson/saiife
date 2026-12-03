@@ -16,8 +16,10 @@
 //! code (never the reason: it can name the user's words).
 //!
 //! `blind_run` holds the method's hash (or the approved id), the snapshot
-//! hash, the calculator's label and confinement, and the answer's keyed
-//! MAC ([`audit::answer_mac`]); the answer text is never logged.
+//! hash, the calculator's label, image and confinement, and the answer's
+//! keyed MAC ([`audit::answer_mac`]); the answer text is never logged. The
+//! footer names the calculator too (plan 53 R53-8), and the ask keeps the
+//! calculator its first run chose (R53-1).
 
 use super::*;
 use crate::blind::calc::{self, Outcome};
@@ -30,7 +32,6 @@ use saiife_shield::sql::IDENTIFIER_OUTPUT_REASON;
 use saiife_shield::template::{
     answer_params, empty_for_key_reason, empty_result_reason, fill, Filled,
 };
-use saiife_system::sandbox::CALC_LABEL;
 
 /// `{"run": false}` (R48-3).
 pub const STOPPED: &str = "stopped before the method ran";
@@ -84,6 +85,8 @@ pub(super) async fn run_or_stop(
             return (st, Err(e));
         }
     }
+    // R53-1: the calculator chosen at the ask's first run, kept.
+    let mut kept = st.calculator.take();
     let mut r = execute(
         ctx,
         id,
@@ -93,8 +96,10 @@ pub(super) async fn run_or_stop(
         &reply,
         &preview,
         approved.as_deref(),
+        &mut kept,
     )
     .await;
+    st.calculator = kept;
     if let Ok(Step::Answer { approvable, .. }) = &mut r {
         st.phase = AskPhase::Answered {
             draft,
@@ -177,6 +182,7 @@ async fn execute(
     reply: &PlanReply,
     preview: &Preview,
     approved: Option<&str>,
+    kept: &mut Option<calc::Calculator>,
 ) -> Result<Step, Refusal> {
     let lang = d.lang;
     let line = method_line(&preview.text, lang);
@@ -214,14 +220,26 @@ async fn execute(
         // Plan 49 T8: strict until the ask flow masks (T9).
         mask_identifiers: false,
     };
-    let answer = match calc::run(ctx, &**snap, job).await {
-        Ok(a) => a,
-        Err(text) => {
+    let ran = match calc::run(ctx, &st.dataset, &**snap, job, kept.as_ref()).await {
+        Ok(r) => r,
+        // R53-1: a run-time class, a refused step; never back to the
+        // planner (nothing is planned after the preview, R48-2).
+        Err(e @ calc::RunError::BoxUnavailable(_)) => {
+            refused_record(ctx, id, st, calc::CLASS_BOX_UNAVAILABLE).await;
+            let head = if approved.is_some() {
+                head_nothing_sent(lang)
+            } else {
+                head_no_answer(lang)
+            };
+            return Ok(Step::refused(e.class(), head, e.reason()));
+        }
+        Err(e) => {
             refused_record(ctx, id, st, "calculator_unavailable").await;
-            return Err(unavailable(text));
+            return Err(unavailable(e.reason()));
         }
     };
-    let (result, conf) = match calc::outcome(&answer) {
+    kept.get_or_insert_with(|| ran.calculator.clone());
+    let (result, conf) = match calc::outcome(&ran.answer) {
         Outcome::Ran {
             result,
             confinement,
@@ -242,7 +260,8 @@ async fn execute(
         snapshot_sha256: snap.held().sha256().to_string(),
         ms: result.ms,
         rows_band: result.row_band.clone(),
-        calculator: CALC_LABEL,
+        calculator: ran.calculator.label(),
+        image: ran.calculator.image().map(str::to_string),
         landlock_abi: conf.landlock_abi,
         seccomp: conf.seccomp,
         netns: conf.netns,
@@ -267,7 +286,12 @@ async fn execute(
         text: filled.text,
         method_line: line,
         cap_note: note,
-        footer: footer(approved, st.sent.personal_values, report.numbers, lang),
+        // R53-8: every answer names its calculator.
+        footer: format!(
+            "{} · {}",
+            footer(approved, st.sent.personal_values, report.numbers, lang),
+            ran.calculator.label()
+        ),
         checked: Checked {
             numbers: n(report.numbers),
             from_calc: n(report.from_calc),

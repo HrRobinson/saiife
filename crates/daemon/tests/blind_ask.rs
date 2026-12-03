@@ -8,6 +8,9 @@
 
 #[path = "common/bins.rs"]
 mod bins;
+#[cfg(feature = "calc-box")]
+#[path = "common/calcbox.rs"]
+mod calcbox_fx;
 #[path = "../../shield/tests/fixtures.rs"]
 mod fixtures;
 
@@ -287,6 +290,21 @@ async fn fx(root: &Path, replies: &[String]) -> Fx {
 /// [`fx`] in `mode` with `extra` dataset keys (users, approvers). Locked:
 /// the daemon is uid 999; `me` (1000) and `you` (1001) are peers.
 async fn fx_mode(root: &Path, replies: &[String], mode: Mode, extra: &str) -> Fx {
+    fx_full(root, replies, mode, extra, None).await
+}
+
+/// [`fx`] with an image store and `[blind.calc]` set to `calc` (plan 53).
+async fn fx_calc(root: &Path, replies: &[String], calc: &str) -> Fx {
+    fx_full(root, replies, Mode::Personal, "", Some(calc)).await
+}
+
+async fn fx_full(
+    root: &Path,
+    replies: &[String],
+    mode: Mode,
+    extra: &str,
+    calc: Option<&str>,
+) -> Fx {
     let audit = root.join("audit");
     std::fs::create_dir_all(&audit).unwrap();
     let state = root.join("state");
@@ -313,6 +331,7 @@ async fn fx_mode(root: &Path, replies: &[String], mode: Mode, extra: &str) -> Fx
         own_uid: if mode == Mode::Personal { OWN } else { 999 },
         own_user: "me".into(),
         vault: vault::open_with_key(Zeroizing::new([5; 32]), &state.join("vault/vault.bin")),
+        box_images: calc.map(|_| image_paths(&state)),
         ..CtxInit::minimal(handle, cfg, dirs, &state)
     }));
     calc_seam();
@@ -325,7 +344,11 @@ async fn fx_mode(root: &Path, replies: &[String], mode: Mode, extra: &str) -> Fx
     };
     f.ctx.blind.set_test_detector(Some(detector()));
     script(&f, replies);
-    set_policy(&f, &policy_text(true, extra));
+    let mut text = policy_text(true, extra);
+    if let Some(c) = calc {
+        text.push_str(&format!("\n[blind.calc]\n{c}"));
+    }
+    set_policy(&f, &text);
     let v = stage(&f).await;
     assert!(v.get("error").is_none(), "{v}");
     let v = call(&f, OP_BLIND_DATA_COMMIT, json!({"dataset": "crm"}), vec![]).await;
@@ -467,6 +490,14 @@ fn envelope_of(entry: &Value) -> Value {
 
 fn crm() -> DatasetName {
     "crm".parse().unwrap()
+}
+
+/// The image store under a state dir (plan 53).
+fn image_paths(state: &Path) -> saiife_daemon::box_images::ImagePaths {
+    saiife_daemon::box_images::ImagePaths {
+        records: state.join("image-records"),
+        images: state.join("images"),
+    }
 }
 
 /// The draft plan 44 makes of `q` on the live build (for its template key).
@@ -1521,7 +1552,7 @@ async fn answer_spec_example() {
     assert!(!line.contains("I'm") && !line.contains("#2"), "{line}");
     assert_eq!(
         step["footer"],
-        "── exact · new method · 0 personal values sent · 3/3 numbers checked"
+        "── exact · new method · 0 personal values sent · 3/3 numbers checked · calculator not in a box (weaker)"
     );
     assert_eq!(step["checked"], json!({"numbers": 3, "from_calc": 3}));
     assert!(step.get("cap_note").is_none(), "{step}");
@@ -1608,7 +1639,7 @@ async fn danish_answer() {
     assert!(line.starts_with("── metode: lagde alle"), "{line}");
     assert_eq!(
         step["footer"],
-        "── præcis · ny metode · 0 personlige værdier sendt · 2/2 tal tjekket"
+        "── præcis · ny metode · 0 personlige værdier sendt · 2/2 tal tjekket · calculator not in a box (weaker)"
     );
 }
 
@@ -1727,7 +1758,7 @@ async fn list_cap_note() {
     assert!(!text.contains("2025-01"), "{text}");
     assert_eq!(
         step["footer"],
-        "── exact · new method · 0 personal values sent · 200/200 numbers checked"
+        "── exact · new method · 0 personal values sent · 200/200 numbers checked · calculator not in a box (weaker)"
     );
 }
 
@@ -2142,9 +2173,202 @@ async fn approved_method_footer() {
     assert_eq!(
         step["footer"],
         format!(
-            "── exact · method {mid} (approved) · 0 personal values sent · 2/2 numbers checked"
+            "── exact · method {mid} (approved) · 0 personal values sent · 2/2 numbers checked \
+             · calculator not in a box (weaker)"
         )
     );
     assert_eq!(records(&f, "blind_run")[0]["method"], mid.as_str());
     assert!(outbox(&f).is_empty());
+}
+
+// ------------------------------------- plan 53: the calculator of an answer
+
+/// The calculator box seams are process-wide: the box tests run one at a
+/// time (the other tests here never read them).
+#[cfg(feature = "calc-box")]
+static BOX_SEAMS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const CALC_LABEL: &str = saiife_system::sandbox::CALC_LABEL;
+
+/// Anna Berg of Aarhus, asked and run: the answer step. `f`'s planner
+/// script is [`balance`].
+async fn run_anna(f: &Fx) -> Value {
+    let (id, _) = picked(f, Q_ANNA, 1).await;
+    answer(f, &id, json!({"run": true})).await
+}
+
+/// An answer from the labelled process: the footer and `blind_run` say
+/// [`CALC_LABEL`]; nothing says "calculator box".
+fn assert_process_answer(f: &Fx, step: &Value) {
+    assert_eq!(step["kind"], "answer", "{step}");
+    let footer = step["footer"].as_str().unwrap();
+    assert!(footer.ends_with(&format!(" · {CALC_LABEL}")), "{footer}");
+    assert!(!step.to_string().contains("calculator box"), "{step}");
+    let runs = records(f, "blind_run");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["calculator"], CALC_LABEL);
+    assert!(runs[0]["image"].is_null(), "{}", runs[0]);
+}
+
+/// R53-1 `"box"`: the method runs in the box; every surface names it and
+/// nothing says weaker.
+#[cfg(feature = "calc-box")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn box_mode_answers_from_box() {
+    let _g = BOX_SEAMS.lock().await;
+    let t = scratch();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    calcbox_fx::seams(&root);
+    let calc = format!("mode = \"box\"\n{}", calcbox_fx::trust_seed());
+    let f = fx_calc(&root, &[balance()], &calc).await;
+    if no_calc("box_mode_answers_from_box") {
+        return;
+    }
+    let state = root.join("state");
+    let image = calcbox_fx::add_image(
+        &root,
+        &image_paths(&state),
+        "shield\n",
+        Some(calcbox_fx::SEED),
+    );
+    let step = run_anna(&f).await;
+    assert_eq!(step["kind"], "answer", "{step}");
+    assert_eq!(
+        step["text"],
+        "Anna Berg owes 19,419.00 NOK across 4 invoices."
+    );
+    assert_eq!(
+        step["footer"],
+        "── exact · new method · 0 personal values sent · 2/2 numbers checked · calculator box"
+    );
+    assert!(!step.to_string().contains("weaker"), "{step}");
+    let runs = records(&f, "blind_run");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["calculator"], "calculator box");
+    assert_eq!(runs[0]["image"], image.as_str());
+    assert_eq!(records(&f, "blind_calc_box")[0]["action"], "start");
+    assert_eq!(f.ctx.blind.calcboxes.status().len(), 1);
+    f.ctx.blind.calcboxes.stop_all().await;
+    assert_eq!(calcbox_fx::box_dirs(&state), Vec::<String>::new());
+}
+
+/// R53-1 `"auto"` on a host without `/dev/kvm`: the labelled process.
+#[cfg(feature = "calc-box")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_without_kvm_is_labelled() {
+    let _g = BOX_SEAMS.lock().await;
+    let t = scratch();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    calcbox_fx::seams(&root);
+    std::env::set_var(saiife_daemon::blind::calcbox::NO_KVM_SEAM, "1");
+    let calc = format!("mode = \"auto\"\n{}", calcbox_fx::trust_seed());
+    let f = fx_calc(&root, &[balance()], &calc).await;
+    if no_calc("auto_without_kvm_is_labelled") {
+        std::env::remove_var(saiife_daemon::blind::calcbox::NO_KVM_SEAM);
+        return;
+    }
+    let state = root.join("state");
+    calcbox_fx::add_image(
+        &root,
+        &image_paths(&state),
+        "shield\n",
+        Some(calcbox_fx::SEED),
+    );
+    let step = run_anna(&f).await;
+    std::env::remove_var(saiife_daemon::blind::calcbox::NO_KVM_SEAM);
+    assert_process_answer(&f, &step);
+    assert!(f.ctx.blind.calcboxes.status().is_empty());
+    assert_eq!(calcbox_fx::box_dirs(&state), Vec::<String>::new());
+}
+
+/// R53-4 in `"auto"`: an image whose guest speaks another job version is
+/// stopped and the answer comes from the labelled process.
+#[cfg(feature = "calc-box")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_image_falls_back_labelled() {
+    let _g = BOX_SEAMS.lock().await;
+    let t = scratch();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    calcbox_fx::seams(&root);
+    std::env::set_var("FAKE_CH_CALC_PONG_BUMP", "1");
+    let calc = format!("mode = \"auto\"\n{}", calcbox_fx::trust_seed());
+    let f = fx_calc(&root, &[balance()], &calc).await;
+    if no_calc("stale_image_falls_back_labelled") {
+        std::env::remove_var("FAKE_CH_CALC_PONG_BUMP");
+        return;
+    }
+    let state = root.join("state");
+    calcbox_fx::add_image(
+        &root,
+        &image_paths(&state),
+        "shield\n",
+        Some(calcbox_fx::SEED),
+    );
+    let step = run_anna(&f).await;
+    std::env::remove_var("FAKE_CH_CALC_PONG_BUMP");
+    assert_process_answer(&f, &step);
+    let refused = records(&f, "blind_calc_box");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["action"], "refused");
+    assert_eq!(
+        refused[0]["reason"],
+        saiife_daemon::blind::calcbox::IMAGE_STALE_TEXT
+    );
+    assert_eq!(calcbox_fx::box_dirs(&state), Vec::<String>::new());
+}
+
+/// R53-1 `"box"` with no image: refused with `box_unavailable` and its
+/// fixed reason; nothing ran and the planner never sees the class.
+#[cfg(feature = "calc-box")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn box_mode_refuses_without_box() {
+    let _g = BOX_SEAMS.lock().await;
+    let t = scratch();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    calcbox_fx::seams(&root);
+    let calc = format!("mode = \"box\"\n{}", calcbox_fx::trust_seed());
+    let f = fx_calc(&root, &[balance()], &calc).await;
+    let step = run_anna(&f).await;
+    assert_box_refused(&f, &step, saiife_daemon::blind::calcbox::NO_IMAGE_TEXT);
+    assert!(f.ctx.blind.calcboxes.status().is_empty());
+    assert_eq!(
+        calcbox_fx::box_dirs(&root.join("state")),
+        Vec::<String>::new()
+    );
+}
+
+/// A `box_unavailable` refusal: no `blind_run`, a `blind_check_refused`
+/// with the class, no method line (nothing ran), and the one planner
+/// request is the one before the preview: none after it, none naming the
+/// class.
+fn assert_box_refused(f: &Fx, step: &Value, reason: &str) {
+    assert_refused(step, "box_unavailable", reason);
+    assert_eq!(step["head"], ask::head_no_answer(Lang::En), "{step}");
+    assert!(step["method_line"].is_null(), "{step}");
+    assert!(records(f, "blind_run").is_empty());
+    let r = records(f, "blind_check_refused");
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["reason"], "box_unavailable");
+    let ob = outbox(f);
+    assert_eq!(ob.len(), 1, "the planner was asked again: {ob:?}");
+    assert!(!ob.iter().any(|e| e.to_string().contains("box_unavailable")));
+    assert!(!saiife_shield::firewall::PLANNER_ERROR_CLASSES.contains(&"box_unavailable"));
+}
+
+/// Built without `calc-box`: `"box"` refuses with `NOT_BUILT_TEXT`;
+/// `"auto"` answers from the labelled process.
+#[cfg(not(feature = "calc-box"))]
+#[tokio::test]
+async fn not_built_refuses_box_mode() {
+    let t = scratch();
+    let f = fx_calc(t.path(), &[balance()], "mode = \"box\"\n").await;
+    let step = run_anna(&f).await;
+    assert_box_refused(&f, &step, saiife_daemon::blind::calcbox::NOT_BUILT_TEXT);
+    let t = scratch();
+    let f = fx_calc(t.path(), &[balance()], "mode = \"auto\"\n").await;
+    if no_calc("not_built_refuses_box_mode") {
+        return;
+    }
+    let step = run_anna(&f).await;
+    assert_process_answer(&f, &step);
 }
