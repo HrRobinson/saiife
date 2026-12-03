@@ -1,13 +1,13 @@
 //! Plan 43 T6: the keyed-hash known-value index, its Bloom filter (R43-9)
 //! and the allow list (R43-10).
 //!
-//! `index.bin`: a 32-byte header (`SAIIFEKI`, u32 version 1, u64 entry
+//! `index.bin`: a 32-byte header (`SAIIFEKI`, u32 version 2, u64 entry
 //! count, 12 zero bytes; little-endian), then sorted, distinct 16-byte
 //! entries `HMAC-SHA-256(key, domain ‖ 0x00 ‖ normalized)[..16]`. `domain`
 //! is `n` for identifier and quasi values (and entity full names), `p` for
 //! free-text phrases.
 //!
-//! `index.bloom`: a 24-byte header (`SAIIFEKB`, u32 version 1, u64 bit
+//! `index.bloom`: a 24-byte header (`SAIIFEKB`, u32 version 2, u64 bit
 //! count, u32 hash count; little-endian), then the bit array (bit `i` is bit
 //! `i % 8` of byte `i / 8`). 20 bits per entry (at least 64, rounded up to a
 //! multiple of 64), 14 hashes by double hashing: `h1` is entry bytes 0..8,
@@ -88,7 +88,9 @@ pub const DEFAULT_RUN_BYTES: usize = 64 << 20;
 
 const INDEX_MAGIC: &[u8; 8] = b"SAIIFEKI";
 const BLOOM_MAGIC: &[u8; 8] = b"SAIIFEKB";
-const VERSION: u32 = 1;
+/// 2 since security review 2026-12-03 (M1): allow words enter the index,
+/// so an index built before (version 1) refuses to open: rebuild it.
+const VERSION: u32 = 2;
 const ALLOW_VERSION: u32 = 1;
 const HEADER: u64 = 32;
 const BLOOM_HEADER: u64 = 24;
@@ -1031,8 +1033,11 @@ impl KnownIndex {
 
 // --------------------------------------------------------------- allow ----
 
-/// The words that pass the firewall and never enter the index: normalized
-/// schema words, aliases and the k-floor public values.
+/// Normalized schema words, aliases and the k-floor public values: the
+/// words a schema name or public value of an envelope must be, and the
+/// words whose digits are no number hit (`address2`). Since security
+/// review 2026-12-03 (M1) they neither stay out of the index nor switch
+/// the known-value scan off.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct AllowList {
     pub words: BTreeSet<String>,

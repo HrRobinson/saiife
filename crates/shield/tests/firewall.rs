@@ -2318,3 +2318,111 @@ fn plain_schema_names_pass_the_scans() {
     );
     assert!(h.is_empty(), "{h:?}");
 }
+
+/// M1 review: the scans read a name as text (`_` a space, words capitalized),
+/// so a snake_case header of a person's name or a phone number is found,
+/// on the part that holds it, for table and column names alike; all the
+/// names go to the detector in one call.
+#[test]
+fn snake_case_names_are_read_as_text() {
+    let f = fx_with(|s| {
+        let t = s.tables.iter_mut().find(|t| t.name == "invoices").unwrap();
+        t.alias = Some("bo_hansen".into());
+        let t = s.tables.iter_mut().find(|t| t.name == "customers").unwrap();
+        let c = t.columns.iter_mut().find(|c| c.name == "city").unwrap();
+        c.alias = Some("anna_berg_sales".into());
+        let c = t.columns.iter_mut().find(|c| c.name == "segment").unwrap();
+        c.alias = Some("c_12345678".into());
+    });
+    struct Counting(ListDetector, std::sync::atomic::AtomicUsize);
+    impl NameDetector for Counting {
+        fn detect(&self, text: &str) -> Result<Vec<NameSpan>, DetectError> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0.detect(text)
+        }
+    }
+    let det = Counting(
+        ListDetector::new(&[
+            ("Anna Berg", SpanLabel::Person),
+            ("Bo Hansen", SpanLabel::Person),
+        ]),
+        std::sync::atomic::AtomicUsize::new(0),
+    );
+    let w = fw(&f, &det, &[]);
+    let mut s = session(&f);
+    let e = envelope(
+        &f,
+        &mut s,
+        &draft(Lang::En, "How many customers are there?", vec![]),
+    );
+    let h = hits(
+        w.with(Lang::En, Some(&e), |x| x.check_outgoing(&e, Lang::En))
+            .unwrap(),
+    );
+    let cust = e
+        .schema
+        .tables
+        .iter()
+        .position(|t| t.name == "customers")
+        .unwrap();
+    let inv = e
+        .schema
+        .tables
+        .iter()
+        .position(|t| t.name == "bo_hansen")
+        .unwrap();
+    let col = |name: &str| {
+        let ci = e.schema.tables[cust]
+            .columns
+            .iter()
+            .position(|c| c.name == name)
+            .unwrap();
+        format!("schema.tables[{cust}].columns[{ci}].name")
+    };
+    let on = |part: &str, kind: &str| {
+        h.iter()
+            .find(|x| x.part == part && x.kind == kind)
+            .map(|x| x.span)
+    };
+    assert_eq!(
+        on(&col("anna_berg_sales"), "name"),
+        Some(Some((0, 9))),
+        "{h:?}"
+    );
+    assert_eq!(
+        on(&format!("schema.tables[{inv}].name"), "name"),
+        Some(Some((0, 9))),
+        "{h:?}"
+    );
+    assert!(on(&col("c_12345678"), "pattern:phone").is_some(), "{h:?}");
+    // The question and the synthetic texts are their own calls; every name
+    // of the schema is one more.
+    let calls = det.1.load(std::sync::atomic::Ordering::SeqCst);
+    let free = e
+        .synthetic
+        .values()
+        .flatten()
+        .flat_map(|r| r.values())
+        .filter(|v| v.is_string())
+        .count();
+    assert_eq!(calls, 1 + free + 1, "{calls}");
+}
+
+/// M1: incoming method text has no allow-list pass either: a schema word
+/// that is a rare value is a leak there too.
+#[test]
+fn incoming_allow_word_that_is_a_value_is_a_leak() {
+    let f = fx_with(|s| {
+        let t = s.tables.iter_mut().find(|t| t.name == "customers").unwrap();
+        let c = t.columns.iter_mut().find(|c| c.name == "city").unwrap();
+        c.alias = Some(RARE_LAST.into());
+    });
+    let nodet = none();
+    let w = fw(&f, &nodet, &[]);
+    let v = w
+        .with(Lang::En, None, |x| {
+            x.check_incoming(&[("method", &format!("SELECT {RARE_LAST} FROM customers"))])
+        })
+        .unwrap();
+    assert!(kinds(&hits(v)).contains(&"known_value"));
+}
