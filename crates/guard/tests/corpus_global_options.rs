@@ -52,7 +52,6 @@ const GIT_GLOBALS: &[&str] = &[
     "--attr-source=HEAD",
     "--attr-source HEAD",
     "--exec-path",
-    "--exec-path=/usr/lib/git-core",
     "-p",
     "--paginate",
     "-P",
@@ -210,7 +209,6 @@ fn a_git_setting_off_the_inert_list_fails_closed() {
         "git -c init.defaultBranch=main init",
         "git -c commit.gpgsign=false commit -m x",
         "git -c core.quotepath=off status",
-        "git -c pull.rebase=false pull",
         "git -c protocol.version=2 fetch",
         "git --config-env=user.name=NAME status",
     ] {
@@ -231,12 +229,123 @@ fn git_environment_that_runs_programs_fails_closed() {
         "GIT_EXEC_PATH=/tmp/x git status",
         "env GIT_PAGER=x git log",
         "sudo GIT_CONFIG_GLOBAL=/tmp/cfg git status",
+        // Off the allowlist, not only the variables known to run programs.
+        "PAGER='sh -c x' git log",
+        "EDITOR='sh -c x' git commit",
+        "VISUAL='sh -c x' git commit",
+        "SSH_ASKPASS=/tmp/x git fetch",
+        "HOME=/tmp/x git status",
+        "XDG_CONFIG_HOME=/tmp/x git status",
+        "GIT_DIR=/tmp/x/.git git status",
+        "GIT_COMMON_DIR=/tmp/x git status",
+        // The pager variables pass only with the pager off for good.
+        "GIT_PAGER=x git -P -p log",
+        "GIT_PAGER=x git -C --no-pager log",
+        // `+=` sets the variable too (to the value, when it was unset).
+        "GIT_CONFIG_COUNT+=1 GIT_CONFIG_KEY_0+=alias.x GIT_CONFIG_VALUE_0+='!git reset --hard' git x",
+        "GIT_PAGER+='sh -c x' git log",
+        "GIT_ALLOW_PROTOCOL=ext git clone 'ext::sh -c x' d",
     ] {
         assert_deny(&e, cmd);
     }
-    for cmd in ["GIT_TRACE=1 git status", "LANG=C git log", "GIT_PAGER=x ls"] {
+    for cmd in [
+        "GIT_TRACE=1 git status",
+        "GIT_TRACE2_PERF=1 git status",
+        "LANG=C git log",
+        "LC_ALL=C TZ=UTC NO_COLOR=1 git log",
+        "GIT_TERMINAL_PROMPT=0 git fetch",
+        "GIT_PAGER=x ls",
+        "GIT_PAGER=cat git --no-pager log",
+        "PAGER=cat git -P log",
+    ] {
         assert_allow(&e, cmd);
     }
+}
+
+#[test]
+fn git_environment_names_ignore_case() {
+    let e = engine();
+    for cmd in [
+        "git_pager='sh -c x' git log",
+        "Git_Config_Parameters=\"'core.pager'='x'\" git log",
+        "export git_dir=/tmp/x; git status",
+    ] {
+        assert_deny(&e, cmd);
+    }
+    assert_allow(&e, "lang=C git log");
+}
+
+#[test]
+fn git_environment_set_earlier_on_the_line_fails_closed() {
+    let e = engine();
+    for cmd in [
+        "export GIT_CONFIG_PARAMETERS=\"'alias.x'='reset --hard'\"; git x",
+        "export GIT_PAGER='rm -rf ~'; git log",
+        "export GIT_PAGER='rm -rf ~' && git status",
+        "declare -x GIT_SSH_COMMAND='sh -c x'; git fetch",
+        "typeset -x EDITOR='sh -c x'; git commit",
+        "readonly GIT_DIR=/tmp/x; git status",
+        "X=1; export X; git status",
+        "GIT_PAGER='rm -rf ~'; git log",
+        "PAGER='sh -c x'\ngit log",
+        "builtin export HOME=/tmp/x; git status",
+        "read GIT_PAGER < f; git log",
+        "printf -v GIT_PAGER x; git log",
+        "export $v; git status",
+        "source ./env.sh; git status",
+        ". ./env.sh; git status",
+        "eval \"export GIT_PAGER=x\"; git log",
+        // A command that runs git sees what is set in front of it.
+        "GIT_PAGER='rm -rf ~' bash -c 'git log'",
+        "export GIT_PAGER=x; bash -c 'git log'",
+        "export GIT_PAGER=x; (git log)",
+        "export GIT_PAGER=x; ls; git log",
+        "export GIT_PAGER+=x; git log",
+        "GIT_PAGER+=x; git log",
+    ] {
+        assert_deny(&e, cmd);
+    }
+    for cmd in [
+        "export LANG=C; git log",
+        "export GIT_TRACE=1 LC_ALL=C; git status",
+        "export GIT_PAGER=cat; git --no-pager log",
+        // Not git: nothing reads it.
+        "export GIT_PAGER=x; ls",
+        "echo GIT_PAGER=x; git status",
+        // A shell variable git cannot read: not exported, and lower case.
+        "branch=feature; git checkout \"$branch\"",
+        "while read f; do git add \"$f\"; done < list.txt",
+        "msg=$(date); git commit -m \"$msg\"",
+        // eval's own segments are judged with what they set.
+        "eval git status",
+    ] {
+        assert_allow(&e, cmd);
+    }
+}
+
+#[test]
+fn a_word_that_may_vanish_before_the_git_subcommand_does_not_hide_it() {
+    let e = engine();
+    for cmd in [
+        "git $x reset --hard",
+        "git ${x} clean -fdx",
+        "git $(true) reset --hard",
+    ] {
+        assert_deny(&e, cmd);
+    }
+}
+
+#[test]
+fn git_exec_path_with_a_directory_fails_closed() {
+    let e = engine();
+    for cmd in [
+        "git --exec-path=/tmp/x status",
+        "git --exec-path=/usr/lib/git-core log",
+        "git --exec-path= status",
+    ] {
+        assert_deny(&e, cmd);
+    }
+    assert_allow(&e, "git --exec-path");
 }
 
 #[test]

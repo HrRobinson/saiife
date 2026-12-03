@@ -722,9 +722,12 @@ fn find(words: &[Option<Tok>], out: &mut Out) {
 }
 
 /// `git [global options] rm|mv|checkout|restore …`. `-C DIR` moves where
-/// the operands are relative to.
+/// the operands are relative to. `--work-tree=DIR` may too: git reads them
+/// against the top of the work tree when the shell is outside it, so they
+/// are judged both ways.
 fn git(words: &[Option<Tok>], out: &mut Out) {
     let mut dir: Option<String> = None;
+    let mut tree: Option<String> = None;
     let mut i = 0;
     while let Some(w) = words.get(i) {
         let Some(t) = w else {
@@ -738,22 +741,35 @@ fn git(words: &[Option<Tok>], out: &mut Out) {
                 }
                 i += 2;
             }
-            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
-            | "--super-prefix" => i += 2,
+            "--work-tree" => {
+                if let Some(Some(d)) = words.get(i + 1) {
+                    tree = Some(under(dir.as_deref(), *d).0);
+                }
+                i += 2;
+            }
+            _ if t.s.starts_with("--work-tree=") => {
+                if let Some(d) = t.strip_prefix("--work-tree=") {
+                    tree = Some(under(dir.as_deref(), d).0);
+                }
+                i += 1;
+            }
+            "-c" | "--git-dir" | "--namespace" | "--config-env" | "--super-prefix"
+            | "--attr-source" => i += 2,
             s if s.starts_with('-') => i += 1,
             _ => break,
         }
     }
-    let dir = dir.as_deref();
     let sub = words.get(i).copied().flatten().map(|t| t.s);
     let rest = words.get(i + 1..).unwrap_or(&[]);
-    match sub {
-        Some("rm") | Some("restore") => rm_like(rest, out, dir),
-        Some("mv") => mv_like(rest, out, dir),
-        // Every operand may be a path checkout overwrites; a branch or
-        // ref name (`main`, `-b feature`) matches no path rule.
-        Some("checkout") => rm_like(rest, out, dir),
-        _ => {}
+    for base in std::iter::once(dir.as_deref()).chain(tree.as_deref().map(Some)) {
+        match sub {
+            Some("rm") | Some("restore") => rm_like(rest, out, base),
+            Some("mv") => mv_like(rest, out, base),
+            // Every operand may be a path checkout overwrites; a branch or
+            // ref name (`main`, `-b feature`) matches no path rule.
+            Some("checkout") => rm_like(rest, out, base),
+            _ => {}
+        }
     }
 }
 
@@ -1597,9 +1613,29 @@ mod tests {
         );
         assert_eq!(
             ops("git --git-dir .git --work-tree . mv a b"),
-            vec![r("a"), w("a"), r("b"), w("b")]
+            vec![
+                r("a"),
+                w("a"),
+                r("b"),
+                w("b"),
+                r("./a"),
+                w("./a"),
+                r("./b"),
+                w("./b")
+            ]
         );
         assert_eq!(ops("git -C sub status"), vec![]);
+        // The two-word `--attr-source` takes its value, not the subcommand.
+        assert_eq!(ops("git --attr-source HEAD rm f"), vec![w("f")]);
+        // `--work-tree`: as written and against the work tree.
+        assert_eq!(
+            ops("git --git-dir=/r --work-tree=/home/u checkout -f -- .bashrc"),
+            vec![w(".bashrc"), w("/home/u/.bashrc")]
+        );
+        assert_eq!(
+            ops("git -C a --work-tree b rm f"),
+            vec![w("a/f"), w("a/b/f")]
+        );
     }
 
     #[test]

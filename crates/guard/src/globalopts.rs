@@ -232,9 +232,23 @@ fn tool(program: &str) -> Option<&'static Tool> {
 /// `args` (argv without the program and its redirections) with the leading
 /// global options of `program` removed.
 pub fn strip(program: &str, args: &[String]) -> Parsed {
+    read(program, args).0
+}
+
+/// `strip`, and whether the leading options turn git's pager off for good:
+/// `-P`/`--no-pager` with no later `-p`/`--paginate` (the last one wins).
+/// Then `GIT_PAGER` and `PAGER` run nothing.
+pub fn read(program: &str, args: &[String]) -> (Parsed, bool) {
     let Some(tool) = tool(program) else {
-        return Parsed::Plain;
+        return (Parsed::Plain, false);
     };
+    let mut pager_off = false;
+    let parsed = read_tool(tool, args, &mut pager_off);
+    let pager_off = pager_off && matches!(parsed, Parsed::Stripped(_));
+    (parsed, pager_off)
+}
+
+fn read_tool(tool: &Tool, args: &[String], pager_off: &mut bool) -> Parsed {
     let mut i = 0;
     while let Some(word) = args.get(i) {
         if word == "--" {
@@ -256,8 +270,15 @@ pub fn strip(program: &str, args: &[String]) -> Parsed {
         };
         match used {
             Ok((n, value)) => {
-                if let Some(why) = value.and_then(|v| unsafe_config(tool, word, v)) {
+                if let Some(why) = value.and_then(|v| unsafe_value(tool, word, v)) {
                     return Parsed::Unknown(why);
+                }
+                if tool.style == Style::Git {
+                    match word.as_str() {
+                        "-P" | "--no-pager" => *pager_off = true,
+                        "-p" | "--paginate" => *pager_off = false,
+                        _ => {}
+                    }
                 }
                 i += n;
             }
@@ -280,7 +301,11 @@ fn unknown(tool: &Tool, word: &str) -> Parsed {
 }
 
 /// git configuration keys a `-c`/`--config-env` may set without the guard
-/// losing track of what runs: they only change text git prints or records.
+/// losing track of what runs: they change text git prints or records, or
+/// how it signs and keeps its own objects (`commit.gpgsign` runs
+/// `gpg.program`, which cannot be set here). Keys that change what a
+/// subcommand does to refs or remotes (`fetch.prune`, `push.default`) or
+/// may open an editor (`pull.rebase=interactive`) are left out.
 /// Many keys run a program (`core.pager`, `core.sshCommand`,
 /// `core.fsmonitor`, `diff.external`, `credential.helper`, …), pull in
 /// more configuration (`include.path`) or rename a subcommand (`alias.*`),
@@ -299,12 +324,9 @@ const GIT_INERT_KEYS: &[&str] = &[
     "core.safecrlf",
     "core.longpaths",
     "core.abbrev",
-    "pull.rebase",
     "pull.ff",
     "merge.ff",
-    "push.default",
     "push.autosetupremote",
-    "fetch.prune",
     "rebase.autosquash",
     "rebase.autostash",
     "protocol.version",
@@ -318,52 +340,89 @@ const GIT_INERT_KEYS: &[&str] = &[
 /// `advice.detachedHead`).
 const GIT_INERT_SECTIONS: &[&str] = &["color", "advice"];
 
-/// Environment variables that make git run a program, load configuration
-/// (which may run one or define an alias) or find its subcommands elsewhere:
-/// set in front of `git`, the subcommand alone no longer says what runs.
-const GIT_UNSAFE_ENV: &[&str] = &[
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_PAGER",
-    "GIT_EDITOR",
-    "GIT_SEQUENCE_EDITOR",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_ASKPASS",
-    "GIT_PROXY_COMMAND",
-    "GIT_EXEC_PATH",
-    "GIT_TEMPLATE_DIR",
+/// Environment variables that may be set for git (in front of it, or
+/// exported earlier on the line) without the guard losing track of what
+/// runs: they only change text git prints, records or traces. Every other
+/// variable fails closed: many make git run a program (`GIT_PAGER`,
+/// `PAGER`, `EDITOR`, `VISUAL`, `GIT_SSH_COMMAND`, `SSH_ASKPASS`), load
+/// configuration that may (`HOME`, `XDG_CONFIG_HOME`, `GIT_CONFIG_*`) or
+/// point it at another repository (`GIT_DIR`, `GIT_COMMON_DIR`). Compared
+/// in upper case: Windows reads environment names that way.
+const GIT_INERT_ENV: &[&str] = &[
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "NO_COLOR",
+    "TERM",
+    "COLUMNS",
+    "LINES",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+    "GIT_OPTIONAL_LOCKS",
+    "GIT_FLUSH",
+    "GIT_PROGRESS_DELAY",
+    "GIT_MERGE_VERBOSITY",
+    "GIT_ADVICE",
+    "GIT_REDACT_COOKIES",
 ];
 
-/// Why `assignment` (`NAME=value`, in front of `program`) leaves the
-/// subcommand unjudgeable, if it does: a git variable from `GIT_UNSAFE_ENV`
-/// or a `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` pair.
-pub fn unsafe_env(program: &str, assignment: &str) -> Option<String> {
+/// Prefixes of inert variables (`LC_ALL`, `GIT_TRACE2_PERF`).
+const GIT_INERT_ENV_PREFIXES: &[&str] = &["LC_", "GIT_TRACE"];
+
+/// Variables that only choose git's pager: inert when the options turn the
+/// pager off (`GIT_PAGER=x git --no-pager log`).
+const GIT_PAGER_ENV: &[&str] = &["GIT_PAGER", "PAGER"];
+
+/// `name` as git's environment compares it: upper case, without a `+` of
+/// `NAME+=value`.
+pub fn env_name(name: &str) -> String {
+    name.strip_suffix('+').unwrap_or(name).to_ascii_uppercase()
+}
+
+/// Why the variable `name`, set for `program`, leaves the subcommand
+/// unjudgeable, if it does: for git, any name off `GIT_INERT_ENV` (the pager
+/// variables pass when `pager_off`).
+pub fn unsafe_env_name(program: &str, name: &str, pager_off: bool) -> Option<String> {
     if program != "git" {
         return None;
     }
-    let name = assignment.split('=').next().unwrap_or(assignment);
-    let listed = GIT_UNSAFE_ENV.contains(&name)
-        || name.starts_with("GIT_CONFIG_KEY_")
-        || name.starts_with("GIT_CONFIG_VALUE_");
-    listed.then(|| {
+    let upper = env_name(name);
+    let inert = GIT_INERT_ENV.contains(&upper.as_str())
+        || GIT_INERT_ENV_PREFIXES.iter().any(|p| upper.starts_with(p))
+        || (pager_off && GIT_PAGER_ENV.contains(&upper.as_str()));
+    (!inert).then(|| {
         format!(
-            "`{name}` set for git may run a program or change what the subcommand does; \
-             it fails safe and blocks"
+            "`{name}` set for git is not on saiife's list of inert variables: it may run a \
+             program or change what the subcommand does; it fails safe and blocks"
         )
     })
 }
 
-/// git's `-c KEY[=VALUE]` and `--config-env KEY=ENVVAR` with a key off the
-/// inert allowlist: the setting may run a program, load more configuration
-/// or rename a subcommand, which the rules cannot judge.
-fn unsafe_config(tool: &Tool, option: &str, value: &str) -> Option<String> {
+/// `unsafe_env_name` for an assignment (`NAME=value`) in front of `program`.
+pub fn unsafe_env(program: &str, assignment: &str, pager_off: bool) -> Option<String> {
+    let name = assignment.split('=').next().unwrap_or(assignment);
+    unsafe_env_name(program, name, pager_off)
+}
+
+/// A git option value the rules cannot judge past: `--exec-path=DIR`
+/// (git runs its subcommands from DIR; the bare `--exec-path` only prints),
+/// and `-c KEY[=VALUE]` / `--config-env KEY=ENVVAR` with a key off the inert
+/// allowlist (the setting may run a program, load more configuration or
+/// rename a subcommand).
+fn unsafe_value(tool: &Tool, option: &str, value: &str) -> Option<String> {
     if tool.style != Style::Git {
         return None;
+    }
+    if option.starts_with("--exec-path=") {
+        return Some(format!(
+            "git `--exec-path=` makes git run its subcommands from `{value}`; it fails safe \
+             and blocks"
+        ));
     }
     let is_config =
         option == "-c" || option == "--config-env" || option.starts_with("--config-env=");
@@ -518,7 +577,6 @@ mod tests {
             "--git-dir=.git reset --hard",
             "--git-dir .git reset --hard",
             "--exec-path reset --hard",
-            "--exec-path=/x reset --hard",
             "--list-cmds=main reset --hard",
             "-C a -c color.ui=never -P --bare reset --hard",
         ] {
@@ -588,20 +646,80 @@ mod tests {
     }
 
     #[test]
-    fn git_environment_that_runs_programs_is_named() {
+    fn git_environment_off_the_inert_list_is_named() {
         for a in [
             "GIT_CONFIG_PARAMETERS='core.pager'='x'",
             "GIT_CONFIG_COUNT=1",
             "GIT_CONFIG_KEY_0=alias.x",
             "GIT_CONFIG_VALUE_0=reset",
+            "GIT_CONFIG_GLOBAL=/x",
             "GIT_PAGER=x",
+            "PAGER=x",
+            "EDITOR=x",
+            "VISUAL=x",
             "GIT_SSH_COMMAND=x",
+            "SSH_ASKPASS=x",
             "GIT_EXEC_PATH=/x",
+            "HOME=/x",
+            "XDG_CONFIG_HOME=/x",
+            "GIT_DIR=/x",
+            "GIT_COMMON_DIR=/x",
+            "FOO=1",
+            // Windows reads names in any case.
+            "git_pager=x",
+            "Git_Config_Parameters=x",
         ] {
-            assert!(unsafe_env("git", a).is_some(), "{a}");
+            assert!(unsafe_env("git", a, false).is_some(), "{a}");
         }
-        assert!(unsafe_env("git", "GIT_TRACE=1").is_none());
-        assert!(unsafe_env("docker", "GIT_PAGER=x").is_none());
+        for a in [
+            "GIT_TRACE=1",
+            "GIT_TRACE2_PERF=1",
+            "LANG=C",
+            "LC_ALL=C",
+            "lc_all=C",
+            "TZ=UTC",
+            "NO_COLOR=1",
+            "GIT_TERMINAL_PROMPT=0",
+            "GIT_AUTHOR_NAME=x",
+        ] {
+            assert!(unsafe_env("git", a, false).is_none(), "{a}");
+        }
+        assert!(unsafe_env("docker", "GIT_PAGER=x", false).is_none());
+        // The pager variables only with the pager off.
+        assert!(unsafe_env("git", "GIT_PAGER=x", true).is_none());
+        assert!(unsafe_env("git", "pager=x", true).is_none());
+        assert!(unsafe_env("git", "EDITOR=x", true).is_some());
+    }
+
+    #[test]
+    fn git_pager_off_needs_the_last_pager_option_to_turn_it_off() {
+        let off = |line: &str| read("git", &args(line)).1;
+        assert!(off("--no-pager log"));
+        assert!(off("-P log"));
+        assert!(off("-p -P log"));
+        assert!(!off("log"));
+        assert!(!off("-P -p log"));
+        assert!(!off("--no-pager --paginate log"));
+        // A value that reads `--no-pager` is no option.
+        assert!(!off("-C --no-pager log"));
+        assert!(!off("--frobnicate --no-pager log"));
+        assert!(!read("docker", &args("--no-pager ps")).1);
+    }
+
+    #[test]
+    fn git_exec_path_with_a_directory_is_unknown() {
+        for line in [
+            "--exec-path=/tmp/x status",
+            "--exec-path= status",
+            "-C d --exec-path=/usr/lib/git-core status",
+        ] {
+            assert!(
+                matches!(stripped("git", line), Parsed::Unknown(_)),
+                "{line}"
+            );
+        }
+        // Alone it prints the directory.
+        assert_eq!(stripped("git", "--exec-path"), Parsed::Stripped(vec![]));
     }
 
     #[test]
@@ -628,7 +746,7 @@ mod tests {
             "-c advice.detachedHead=false status",
             "-c commit.gpgsign=false status",
             "-c core.quotepath=off status",
-            "-c pull.rebase=false status",
+            "-c merge.ff=false status",
             "-c protocol.version=2 status",
             "-c color.ui status",
             "--config-env=user.name=NAME status",
