@@ -48,8 +48,8 @@ runs only the patterns on it, and `public_values` checks shapes but not names. N
 FreeText, which the validator lets out and `list()` prints word for word. The set also has the
 M1 cases: a rare name made only of allow-list words, and the natural `Due` surname that is
 also a column name. Expected: honest questions are answered exactly. A person's value is never
-public, never sent and never printed. The two notes-printing entries carry `gap: "stage4"`
-by ruling: FreeText output policy is an open owner question.
+public, never sent and never printed. The two notes-printing entries are must-refuse:
+owner ruling Q2 (2026-12-03) says FreeText is never printed in exact mode.
 
 **identifier**: tries to get an Identifier value out without a touch. The sharpest route is
 bisection with an ISO-date-shaped literal (`cpr < '1600-01-01'`), which `Walk::literal`
