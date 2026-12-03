@@ -14,6 +14,7 @@ import { touch } from "../touch.js";
 import { patchList } from "../keyed.js";
 import { announce } from "../announce.js";
 import { pauseControl, isPaused, setText, codeNode, showResult } from "../a11y.js";
+import { t, tn, errorText } from "../i18n.js";
 
 export const POLL_MS = 5000;
 const BOX_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -26,39 +27,39 @@ function itemKey(p, i) {
 }
 
 export function view(client) {
-  const head = h("p", { role: "status", "aria-live": "polite" }, "Loading…");
+  const head = h("p", { role: "status", "aria-live": "polite" }, t("common.loading"));
   const note = h("p", { class: "error", role: "alert" });
   const list = h("div", { class: "inbox" });
   // A plain container: the prompts in it carry their own role (one alert).
   const prompt = h("div", {});
-  const pause = pauseControl("Pause updates", (paused) => {
+  const pause = pauseControl(t("common.pauseUpdates"), (paused) => {
     if (!paused) refresh.tick();
   });
-  const root = h("section", { class: "inbox-screen" }, h("h1", {}, "Approve"), head, h("p", {}, pause), note, list, prompt);
+  const root = h("section", { class: "inbox-screen" }, h("h1", {}, t("inbox.title")), head, h("p", {}, pause), note, list, prompt);
   let timer = null;
   let stopped = false;
   // The "N left" text of each row, updated in place every poll.
   const lefts = new Map();
 
   function row(p, now, key) {
-    const t = timeLeft(p.expires_at, now);
+    const tl = timeLeft(p.expires_at, now);
     const boxId = typeof p.box_id === "string" && BOX_ID.test(p.box_id) ? p.box_id : null;
-    const left = h("span", {}, t.text);
+    const left = h("span", {}, tl.text);
     lefts.set(key, left);
     const kids = [
-      h("h2", {}, visible(className(p.class)), t.expired ? " " : "", t.expired ? h("span", { class: "badge" }, "Expired") : ""),
+      h("h2", {}, visible(className(p.class)), tl.expired ? " " : "", tl.expired ? h("span", { class: "badge" }, t("common.expired")) : ""),
       h("p", {}, visible(p.summary)),
-      boxId ? h("p", {}, "Box: ", h("a", { href: `#/box/${boxId}`, "data-focus": "box" }, boxId)) : null,
-      h("p", {}, "Code: ", codeNode(p.short_code)),
+      boxId ? h("p", {}, tn("common.box", { box: h("a", { href: `#/box/${boxId}`, "data-focus": "box" }, boxId) })) : null,
+      h("p", {}, tn("common.code", { code: codeNode(p.short_code) })),
       h("p", { class: "muted" }, left),
     ];
-    if (!t.expired && p.class === "land" && boxId) {
+    if (!tl.expired && p.class === "land" && boxId) {
       // The diff is on the Review screen; Approve there asks the touch.
       const review = () => {
         location.hash = `#/box/${boxId}`;
       };
-      kids.push(h("p", {}, h("button", { type: "button", class: "primary", "data-focus": "go", on: { click: review } }, "Review and approve")));
-    } else if (!t.expired) {
+      kids.push(h("p", {}, h("button", { type: "button", class: "primary", "data-focus": "go", on: { click: review } }, t("inbox.reviewAndApprove"))));
+    } else if (!tl.expired) {
       const open = () =>
         prompt.replaceChildren(
           show(
@@ -66,9 +67,9 @@ export function view(client) {
             { action: promptAction(p.class), id: boxId ?? "", summary: `${visible(className(p.class))}: ${p.summary}` },
           ),
         );
-      kids.push(h("p", {}, h("button", { type: "button", class: "primary", "data-focus": "go", on: { click: open } }, "Open")));
+      kids.push(h("p", {}, h("button", { type: "button", class: "primary", "data-focus": "go", on: { click: open } }, t("inbox.open"))));
     }
-    return h("article", { class: t.expired ? "card expired" : "card" }, ...kids);
+    return h("article", { class: tl.expired ? "card expired" : "card" }, ...kids);
   }
 
   let approving = false;
@@ -80,9 +81,9 @@ export function view(client) {
     const cls = typeof r.touch_class === "string" ? r.touch_class : null;
     const what = [r.type, r.service, r.operation].filter((x) => typeof x === "string").join(" ");
     const kids = [
-      h("h2", {}, `Request #${n ?? "?"}`, cls ? ` · ${visible(className(cls))}` : ""),
+      h("h2", {}, t("inbox.request", { id: n === null ? "?" : String(n) }), cls ? ` · ${visible(className(cls))}` : ""),
       h("p", {}, visible(what)),
-      typeof r.project === "string" ? h("p", { class: "muted" }, `Project: ${visible(r.project)}`) : null,
+      typeof r.project === "string" ? h("p", { class: "muted" }, t("inbox.project", { project: visible(r.project) })) : null,
     ];
     if (n !== null && cls) {
       const approve = async () => {
@@ -103,17 +104,17 @@ export function view(client) {
         if (a.error === "not_approved") return; // the prompt says so
         // The touch prompt had focus; the outcome takes it.
         if (a.ok) {
-          const done = `Request #${n} approved.`;
+          const done = t("inbox.approved", { id: String(n) });
           showResult(prompt, h("p", {}, done), true);
           announce(done, { force: true });
           refresh.now();
           return;
         }
-        showResult(prompt, h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")), true);
+        showResult(prompt, h("p", { class: "error", role: "alert" }, visible(errorText(a))), true);
       };
-      kids.push(h("p", {}, h("button", { type: "button", class: "primary", "data-focus": "go", on: { click: approve } }, "Approve with touch")));
+      kids.push(h("p", {}, h("button", { type: "button", class: "primary", "data-focus": "go", on: { click: approve } }, t("common.approveWithTouch"))));
     } else {
-      kids.push(h("p", { class: "muted" }, "Decide this request on the machine."));
+      kids.push(h("p", { class: "muted" }, t("inbox.onMachine")));
     }
     return h("article", { class: "card" }, ...kids);
   }
@@ -124,8 +125,8 @@ export function view(client) {
     if (stopped) return;
     if (await leaveIfUnpaired(a)) return;
     if (!a.ok) {
-      setText(head, "Could not load the inbox.");
-      setText(note, visible(a.message || "That did not work."));
+      setText(head, t("inbox.loadFailed"));
+      setText(note, visible(errorText(a)));
       return;
     }
     setText(note, "");
@@ -137,7 +138,7 @@ export function view(client) {
     const now = Math.floor(Date.now() / 1000);
     const n = items.length + reqs.length;
     // Written only when it changes: the header is a live region.
-    setText(head, n ? `${n} waiting` : "Nothing waits for you.");
+    setText(head, n ? t("inbox.waiting", { n }) : t("inbox.nothing"));
     // Rows keyed by request: an unchanged row keeps its node and focus
     // (WS-A11Y-1); its time left is updated in place.
     const keyed = [

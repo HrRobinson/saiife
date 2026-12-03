@@ -2,7 +2,8 @@
 // nodes only, through the h() it is given. Every path and line is hostile:
 // the renderer passes them through visible(), never resolves a path and
 // never makes a link.
-import { visible, plural } from "./format.js";
+import { visible } from "./format.js";
+import { t } from "./i18n.js";
 
 export const MAX_LINES = 2000;
 
@@ -144,9 +145,9 @@ function num(x) {
 function title(f) {
   const a = f.oldPath;
   const b = f.newPath;
-  if (a === null && b === null) return "(no name)";
-  if (a === null) return `${visible(b)} (new)`;
-  if (b === null) return `${visible(a)} (deleted)`;
+  if (a === null && b === null) return t("diff.noName");
+  if (a === null) return t("diff.new", { path: visible(b) });
+  if (b === null) return t("diff.deleted", { path: visible(a) });
   if (a !== b) return `${visible(a)} → ${visible(b)}`;
   return visible(b);
 }
@@ -165,7 +166,7 @@ export function render(files, h, { maxLines = MAX_LINES } = {}) {
     const name = title(f);
     const headId = `diff-file-${fi}`;
     const kids = [h("h2", { class: "path", id: headId }, name)];
-    if (f.binary) kids.push(h("p", { class: "muted" }, "binary"));
+    if (f.binary) kids.push(h("p", { class: "muted" }, t("diff.binary")));
     let cut = 0;
     for (const hk of f.hunks) {
       const take = Math.min(Math.max(0, maxLines - shown), hk.lines.length);
@@ -180,15 +181,14 @@ export function render(files, h, { maxLines = MAX_LINES } = {}) {
       }
       shown += take;
       // A scroller the keyboard can reach and scroll (WS-A11Y-10).
-      kids.push(h("div", { class: "hunk", tabindex: 0, role: "group", "aria-label": `Changes in ${name}` }, h("pre", {}, rows)));
+      kids.push(h("div", { class: "hunk", tabindex: 0, role: "group", "aria-label": t("diff.changesIn", { name }) }, h("pre", {}, rows)));
     }
-    if (cut > 0) kids.push(h("p", { class: "muted" }, `${plural(cut, "line")} not shown.`));
+    if (cut > 0) kids.push(h("p", { class: "muted" }, t("diff.linesCut", { n: cut })));
     hidden += cut;
     nodes.push(h("section", { class: "diff", role: "region", "aria-labelledby": headId }, kids));
   }
   if (hidden > 0) {
-    const what = hidden === 1 ? "1 more line is" : `${hidden} more lines are`;
-    nodes.push(h("p", { class: "muted" }, `${what} not shown here.`));
+    nodes.push(h("p", { class: "muted" }, t("diff.moreHidden", { n: hidden })));
   }
   return { nodes, shownLines: shown, hiddenLines: hidden };
 }

@@ -1,9 +1,11 @@
 // Pure helpers for the overview and steer screens. No DOM.
+import { t, num } from "./i18n.js";
+import { dec1 } from "./format.js";
 
 export const TASK_PREVIEW_CHARS = 140;
 export const MAX_STEER_BYTES = 4096;
 
-const gb = (mb) => (mb / 1024).toFixed(1);
+const gb = (mb) => dec1(mb / 1024);
 
 // "N running · M queued · K free slots": the overview's live header. It
 // changes only when the boxes do, so a screen reader is not told the same
@@ -11,7 +13,7 @@ const gb = (mb) => (mb / 1024).toFixed(1);
 export function countsLine(ov) {
   const boxes = Array.isArray(ov?.boxes) ? ov.boxes : [];
   const n = (s) => boxes.filter((b) => b.state === s).length;
-  return [`${n("running")} running`, `${n("queued")} queued`, `${ov?.slots_free ?? 0} free slots`].join(" · ");
+  return t("overview.counts", { running: n("running"), queued: n("queued"), free: Number(ov?.slots_free ?? 0) });
 }
 
 // "CPU x% · RAM a/b GB", or "" when load is null. Shown outside the live
@@ -19,7 +21,8 @@ export function countsLine(ov) {
 export function loadLine(ov) {
   const l = ov?.load;
   if (!l) return "";
-  return [`CPU ${l.cpu_pct}%`, `RAM ${gb(l.mem_used_mb)}/${gb(l.mem_total_mb)} GB`].join(" · ");
+  const cpu = num(Number(l.cpu_pct) / 100, { style: "percent", maximumFractionDigits: 2 });
+  return t("overview.load", { cpu, used: gb(l.mem_used_mb), total: gb(l.mem_total_mb) });
 }
 
 // "N running · M queued · K free slots · CPU x% · RAM a/b GB"; load may be null.
@@ -48,13 +51,13 @@ export function showsRuntime(box) {
 }
 
 const DONE = {
-  "lockdown.on": "Lockdown is on. Every agent is stopped.",
-  "box.reorder": "The queue order is saved.",
+  "lockdown.on": "overview.doneLockdown",
+  "box.reorder": "overview.doneReorder",
 };
 
 // What the overview says after an action the daemon accepted.
 export function doneText(action) {
-  return Object.hasOwn(DONE, action) ? DONE[action] : "Done.";
+  return t(Object.hasOwn(DONE, action) ? DONE[action] : "overview.done");
 }
 
 // Where a card links to, or null.
@@ -82,7 +85,7 @@ export function byteLength(s) {
 // "12 / 4096 bytes"; over reports whether the text is too long.
 export function counter(s) {
   const n = byteLength(s);
-  return { text: `${n} / ${MAX_STEER_BYTES} bytes`, over: n > MAX_STEER_BYTES };
+  return { text: t("common.byteCount", { n, max: MAX_STEER_BYTES }), over: n > MAX_STEER_BYTES };
 }
 
 // The machine command for a refused action, or null when none is known.

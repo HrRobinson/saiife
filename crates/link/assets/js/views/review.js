@@ -2,7 +2,7 @@
 // Approve and Revise ask this browser's passkey (touch.js, plan 31).
 // One box.diff answer is shown as is; the renderer caps it at 2000 lines.
 import { h } from "../dom.js";
-import { visible, short, plural } from "../format.js";
+import { visible, short } from "../format.js";
 import { ACTIONS, outcome } from "../actions.js";
 import { Client } from "../wire.js";
 import { parse, render as renderDiff } from "../diff.js";
@@ -11,29 +11,31 @@ import { leaveIfUnpaired } from "../unpaired.js";
 import { touch, pendingLand } from "../touch.js";
 import { announce } from "../announce.js";
 import { showResult } from "../a11y.js";
+import { t, tn, num, errorText } from "../i18n.js";
 
-const message = (a) => visible(a.message || "That did not work.");
+const message = (a) => visible(errorText(a));
 
 function statusOf(f) {
   const s = f.status;
-  if (s === "added") return "added";
-  if (s === "deleted") return "deleted";
-  if (s && typeof s === "object" && s.renamed) return `renamed from ${visible(s.renamed.from)}`;
-  return "modified";
+  if (s === "added") return t("review.added");
+  if (s === "deleted") return t("review.deleted");
+  if (s && typeof s === "object" && s.renamed) return t("review.renamed", { from: visible(s.renamed.from) });
+  return t("review.modified");
 }
 
 function fileRow(f) {
-  const counts = f.binary ? "binary" : `+${Number(f.added) || 0} −${Number(f.removed) || 0}`;
+  const counts = f.binary ? t("review.binary") : `+${num(Number(f.added) || 0)} −${num(Number(f.removed) || 0)}`;
   return h("li", {}, h("code", {}, visible(f.path)), ` · ${statusOf(f)} · ${counts}`);
 }
 
-function testsLine(t) {
-  if (!t) return h("p", { class: "muted" }, "No test results.");
-  const failed = Number(t.failed) || 0;
+function testsLine(r) {
+  if (!r) return h("p", { class: "muted" }, t("review.noTests"));
+  const failed = Number(r.failed) || 0;
   return h(
     "p",
     { class: failed > 0 ? "error" : "" },
-    `Tests: ${Number(t.passed) || 0} passed, ${failed} failed, ${Number(t.skipped) || 0} skipped · ${visible(t.summary)}`,
+    // The summary is the machine's text, put in as it came (escaped).
+    t("review.tests", { passed: Number(r.passed) || 0, failed, skipped: Number(r.skipped) || 0, summary: visible(r.summary) }),
   );
 }
 
@@ -48,7 +50,7 @@ function guardNote(g) {
   return h(
     "p",
     { class: "banner", role: "note" },
-    h("span", { class: "badge", title: GUARD_SKIPPED }, "guard skipped"),
+    h("span", { class: "badge", title: GUARD_SKIPPED }, t("review.guardSkipped")),
     " ",
     GUARD_SKIPPED.charAt(0).toUpperCase() + GUARD_SKIPPED.slice(1),
   );
@@ -69,19 +71,19 @@ function digest(sha) {
 
 // `credentials` is navigator.credentials unless a test hands in a fake.
 export function view(client, id, { credentials } = {}) {
-  const head = h("div", {}, h("p", { role: "status", "aria-live": "polite" }, "Loading the diff…"));
+  const head = h("div", {}, h("p", { role: "status", "aria-live": "polite" }, t("review.loading")));
   const body = h("div", {});
   // A plain container: what goes in it carries its own role (one alert).
   const out = h("div", {});
-  const approve = h("button", { type: "button", class: "primary", disabled: true }, "Approve with touch");
-  const reject = h("button", { type: "button", class: "danger", disabled: true }, "Reject");
-  const reviseBtn = h("button", { type: "button", "aria-expanded": "false" }, "Revise");
+  const approve = h("button", { type: "button", class: "primary", disabled: true }, t("review.approve"));
+  const reject = h("button", { type: "button", class: "danger", disabled: true }, t("review.reject"));
+  const reviseBtn = h("button", { type: "button", "aria-expanded": "false" }, t("review.revise"));
   const note = h("textarea", { id: "revise-comment", name: "comment", rows: 3 });
-  const submitRevise = h("button", { type: "submit", class: "primary" }, "Send for revision");
+  const submitRevise = h("button", { type: "submit", class: "primary" }, t("review.reviseSend"));
   const reviseForm = h(
     "form",
     {},
-    h("label", { for: "revise-comment" }, "What should the box change?"),
+    h("label", { for: "revise-comment" }, t("review.reviseLabel")),
     note,
     h("p", {}, submitRevise),
   );
@@ -111,7 +113,7 @@ export function view(client, id, { credentials } = {}) {
     if (inFlight) return;
     inFlight = true;
     buttons();
-    out.replaceChildren(h("p", { class: "muted" }, "Working…"));
+    out.replaceChildren(h("p", { class: "muted" }, t("common.working")));
     let a;
     touched = false;
     const mount = (n) => {
@@ -154,16 +156,16 @@ export function view(client, id, { credentials } = {}) {
 
   approve.addEventListener("click", () => {
     if (sha === null) return;
-    run(ACTIONS.land, { id, diff_sha256: sha }, "Land the box's changes", () => {
-      const done = "The machine accepted the request.";
+    run(ACTIONS.land, { id, diff_sha256: sha }, t("touch.whatLand"), () => {
+      const done = t("review.accepted");
       result(h("p", {}, done));
       announce(done, { force: true });
     });
   });
   reject.addEventListener("click", () => {
     if (!loaded || inFlight) return;
-    if (!window.confirm("Discard this box's work?")) return;
-    run(ACTIONS.discard, { id }, "Discard the box's work", () => {
+    if (!window.confirm(t("review.confirmDiscard"))) return;
+    run(ACTIONS.discard, { id }, t("review.summaryDiscard"), () => {
       location.hash = "#/overview";
     });
   });
@@ -176,8 +178,8 @@ export function view(client, id, { credentials } = {}) {
     ev.preventDefault();
     const comment = note.value;
     if (comment.trim() === "") return;
-    run(ACTIONS.revise, { id, comment }, "Send the box back with a comment", () => {
-      const done = "The box is working on it.";
+    run(ACTIONS.revise, { id, comment }, t("review.summaryRevise"), () => {
+      const done = t("review.revising");
       result(h("p", {}, done));
       announce(done, { force: true });
     });
@@ -188,7 +190,7 @@ export function view(client, id, { credentials } = {}) {
     if (left) return;
     if (await leaveIfUnpaired(a)) return;
     if (!a.ok) {
-      head.replaceChildren(h("p", { class: "error", role: "alert" }, `Could not load the diff. ${message(a)}`));
+      head.replaceChildren(h("p", { class: "error", role: "alert" }, t("review.loadFailed", { why: message(a) })));
       return;
     }
     const d = a.result || {};
@@ -197,8 +199,8 @@ export function view(client, id, { credentials } = {}) {
     const guard = guardNote(d.guard);
     const kids = [
       ...(guard ? [guard] : []),
-      h("p", {}, `Base commit `, h("code", {}, short(visible(d.base_commit))), " · Diff ", sha === null ? "?" : digest(sha)),
-      h("p", {}, `${plural(files.length, "file")} changed`),
+      h("p", {}, tn("review.baseCommit", { commit: h("code", {}, short(visible(d.base_commit))), digest: sha === null ? "?" : digest(sha) })),
+      h("p", {}, t("review.filesChanged", { files: t("review.files", { n: files.length }) })),
       h("ul", { class: "files" }, files.map(fileRow)),
       testsLine(d.tests),
     ];
@@ -207,8 +209,8 @@ export function view(client, id, { credentials } = {}) {
         h(
           "p",
           { class: "banner", role: "note" },
-          "The diff is larger than 2 MB; review the rest on the machine: ",
-          h("code", {}, `saiife box diff ${id}`),
+          // The command is never translated.
+          tn("review.truncated", { command: h("code", {}, `saiife box diff ${id}`) }),
         ),
       );
     }
@@ -223,8 +225,8 @@ export function view(client, id, { credentials } = {}) {
   return h(
     "section",
     { class: "review" },
-    h("h1", {}, `Review ${visible(id)}`),
-    h("p", {}, h("a", { href: "#/overview" }, "Back to the overview")),
+    h("h1", {}, t("review.title", { id: visible(id) })),
+    h("p", {}, h("a", { href: "#/overview" }, t("common.backToOverview"))),
     head,
     body,
     reviseForm,

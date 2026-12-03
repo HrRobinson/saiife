@@ -77,6 +77,10 @@ pub static ASSETS: &[Asset] = &[
     asset!("js/keyed.js"),
     asset!("js/announce.js"),
     asset!("js/a11y.js"),
+    asset!("js/i18n.js"),
+    asset!("js/i18n/locales.js"),
+    asset!("js/i18n/en.js"),
+    asset!("js/i18n/da.js"),
 ];
 
 /// The strong ETag: `"` + the first 16 hex digits of SHA-256(bytes) + `"`.
