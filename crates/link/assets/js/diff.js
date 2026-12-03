@@ -159,8 +159,12 @@ export function render(files, h, { maxLines = MAX_LINES } = {}) {
   const nodes = [];
   let shown = 0;
   let hidden = 0;
-  for (const f of files) {
-    const kids = [h("h3", { class: "path" }, title(f))];
+  for (const [fi, f] of files.entries()) {
+    // h2: a file sits right under the Review screen's h1. The file is one
+    // region, labelled by its heading; its hunks are groups inside it.
+    const name = title(f);
+    const headId = `diff-file-${fi}`;
+    const kids = [h("h2", { class: "path", id: headId }, name)];
     if (f.binary) kids.push(h("p", { class: "muted" }, "binary"));
     let cut = 0;
     for (const hk of f.hunks) {
@@ -171,14 +175,16 @@ export function render(files, h, { maxLines = MAX_LINES } = {}) {
       if (hk.header !== null) rows.push(h("span", { class: "hh" }, visible(hk.header) + "\n"));
       for (let i = 0; i < take; i++) {
         const l = hk.lines[i];
-        rows.push(h("span", { class: CLASS[l.kind] }, `${num(l.oldNo)} ${num(l.newNo)} ${l.kind}${visible(l.text)}\n`));
+        // Line numbers are for the eye; a screen reader reads the change.
+        rows.push(h("span", { class: CLASS[l.kind] }, h("span", { "aria-hidden": "true" }, `${num(l.oldNo)} ${num(l.newNo)} `), `${l.kind}${visible(l.text)}\n`));
       }
       shown += take;
-      kids.push(h("div", { class: "hunk" }, h("pre", {}, rows)));
+      // A scroller the keyboard can reach and scroll (WS-A11Y-10).
+      kids.push(h("div", { class: "hunk", tabindex: 0, role: "group", "aria-label": `Changes in ${name}` }, h("pre", {}, rows)));
     }
     if (cut > 0) kids.push(h("p", { class: "muted" }, `${plural(cut, "line")} not shown.`));
     hidden += cut;
-    nodes.push(h("section", { class: "diff" }, kids));
+    nodes.push(h("section", { class: "diff", role: "region", "aria-labelledby": headId }, kids));
   }
   if (hidden > 0) {
     const what = hidden === 1 ? "1 more line is" : `${hidden} more lines are`;

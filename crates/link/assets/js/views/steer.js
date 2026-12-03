@@ -9,62 +9,93 @@ import { counter } from "../overviewlogic.js";
 import { show } from "../touchprompt.js";
 import { leaveIfUnpaired } from "../unpaired.js";
 import { touch } from "../touch.js";
-import { poller, render as renderTerm, ENDED, UNREADABLE } from "../term.js";
+import { poller, render as renderTerm, lines as termLines, ENDED, UNREADABLE } from "../term.js";
+import { announce } from "../announce.js";
+import { pauseControl, isPaused, setText, showResult } from "../a11y.js";
 
 // The pane: one <pre> of text, no controls. Polled while the page is
-// visible, at most once per second; stops when the box's terminal ended
-// and when the page leaves this screen.
+// visible and not paused, at most once per second; stops when the box's
+// terminal ended and when the page leaves this screen. The <pre> stays
+// the same node (a labelled region the keyboard can scroll, WS-A11Y-8/10);
+// only its text changes, and only when the screen did.
 function terminal(client, id) {
-  const pre = h("div", {}, renderTerm(null, h));
+  const pre = renderTerm(null, h, { tabindex: 0, role: "region", "aria-labelledby": "term-title" });
   const note = h("p", { class: "muted", role: "status", "aria-live": "polite" }, "Loading the terminal…");
+  let shown = null;
+  const pause = pauseControl("Pause updates", (paused) => {
+    setText(note, paused ? "Updates paused." : "Read only. Updated every second.");
+    if (!paused) p.tick();
+  });
   const p = poller({
     client,
     id,
-    isVisible: () => document.visibilityState === "visible",
+    isVisible: () => document.visibilityState === "visible" && !isPaused(pause),
     onUpdate: async ({ screen, ended, failed, error }) => {
       if (error) {
         if (await leaveIfUnpaired(error)) return p.stop();
         // Stopped for good: a plain sentence. Busy: say so and keep trying.
-        note.replaceChildren(failed ? `${UNREADABLE}. ${visible(error.message || "")}`.trim() : "The terminal is busy; trying again.");
+        setText(note, failed ? `${UNREADABLE}. ${visible(error.message || "")}`.trim() : "The terminal is busy; trying again.");
         return;
       }
-      pre.replaceChildren(renderTerm(screen, h));
-      note.replaceChildren(ended ? ENDED : "Read only. Updated every second.");
+      const ls = termLines(screen);
+      const joined = ls.join("");
+      if (joined !== shown) {
+        shown = joined;
+        pre.replaceChildren(...ls);
+      }
+      // The status line is a live region: written only when it changes.
+      setText(note, ended ? ENDED : isPaused(pause) ? "Updates paused." : "Read only. Updated every second.");
     },
   });
   p.start();
   window.addEventListener("hashchange", () => p.stop(), { once: true });
-  return h("section", { class: "terminal" }, h("h2", {}, "Terminal"), pre, note);
+  // The pause button sits after the pane: nothing inside the pane can act.
+  return [h("section", { class: "terminal" }, h("h2", { id: "term-title" }, "Terminal"), pre, note), h("p", {}, pause)];
 }
 
 export function view(client, id) {
-  const input = h("textarea", { id: "steer-msg", name: "msg", rows: 4 });
-  const count = h("p", { class: "muted", "aria-live": "polite" }, counter("").text);
-  const out = h("div", { role: "status", "aria-live": "polite" });
+  // The counter is the field's description, not a live region: it would
+  // speak on every key. Going over the limit is announced once.
+  const input = h("textarea", { id: "steer-msg", name: "msg", rows: 4, "aria-describedby": "steer-count" });
+  const count = h("p", { id: "steer-count", class: "muted" }, counter("").text);
+  // A plain container: what goes in it carries its own role (one alert).
+  const out = h("div", {});
   const send = h("button", { type: "submit", class: "primary" }, "Send message");
 
   async function run(action, args, summary, okText) {
     out.replaceChildren(h("p", { class: "muted" }, "Working…"));
+    // After a touch, focus goes to the outcome (the prompt it was on is gone).
+    let touched = false;
+    const result = (node) => showResult(out, node, touched);
     let a = await client.send(action, args);
     if (await leaveIfUnpaired(a)) return;
     if (outcome(a) === "needs_touch") {
       // No open steer window: ask this browser's passkey.
-      a = await touch(client, { action, args, mount: (n) => out.replaceChildren(n) });
+      touched = true;
+      a = await touch(client, { action, args, mount: (n) => out.replaceChildren(n), retry: () => run(action, args, summary, okText) });
       if (await leaveIfUnpaired(a)) return;
       if (a.error === "not_approved") return; // the prompt says "Not approved"
-      if (a.rule === "touch_unavailable") return out.replaceChildren(show(a, { action, id, summary }));
+      if (a.rule === "touch_unavailable") return result(show(a, { action, id, summary }));
     }
     const o = outcome(a);
-    if (o === "needs_touch") return out.replaceChildren(show(a, { action, id, summary }));
-    if (o === "done") return out.replaceChildren(h("p", {}, okText));
-    out.replaceChildren(h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")));
+    if (o === "needs_touch") return result(show(a, { action, id, summary }));
+    if (o === "done") {
+      result(h("p", {}, okText));
+      announce(okText, { force: true });
+      return;
+    }
+    result(h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")));
   }
 
+  let over = false;
   input.addEventListener("input", () => {
     const c = counter(input.value);
     count.replaceChildren(c.text);
     count.className = c.over ? "error" : "muted";
     send.disabled = c.over;
+    input.setAttribute("aria-invalid", String(c.over));
+    if (c.over && !over) announce(`The message is too long: ${c.text}.`);
+    over = c.over;
   });
   const submit = (ev) => {
     ev.preventDefault();
@@ -98,7 +129,7 @@ export function view(client, id) {
       simple("Stop box", ACTIONS.stop, "Box stopped.", "danger", "Stop this box?"),
     ),
     out,
-    terminal(client, id),
+    ...terminal(client, id),
   );
 }
 

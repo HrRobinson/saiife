@@ -9,6 +9,8 @@ import { parse, render as renderDiff } from "../diff.js";
 import { show } from "../touchprompt.js";
 import { leaveIfUnpaired } from "../unpaired.js";
 import { touch, pendingLand } from "../touch.js";
+import { announce } from "../announce.js";
+import { showResult } from "../a11y.js";
 
 const message = (a) => visible(a.message || "That did not work.");
 
@@ -52,10 +54,11 @@ function guardNote(g) {
   );
 }
 
-// The digest, short; a tap shows all of it.
+// The digest, short; a tap shows all of it. Its name is the digest itself
+// (no aria-label): what a screen reader says is what the land binds to.
 function digest(sha) {
   let open = false;
-  const b = h("button", { type: "button", class: "digest", "aria-expanded": "false", "aria-label": "Show the full diff digest" }, short(visible(sha)));
+  const b = h("button", { type: "button", class: "digest", "aria-expanded": "false" }, short(visible(sha)));
   b.addEventListener("click", () => {
     open = !open;
     b.replaceChildren(open ? visible(sha) : short(visible(sha)));
@@ -68,7 +71,8 @@ function digest(sha) {
 export function view(client, id, { credentials } = {}) {
   const head = h("div", {}, h("p", { role: "status", "aria-live": "polite" }, "Loading the diff…"));
   const body = h("div", {});
-  const out = h("div", { role: "status", "aria-live": "polite" });
+  // A plain container: what goes in it carries its own role (one alert).
+  const out = h("div", {});
   const approve = h("button", { type: "button", class: "primary", disabled: true }, "Approve with touch");
   const reject = h("button", { type: "button", class: "danger", disabled: true }, "Reject");
   const reviseBtn = h("button", { type: "button", "aria-expanded": "false" }, "Revise");
@@ -86,6 +90,9 @@ export function view(client, id, { credentials } = {}) {
   let loaded = false; // the diff is on the page (Reject needs it)
   let inFlight = false; // one request at a time
   let left = false;
+  // A touch prompt had focus during the last request: its outcome takes it.
+  let touched = false;
+  const result = (node) => showResult(out, node, touched);
 
   // Approve needs the digest, Reject the diff; nothing while a request runs.
   const buttons = () => {
@@ -106,10 +113,15 @@ export function view(client, id, { credentials } = {}) {
     buttons();
     out.replaceChildren(h("p", { class: "muted" }, "Working…"));
     let a;
+    touched = false;
     const mount = (n) => {
+      touched = true;
       if (!left) out.replaceChildren(n);
     };
-    const opts = credentials ? { credentials } : {};
+    const opts = {
+      ...(credentials ? { credentials } : {}),
+      retry: () => run(action, args, summary, onDone),
+    };
     try {
       if (action === ACTIONS.land) {
         // A land always needs a touch (no steer window covers it): answer
@@ -132,18 +144,20 @@ export function view(client, id, { credentials } = {}) {
     if (left) return;
     if (await leaveIfUnpaired(a)) return;
     if (a.error === "not_approved") return; // the prompt says "Not approved"
-    if (a.rule === "touch_unavailable") return out.replaceChildren(show(a, { action, id, summary }));
+    if (a.rule === "touch_unavailable") return result(show(a, { action, id, summary }));
     const o = outcome(a);
     // A touch-level action is never shown as done here.
-    if (o === "needs_touch") return out.replaceChildren(show(a, { action, id, summary }));
+    if (o === "needs_touch") return result(show(a, { action, id, summary }));
     if (o === "done") return onDone();
-    out.replaceChildren(h("p", { class: "error", role: "alert" }, message(a)));
+    result(h("p", { class: "error", role: "alert" }, message(a)));
   }
 
   approve.addEventListener("click", () => {
     if (sha === null) return;
     run(ACTIONS.land, { id, diff_sha256: sha }, "Land the box's changes", () => {
-      out.replaceChildren(h("p", {}, "The machine accepted the request."));
+      const done = "The machine accepted the request.";
+      result(h("p", {}, done));
+      announce(done, { force: true });
     });
   });
   reject.addEventListener("click", () => {
@@ -163,7 +177,9 @@ export function view(client, id, { credentials } = {}) {
     const comment = note.value;
     if (comment.trim() === "") return;
     run(ACTIONS.revise, { id, comment }, "Send the box back with a comment", () => {
-      out.replaceChildren(h("p", {}, "The box is working on it."));
+      const done = "The box is working on it.";
+      result(h("p", {}, done));
+      announce(done, { force: true });
     });
   });
 

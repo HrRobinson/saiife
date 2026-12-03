@@ -7,14 +7,19 @@ import { templateLabel, credentialLabel, noticeText, taskCounter, checkRepo, che
 import { show } from "../touchprompt.js";
 import { leaveIfUnpaired } from "../unpaired.js";
 import { touch } from "../touch.js";
+import { announce } from "../announce.js";
+import { showResult } from "../a11y.js";
 
 export function view(client) {
   const select = h("select", { id: "spawn-template", name: "template" });
   const info = h("p", { class: "muted", "aria-live": "polite" });
   const repo = h("input", { id: "spawn-repo", name: "repo", type: "text", maxlength: 200 });
-  const task = h("textarea", { id: "spawn-task", name: "task", rows: 6 });
-  const count = h("p", { class: "muted", "aria-live": "polite" }, taskCounter("").text);
-  const out = h("div", { role: "status", "aria-live": "polite" });
+  // The counter describes the field; it is not a live region (it would
+  // speak on every key). Going over the limit is announced once.
+  const task = h("textarea", { id: "spawn-task", name: "task", rows: 6, "aria-describedby": "spawn-count" });
+  const count = h("p", { id: "spawn-count", class: "muted" }, taskCounter("").text);
+  // A plain container: what goes in it carries its own role (one alert).
+  const out = h("div", {});
   const now = h("button", { type: "button", class: "primary", disabled: true }, "Start now");
   const queue = h("button", { type: "button", disabled: true }, "Queue");
   let templates = [];
@@ -55,21 +60,41 @@ export function view(client) {
     if (templates.length === 0) out.replaceChildren(h("p", { class: "muted" }, "No templates are set up."));
   }
 
+  // Mark the field a problem is about, tie the message to it, focus it
+  // (WS-A11Y-14). null clears both fields.
+  function invalid(field, problem) {
+    repo.setAttribute("aria-invalid", String(field === repo));
+    task.setAttribute("aria-invalid", String(field === task));
+    if (field === repo) repo.setAttribute("aria-describedby", "spawn-error");
+    else repo.removeAttribute("aria-describedby");
+    task.setAttribute("aria-describedby", field === task ? "spawn-count spawn-error" : "spawn-count");
+    if (!field) return;
+    out.replaceChildren(h("p", { id: "spawn-error", class: "error", role: "alert" }, problem));
+    field.focus();
+  }
+
   async function go(startNow) {
     if (inFlight) return;
-    const problem = checkRepo(repo.value) || checkTask(task.value);
-    if (problem) return out.replaceChildren(h("p", { class: "error", role: "alert" }, problem));
+    const repoProblem = checkRepo(repo.value);
+    const taskProblem = repoProblem ? null : checkTask(task.value);
+    if (repoProblem) return invalid(repo, repoProblem);
+    if (taskProblem) return invalid(task, taskProblem);
+    invalid(null);
     inFlight = true;
     buttons(false);
     out.replaceChildren(h("p", { class: "muted" }, "Working…"));
     const args = spawnArgs(select.value, repo.value, task.value, startNow);
+    // After a touch, focus goes to the outcome (the prompt it was on is gone).
+    let touched = false;
+    const result = (node) => showResult(out, node, touched);
     let a;
     try {
       a = await client.send(ACTIONS.spawn, args);
       // A template with secrets or egress: this browser's passkey, with the
       // daemon's summary (shown through visible(): a repo may carry bidi).
       if (outcome(a) === "needs_touch") {
-        a = await touch(client, { action: ACTIONS.spawn, args, mount: (n) => out.replaceChildren(n) });
+        touched = true;
+        a = await touch(client, { action: ACTIONS.spawn, args, mount: (n) => out.replaceChildren(n), retry: () => go(startNow) });
       }
     } finally {
       inFlight = false;
@@ -83,16 +108,19 @@ export function view(client) {
       return;
     }
     if (o === "needs_touch" || a.rule === "touch_unavailable") {
-      return out.replaceChildren(show(a, { action: ACTIONS.spawn, id: "", summary: `Start a box from ${visible(args.template)} for ${visible(args.repo)}` }));
+      return result(show(a, { action: ACTIONS.spawn, id: "", summary: `Start a box from ${visible(args.template)} for ${visible(args.repo)}` }));
     }
-    out.replaceChildren(h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")));
+    result(h("p", { class: "error", role: "alert" }, visible(a.message || "That did not work.")));
   }
 
   select.addEventListener("change", describe);
+  let over = false;
   task.addEventListener("input", () => {
     const c = taskCounter(task.value);
     count.replaceChildren(c.text);
     count.className = c.over ? "error" : "muted";
+    if (c.over && !over) announce(`The task is too long: ${c.text}.`);
+    over = c.over;
   });
   now.addEventListener("click", () => go(true));
   queue.addEventListener("click", () => go(false));
