@@ -24,6 +24,8 @@ saiife-guard = { path = "../crates/guard" }
 saiife-shield = { path = "../crates/shield" }
 serde_json = "=1.0.150"
 toml = "=0.8.23"
+# wire_seal: MachineHandshake::new takes a ring SecureRandom (already in the tree via saiife-wire).
+ring = "=0.17.14"
 
 # Its own project: not part of the workspace (the root Cargo.toml excludes it).
 [workspace]
