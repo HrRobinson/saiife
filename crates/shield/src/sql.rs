@@ -92,6 +92,14 @@
 //!   `COUNT(*)`, `COUNT(col)` and `COUNT(DISTINCT col)` over an Identifier
 //!   are allowed (ruling F-j); WHERE comparisons, key-pair joins and GROUP BY
 //!   on one stay allowed when it is not output.
+//! - Red-team F-2 (CPR bisection, 2026-12-03): an Identifier value is never
+//!   order-compared. `MIN`/`MAX`/`SUM`/`AVG` over one are
+//!   `identifier_output` in every position (SELECT, HAVING, a CTE, a scalar
+//!   sub-query), and `< <= > >=` with an Identifier subject are
+//!   `identifier_output` in WHERE and HAVING (BETWEEN and LIKE have no
+//!   route). Equality (`= :pN`, `<>`, `IN`) stays. An ISO-date literal is
+//!   accepted only against a DATE value that is not an Identifier
+//!   (`literal_not_allowed` otherwise).
 //! - `GROUP BY` plain columns or date expressions; `HAVING` an AND of
 //!   `aggregate op (:pN | literal)`; `ORDER BY` any item above, ASC/DESC;
 //!   `LIMIT n` with an integer literal `n >= 1`, or (plan 49 R49-4, the
@@ -937,6 +945,17 @@ impl Cmp {
             x => x,
         }
     }
+}
+
+/// Red-team F-2 (CPR bisection): no order compare on a value of an
+/// Identifier column (`<`, `<=`, `>`, `>=`; BETWEEN and LIKE have no route
+/// in the grammar at all). Each 0/1 answer would be one bit of the value.
+/// `=`, `<>` and `IN` with a parameter stay (the owner's "compare OK").
+fn ident_range(it: &Item, cmp: Cmp) -> R<()> {
+    if it.ident && matches!(cmp, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge) {
+        return fail(ErrorClass::IdentifierOutput);
+    }
+    Ok(())
 }
 
 /// Which clause a condition sits in.
@@ -2263,6 +2282,13 @@ impl<'a> Walk<'a> {
             }
             _ => return construct(),
         };
+        // Red-team F-2 (CPR bisection): MIN / MAX (and SUM / AVG) over an
+        // Identifier return one of its values, wherever they stand (SELECT,
+        // HAVING, a CTE, a scalar sub-query): compared with a threshold,
+        // each answer is one bit of it. Only the COUNTs may take one.
+        if arg_ident && !count {
+            return fail(ErrorClass::IdentifierOutput);
+        }
         self.agg_seen = true;
         let ty = match l {
             "count" => Some(ColType::Integer),
@@ -2384,6 +2410,7 @@ impl<'a> Walk<'a> {
                     _ => return construct(),
                 };
                 let it = self.subject(subject, sc, having)?;
+                ident_range(&it, cmp)?;
                 self.operand(operand, &it, cmp, entity_ok, pinned)
             }
             Expr::InList {
@@ -2448,6 +2475,7 @@ impl<'a> Walk<'a> {
             return construct();
         }
         let it = self.subject(subject, sc, having)?;
+        ident_range(&it, cmp)?;
         if self.structural(&it) {
             return construct();
         }
@@ -2522,10 +2550,14 @@ impl<'a> Walk<'a> {
     }
 
     /// R45-4: a k-floor public value of the compared plain column, or an ISO
-    /// date.
+    /// date compared with a DATE value (red-team F-2: against a text column
+    /// such as `cpr` an ISO-shaped string is a bisection threshold).
     fn literal(&self, s: &str, partner: &Item) -> R<()> {
         if is_iso_date(s) {
-            return Ok(());
+            if partner.ty == Some(ColType::Date) && !partner.ident {
+                return Ok(());
+            }
+            return fail(ErrorClass::LiteralNotAllowed);
         }
         if let (Kind::Col, Some((t, c))) = (partner.kind, &partner.origin) {
             let key = format!("{t}.{c}");
