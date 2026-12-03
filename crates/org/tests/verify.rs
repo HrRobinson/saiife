@@ -183,8 +183,11 @@ fn genesis_ok() {
 
 #[test]
 fn genesis_from_web_rp_refused() {
+    // The owner also holds a CLI key (validate needs a grant-capable owner),
+    // but signs with the web one.
+    let c = key(RP_CLI);
     let o = key(RP_WEB);
-    let s = state(vec![member("o", Role::Owner, &[&o])], 1);
+    let s = state(vec![member("o", Role::Owner, &[&c, &o])], 1);
     let st = statement(0, "", Kind::Root, s, NOW + WEEK);
     assert_eq!(
         verify_genesis(&sign(st, &[("o", &o)]), NOW),
@@ -192,7 +195,7 @@ fn genesis_from_web_rp_refused() {
     );
 
     let o = key(RP_HUB);
-    let s = state(vec![member("o", Role::Owner, &[&o])], 1);
+    let s = state(vec![member("o", Role::Owner, &[&c, &o])], 1);
     let st = statement(0, "", Kind::Root, s, NOW + WEEK);
     assert_eq!(
         verify_genesis(&sign(st, &[("o", &o)]), NOW),
@@ -728,4 +731,165 @@ fn policy_change_needs_policy_threshold() {
         NOW
     )
     .is_ok());
+}
+
+// ---- fix round 1 ----
+
+/// `org()` with `extra` added to member `id` in the head.
+fn org_with_key(id: &str, extra: &Key) -> Org {
+    let mut o = org();
+    let mut st = o.head.statement.clone();
+    let m = st.state.members.iter_mut().find(|m| m.id == id).unwrap();
+    m.credentials.push(extra.cred.clone());
+    o.head = head_of(st);
+    o
+}
+
+#[test]
+fn owners_with_only_web_creds_below_threshold_malformed() {
+    let org = org();
+    let w = key(RP_WEB);
+    let mut s = with(&org.head.statement.state, member("o2", Role::Owner, &[&w]));
+    s.root_threshold = 2;
+    let st = next(&org.head, Kind::Root, s);
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW),
+        Err(OrgError::Malformed)
+    );
+
+    // The same with a CLI key on o2 is fine.
+    let c = key(RP_CLI);
+    let mut s = with(
+        &org.head.statement.state,
+        member("o2", Role::Owner, &[&c, &w]),
+    );
+    s.root_threshold = 2;
+    let st = next(&org.head, Kind::Root, s);
+    assert!(verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW).is_ok());
+}
+
+#[test]
+fn policy_threshold_above_signers_malformed() {
+    // Grant-capable admins and owners: o1 (cli) and a1 (app).
+    let org = org();
+    let mut s = org.head.statement.state.clone();
+    s.policy_threshold = 3;
+    let st = next(&org.head, Kind::Policy, s);
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("a1", &org.a1)]), NOW),
+        Err(OrgError::Malformed)
+    );
+
+    // An admin with only a web key does not count either.
+    let w = key(RP_WEB);
+    let mut s = with(&org.head.statement.state, member("a2", Role::Admin, &[&w]));
+    s.policy_threshold = 3;
+    let st = next(&org.head, Kind::Root, s);
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW),
+        Err(OrgError::Malformed)
+    );
+}
+
+#[test]
+fn future_issued_at_malformed() {
+    let org = org();
+    let mut st = next(
+        &org.head,
+        Kind::Roster,
+        without(&org.head.statement.state, "m1"),
+    );
+    st.issued_at = NOW + 301;
+    st.valid_from = st.issued_at;
+    assert_eq!(
+        verify_next(&org.head, &sign(st.clone(), &[("a1", &org.a1)]), NOW),
+        Err(OrgError::Malformed)
+    );
+    // Within the skew is fine.
+    st.issued_at = NOW + 300;
+    st.valid_from = st.issued_at;
+    assert!(verify_next(&org.head, &sign(st, &[("a1", &org.a1)]), NOW).is_ok());
+}
+
+#[test]
+fn valid_until_beyond_now_plus_max_malformed() {
+    let org = org();
+    let mut st = next(&org.head, Kind::Roster, org.head.statement.state.clone());
+    // A span of exactly MAX_VALIDITY, but the verifier's clock is behind.
+    st.valid_until = st.issued_at + MAX_VALIDITY;
+    let ss = sign(st.clone(), &[("a1", &org.a1)]);
+    let behind = st.issued_at - 100;
+    assert_eq!(
+        verify_next(&org.head, &ss, behind),
+        Err(OrgError::Malformed)
+    );
+    assert!(verify_next(&org.head, &ss, NOW).is_ok());
+}
+
+#[test]
+fn self_removal_that_shortens_valid_until_needs_admin() {
+    let org = org();
+    let mut st = next(
+        &org.head,
+        Kind::Roster,
+        without(&org.head.statement.state, "m1"),
+    );
+    st.valid_until = NOW + 60;
+    assert_eq!(
+        verify_next(&org.head, &sign(st.clone(), &[("m1", &org.m1)]), NOW),
+        Err(OrgError::Threshold)
+    );
+    assert!(verify_next(&org.head, &sign(st.clone(), &[("a1", &org.a1)]), NOW).is_ok());
+
+    // A moved valid_from also loses the shortcut.
+    let mut st = next(
+        &org.head,
+        Kind::Roster,
+        without(&org.head.statement.state, "m1"),
+    );
+    st.valid_from += 1;
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("m1", &org.m1)]), NOW),
+        Err(OrgError::Threshold)
+    );
+}
+
+#[test]
+fn web_signed_threshold_raise_is_web_grant() {
+    let org = org();
+    // Raising a threshold grants nothing, but a policy statement is app/CLI only.
+    let mut s = org.head.statement.state.clone();
+    s.policy_threshold = 2;
+    let st = next(&org.head, Kind::Policy, s);
+    assert_eq!(
+        verify_next(&org.head, &sign(st.clone(), &[("a1", &org.a1_web)]), NOW),
+        Err(OrgError::WebGrant)
+    );
+    assert!(verify_next(&org.head, &sign(st, &[("a1", &org.a1)]), NOW).is_ok());
+
+    // A removal carried as a root statement is refused from the web too.
+    let st = next(
+        &org.head,
+        Kind::Root,
+        without(&org.head.statement.state, "m1"),
+    );
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("a1", &org.a1_web)]), NOW),
+        Err(OrgError::WebGrant)
+    );
+}
+
+#[test]
+fn unknown_rp_id_is_touch_mismatch() {
+    let odd = key("example.com");
+    let org = org_with_key("a1", &odd);
+    let st = next(
+        &org.head,
+        Kind::Roster,
+        without(&org.head.statement.state, "m1"),
+    );
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("a1", &odd)]), NOW),
+        Err(OrgError::Touch(TouchError::Mismatch))
+    );
 }

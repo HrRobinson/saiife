@@ -5,20 +5,23 @@
 //! 0. shape: `Statement::check` and `OrgState::validate` on the incoming
 //!    state (`Malformed`), so untrusted input never reaches `preimage`;
 //! 1. chain: same org, `seq` = head + 1, `prev` = head hash (`Chain`); then
-//!    the validity window (`Malformed`);
+//!    the validity window, also bounded against `now` (`Malformed`);
 //! 2. the diff fits the kind (`Kind`);
 //! 3. every signature: the signer and credential are looked up in the
 //!    **head** state, so a key added by this statement can't sign it; rp id
 //!    `saiife.com` is always refused (`HubRp`), `workspace.saiife.com` only
-//!    signs statements that grant nothing (`WebGrant`), then the touch itself
-//!    with UV (`Touch`);
+//!    signs a `roster` statement that grants nothing (`WebGrant`; spec 6.5:
+//!    any root, policy or audit_key statement is app or CLI only), then the
+//!    touch itself with UV (`Touch`);
 //! 4. distinct signers by role reach what the diff needs (`Threshold`);
 //! 5. freshness (`Expired`).
 //!
 //! Self-removal: `Diff::self_removal_of` is set both when a member leaves and
 //! when a member only trims their own credentials or device keys. Either way
 //! that member's own signature is enough (spec 6.3), even for an admin or
-//! owner; `OrgState::validate` keeps the owners at or above `root_threshold`.
+//! owner, as long as the statement keeps the head's `valid_from` and
+//! `valid_until` (a member must not shorten the roster's life and stall org
+//! approvals). `OrgState::validate` keeps enough grant-capable owners.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -49,6 +52,8 @@ pub const RP_WEB: &str = "workspace.saiife.com";
 pub const RP_HUB: &str = "saiife.com";
 /// The longest `valid_until - issued_at`.
 pub const MAX_VALIDITY: u64 = 30 * 86_400;
+/// How far `issued_at` may lie ahead of the verifier's clock.
+pub const MAX_SKEW: u64 = 300;
 
 /// `check`, then `validate` on the carried state.
 fn check_shape(st: &Statement) -> Result<(), OrgError> {
@@ -56,26 +61,32 @@ fn check_shape(st: &Statement) -> Result<(), OrgError> {
     st.state.validate()
 }
 
-/// `valid_from <= valid_until` and `valid_until - issued_at <= MAX_VALIDITY`.
-fn check_window(st: &Statement) -> Result<(), OrgError> {
+/// `valid_from <= valid_until`, `valid_until - issued_at <= MAX_VALIDITY`,
+/// `issued_at <= now + MAX_SKEW` and `valid_until <= now + MAX_VALIDITY`.
+fn check_window(st: &Statement, now: u64) -> Result<(), OrgError> {
     let span = st
         .valid_until
         .checked_sub(st.issued_at)
         .ok_or(OrgError::Malformed)?;
-    if span > MAX_VALIDITY || st.valid_from > st.valid_until {
+    if span > MAX_VALIDITY
+        || st.valid_from > st.valid_until
+        || st.issued_at > now.saturating_add(MAX_SKEW)
+        || st.valid_until > now.saturating_add(MAX_VALIDITY)
+    {
         return Err(OrgError::Malformed);
     }
     Ok(())
 }
 
 /// Verifies one touch against `roster`: the named member must hold the
-/// asserting credential there. Returns the member.
+/// asserting credential there. `web_ok` says whether a `workspace.saiife.com`
+/// credential may sign this statement. Returns the member.
 fn verify_touch<'a>(
     roster: &'a OrgState,
     member: &str,
     asr: &Assertion,
     challenge: &[u8; 32],
-    grants: bool,
+    web_ok: bool,
 ) -> Result<&'a Member, OrgError> {
     let unknown = OrgError::Touch(TouchError::UnknownCredential);
     let m = roster
@@ -90,7 +101,7 @@ fn verify_touch<'a>(
         .ok_or(unknown)?;
     match cred.rp_id.as_str() {
         RP_HUB => return Err(OrgError::HubRp),
-        RP_WEB if grants => return Err(OrgError::WebGrant),
+        RP_WEB if !web_ok => return Err(OrgError::WebGrant),
         RP_APP | RP_CLI | RP_WEB => {}
         _ => return Err(OrgError::Touch(TouchError::Mismatch)),
     }
@@ -99,8 +110,10 @@ fn verify_touch<'a>(
 }
 
 /// Whether the distinct `signers` (id -> role in the head) cover `d`.
-fn enough(head: &OrgState, d: &Diff, signers: &BTreeMap<&str, Role>) -> bool {
-    if let Some(who) = &d.self_removal_of {
+/// `same_window`: the statement keeps the head's `valid_from`/`valid_until`,
+/// which the self-removal shortcut needs.
+fn enough(head: &OrgState, d: &Diff, same_window: bool, signers: &BTreeMap<&str, Role>) -> bool {
+    if let (Some(who), true) = (&d.self_removal_of, same_window) {
         if signers.contains_key(who.as_str()) {
             return true;
         }
@@ -123,7 +136,7 @@ pub fn verify_genesis(s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
     if st.seq != 0 || !st.prev.is_empty() {
         return Err(OrgError::Chain);
     }
-    check_window(st)?;
+    check_window(st, now)?;
     if st.kind != Kind::Root {
         return Err(OrgError::Kind);
     }
@@ -133,7 +146,7 @@ pub fn verify_genesis(s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
         match sig {
             OrgSig::Touch { member, assertion } => {
                 // Genesis creates every grant: a web credential is refused.
-                let m = verify_touch(&st.state, member, assertion, &challenge, true)?;
+                let m = verify_touch(&st.state, member, assertion, &challenge, false)?;
                 if m.role != Role::Owner {
                     return Err(OrgError::Threshold);
                 }
@@ -173,26 +186,29 @@ pub fn verify_next(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, O
     if st.org != prev.org || prev.seq.checked_add(1) != Some(st.seq) || st.prev != head.hash {
         return Err(OrgError::Chain);
     }
-    check_window(st)?;
+    check_window(st, now)?;
 
     let d = diff(&prev.state, &st.state, prev.valid_until, st.valid_until);
     if !kind_matches(st.kind, &d) {
         return Err(OrgError::Kind);
     }
 
+    // Spec 6.5: the Workspace signs only roster statements that remove power.
+    let web_ok = st.kind == Kind::Roster && !d.grants;
     let challenge = st.challenge();
     let mut signers = BTreeMap::new();
     for sig in &s.sigs {
         match sig {
             OrgSig::Touch { member, assertion } => {
-                let m = verify_touch(&prev.state, member, assertion, &challenge, d.grants)?;
+                let m = verify_touch(&prev.state, member, assertion, &challenge, web_ok)?;
                 signers.insert(m.id.as_str(), m.role);
             }
             // The recovery path is a later task; here it signs nothing.
             OrgSig::Recovery { .. } => return Err(OrgError::Threshold),
         }
     }
-    if !enough(&prev.state, &d, &signers) {
+    let same_window = st.valid_from == prev.valid_from && st.valid_until == prev.valid_until;
+    if !enough(&prev.state, &d, same_window, &signers) {
         return Err(OrgError::Threshold);
     }
 
