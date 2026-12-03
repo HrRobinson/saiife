@@ -140,7 +140,11 @@ mod tests {
     /// masked output changes nothing.
     fn mask(input: &str) -> String {
         let once = super::mask(input);
-        assert_eq!(super::mask(&once), once, "mask is not idempotent for {input:?}");
+        assert_eq!(
+            super::mask(&once),
+            once,
+            "mask is not idempotent for {input:?}"
+        );
         once
     }
 
