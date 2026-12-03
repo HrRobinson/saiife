@@ -1,6 +1,6 @@
 # First-run experience: design
 
-Date: 2026-12-03. Handoff 03. Branch `first-run` (from main 3fafd9d0).
+Date: 2026-12-03. Handoff 03. Status: approved by the composer (for the owner) 2026-12-03. Branch `first-run` (from main 3fafd9d0).
 Decisions marked **(composer)** were made by the composer session saiife-cli-44,
 which the owner asked to answer design questions under the standing rule
 "accept what is scalable and best practice". Decisions marked **(my call)** are
@@ -126,6 +126,12 @@ Run in a project directory. Steps, in order, each printing one status line:
 7. **Approval step.** See below.
 8. **Next step.** Exactly one line, the same text `saiife doctor` would give
    as its next step (shared function).
+
+**Show before write (composer).** Steps 4 and 5 print exactly what they will
+write (the config lines added, each never-rule pack's file path and rules)
+before writing it. The default is yes only when nothing existing is
+overwritten; when a write would replace existing content the default is no,
+and `--yes` / no-TTY skips that write and prints the command instead.
 
 `--yes` takes every default without asking. No TTY on stdin, or `--json`:
 behave as `--yes` for adds that only tighten (packs, the hook), but skip the
