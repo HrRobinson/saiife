@@ -28,6 +28,32 @@ fn collapse(b: &[u8]) -> Vec<u8> {
     }
 }
 
+thread_local! {
+    static CACHE: std::cell::RefCell<Vec<(Vec<String>, std::rc::Rc<Masker>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn cached(values: &[&str]) -> std::rc::Rc<Masker> {
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(i) = c
+            .iter()
+            .position(|(k, _)| k.iter().map(String::as_str).eq(values.iter().copied()))
+        {
+            let hit = c.remove(i);
+            let m = hit.1.clone();
+            c.push(hit);
+            return m;
+        }
+        let m = std::rc::Rc::new(Masker::new(values));
+        if c.len() == 16 {
+            c.remove(0);
+        }
+        c.push((values.iter().map(|v| v.to_string()).collect(), m.clone()));
+        m
+    })
+}
+
 fn run(data: &[u8]) {
     let Some((&seed, rest)) = data.split_first() else {
         return;
@@ -54,7 +80,9 @@ fn run(data: &[u8]) {
     };
     // Bound the automaton: a handful of short values.
     let values: Vec<&str> = head.split(';').take(8).filter(|v| v.len() <= 64).collect();
-    let masker = Masker::new(&values);
+    // Building a Masker compiles its regexes; mutations mostly keep line 1,
+    // so reuse the last few. Masker has no state between calls.
+    let masker = cached(&values);
 
     let whole = masker.mask_bytes(body);
 
