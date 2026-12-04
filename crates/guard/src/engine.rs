@@ -29,6 +29,7 @@ use crate::canon::{
 };
 use crate::cdtrack::RuleCwd;
 use crate::cmdexe;
+use crate::globalopts::{self, Parsed};
 use crate::globlap;
 use crate::lexer::{
     fed_script_in, fed_script_may_be_stdin, find_all_substitution_kinds, literal_word, readable,
@@ -42,6 +43,7 @@ use crate::pathrule::{ancestors_source, glob_source, Access, RuleAccess};
 use crate::payload::{fish_input, inline_payload, watch_payload, Dialects};
 use crate::prefilter::Prefilter;
 use crate::pwsh;
+use crate::shellscan;
 use crate::subst::{command_position_substitution_kind, may_expand_to_nothing};
 use crate::winpath;
 use crate::wintable::{self, Dialect};
@@ -84,6 +86,14 @@ pub(crate) const UNRESOLVED_REASON: &str = "eval of a command substitution canno
 
 /// The deny for what the PowerShell or cmd reader could not read.
 const UNREADABLE_COMMAND_PATTERN: &str = "reader-could-not-judge";
+
+/// The pack label of the deny for a global option the tool's table does not
+/// know: the engine's own policy, no loaded pack's rule.
+const GLOBAL_OPTIONS_PACK: &str = "saiifeguard.globalopts";
+
+/// The pattern of the deny for a global option the tool's table does not
+/// know (`globalopts`): the subcommand cannot be told.
+const UNKNOWN_GLOBAL_OPTION_PATTERN: &str = "unknown-global-option";
 
 /// The guarded-argument fail-safe's pattern (`command_rules_phase`).
 const GUARDED_SUBSTITUTION_PATTERN: &str = "guarded-command-substitution-argument";
@@ -726,6 +736,42 @@ impl Engine {
     /// One reading, with a budget of its own. `undecided`: this is one of
     /// several readings, because the shell is not known.
     fn reading_as(&self, raw_cmd: &str, dialect: Dialect, undecided: bool) -> Decision {
+        let seen = Rc::new(Cell::new(false));
+        let first = self.reading_pass(raw_cmd, dialect, undecided, false, &seen);
+        // A construct that may set what git reads unseen (`shellscan`) makes
+        // git's environment unknown, but only where the line was a clean
+        // allow: it never replaces a deny, an unjudged record or a timeout.
+        let clean = matches!(
+            first,
+            Decision::Allow {
+                trace: AllowTrace::NoMatch | AllowTrace::AllowRule { .. }
+            }
+        );
+        if !clean || !seen.get() {
+            return first;
+        }
+        #[cfg(test)]
+        let runs = LAST_RUNS.with(Cell::get);
+        let second = self.reading_pass(raw_cmd, dialect, undecided, true, &seen);
+        #[cfg(test)]
+        LAST_RUNS.with(|last| last.set(runs));
+        if second.is_deny() || is_timed_out(&second) {
+            second
+        } else {
+            first
+        }
+    }
+
+    /// One pass of `reading_as`. `honor_unparsed`: what `shellscan` finds
+    /// makes git's environment unknown; `seen` is set when it finds any.
+    fn reading_pass(
+        &self,
+        raw_cmd: &str,
+        dialect: Dialect,
+        undecided: bool,
+        honor_unparsed: bool,
+        seen: &Rc<Cell<bool>>,
+    ) -> Decision {
         self.path_rules();
         let start = Instant::now();
         let state = ShellState {
@@ -740,6 +786,7 @@ impl Engine {
             ifs_named: false,
             null_redirect_discards: undecided && !names_null(raw_cmd),
             saiife_vars: SaiifeVars::default(),
+            git_env: GitEnv::default(),
         };
         let clock = Clock {
             start,
@@ -747,6 +794,8 @@ impl Engine {
             last_look: false,
             lines_left: Cell::new(0),
             paths_left: Rc::default(),
+            honor_unparsed,
+            unparsed_seen: Rc::clone(seen),
             #[cfg(test)]
             runs: Cell::default(),
         };
@@ -808,6 +857,26 @@ impl Engine {
             self.vars.style() == PathStyle::Windows
                 && posix_profile_assignments(raw_cmd, &mut segments, &mut found)
         };
+        if !reader {
+            if git_env_out_of_order(raw_cmd, &segments) {
+                state.git_env.unknown = true;
+            }
+            // Noted on the first pass, applied on the second
+            // (`Engine::reading_as`): it only turns a clean allow into a deny.
+            // Nothing more to learn: the first pass has seen one, or this
+            // line inherits the flag.
+            let known = if clock.honor_unparsed {
+                state.git_env.unparsed
+            } else {
+                clock.unparsed_seen.get()
+            };
+            if !known && shellscan::unparsed_construct(raw_cmd) {
+                clock.unparsed_seen.set(true);
+                if clock.honor_unparsed {
+                    state.git_env.unparsed = true;
+                }
+            }
+        }
         null_device_words(&mut segments, dialect, state.null_redirect_discards);
         if self.vars.style() == PathStyle::Windows {
             windows_words(&mut segments, reader, dialect);
@@ -899,6 +968,8 @@ impl Engine {
             last_look: true,
             lines_left: Cell::new(max_cheap_work()),
             paths_left: Rc::new(Cell::new(max_cheap_work())),
+            honor_unparsed: cx.clock.honor_unparsed,
+            unparsed_seen: Rc::clone(&cx.clock.unparsed_seen),
             #[cfg(test)]
             runs: Cell::default(),
         };
@@ -954,12 +1025,23 @@ impl Engine {
         if cx.dialect == Dialect::Posix {
             state.saiife_vars.note(seg);
         }
+        // `export GIT_PAGER=x; git log` sets what a later git reads. Applied
+        // after the substitutions are judged: `V=$(git describe) …` runs
+        // that git before V is set.
+        let git_env_after = {
+            let mut g = state.git_env.clone();
+            g.note(seg, cx.dialect);
+            g
+        };
         // Both phases read a word's text as POSIX. The readers already made
         // segments of what a `$(…)` holds, and noted what they could not read.
         if cx.dialect == Dialect::Posix {
             match self.command_position_phase(seg, cx, state, found) {
                 Flow::Proceed => {}
-                Flow::NextSegment => return None,
+                Flow::NextSegment => {
+                    state.git_env = git_env_after;
+                    return None;
+                }
                 Flow::Done(d) => return Some(d),
             }
             if let Some(d) = self.embedded_substitutions_phase(seg, cx, state, found) {
@@ -971,6 +1053,7 @@ impl Engine {
                 }
             }
         }
+        state.git_env = git_env_after;
         // `$x rm -rf /`, `$(true) rm -rf /`: if a word in command position
         // comes out empty, the shell runs the next one. Judged that way as
         // well as the way it is written, with no second look at substitutions
@@ -1043,13 +1126,46 @@ impl Engine {
                 }
             }
         }
-        if let Some(without) = &without {
-            let effective = unwrap_transparent_prefix(without);
-            if let Some(d) = self.judge_command(without, effective, cx, state, found) {
-                return Some(d);
+        // With git's environment unknown, a command word that expands may be
+        // git: judge it as `git` too, which fails closed. A deny of the
+        // segment as written comes first, so it keeps its own pack.
+        // Part of the coarse rule: only on the pass that honors it
+        // (`Engine::reading_as`), so it never replaces an unjudged record.
+        let mut as_git = None;
+        if state.git_env.unknown || state.git_env.unparsed {
+            let alt = command_named_as(
+                seg,
+                cx.dialect == Dialect::Posix,
+                "git",
+                expands_in_command_position,
+            );
+            if alt.is_some() && !cx.clock.honor_unparsed {
+                cx.clock.unparsed_seen.set(true);
+            }
+            if let Some(alt) = alt.filter(|_| cx.clock.honor_unparsed) {
+                let effective = unwrap_transparent_prefix(&alt);
+                let mut alt_state = state.clone();
+                let mut alt_found = Findings::default();
+                as_git = self
+                    .judge_command(&alt, effective, cx, &mut alt_state, &mut alt_found)
+                    .filter(|d| d.is_deny() || is_timed_out(d));
             }
         }
-        self.judge_command(seg, effective, cx, state, found)
+        let verdict = match &without {
+            Some(without) => {
+                let without_effective = unwrap_transparent_prefix(without);
+                match self.judge_command(without, without_effective, cx, state, found) {
+                    Some(d) => Some(d),
+                    None => self.judge_command(seg, effective, cx, state, found),
+                }
+            }
+            None => self.judge_command(seg, effective, cx, state, found),
+        };
+        match (verdict, as_git) {
+            (Some(d), _) if d.is_deny() => Some(d),
+            (_, Some(alt)) => Some(alt),
+            (verdict, None) => verdict,
+        }
     }
 
     /// The phases that judge a segment's command, its arguments and its
@@ -1410,7 +1526,131 @@ impl Engine {
             JudgeOutcome::TimedOut => return Some(timed_out()),
             JudgeOutcome::Clean => {}
         }
+        match self.global_options_judge(&view.resolved, argv, view, cx, state) {
+            Err(d) => return Some(d),
+            Ok(Some(trace)) => {
+                found.allow_trace.get_or_insert(trace);
+            }
+            Ok(None) => {}
+        }
         self.cd_resolved_phase(view, cx, state)
+    }
+
+    /// The command with its tool's leading global options removed
+    /// (`globalopts`), judged by the same rules as the line as written, so
+    /// `git -C dir reset --hard` is also judged as `git reset --hard`: a
+    /// deny on either form denies. A global option the tool's table does not
+    /// know (or a malformed one) leaves the subcommand unknown, which denies
+    /// when an active pack guards the tool (fail closed). `Err` on a deny or
+    /// a timeout; `Ok(Some)` an allow rule's trace on the canonical form.
+    fn global_options_judge(
+        &self,
+        words: &[Word],
+        argv: &[String],
+        view: &SegmentView,
+        cx: &Ctx,
+        state: &ShellState,
+    ) -> Result<Option<AllowTrace>, Decision> {
+        let Some(program) = argv.first() else {
+            return Ok(None);
+        };
+        if !globalopts::knows(program) {
+            return Ok(None);
+        }
+        let fail_closed = |reason: String| {
+            if self.guards_tool(program, &view.matching_line) {
+                Err(Decision::Deny {
+                    pack: GLOBAL_OPTIONS_PACK.to_string(),
+                    pattern: UNKNOWN_GLOBAL_OPTION_PATTERN.to_string(),
+                    reason,
+                    via_inline: None,
+                })
+            } else {
+                Ok(None)
+            }
+        };
+        let args = without_redirections(words, argv);
+        // `"~/x"`, `'$HOME'` or a `$HOME` after `HOME=…` is no absolute dir.
+        let unquoted = unquoted_words(words, argv);
+        let spelling = globalopts::Spelling {
+            unquoted: &unquoted,
+            home_assigned: state.git_env.unknown
+                || state.git_env.unparsed
+                || state.git_env.names.iter().any(|n| n == "HOME"),
+        };
+        let parsed = globalopts::strip_spelled(program, &args, Some(&spelling));
+        // `GIT_CONFIG_PARAMETERS=… git …`: what `-c` would set, from the
+        // environment the segment gives the command, or an earlier segment
+        // set (`export GIT_PAGER=x; git log`).
+        let prefix = view.seg.len().saturating_sub(view.unresolved.len());
+        if let Some(reason) = view.seg[..prefix]
+            .iter()
+            .filter(|w| !w.redirect && (w.assignment || is_env_assignment(&w.text)))
+            .find_map(|w| globalopts::unsafe_env(program, &w.text))
+            .or_else(|| state.git_env.unsafe_for(program))
+        {
+            return fail_closed(reason);
+        }
+        // `git $x reset --hard` runs `git reset --hard` when `x` is empty,
+        // and `$x` may as well be an option or several words: a live
+        // expansion or a glob up to the subcommand hides which one runs.
+        let subcommand_at = match &parsed {
+            Parsed::Stripped(rest) => args.len() - rest.len(),
+            _ => 0,
+        };
+        if live_words(words, argv)
+            .iter()
+            .take(subcommand_at + 1)
+            .any(|live| *live)
+        {
+            return fail_closed(format!(
+                "a word up to the {program} subcommand may expand to nothing, to several \
+                 words or to an option, so saiife cannot tell which subcommand runs; it fails \
+                 safe and blocks"
+            ));
+        }
+        let stripped = match parsed {
+            Parsed::Plain => return Ok(None),
+            Parsed::Unknown(reason) => return fail_closed(reason),
+            Parsed::Stripped(s) => s,
+        };
+        let mut canon: Vec<String> = std::iter::once(program.clone()).chain(stripped).collect();
+        let canon_args_line = canon.join(" ");
+        let canon_args = canon[1..].to_vec();
+        canon.extend(redirections_in(words, argv));
+        let mut line = canon.join(" ");
+        if !view.peeled.is_empty() {
+            line.push(' ');
+            line.push_str(&view.peeled);
+        }
+        let segment = if view.whole.is_some() {
+            view.segment_line()
+        } else {
+            &line
+        };
+        let lines = Lines {
+            matching: &line,
+            args: &canon_args_line,
+            segment,
+            wrappers: &view.wrappers,
+            operands: &canon_args,
+        };
+        match self.judge(lines, view.env_changed, cx.start, &cx.clock.spent) {
+            JudgeOutcome::Decided(d @ Decision::Deny { .. }) => Err(d),
+            JudgeOutcome::Decided(Decision::Allow { trace }) => Ok(Some(trace)),
+            JudgeOutcome::TimedOut => Err(timed_out()),
+            JudgeOutcome::Clean => Ok(None),
+        }
+    }
+
+    /// An active pack with a deny rule may judge `line`, the command of the
+    /// tool `program`: it names the tool as a trigger, or its pre-filter
+    /// lets the line through (a user pack's `git reset` or `(?i)git`).
+    fn guards_tool(&self, program: &str, line: &str) -> bool {
+        self.packs.iter().filter(|p| p.has_deny()).any(|p| {
+            p.triggers.iter().any(|t| t.eq_ignore_ascii_case(program))
+                || p.prefilter().might_match(line)
+        })
     }
 
     /// A destructive command's relative operands after a `cd` on the same
@@ -1521,6 +1761,9 @@ impl Engine {
                     JudgeOutcome::TimedOut => return Some(timed_out()),
                     _ => {}
                 }
+                if let Err(d) = self.global_options_judge(alt_eff, &alt_argv, view, cx, state) {
+                    return Some(d);
+                }
             }
             let ops = self.shell_ops(alt_seg, alt_eff, &alt_argv, view.reads.clone());
             let Some(dirs) = Self::dirs_to_judge(&ops, state, cx) else {
@@ -1570,7 +1813,11 @@ impl Engine {
         // eval runs in this shell: the targets of its `cd`s (added to the
         // set it started from) hold for the rest of the line.
         let mut after = state.rule_cwd.clone();
-        let nested = self.recurse(&inner, cx, state, false, "eval", Some(&mut after));
+        // What eval sets is unknown after it, not inside it: its own
+        // segments note what they set.
+        let mut inner_state = state.clone();
+        inner_state.git_env.eval_pending = false;
+        let nested = self.recurse(&inner, cx, &inner_state, false, "eval", Some(&mut after));
         state.rule_cwd = after;
         found.nested(nested)
     }
@@ -2625,6 +2872,28 @@ fn posix_runs_out_of_order(raw_cmd: &str, segments: &[Vec<Word>]) -> bool {
             .any(|w| !w.quoted && repeats(&w.text))
 }
 
+/// Can a POSIX line set a variable git reads after a git it runs again? A
+/// loop, function or trap runs text written before an assignment after it
+/// (`for i in 1; do git push; done; GIT_DIR=/x` repeats): with any variable
+/// `GitEnv` would note on the line, every git on it fails closed
+/// (`GitEnv::unknown`). What else may set one unseen is `shellscan`'s.
+fn git_env_out_of_order(raw_cmd: &str, segments: &[Vec<Word>]) -> bool {
+    let out_of_order = posix_runs_out_of_order(raw_cmd, segments)
+        || plain_words(raw_cmd).any(|w| w == "trap")
+        || segments
+            .iter()
+            .flatten()
+            .any(|w| !w.quoted && w.text == "trap");
+    if !out_of_order {
+        return false;
+    }
+    let mut noted = GitEnv::default();
+    for seg in segments {
+        noted.note(seg, Dialect::Posix);
+    }
+    noted.unknown || noted.eval_pending || !noted.names.is_empty()
+}
+
 /// A reserved word the POSIX lexer drops from the front of a segment.
 fn heads_a_compound(word: &str) -> bool {
     matches!(
@@ -3092,6 +3361,26 @@ fn without_leading_empty_expansions(seg: &[Word]) -> Option<Vec<Word>> {
 /// (`$(true) env $(which saiife) init --off`). Bounded: each step consumes a
 /// word.
 fn saiife_named_command(seg: &[Word], posix: bool, vars: &SaiifeVars) -> Option<Vec<Word>> {
+    command_named_as(seg, posix, "saiife", |w| saiife_named_word(w, vars))
+}
+
+/// A command word that is an expansion (`$X`, `${X}`, `$(…)`, backticks): it
+/// may be git.
+fn expands_in_command_position(w: &Word) -> bool {
+    // `(( x = $(…) ))` is arithmetic, not a command.
+    !w.redirect
+        && !w.assignment
+        && !w.text.starts_with("((")
+        && (w.has_substitution || (w.text.contains('$') && !w.literal_dollars))
+}
+
+/// `seg` with the command word `named` matches replaced by `name`.
+fn command_named_as(
+    seg: &[Word],
+    posix: bool,
+    name: &str,
+    named: impl Fn(&Word) -> bool,
+) -> Option<Vec<Word>> {
     let mut kept: Vec<Word> = Vec::new();
     let mut cursor = seg;
     loop {
@@ -3100,9 +3389,9 @@ fn saiife_named_command(seg: &[Word], posix: bool, vars: &SaiifeVars) -> Option<
         let rest = effective_command(cursor);
         kept.extend_from_slice(&cursor[..cursor.len() - rest.len()]);
         let (first, after) = rest.split_first()?;
-        if saiife_named_word(first, vars) {
+        if named(first) {
             kept.push(Word {
-                text: "saiife".to_string(),
+                text: name.to_string(),
                 behind_reserved: first.behind_reserved,
                 ..Word::default()
             });
@@ -3271,6 +3560,46 @@ fn looks_like_bare_command_name(trigger: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
 }
 
+/// For each word `without_redirections` keeps: is it free of quotes and
+/// escapes? Not word for word: no.
+fn unquoted_words(words: &[Word], argv: &[String]) -> Vec<bool> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < argv.len() {
+        match words.get(i) {
+            Some(w) if w.redirect => {
+                i += 2;
+                continue;
+            }
+            Some(w) => out.push(!w.quoted),
+            None => out.push(false),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// For each word `without_redirections` keeps: does it hold a live
+/// expansion or a glob?
+fn live_words(words: &[Word], argv: &[String]) -> Vec<bool> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < argv.len() {
+        match words.get(i) {
+            Some(w) if w.redirect => {
+                i += 2;
+                continue;
+            }
+            Some(w) => out
+                .push(w.has_substitution || w.glob || (w.text.contains('$') && !w.literal_dollars)),
+            // Not word for word: assume the worst.
+            None => out.push(true),
+        }
+        i += 1;
+    }
+    out
+}
+
 /// The shell state a command line starts in; a nested evaluation inherits
 /// it, and its segments update their own copy.
 #[derive(Clone)]
@@ -3302,6 +3631,164 @@ struct ShellState {
     /// The variables an earlier segment set to a value that may name saiife
     /// (`x=$(which saiife)`): `$x` as the command may run it.
     saiife_vars: SaiifeVars,
+    /// The variables an earlier segment set, exported or may have exported,
+    /// that git would read and that are not inert (`globalopts`).
+    git_env: GitEnv,
+}
+
+/// The variables in `ShellState::git_env`, up to `MAX_GIT_ENV`. `unknown`:
+/// a segment may have set any variable (`source f`, an earlier `eval …`,
+/// past the cap). `eval_pending`: this segment is an `eval`, whose own
+/// segments are judged with what they set; it is `unknown` from the next.
+#[derive(Clone, Default)]
+struct GitEnv {
+    names: Vec<String>,
+    unknown: bool,
+    eval_pending: bool,
+    /// The line holds a construct that may set a variable unseen
+    /// (`shellscan`), on the pass that honors it.
+    unparsed: bool,
+}
+
+const MAX_GIT_ENV: usize = 32;
+
+impl GitEnv {
+    /// Note each variable `seg` sets that is not inert for git. Fails closed:
+    /// an assignment in front of a command counts (it reaches a git that
+    /// command runs: `X=1 sh -c 'git log'`), and so does a name `export`,
+    /// `readonly`, `declare`, `typeset` or `local` sets or marks, and `env`'s
+    /// assignments. A plain assignment, or what `read`/`mapfile`/
+    /// `readarray`/`printf -v` set, reaches git only through a name already
+    /// exported, and every name git reads is upper case (`PAGER`, `HOME`):
+    /// those count. `eval`, `source` and `.` may set anything. A Windows
+    /// reader marks its assignments (`$env:X = …`, `set X=…`).
+    fn note(&mut self, seg: &[Word], dialect: Dialect) {
+        if std::mem::take(&mut self.eval_pending) {
+            self.unknown = true;
+        }
+        if dialect != Dialect::Posix {
+            for w in seg.iter().filter(|w| w.assignment) {
+                self.add(w.text.split('=').next().unwrap_or(""), true);
+            }
+            return;
+        }
+        let shape = posix_assignments(seg);
+        for &at in &shape.leading {
+            // In front of a command it is exported to it.
+            let exported = shape.command.is_some();
+            self.add(seg[at].text.split('=').next().unwrap_or(""), exported);
+        }
+        for &at in &shape.arguments {
+            self.add(seg[at].text.split('=').next().unwrap_or(""), true);
+        }
+        let Some(c) = shape.command else {
+            return;
+        };
+        let args = seg[c + 1..].iter().filter(|w| !w.redirect);
+        let exports = matches!(
+            seg[c].text.as_str(),
+            "export" | "readonly" | "declare" | "typeset" | "local"
+        );
+        match seg[c].text.as_str() {
+            "eval" => self.eval_pending = true,
+            "source" | "." => self.unknown = true,
+            // `declare -n r=GIT_DIR`: `r=…` then sets GIT_DIR.
+            "declare" | "typeset" | "local"
+                if args.clone().any(|w| {
+                    w.text.starts_with(['-', '+'])
+                        && !w.text.starts_with("--")
+                        && w.text.contains('n')
+                }) =>
+            {
+                self.unknown = true;
+            }
+            "export" | "readonly" | "declare" | "typeset" | "local" | "read" | "mapfile"
+            | "readarray" => {
+                for w in args.filter(|w| !w.text.starts_with('-')) {
+                    let name = w.text.split('=').next().unwrap_or("");
+                    self.add(name.split('[').next().unwrap_or(""), exports);
+                }
+            }
+            "printf" => {
+                let words: Vec<&Word> = args.collect();
+                for (i, w) in words.iter().enumerate() {
+                    let name = match w.text.strip_prefix("-v") {
+                        Some("") => words.get(i + 1).map_or("", |n| n.text.as_str()),
+                        Some(attached) => attached,
+                        None => continue,
+                    };
+                    self.add(name.split('[').next().unwrap_or(""), false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Note `name` (a variable name, or a word that is not one) unless git
+    /// would find it inert. Not `exported`: only an upper-case name, which
+    /// may already be in the environment, counts.
+    fn add(&mut self, name: &str, exported: bool) {
+        let valid = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name
+                .strip_suffix('+')
+                .unwrap_or(name)
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        // A word that is no name (`read -p 'prompt: '`) sets nothing; one
+        // spelled through an expansion or quotes (`export $x`) may set any.
+        if !valid {
+            if name.contains('$') || name.contains(['\'', '"', '`']) {
+                self.unknown = true;
+            }
+            return;
+        }
+        if !exported && name.chars().any(|c| c.is_ascii_lowercase()) {
+            return;
+        }
+        if globalopts::unsafe_env_name("git", name).is_none() {
+            return;
+        }
+        let name = globalopts::env_name(name);
+        if self.names.contains(&name) {
+            return;
+        }
+        if self.names.len() >= MAX_GIT_ENV {
+            self.unknown = true;
+        } else {
+            self.names.push(name);
+        }
+    }
+
+    /// Why what earlier segments set leaves `program`'s subcommand
+    /// unjudgeable, if it does.
+    fn unsafe_for(&self, program: &str) -> Option<String> {
+        if program != "git" {
+            return None;
+        }
+        if self.unknown {
+            return Some(
+                "an earlier command on the line may set any variable for git (`source`, \
+                 `eval`, or too many to track); it fails safe and blocks"
+                    .to_string(),
+            );
+        }
+        if self.unparsed {
+            return Some(
+                "the line holds a shell construct that may set a variable git reads in a way \
+                 saiife does not follow (an assignment to an unknown or upper-case name, \
+                 arithmetic, `eval`, `source`, `trap`, a function, a subscript); it fails safe \
+                 and blocks"
+                    .to_string(),
+            );
+        }
+        self.names
+            .iter()
+            .find_map(|n| globalopts::unsafe_env_name(program, n))
+    }
+
+    fn weight(&self) -> usize {
+        self.names.iter().map(String::len).sum()
+    }
 }
 
 /// The names in `ShellState::saiife_vars`, up to `MAX_SAIIFE_VARS`. Past
@@ -3358,7 +3845,7 @@ impl ShellState {
     /// words themselves, in bytes.
     fn weight(&self) -> usize {
         let dirs: usize = self.cwds.iter().map(|c| c.as_os_str().len()).sum();
-        dirs + self.rule_cwd.weight() + self.saiife_vars.weight()
+        dirs + self.rule_cwd.weight() + self.saiife_vars.weight() + self.git_env.weight()
     }
 }
 
@@ -3403,6 +3890,11 @@ struct Ctx<'a> {
 /// One evaluation's clock, shared by its nested lines.
 struct Clock {
     start: Instant,
+    /// What `shellscan` finds makes git's environment unknown
+    /// (`Engine::reading_as`).
+    honor_unparsed: bool,
+    /// `shellscan` found a construct on some line of this evaluation.
+    unparsed_seen: Rc<Cell<bool>>,
     /// Time spent compiling operand patterns so far
     /// (`pack::MAX_PATTERN_COMPILE`).
     spent: Cell<Duration>,
@@ -3744,6 +4236,23 @@ fn without_redirections(words: &[Word], argv: &[String]) -> Vec<String> {
             continue;
         }
         out.push(argv[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// The redirections of `argv[1..]`, each operator word with its target:
+/// what `without_redirections` leaves out. `words` and `argv` are the same
+/// command, word for word.
+fn redirections_in(words: &[Word], argv: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < argv.len() {
+        if words.get(i).is_some_and(|w| w.redirect) {
+            out.extend(argv[i..argv.len().min(i + 2)].iter().cloned());
+            i += 2;
+            continue;
+        }
         i += 1;
     }
     out
@@ -4502,7 +5011,105 @@ reason = "other pack says no"
         assert!(g.evaluate("FOO=1 git reset --hard").is_deny());
         assert!(g.evaluate("2>/dev/null git reset --hard").is_deny());
         assert!(g.evaluate("A=1 2>/dev/null B=2 git clean -fd").is_deny());
-        assert!(!g.evaluate("FOO=1 git status").is_deny());
+        assert!(!g.evaluate("LANG=C git status").is_deny());
+        // A variable off git's inert list fails closed (`globalopts`).
+        assert!(g.evaluate("FOO=1 git status").is_deny());
+    }
+
+    #[test]
+    fn git_env_unknowable_by_spelling_and_arithmetic_forms() {
+        let g = test_engine();
+        for cmd in [
+            r#"for i in 1; do g""it push; done; GIT_DIR=/x"#,
+            r#"for i in 1; do \git push; done; GIT_DIR=/x"#,
+            r#"for i in 1; do $G push; done; GIT_DIR=/x"#,
+            "git status; echo $[ X = 1 ]",
+            "git status; a[X=1]=2",
+            "git status; echo ${y:X=1:2}",
+            "git status; [[ 1 -eq X=1 ]]",
+            "git -C a --work-tree=~bob status",
+        ] {
+            assert!(g.evaluate(cmd).is_deny(), "expected DENY for {cmd:?}");
+        }
+    }
+
+    #[test]
+    fn git_lines_with_env_assigning_constructs_fail_closed() {
+        let g = test_engine();
+        // Never a clean allow: a deny, or (point 5 of the ruling) the
+        // unjudged record a line already had.
+        let clean = |cmd: &str| {
+            matches!(
+                g.evaluate(cmd),
+                Decision::Allow {
+                    trace: AllowTrace::NoMatch | AllowTrace::AllowRule { .. }
+                }
+            )
+        };
+        for cmd in [
+            // A quoted or escaped `~`/`$HOME` is no absolute dir.
+            r#"git -C a --work-tree="~/x" status"#,
+            "git -C a --work-tree='~/x' status",
+            r"git -C a --work-tree=\~/x status",
+            "git -C a --work-tree='$HOME' status",
+            r#"git -C a --git-dir="$HOME/r" status"#,
+            "git -C a --git-dir '${HOME}' status",
+            "HOME=/x; git -C a --work-tree=$HOME status",
+            // `~` attached to the option is not expanded.
+            "git -C a --work-tree=~/x status",
+            "git -C a --git-dir=~ status",
+            // Assigning `${…}`, nested braces and quotes included.
+            "git status; echo ${x:-${GIT_DIR=/x}}",
+            "echo ${x:-\"}\"}${GIT_DIR:=/x}; git status",
+            "echo \"${x:-'}'}${HOME:=/x}\"; git status",
+            "echo ${x:-$(echo })${GIT_DIR=/x}}; git status",
+            // `[[ … ]]` arithmetic whatever its quoting.
+            r#"git status; [[ "a]]b" -eq X=1 ]]"#,
+            r#"[[ 'x]]' == y && X=1 -eq 1 ]]; git status"#,
+            // Assigning a name that is not plain lower case.
+            "while read GIT_DIR; do git status; done",
+            "git status; \\read X",
+            "for HOME in /x; do git status; done",
+            "git status; mapfile GIT_DIR < f",
+            "printf -v PAGER %s x; git status",
+            "n=x; (( n++ )); git status",
+            // Opaque constructs.
+            "git status; source f",
+            "git status; builtin . f",
+            "git status; f() { :; }",
+            "git status; trap '' EXIT",
+            "git status; \\eval x",
+            "E=eval; $E x; git status",
+            // Subscripts that assign, `unset`, `-v` and namerefs.
+            "echo \"${a[X=1]}\"; git status",
+            "git status; unset 'a[i]'",
+            "git status; test -v 'a[i]'",
+            "git status; [[ -v a[i] ]]",
+            "git status; declare a[1]=x",
+            "declare -n r=GIT_DIR; r=/x; git status",
+            "local -gn r=HOME; git status",
+        ] {
+            assert!(!clean(cmd), "expected no clean allow for {cmd:?}");
+        }
+        // Reads, inert text and plain lower-case names stay allowed.
+        for cmd in [
+            "git status",
+            "git add .",
+            "git -C a --work-tree ~/x status",
+            r#"git -C a --work-tree="/abs" status"#,
+            "git status; echo ${HOME}",
+            "while read f; do git add \"$f\"; done < list.txt",
+            "for f in a b; do git add \"$f\"; done",
+            "echo ${CC:-gcc}; git status",
+            "git commit -m \"$(cat <<'EOF'\nfix foo() ((x)) read GIT_DIR\nEOF\n)\"",
+            "git commit -m 'eval foo() [[x]]' # trap",
+        ] {
+            assert!(
+                clean(cmd),
+                "expected a clean allow for {cmd:?}: {:?}",
+                g.evaluate(cmd)
+            );
+        }
     }
 
     // `cd $(x)` is unjudged only on POSIX: under Windows style what the reader cannot
