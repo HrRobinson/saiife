@@ -1106,6 +1106,9 @@ pub async fn begin(
         )
         .map_err(|e| shield_err(&e))?;
     drop(keys);
+    // R49-5: the dataset's number locale reads `10.000` (the user's
+    // remembered one is plan 49 T9).
+    let locale = data::number_locale(ctx, &name);
     let st = AskState {
         uid: peer.uid,
         dataset: name,
@@ -1127,7 +1130,8 @@ pub async fn begin(
     let lang = args.lang;
     let got = tokio::task::spawn_blocking(move || {
         let lex = lock(&snap.open.lexicon);
-        question::parameterize(&q, lang, snap.schema(), &lex, &*det)
+        let o = question::ParamOptions::now(lang, locale)?;
+        question::parameterize_with(&q, &o, snap.schema(), &lex, &*det)
     })
     .await
     .map_err(|_| join_err())?
@@ -1315,16 +1319,35 @@ async fn advance(
                     }
                     Some(question::Answer::Pick(n))
                 }
+                // Final review I2: the wire step offers exactly one
+                // suggestion; several, or `more`, never bind from here: the
+                // ask ends with the local refusal, nothing sent.
                 (
                     Some(Pending::DidYouMean {
-                        param, suggestion, ..
+                        word,
+                        written,
+                        suggestions,
+                        more,
+                        ..
+                    }),
+                    AskAnswer::DidYouMean(_),
+                ) if suggestions.len() != 1 || *more => {
+                    let step = several_suggestions(lang, word, written);
+                    return (st, Ok(step));
+                }
+                (
+                    Some(Pending::DidYouMean {
+                        param, suggestions, ..
                     }),
                     AskAnswer::DidYouMean(yes),
                 ) => {
-                    if yes {
-                        st.chosen.push((param.clone(), suggestion.clone()));
+                    // The wire offers exactly one suggestion: several, or
+                    // `more`, refuse in `pending_step` (final review I2);
+                    // the several-suggestion step is plan 49 T6.
+                    if let (true, Some(s)) = (yes, suggestions.first()) {
+                        st.chosen.push((param.clone(), s.clone()));
                     }
-                    Some(question::Answer::DidYouMean(yes))
+                    Some(question::Answer::DidYouMean(usize::from(yes)))
                 }
                 (Some(Pending::KeepName { .. }), AskAnswer::KeepNameNo) => {
                     Some(question::Answer::KeepName(false))
@@ -1380,6 +1403,13 @@ async fn resolved(
             note_params(&mut st, &d);
             let schema = st.snapshot.schema();
             match pending_step(&mut st.counts, &d, schema) {
+                // Final review I2 (residual): a step `pending_step` refuses
+                // locally ends the ask (phase Done, never stored), so no
+                // later answer on this ask id is accepted.
+                Some(step @ Step::Refused { .. }) => {
+                    st.phase = AskPhase::Done;
+                    (st, Ok(step))
+                }
                 Some(step) => {
                     st.phase = AskPhase::Resolving(d);
                     (st, Ok(step))
@@ -1451,14 +1481,62 @@ fn pending_step(counts: &mut Counts, d: &Draft, schema: &Schema) -> Option<Step>
         Pending::DidYouMean {
             word,
             written,
-            suggestion,
+            suggestions,
+            more,
             ..
         } => {
+            // Final review I2: the wire offers one suggestion with (y/N).
+            // Several, or `more` equally close names, need plan 49 T6's
+            // multi-choice step: until then it stops locally, nothing sent,
+            // rather than offer only the first (maybe someone else).
+            let [one] = suggestions.as_slice() else {
+                return Some(several_suggestions(d.lang, word, written));
+            };
+            if *more {
+                return Some(several_suggestions(d.lang, word, written));
+            }
             counts.did_you_mean += 1;
-            Some(did_you_mean_step(word, written, suggestion, schema))
+            Some(did_you_mean_step(word, written, one, schema))
         }
         Pending::KeepName { name, .. } => Some(Step::KeepName { name: name.clone() }),
+        // The wire has no step for a year-less period yet (plan 49 T6): it
+        // stops with the same refusal as "no year given".
+        Pending::PeriodYear { .. } => Some(Step::refused(
+            code::BAD_LITERAL,
+            head_nothing_sent(d.lang),
+            question::NO_YEAR.to_string(),
+        )),
+        // Plan 49 T5 (R1): no wire step for the reading prompts yet (plan
+        // 49 T9): they stop locally, nothing sent, with the refusal a
+        // "neither" answer gives.
+        Pending::NumberReading { .. } => Some(Step::refused(
+            code::BAD_LITERAL,
+            head_nothing_sent(d.lang),
+            saiife_shield::lang::AMBIGUOUS_NUMBER.to_string(),
+        )),
+        Pending::ScaleReading { .. } => Some(Step::refused(
+            code::BAD_LITERAL,
+            head_nothing_sent(d.lang),
+            question::ONE_SCALE_TWO_NUMBERS.to_string(),
+        )),
     }
+}
+
+/// Final review I2: a did-you-mean with several equally close names, which
+/// the wire cannot offer yet, as a local `no_match` refusal.
+fn several_suggestions(lang: Lang, word: &str, written: &str) -> Step {
+    Step::refused(
+        code::NO_MATCH,
+        head_nothing_sent(lang),
+        match lang {
+            Lang::En => format!(
+                "no {word} named \"{written}\" (more names are as close; type the name in full)"
+            ),
+            Lang::Da => format!(
+                "ingen {word} ved navn \"{written}\" (flere navne er lige tæt på; skriv hele navnet)"
+            ),
+        },
+    )
 }
 
 /// A resolution refusal as the user sees it (nothing was sent).

@@ -27,7 +27,7 @@ use crate::grammar::{grammar_ok, Seg};
 use crate::lang::{
     find_dates, find_literals, find_numbers, find_unreadable_numerics, number_words, Literal,
 };
-use crate::schema::{Decimal, Lang, Param};
+use crate::schema::{Bound, Decimal, Lang, Param};
 use crate::sql::{ErrorClass, Validated};
 use crate::template::{check_params_covered, entity_display_ok, Filled, Printed, Template};
 
@@ -71,6 +71,15 @@ const ENTITY_REASON: &str = "the answer names a record by values from the data";
 /// passes: rulings F-f, F-g), then
 /// the filled text must pass [`check_text`]. `filled` is `template` filled
 /// for `method`'s result.
+///
+/// Plan 49 R49-5 (R10): `spans` are the draft's local parameter spans
+/// (`Draft::param_spans`, byte ranges into `question`). A number of the
+/// question inside the span of a parameter bound to a number counts by
+/// the bound value only, never as written: `over 10.000` read as ten is
+/// a source for `10`, not `10,000`. Empty (a hand-built draft), the
+/// question's numbers read as written. A span that does not fit
+/// `question` refuses.
+#[allow(clippy::too_many_arguments)]
 pub fn check(
     method: &Validated,
     template: &Template,
@@ -78,6 +87,7 @@ pub fn check(
     filled: &Filled,
     question: &str,
     lang: Lang,
+    spans: &[(String, usize, usize)],
 ) -> Result<CheckReport, CheckRefusal> {
     if check_params_covered(method, template, params).is_err() {
         return Err(CheckRefusal {
@@ -94,7 +104,46 @@ pub fn check(
     if bad {
         return Err(refuse(ENTITY_REASON.into()));
     }
-    check_text(filled, question, lang)
+    let sources = question_numbers(question, lang, params, spans)?;
+    check_text_with(filled, question, lang, &sources)
+}
+
+/// The numbers of `question` the answer may repeat (R10): those outside
+/// every numeric parameter's span, read as written, and each numeric
+/// parameter's bound value.
+fn question_numbers(
+    question: &str,
+    lang: Lang,
+    params: &[Param],
+    spans: &[(String, usize, usize)],
+) -> Result<Vec<Decimal>, CheckRefusal> {
+    let mut numeric: Vec<(usize, usize)> = Vec::new();
+    let mut bound: Vec<Decimal> = Vec::new();
+    for (name, a, b) in spans {
+        if a >= b || question.get(*a..*b).is_none() {
+            return Err(refuse(SPAN_REASON.into()));
+        }
+        let Some(p) = params.iter().find(|p| p.name == *name) else {
+            continue;
+        };
+        let v = match &p.bound {
+            Some(Bound::Amount(v) | Bound::Percent(v)) => *v,
+            Some(Bound::Integer(n)) => Decimal {
+                units: i128::from(*n),
+                scale: 0,
+            },
+            _ => continue,
+        };
+        numeric.push((*a, *b));
+        bound.push(v);
+    }
+    let mut out: Vec<Decimal> = signed_numbers(question, lang)
+        .into_iter()
+        .filter(|&(s, e, _)| !numeric.iter().any(|&(a, b)| s < b && a < e))
+        .map(|(_, _, d)| d)
+        .collect();
+    out.extend(bound);
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]
@@ -293,6 +342,20 @@ fn words(text: &str) -> Vec<(usize, usize, String)> {
 /// The text rules alone: every number and date has a source, and the
 /// fixed text keeps the grammar. An answer goes through [`check`].
 pub fn check_text(f: &Filled, question: &str, lang: Lang) -> Result<CheckReport, CheckRefusal> {
+    let q_numbers: Vec<Decimal> = signed_numbers(question, lang)
+        .into_iter()
+        .map(|(_, _, d)| d)
+        .collect();
+    check_text_with(f, question, lang, &q_numbers)
+}
+
+/// [`check_text`] with the question's numbers given (R10).
+fn check_text_with(
+    f: &Filled,
+    question: &str,
+    lang: Lang,
+    q_numbers: &[Decimal],
+) -> Result<CheckReport, CheckRefusal> {
     let text = f.text.as_str();
     for p in &f.printed {
         if p.start > p.end || text.get(p.start..p.end).is_none() {
@@ -313,10 +376,6 @@ pub fn check_text(f: &Filled, question: &str, lang: Lang) -> Result<CheckReport,
             return Err(refuse(UNREADABLE_REASON.into()));
         }
     }
-    let q_numbers: Vec<Decimal> = signed_numbers(question, lang)
-        .into_iter()
-        .map(|(_, _, d)| d)
-        .collect();
     // A question date that cannot be classified is simply not a source.
     let q_dates: Vec<(String, bool)> = find_dates(question, lang)
         .into_iter()

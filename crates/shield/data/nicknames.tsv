@@ -1,0 +1,47 @@
+# Built-in nicknames (plan 49 R49-1): nickname<TAB>formal[,formal...].
+# Every name normalized per R43-7 (lower case; ae, oe, aa for æ, ø, å).
+# Read in both directions: a formal name suggests its nicknames too.
+kim	kimmie,kimberly
+kimmie	kim
+lasse	lars
+bob	robert
+bobby	robert
+rob	robert
+robbie	robert
+bill	william
+will	william
+willy	william
+chris	christian,christoffer,christina,christine
+niko	nikolaj,nicolai
+nico	nikolaj,nicolai
+trine	katrine,kathrine
+grethe	margrethe
+grete	margrethe
+lise	elisabeth,lisbeth
+liz	elizabeth
+lizzie	elizabeth
+kate	katherine,kathrine
+katie	katherine,kathrine
+mike	michael
+mick	michael
+tom	thomas
+tommy	thomas
+jim	james
+jimmy	james
+pelle	per,peder
+stine	christine,kristine
+rikke	henrikke,ulrikke
+mads	mathias
+hans	johannes
+jens	johannes
+bente	benedikte
+ole	oluf
+soes	susanne
+dick	richard
+rick	richard
+sam	samuel,samantha
+ben	benjamin
+alex	alexander,alexandra
+fred	frederik,frederick
+frede	frederik
+nick	nicholas,nikolaj

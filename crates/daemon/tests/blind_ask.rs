@@ -522,6 +522,7 @@ fn plan45_preview(f: &Fx, method: &str, key: i64, display: &str) -> String {
         },
         bound: Some(Bound::Keys(vec![key])),
         display: display.into(),
+        role: None,
     }];
     let v = validate(method, &m.schema, &m.public, &ps).unwrap();
     preview(&v, &ps, &m.schema, Lang::En).text
@@ -770,6 +771,128 @@ async fn no_match_refuses_without_sending() {
     let r = records(&f, "blind_resolve");
     assert_eq!(r.len(), 1);
     assert_eq!(r[0]["params"], json!([["entity:customers", 2]]));
+}
+
+#[tokio::test]
+async fn yearless_period_refuses_without_sending() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    // Plan 49 T4 asks for the year; the wire has no such prompt yet, so a
+    // prompt that cannot be shown refuses locally (fail closed).
+    let (id, step) = ask_q(&f, "What was the revenue in Q3?").await;
+    assert_refused(&step, "bad_literal", "no year given");
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    // Final review I2 (residual): the refusal ended the ask.
+    let v = answer_as(&f, OWN, &id, json!({"pick": 1})).await;
+    assert_eq!(
+        err(&v),
+        ("bad_request".to_string(), ask::NO_SUCH_ASK.to_string()),
+        "{v}"
+    );
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+}
+
+#[tokio::test]
+async fn several_suggestions_refuse_without_sending() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    // Final review I2: "Emia Jensen" is equally close to several customers'
+    // names (`Emma`, `Emil`). The wire offers one suggestion only (the
+    // several-suggestion step is plan 49 T6), so it refuses locally instead
+    // of offering just the first.
+    f.ctx
+        .blind
+        .set_test_detector(Some(Arc::new(ListDetector::new(&[(
+            "Emia Jensen",
+            SpanLabel::Person,
+        )]))));
+    let (id, step) = ask_q(&f, "What is the balance of Emia Jensen?").await;
+    assert_refused(
+        &step,
+        "no_match",
+        "no customer named \"Emia Jensen\" (more names are as close; type the name in full)",
+    );
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    // The refusal ended the ask: a later "yes" on the same id binds nothing.
+    for a in [
+        json!({"did_you_mean": true}),
+        json!({"did_you_mean": false}),
+    ] {
+        let v = answer_as(&f, OWN, &id, a).await;
+        assert_eq!(
+            err(&v),
+            ("bad_request".to_string(), ask::NO_SUCH_ASK.to_string()),
+            "{v}"
+        );
+    }
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    // One suggestion keeps the (y/N) step.
+    f.ctx.blind.set_test_detector(Some(detector()));
+    let (_, step) = ask_q(&f, Q_TYPO).await;
+    assert_eq!(step["kind"], "did_you_mean", "{step}");
+}
+
+#[tokio::test]
+async fn ambiguous_number_refuses_without_sending() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    // Plan 49 T5: no `lang` and no locale known, `10.000` could be ten or ten thousand;
+    // the wire has no reading prompt yet, so it refuses locally.
+    let (_, step) = ask_with(
+        &f,
+        json!({"question": "How many invoices over 10.000?", "dataset": "crm"}),
+    )
+    .await;
+    assert_refused(&step, "bad_literal", saiife_shield::lang::AMBIGUOUS_NUMBER);
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+}
+
+#[tokio::test]
+async fn scale_over_two_numbers_refuses_without_sending() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    let (_, step) = ask_q(&f, "How many invoices between 1 and 2 million?").await;
+    assert_refused(
+        &step,
+        "bad_literal",
+        saiife_shield::question::ONE_SCALE_TWO_NUMBERS,
+    );
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+}
+
+#[tokio::test]
+async fn dataset_number_locale_reads_the_literal() {
+    let t = scratch();
+    let f = fx_mode(
+        t.path(),
+        &[balance()],
+        Mode::Personal,
+        "number_locale = \"da\"\n",
+    )
+    .await;
+    // With `da` the dot is a thousands separator: not ambiguous.
+    let (_, step) = ask_with(
+        &f,
+        json!({"question": "How many invoices over 10.000?", "dataset": "crm"}),
+    )
+    .await;
+    assert_ne!(
+        step["reason"],
+        saiife_shield::lang::AMBIGUOUS_NUMBER,
+        "{step}"
+    );
+    assert_ne!(
+        step["reason"],
+        saiife_shield::question::ONE_SCALE_TWO_NUMBERS,
+        "{step}"
+    );
+    assert_ne!(step["code"], "bad_literal", "{step}");
 }
 
 #[tokio::test]

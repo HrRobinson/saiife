@@ -352,3 +352,20 @@ fn public_refused_for_foreign_keys() {
         );
     }
 }
+
+/// Plan 49 review round 4 (H2): a value the firewall's form check would
+/// refuse never becomes a synthetic value: it is left out of `passing`.
+#[test]
+fn odd_form_values_are_not_passing() {
+    let c = mem(&[
+        ("open", 12),
+        ("2½ vær.", 12),
+        ("Bolig 50 m²", 12),
+        ("a\u{a0}b", 12),
+        ("so\u{ad}ft", 12),
+        ("Århus", 12),
+    ]);
+    let pv = public_values(&c, "t", "status", 10, &PeopleCount::rows()).unwrap();
+    assert_eq!(pv.passing, vec!["open", "Århus"]);
+    assert_eq!(pv.total_distinct, 6);
+}

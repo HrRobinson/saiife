@@ -317,3 +317,32 @@ fn calc_panic_answers_runtime_error() {
     assert!(!err.contains(secret), "{err}");
     assert!(err.contains("internal error"), "{err}");
 }
+
+/// Plan 50 T4: a `NOT EXISTS` count runs in the calculator process.
+#[test]
+fn calc_answers_an_antijoin_job() {
+    let d = scratch();
+    let snap = snapshot(d.path());
+    let mut j = job(
+        &snap,
+        "SELECT COUNT(*) AS n FROM customers c WHERE NOT EXISTS \
+         (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)",
+    );
+    // The method binds no entity.
+    j.params = vec![];
+    let a = run(&j, d.path());
+    if refused_without_landlock(&a, "calc_answers_an_antijoin_job") {
+        return;
+    }
+    let (rs, _) = ok(a);
+    let expect: i64 = common::fixture()
+        .query_row(
+            "SELECT COUNT(*) FROM customers WHERE id NOT IN \
+             (SELECT customer_id FROM invoices WHERE customer_id IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(expect, 1);
+    assert_eq!(rs.rows, vec![vec![CellValue::Int(expect)]]);
+}

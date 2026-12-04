@@ -291,7 +291,7 @@ fn check_answer(
     let t = parse_template(&reply.template, &v.output_columns(), &ap, st.opts.list_cap)
         .map_err(failed)?;
     let f = fill(&t, result, &ap, d.lang).map_err(failed)?;
-    match checker::check(v, &t, &ap, &f, &d.original, d.lang) {
+    match checker::check(v, &t, &ap, &f, &d.original, d.lang, &d.param_spans) {
         Ok(rep) => Ok((f, rep)),
         Err(e) if e.class == ErrorClass::ParamMisuse => Err((code::PARAM_MISUSE, e.reason)),
         Err(e) => Err((code::CHECK_FAILED, e.reason)),
