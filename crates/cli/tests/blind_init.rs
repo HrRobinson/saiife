@@ -310,7 +310,8 @@ fn init_interactive_columns() {
         "--skip-test",
     ]);
     // The uncertain columns in order (customers.segment,
-    // invoices.customer_id, invoices.status): segment made public, the
+    // invoices.customer_id, invoices.status): segment asked public (no
+    // value passes, so it stays sensitive, F-1), the
     // other two kept; then email asked public (refused) and nothing more;
     // no aliases; the entity guess kept.
     let stdin = "public\n\n\ny\ncustomers.email\n\nn\n\n";
@@ -322,7 +323,10 @@ fn init_interactive_columns() {
         err.contains("customers.segment") && err.contains("looks like: sensitive?"),
         "{err}"
     );
-    assert!(err.contains("(3 of 3 values pass k = 10)"), "{err}");
+    // F-1: a column guessed Sensitive/Identifier counts as a person source,
+    // so it cannot be made public interactively; safe self-exclusion is a
+    // follow-up needing an owner ruling.
+    assert!(err.contains("(0 of 3 values pass k = 10)"), "{err}");
     assert!(err.contains("Mark more columns public? (y/N) "), "{err}");
     assert!(
         err.contains("customers.email cannot be public: it holds names or IDs"),
@@ -337,7 +341,7 @@ fn init_interactive_columns() {
         "{err}"
     );
     let d = w.dropin_dir().join("blind-crm.toml");
-    assert_eq!(class_of(&d, "customers.segment"), "public");
+    assert_eq!(class_of(&d, "customers.segment"), "sensitive");
     assert_eq!(class_of(&d, "customers.email"), "identifier");
     assert_eq!(class_of(&d, "invoices.status"), "public");
     assert_eq!(class_of(&d, "invoices.customer_id"), "sensitive");
