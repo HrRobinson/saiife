@@ -229,9 +229,25 @@ fn tool(program: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|t| t.name == program)
 }
 
+/// How the words handed to `strip_spelled` were written: `unquoted[k]`,
+/// word `k` has no quote or escape in it; `home_assigned`, the line may set
+/// `HOME` before the command.
+pub struct Spelling<'a> {
+    pub unquoted: &'a [bool],
+    pub home_assigned: bool,
+}
+
 /// `args` (argv without the program and its redirections) with the leading
-/// global options of `program` removed.
+/// global options of `program` removed. Each `~`/`$HOME` is read as
+/// written: `strip_spelled` for words from a command line.
 pub fn strip(program: &str, args: &[String]) -> Parsed {
+    strip_spelled(program, args, None)
+}
+
+/// `strip`, where a `--work-tree`/`--git-dir` of `~…` or `$HOME…` is
+/// absolute only if its word is unquoted and `HOME` is not assigned on the
+/// line (`spelling`; a word it does not cover counts as quoted).
+pub fn strip_spelled(program: &str, args: &[String], spelling: Option<&Spelling>) -> Parsed {
     let Some(tool) = tool(program) else {
         return Parsed::Plain;
     };
@@ -268,7 +284,10 @@ pub fn strip(program: &str, args: &[String]) -> Parsed {
                     let names_dir = ["--work-tree", "--git-dir"]
                         .iter()
                         .any(|o| word == o || word.starts_with(&format!("{o}=")));
-                    relative_dir |= names_dir && value.is_none_or(|v| !absolute_dir(v));
+                    let home_ok = spelling.is_none_or(|s| {
+                        !s.home_assigned && s.unquoted.get(i + n - 1).copied().unwrap_or(false)
+                    });
+                    relative_dir |= names_dir && value.is_none_or(|v| !absolute_dir(v, home_ok));
                 }
                 i += n;
             }
@@ -289,16 +308,18 @@ pub fn strip(program: &str, args: &[String]) -> Parsed {
     }
 }
 
-/// Only these read as absolute: `/…`, `~`, `~/…`, `$HOME`, `${HOME}`, each
-/// optionally followed by `/…`. `~name` and anything else is relative.
-fn absolute_dir(v: &str) -> bool {
+/// Only these read as absolute: `/…`, and with `home_ok` (unquoted, `HOME`
+/// not assigned) `~`, `~/…`, `$HOME`, `${HOME}`, each optionally followed by
+/// `/…`. `~name`, `"~/x"`, `'$HOME'` and anything else is relative.
+fn absolute_dir(v: &str, home_ok: bool) -> bool {
     if v.starts_with('/') {
         return true;
     }
-    ["~", "$HOME", "${HOME}"].iter().any(|p| {
-        v.strip_prefix(p)
-            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
-    })
+    home_ok
+        && ["~", "$HOME", "${HOME}"].iter().any(|p| {
+            v.strip_prefix(p)
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        })
 }
 
 fn unknown(tool: &Tool, word: &str) -> Parsed {
@@ -717,6 +738,39 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn a_quoted_home_dir_or_one_after_home_is_set_is_relative() {
+        let line = "-C a --work-tree ~/x status";
+        let words = args(line);
+        let spelled = |unquoted: &[bool], home_assigned: bool| {
+            strip_spelled(
+                "git",
+                &words,
+                Some(&Spelling {
+                    unquoted,
+                    home_assigned,
+                }),
+            )
+        };
+        assert!(matches!(spelled(&[true; 5], false), Parsed::Stripped(_)));
+        // `"~/x"`: the value word is quoted.
+        let quoted = [true, true, true, false, true];
+        assert!(matches!(spelled(&quoted, false), Parsed::Unknown(_)));
+        assert!(matches!(spelled(&[true; 5], true), Parsed::Unknown(_)));
+        // A word the spelling does not cover counts as quoted.
+        assert!(matches!(spelled(&[], false), Parsed::Unknown(_)));
+        // `/abs` is absolute however it is written.
+        let abs = args("-C a --work-tree=/x status");
+        let s = Spelling {
+            unquoted: &[false; 4],
+            home_assigned: true,
+        };
+        assert!(matches!(
+            strip_spelled("git", &abs, Some(&s)),
+            Parsed::Stripped(_)
+        ));
     }
 
     #[test]

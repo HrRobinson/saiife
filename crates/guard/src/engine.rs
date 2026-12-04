@@ -1069,7 +1069,9 @@ impl Engine {
             }
         }
         // With git's environment unknown, a command word that expands may be
-        // git: judge it as `git` too, which fails closed.
+        // git: judge it as `git` too, which fails closed. A deny of the
+        // segment as written comes first, so it keeps its own pack.
+        let mut as_git = None;
         if state.git_env.unknown {
             if let Some(alt) = command_named_as(
                 seg,
@@ -1080,22 +1082,26 @@ impl Engine {
                 let effective = unwrap_transparent_prefix(&alt);
                 let mut alt_state = state.clone();
                 let mut alt_found = Findings::default();
-                if let Some(d) =
-                    self.judge_command(&alt, effective, cx, &mut alt_state, &mut alt_found)
-                {
-                    if d.is_deny() || is_timed_out(&d) {
-                        return Some(d);
-                    }
+                as_git = self
+                    .judge_command(&alt, effective, cx, &mut alt_state, &mut alt_found)
+                    .filter(|d| d.is_deny() || is_timed_out(d));
+            }
+        }
+        let verdict = match &without {
+            Some(without) => {
+                let without_effective = unwrap_transparent_prefix(without);
+                match self.judge_command(without, without_effective, cx, state, found) {
+                    Some(d) => Some(d),
+                    None => self.judge_command(seg, effective, cx, state, found),
                 }
             }
+            None => self.judge_command(seg, effective, cx, state, found),
+        };
+        match (verdict, as_git) {
+            (Some(d), _) if d.is_deny() => Some(d),
+            (_, Some(alt)) => Some(alt),
+            (verdict, None) => verdict,
         }
-        if let Some(without) = &without {
-            let effective = unwrap_transparent_prefix(without);
-            if let Some(d) = self.judge_command(without, effective, cx, state, found) {
-                return Some(d);
-            }
-        }
-        self.judge_command(seg, effective, cx, state, found)
     }
 
     /// The phases that judge a segment's command, its arguments and its
@@ -1500,7 +1506,13 @@ impl Engine {
             }
         };
         let args = without_redirections(words, argv);
-        let parsed = globalopts::strip(program, &args);
+        // `"~/x"`, `'$HOME'` or a `$HOME` after `HOME=…` is no absolute dir.
+        let unquoted = unquoted_words(words, argv);
+        let spelling = globalopts::Spelling {
+            unquoted: &unquoted,
+            home_assigned: state.git_env.unknown || state.git_env.names.iter().any(|n| n == "HOME"),
+        };
+        let parsed = globalopts::strip_spelled(program, &args, Some(&spelling));
         // `GIT_CONFIG_PARAMETERS=… git …`: what `-c` would set, from the
         // environment the segment gives the command, or an earlier segment
         // set (`export GIT_PAGER=x; git log`).
@@ -2794,151 +2806,94 @@ fn posix_runs_out_of_order(raw_cmd: &str, segments: &[Vec<Word>]) -> bool {
             .any(|w| !w.quoted && repeats(&w.text))
 }
 
-/// Can a POSIX line set a variable git reads in a way `GitEnv::note` does
-/// not follow? Then every git on it fails closed (`GitEnv::unknown`):
-/// - a loop, function or trap runs text written before an assignment after
-///   it (`for i in 1; do git push; done; GIT_DIR=/x` repeats), when the line
-///   assigns any variable `GitEnv` would note;
-/// - on a line that names git: a `for`/`select` variable, `getopts`, an
-///   assigning expansion (`${X:=v}`, `${X=v}`, `${X:?}`), arithmetic
-///   (`(( X = 1 ))`, `let`) or `printf -v`.
+/// Does a POSIX line that runs git, or may run it, hold a construct the
+/// guard does not fully parse? Then git's environment is unknown and every
+/// git on the line fails closed (`GitEnv::unknown`). One coarse rule, read
+/// off the raw text and the dequoted words, quotes and all, in place of a
+/// scanner per construct: each such scanner had a parser differential.
 fn git_env_unknowable(raw_cmd: &str, segments: &[Vec<Word>]) -> bool {
-    let out_of_order = posix_runs_out_of_order(raw_cmd, segments)
-        || plain_words(raw_cmd).any(|w| w == "trap")
-        || segments
-            .iter()
-            .flatten()
-            .any(|w| !w.quoted && w.text == "trap");
-    if out_of_order {
-        let mut noted = GitEnv::default();
-        for seg in segments {
-            noted.note(seg, Dialect::Posix);
-        }
-        if noted.unknown || noted.eval_pending || !noted.names.is_empty() {
-            return true;
-        }
-    }
-    // Judge the dequoted words, not the raw text: `g""it`, `\git` and `$G`
-    // all name git without the letters appearing in a row in `raw_cmd`.
-    // A `$` anywhere may expand to git (`$G push`): fail closed on it too.
-    let names_git = raw_cmd.contains('$')
-        || raw_cmd.contains('`')
+    // `g""it`, `\git` and `$G` all may run git without the letters in a row
+    // in `raw_cmd`: a `$` or backtick anywhere, or a word naming git.
+    let may_run_git = raw_cmd.contains(['$', '`'])
         || segments.iter().flatten().any(|w| {
             w.has_substitution
                 || w.text.contains('$')
                 || w.text.to_ascii_lowercase().contains("git")
         });
-    if !names_git {
-        return false;
-    }
-    let word = |names: &[&str]| {
-        plain_words(raw_cmd).any(|w| names.contains(&w))
-            || segments
-                .iter()
-                .flatten()
-                .any(|w| !w.quoted && names.contains(&w.text.as_str()))
-    };
-    if word(&["for", "select", "getopts", "let"]) {
-        return true;
-    }
-    if segments.iter().any(|seg| {
-        seg.iter().any(|w| w.text == "printf") && seg.iter().any(|w| w.text.starts_with("-v"))
-    }) {
-        return true;
-    }
-    assigning_expansion(raw_cmd) || arithmetic_assignment(raw_cmd)
+    may_run_git && unparsed_construct(raw_cmd, segments)
 }
 
-/// Is the `=` at `k` the end of `==`, `!=`, `<=` or `>=` (not `<<=`/`>>=`)?
-fn comparison(body: &[u8], k: usize) -> bool {
-    let before = |n: usize| k.checked_sub(n).map(|p| body[p]);
-    match before(1) {
-        Some(b'=' | b'!') => true,
-        Some(c @ (b'<' | b'>')) => before(2) != Some(c),
-        _ => false,
-    }
-}
-
-/// Does an arithmetic `((…))` or `$((…))` in `raw` assign (`=`, `+=`, `++`,
-/// …)? A comparison (`==`, `<=`, `>=`, `!=`) does not. An unclosed one
-/// counts.
-fn arithmetic_assignment(raw: &str) -> bool {
-    if other_arithmetic_assignment(raw) {
+/// The constructs `git_env_unknowable` fails closed on:
+/// - `${…}` other than a plain `${NAME}`: any operator after the name
+///   (`${X:=v}`, `${x:-$(…)}`, `${#x}`, `${a[i]}`), and an unclosed one;
+/// - `$[`, `((` (and so `$((`), `[[`, `$name[`, process substitution `<(`
+///   and `>(`, a subscript assignment `…]=`/`…]+=`, a function's `()`;
+/// - the words `let`, `getopts`, `read`, `mapfile`, `readarray`, `trap`,
+///   `eval`, `source`, `for`, `select`, `while`, `until`, `function`,
+///   however quoted, and `printf -v`; `.` as the command a segment runs.
+fn unparsed_construct(raw_cmd: &str, segments: &[Vec<Word>]) -> bool {
+    const SYMBOLS: &[&str] = &["$[", "((", "[[", "<(", ">(", "]=", "]+="];
+    const WORDS: &[&str] = &[
+        "let",
+        "getopts",
+        "read",
+        "mapfile",
+        "readarray",
+        "trap",
+        "eval",
+        "source",
+        "for",
+        "select",
+        "while",
+        "until",
+        "function",
+    ];
+    let unspaced: String = raw_cmd.split_whitespace().collect();
+    if SYMBOLS.iter().any(|s| raw_cmd.contains(s)) || unspaced.contains("()") {
         return true;
     }
-    let mut i = 0;
-    while let Some(at) = raw[i..].find("((") {
-        let start = i + at + 2;
-        let end = raw[start..].find("))").map_or(raw.len(), |e| start + e);
-        let body = raw[start..end].as_bytes();
-        let assigns = body.windows(2).any(|w| w == b"++" || w == b"--")
-            || body
-                .iter()
-                .enumerate()
-                .any(|(k, &c)| c == b'=' && body.get(k + 1) != Some(&b'=') && !comparison(body, k));
-        if assigns {
-            return true;
-        }
-        i = end.max(start);
-        if i >= raw.len() {
-            break;
-        }
-    }
-    false
-}
-
-/// Other arithmetic contexts that can assign: `$[…]`, an `=` in a `name[…]`
-/// subscript or a `${x:…}` offset, and `[[ … -eq … ]]` with an `=` operand.
-/// Read off the raw text: fail closed.
-fn other_arithmetic_assignment(raw: &str) -> bool {
-    if raw.contains("$[") {
+    if expansion_beyond_a_name(raw_cmd) {
         return true;
     }
+    if plain_words(raw_cmd).any(|w| WORDS.contains(&w))
+        || segments
+            .iter()
+            .flatten()
+            .any(|w| WORDS.contains(&w.text.as_str()))
+    {
+        return true;
+    }
+    segments.iter().any(|seg| {
+        let printf_v =
+            seg.iter().any(|w| w.text == "printf") && seg.iter().any(|w| w.text.starts_with("-v"));
+        let dot = effective_command(seg)
+            .first()
+            .is_some_and(|w| w.text == "." || w.text == "source");
+        printf_v || dot
+    })
+}
+
+/// Does `raw` hold a `${` that is not a plain `${NAME}`, or a `$NAME[`?
+fn expansion_beyond_a_name(raw: &str) -> bool {
     let b = raw.as_bytes();
-    for (at, _) in raw.match_indices('[') {
-        let after_name = at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_');
-        if after_name && raw[at..].split(']').next().is_some_and(|s| s.contains('=')) {
-            return true;
-        }
-    }
-    for (at, _) in raw.match_indices("${") {
-        let body = raw[at..].split('}').next().unwrap_or("");
-        if body.contains(':') && body.contains('=') {
-            return true;
-        }
-    }
-    for (at, _) in raw.match_indices("[[") {
-        let body = raw[at..].split("]]").next().unwrap_or("");
-        let cmp = body
-            .split_whitespace()
-            .any(|w| matches!(w, "-eq" | "-ne" | "-lt" | "-gt" | "-le" | "-ge"));
-        if cmp && body.contains('=') {
-            return true;
-        }
-    }
-    false
-}
-
-/// Does `raw` hold `${NAME:=…}`, `${NAME=…}`, `${NAME:?…}` or `${NAME?…}`?
-/// Read off the raw text, quotes and all: fail closed.
-fn assigning_expansion(raw: &str) -> bool {
-    let b = raw.as_bytes();
-    let mut i = 0;
-    while let Some(at) = raw[i..].find("${") {
-        let mut j = i + at + 2;
+    let name_end = |mut j: usize| {
         while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
             j += 1;
         }
-        let rest = &raw[j..];
-        if j > i + at + 2
-            && (rest.starts_with(":=")
-                || rest.starts_with('=')
-                || rest.starts_with(":?")
-                || rest.starts_with('?'))
-        {
-            return true;
+        j
+    };
+    for (at, _) in raw.match_indices('$') {
+        if b.get(at + 1) == Some(&b'{') {
+            let j = name_end(at + 2);
+            if j == at + 2 || b.get(j) != Some(&b'}') {
+                return true;
+            }
+        } else {
+            let j = name_end(at + 1);
+            if j > at + 1 && b.get(j) == Some(&b'[') {
+                return true;
+            }
         }
-        i = j.max(i + at + 2);
     }
     false
 }
@@ -3605,6 +3560,25 @@ fn looks_like_bare_command_name(trigger: &str) -> bool {
         && trigger
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+/// For each word `without_redirections` keeps: is it free of quotes and
+/// escapes? Not word for word: no.
+fn unquoted_words(words: &[Word], argv: &[String]) -> Vec<bool> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < argv.len() {
+        match words.get(i) {
+            Some(w) if w.redirect => {
+                i += 2;
+                continue;
+            }
+            Some(w) => out.push(!w.quoted),
+            None => out.push(false),
+        }
+        i += 1;
+    }
+    out
 }
 
 /// For each word `without_redirections` keeps: does it hold a live
@@ -5031,6 +5005,55 @@ reason = "other pack says no"
             "git -C a --work-tree=~bob status",
         ] {
             assert!(g.evaluate(cmd).is_deny(), "expected DENY for {cmd:?}");
+        }
+    }
+
+    #[test]
+    fn git_lines_with_unparsed_constructs_fail_closed() {
+        let g = test_engine();
+        for cmd in [
+            // A quoted or escaped `~`/`$HOME` is no absolute dir.
+            r#"git -C a --work-tree="~/x" status"#,
+            "git -C a --work-tree='~/x' status",
+            r"git -C a --work-tree=\~/x status",
+            "git -C a --work-tree='$HOME' status",
+            r#"git -C a --git-dir="$HOME/r" status"#,
+            "git -C a --git-dir '${HOME}' status",
+            "HOME=/x; git -C a --work-tree=$HOME status",
+            // `${…}` beyond a plain name, nested braces included.
+            "git status; echo ${x:-$(GIT_DIR=/x)}",
+            "git status; echo ${x:-${y:=1}}",
+            "git status; echo ${x-${GIT_DIR=/x}}",
+            "echo ${x:-$(true)}; git status",
+            // `[[ … ]]` whatever its quoting.
+            r#"git status; [[ "a]]b" -eq X=1 ]]"#,
+            r#"[[ 'x]]' == y && X=1 -eq 1 ]]; git status"#,
+            // The other constructs.
+            "git status; (( 1 ))",
+            "git status; echo $((1))",
+            "git status; read X",
+            "git status; \\read X",
+            "git status; source f",
+            "git status; builtin . f",
+            "git status; cat <(true)",
+            "git status; f() { :; }",
+            "while true; do git status; done",
+            "for i in 1; do git status; done",
+            "git status; trap '' EXIT",
+            "git status; \\eval x",
+            "git status; mapfile a",
+        ] {
+            assert!(g.evaluate(cmd).is_deny(), "expected DENY for {cmd:?}");
+        }
+        // Simple lines stay allowed.
+        for cmd in [
+            "git status",
+            "git add .",
+            "git -C a --work-tree=~/x status",
+            r#"git -C a --work-tree="/abs" status"#,
+            "git status; echo ${HOME}",
+        ] {
+            assert!(!g.evaluate(cmd).is_deny(), "expected no DENY for {cmd:?}");
         }
     }
 
