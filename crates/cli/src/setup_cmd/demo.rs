@@ -365,10 +365,7 @@ mod tests {
 
     #[test]
     fn sandbox_is_new_and_removed_on_drop() {
-        let base = std::env::var_os("SAIIFE_TEST_TMP")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let s = Sandbox::create(&base).unwrap();
+        let s = Sandbox::create(&test_base()).unwrap();
         let root = s.root.clone();
         assert!(root
             .file_name()
@@ -420,10 +417,13 @@ mod tests {
         assert!(r.line.contains("did not block"), "{}", r.line);
     }
 
+    /// `$SAIIFE_TEST_TMP` (CI points it at a dir nothing has made yet), created.
     fn test_base() -> PathBuf {
-        std::env::var_os("SAIIFE_TEST_TMP")
+        let base = std::env::var_os("SAIIFE_TEST_TMP")
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&base).unwrap();
+        base
     }
 
     #[test]
