@@ -1,0 +1,11 @@
+[Unit]
+Description=Data Shield snapshot disk (read-only)
+
+[Mount]
+What=LABEL=shield-data
+Where=/data
+Type=ext4
+Options=ro,nodev,nosuid,noexec
+
+[Install]
+WantedBy=multi-user.target

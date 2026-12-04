@@ -36,6 +36,8 @@ struct State {
     status: HashMap<BoxId, VmStatus>,
     /// Whether `<dir>/repo.img` was there when `create` ran.
     repo_disk: HashMap<BoxId, bool>,
+    /// The spec's data disk, as `create` saw it (plan 52).
+    data_disk: HashMap<BoxId, Option<super::DataDisk>>,
     fail: Vec<(VmOp, String)>,
     /// Boxes whose VMM never confirms its exit: every `destroy` errs.
     wedged: HashSet<BoxId>,
@@ -85,6 +87,12 @@ impl FakeVmm {
     /// create yet).
     pub fn saw_repo_disk(&self, id: &BoxId) -> Option<bool> {
         self.lock().repo_disk.get(id).copied()
+    }
+
+    /// The data disk the spec of `id`'s last `create` named (`None` outer:
+    /// never created; `None` inner: an agent box).
+    pub fn saw_data(&self, id: &BoxId) -> Option<Option<super::DataDisk>> {
+        self.lock().data_disk.get(id).cloned()
     }
 
     /// What `image_id` answers from now on (`None`: no image, like a
@@ -138,6 +146,7 @@ impl Vmm for FakeVmm {
         let disk = spec.dir.join(REPO_DISK_NAME).is_file();
         let mut s = self.enter(VmOp::Create, &spec.id)?;
         s.repo_disk.insert(spec.id.clone(), disk);
+        s.data_disk.insert(spec.id.clone(), spec.data.clone());
         s.status.insert(spec.id.clone(), VmStatus::Created);
         Ok(VmHandle {
             id: spec.id.clone(),
@@ -236,6 +245,7 @@ mod tests {
             image: ImageRef::Default,
             agent: crate::template::AgentKind::ClaudeCode,
             dir: dir.to_path_buf(),
+            data: None,
         }
     }
 
