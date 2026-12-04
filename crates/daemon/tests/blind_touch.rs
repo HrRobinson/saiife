@@ -46,8 +46,8 @@ const PASSWD: &str = "me:x:1000:1000::/home/me:/bin/sh\nyou:x:1001:1001::/home/y
 
 const M_BAL: &str = "SELECT SUM(i.amount) AS owed, COUNT(*) AS n FROM invoices i \
     JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1";
-const T_BAL: &str = "{param(p1)} owes {money(owed, NOK)} across {int(n)} invoices.";
-const ANSWER_ANNA: &str = "Anna Berg owes 19,419.00 NOK across 4 invoices.";
+const T_BAL: &str = "{param(p1)} owes {money(owed)} across {int(n)} invoices.";
+const ANSWER_ANNA: &str = "Anna Berg owes 19,419.00 across 4 invoices.";
 /// A method with no parameter, for a question whose name was kept.
 const M_COUNT: &str = "SELECT COUNT(*) AS n FROM customers c";
 const T_COUNT: &str = "There are {int(n)} customers.";

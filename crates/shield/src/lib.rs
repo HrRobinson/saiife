@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod answer;
+pub mod bind;
 pub mod calc;
 pub mod calc_proto;
 pub mod checker;

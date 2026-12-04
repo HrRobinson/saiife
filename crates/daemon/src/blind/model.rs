@@ -101,13 +101,17 @@ context holds.
 
 Write the answer template: short fixed text with slots in braces that saiife fills locally from \
 the method's result. A cell is a result column name (first row) or rN.column (row N, from 0). \
-Slots: {money(cell)} or {money(cell, ISO)} with a three-letter currency code, {number(cell)}, \
-{int(cell)}, {percent(cell)}, {ratio_percent(cell)}, {round(cell, D)} with D from 0 to 6, \
+Slots: {money(cell)} for an amount, {number(cell)}, \
+{int(cell)}, {ratio_percent(cell)} for a share a / b only, {round(cell, D)} with D from 0 to 6, \
 {date(cell)}, {cmp(cell, cell)} (says above, below or equal to; it compares the two cells \
 rounded to 2 decimals, so do not use it for finer differences), {param(pN)}, {rows()}, \
 {total_rows()}, {list(column, ...)}. Write {{ for a literal brace. Never write a number, date \
-or amount in the fixed text: every figure comes from a slot. Plain words only: no scale or unit \
-words next to a slot.
+or amount in the fixed text, not even one from the question: every figure comes from a slot, and \
+a value of the question only from {param(pN)}. Print every output column with a slot; print a \
+grouped result, or one with a label column, only with list(). Plain words only: no scale, unit \
+or currency words, no quantity words (no, none, all, never) except after a slot for a NOT EXISTS \
+condition. Name a figure only by what the method computes: total for SUM or COUNT, average for \
+AVG, highest or lowest for MAX or MIN; no net, gross, VAT or tax unless a column says so.
 
 Optionally add up to four self-checks: rows_between with min and max, or equal with two scalar \
 SELECTs (one output column each) that must agree. Give the intent: one plain sentence of at most \
