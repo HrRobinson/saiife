@@ -4,10 +4,13 @@ saiife guards AI coding agents (Claude Code, Codex, Gemini CLI) on your own
 machine. It blocks destructive and secret-leaking actions before the agent
 runs them, and keeps an audit log that a non-developer can read.
 
-Status: pre-release.
+Status: pre-release. The latest published release is v0.1.1 (developer mode on
+Linux and macOS). Newer work is on `main` and not released yet: 0.2.0 (locked
+mode on Linux, macOS and Windows, the connector broker, MCP, packages) and v3
+(boxes, touch approvals, never-rules, the Workspace and Data Shield). Until a
+release has it, build from source.
 
-v2 adds locked mode on Linux, macOS and Windows. Windows locked mode is a preview
-for Codex and Gemini CLI, and not for Claude Code.
+Windows locked mode is a preview for Codex and Gemini CLI, and not for Claude Code.
 
 ## Install
 
@@ -19,8 +22,10 @@ The script verifies the SHA-256 checksum and installs `saiife` to `~/.local/bin`
 More options (pinned version, all users, manual install, uninstall):
 [docs/install.md](docs/install.md).
 
-On Windows, use `install.ps1` for developer mode (run only on CI's Windows runners so
-far): see [docs/windows.md](docs/windows.md).
+On Windows, use `install.ps1` for developer mode, or the MSI for locked mode (both
+run only on CI's Windows runners so far): see [docs/windows.md](docs/windows.md).
+For many machines there are `.deb`, `.rpm`, macOS `.pkg` and Windows `.msi`
+packages: see [docs/fleet.md](docs/fleet.md).
 
 To build from source instead, with Rust installed:
 `cargo install --path crates/cli` (this puts `saiife` in `~/.cargo/bin`, which
@@ -43,6 +48,13 @@ last step to do in each agent (accepting a trust prompt). `saiife init --off`
 removes exactly what `init` added. It keeps `.saiife/config.toml` if you edited
 it.
 
+## The audit log
+
+Every decision, allowed or blocked, goes into an audit log outside the project.
+`saiife audit` shows it as a table (filters: `--since`, `--agent`, `--blocked`,
+`--project`, and in locked mode `--kind` and `--service`), and
+`saiife audit --report` writes one HTML file to share.
+
 `saiife audit verify` checks that every audit record still follows the one
 before it (each record carries the hash of the previous line). It catches
 edited, deleted, inserted or reordered lines, and reports the file and line of
@@ -52,6 +64,11 @@ and clumsy tampering, not a deliberate rewrite by someone with your rights,
 and it does not notice that the newest records were removed (see
 [threat coverage](docs/threats.md)).
 `saiife audit --report` shows the same chain status.
+
+In locked mode a daemon the agent cannot touch writes the log and signs
+checkpoints. Root can still rewrite it, so send a copy elsewhere
+([forwarding](docs/forwarding.md)) and check it with
+`saiife audit verify --external <file|dir>`.
 
 ## Brokered services
 
@@ -71,7 +88,8 @@ and `doctor` warns about it. See [Connectors](docs/connectors/README.md).
 ## Personal broker
 
 `saiife daemon --user` runs a broker as your own user, with the vault key in
-the OS keychain (the Secret Service on Linux, the login Keychain on macOS).
+the OS keychain (the Secret Service on Linux, the login Keychain on macOS,
+Credential Manager on Windows).
 It is for trying connectors on your
 own machine; **not a security boundary**: a script of the same user can read
 the key. The agent never holds a credential for a brokered service; it holds
@@ -111,6 +129,9 @@ model.
   [Auditors](docs/auditors.md).
 - For a dedicated agent account, limit where it can send data:
   [Egress recipe](docs/egress.md) (nftables, Linux).
+- Stop the agents at once: `saiife lockdown on` denies every connector request
+  (`--scope connectors`) or every hook call too (`--scope all`, the default);
+  `saiife lockdown off` lifts it ([lockdown](docs/threats.md#lockdown-locked-mode)).
 - Check a policy before you load it: `saiife policy check <config.toml>`
   validates it, including overlapping scopes, without loading it into a
   daemon; `saiife policy test <config.toml>` runs its `[[example]]` entries
@@ -125,35 +146,78 @@ model.
   `saiife policy reload` (admin) loads the policy again, like SIGHUP, and
   prints `loaded` or `rejected: <reason>` (exit 1; the old policy stays).
 
-## What it covers
+## Docs
 
-- [Threat coverage](docs/threats.md): which risks saiife covers, and which it
-  does not, for each of the four setups (developer, personal broker, locked on
-  a person's account, locked on a dedicated account).
-- [Personal broker](docs/personal-broker.md): `saiife daemon --user`, what it
-  protects and what it does not.
-- [Audit forwarding](docs/forwarding.md), [auditors](docs/auditors.md) and
-  the [egress recipe](docs/egress.md).
+What saiife covers, and what it does not:
+
+- [Threat coverage](docs/threats.md): which risks saiife covers for each setup
+  (developer, personal broker, locked on a person's account, locked on a
+  dedicated account), and the limits of boxes, touch, the Workspace and Data Shield.
+
+The guard:
+
+- [Packs](docs/packs/README.md): the built-in rule sets, what each blocks and allows.
+- [Never-rules](docs/never-rules.md): your own packs (`policy.d/packs`), `ask`
+  rules, `saiife rules import` from CLAUDE.md, AGENTS.md and GEMINI.md, and how
+  they work in boxes.
+- Agents: [Claude Code](docs/agents/claude-code.md), [Codex](docs/agents/codex.md),
+  [Gemini CLI](docs/agents/gemini.md). Recipe:
+  [Codex with a local Ollama model](docs/recipes/codex-ollama.md).
+- [Demo](docs/demo.md): three recorded agent calls, all blocked.
+
+Install and platforms:
+
+- [Install](docs/install.md): `install.sh`, a pinned version, all users, from
+  source, locked mode on Linux, macOS and Windows, and uninstall.
 - [Windows](docs/windows.md): developer mode, locked mode (a preview for Codex and
-  Gemini CLI, not for Claude Code), how each shell is read, and the limits.
-- [Fleet install](docs/fleet.md): `.deb`, `.rpm`, macOS `.pkg` and Windows `.msi`
-  packages, with Ansible, Jamf, Intune and GPO recipes.
-- [Data Shield](docs/data-shield.md): ask exact questions about a sensitive
-  dataset without a real personal value reaching the cloud (Linux, preview).
-- [Approvals](docs/approvals.md) and [notifications](docs/notifications.md).
-- [Touch approvals](docs/touch.md): approve with a FIDO2 key; `doctor` checks the key is usable.
-- [Connectors](docs/connectors/README.md), [environments](docs/environments.md)
-  and [collections](docs/collections.md).
-- [Dev environments](docs/dev.md): saiife dev, compose stacks behind one HTTPS proxy (preview).
-- [MCP](docs/mcp.md): `saiife mcp` (connectors as MCP tools) and the MCP
-  gateway for third-party servers.
-- [Packs](docs/packs/README.md): the rule sets, what each blocks and allows.
-- [Never-rules](docs/never-rules.md): your own packs (`policy.d/packs`), `ask` rules and how they work in boxes.
-- Agents: [Claude Code](docs/agents/claude-code.md),
-  [Codex](docs/agents/codex.md), [Gemini CLI](docs/agents/gemini.md).
-- Recipe: [Codex with a local Ollama model](docs/recipes/codex-ollama.md).
+  Gemini CLI, not for Claude Code), how each shell is read, never-rules, the audit
+  log and the limits.
+- [Fleet install](docs/fleet.md): `.deb`, `.rpm`, macOS `.pkg` and Windows `.msi`,
+  with Ansible, Jamf, Intune and GPO recipes.
 - [Live lock checks](docs/lock-check.md): the harness that tests whether a
   managed hook can lock each agent (run by the owner, not CI).
+
+The audit log:
+
+- [Audit forwarding](docs/forwarding.md): a copy elsewhere (syslog, file, HTTPS),
+  checked with `saiife audit verify --external`.
+- [Auditors](docs/auditors.md): who may read the audit in locked mode.
+
+Approvals:
+
+- [Approvals](docs/approvals.md) and [notifications](docs/notifications.md):
+  `ask` rules that wait for a person, and where saiife tells you.
+- [Touch approvals](docs/touch.md): approve with a FIDO2 key (`saiife touch`).
+
+Brokered services:
+
+- [Connectors](docs/connectors/README.md), [environments](docs/environments.md)
+  and [collections](docs/collections.md).
+- [MCP](docs/mcp.md): `saiife mcp` (connectors as MCP tools) and the MCP gateway
+  for third-party servers (Linux).
+- [Personal broker](docs/personal-broker.md): `saiife daemon --user`.
+- [Egress recipe](docs/egress.md): limit where a dedicated agent account can
+  send data (nftables, Linux).
+
+Boxes and the Workspace (preview, not in a release yet):
+
+- [Boxes and models](docs/boxes-models.md): `saiife box`, agents in sandboxed
+  VMs on a copy of a repo, and how the model key stays on the host. You review
+  with `saiife box diff` and land with a touch. Linux only. Boxes need a build
+  with `--features boxes`; the release builds do not include them.
+- [Workspace](docs/workspace.md): steer your boxes from a browser
+  (`saiife workspace`, Linux and macOS). Run it on localhost for free, or reach
+  it through workspace.saiife.com. The hub relay carries only sealed messages.
+  A free account reaches one machine remotely; Pro adds more machines and phone
+  wake-ups, and its 14-day trial starts only when you press its button.
+- [Dev environments](docs/dev.md): `saiife dev`, compose stacks behind one
+  HTTPS proxy (preview).
+
+Data Shield:
+
+- [Data Shield](docs/data-shield.md): `saiife blind`, exact answers about a
+  sensitive dataset while the cloud planner sees only its structure (Linux,
+  preview).
 
 Design: `docs/superpowers/specs/2026-10-13-saiife-cli-v1-design.md`.
 
