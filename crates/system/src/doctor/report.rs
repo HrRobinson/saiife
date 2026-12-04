@@ -71,6 +71,12 @@ impl Report {
         }
     }
 
+    /// The first failure, else the first warning, else `None`.
+    pub fn first_problem(&self) -> Option<&Check> {
+        let find = |s| self.checks.iter().find(|c| c.status == s);
+        find(Status::Fail).or_else(|| find(Status::Warn))
+    }
+
     /// `{"saiife_doctor":1,"exit":<n>,"checks":[{"id","status","title","detail"}]}`.
     pub fn to_json(&self) -> Value {
         json!({
@@ -129,6 +135,24 @@ mod tests {
         assert_eq!(report(&[Status::Pass, Status::Warn]).exit_code(), 1);
         assert_eq!(report(&[Status::Warn, Status::Fail]).exit_code(), 2);
         assert_eq!(report(&[Status::Fail, Status::Info]).exit_code(), 2);
+    }
+
+    #[test]
+    fn first_problem_prefers_fail_over_warn() {
+        let r = Report {
+            checks: vec![
+                Check::new("a", Status::Warn, "a", ""),
+                Check::new("b", Status::Fail, "b", ""),
+            ],
+        };
+        assert_eq!(r.first_problem().unwrap().id, "b");
+    }
+
+    #[test]
+    fn first_problem_none_when_all_pass() {
+        assert!(report(&[Status::Pass, Status::Info])
+            .first_problem()
+            .is_none());
     }
 
     #[test]

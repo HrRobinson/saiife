@@ -36,6 +36,27 @@ fn init_hooks_detected_agents_and_writes_the_config() {
 }
 
 #[test]
+fn init_ends_with_next_line() {
+    let env = Env::new(&["claude", "gemini"]);
+    let out = env.saiife(&["init"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let text = stdout(&out);
+    let last = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(last.starts_with("Next: "), "{text}");
+    assert!(last.contains("saiife test"), "{text}");
+    // Plain `saiife init` keeps its own hints (setup drops them).
+    assert!(text.contains("\nNext steps:\n"), "{text}");
+    assert!(
+        text.contains("Check the setup any time with `saiife status`."),
+        "{text}"
+    );
+}
+
+#[test]
 fn explicit_agents_and_packs() {
     let env = Env::new(&[]);
     let out = env.saiife(&[
@@ -184,6 +205,8 @@ fn init_warns_when_saiife_is_not_on_path() {
         "{}",
         stdout(&out)
     );
+    // The warning's own fix is the next step, not `saiife test`.
+    assert!(!stdout(&out).contains("Next: try"), "{}", stdout(&out));
 }
 
 /// A config the user edited between two inits is not saiife's to delete.
