@@ -1,0 +1,35 @@
+{
+  "v": 1,
+  "devices": [
+    {
+      "id": "d-2b7a6867b8754f7f",
+      "label": "phone",
+      "owner_user": "alice",
+      "public_key": "BHYKjuUEIsDcSwEs8iMFwcLvcUR3T91BN_2sj3WPOIoNY5gfCgL4dLbEtm7Zpi4I1sel39qMm-yBG1LqaosGdis",
+      "state": "active",
+      "added_at": 5,
+      "touch_credentials": [
+        "AAEC"
+      ]
+    },
+    {
+      "id": "d-0000000000000000",
+      "label": "phone",
+      "owner_user": "alice",
+      "public_key": "BLncm-1ADBPVFMnvSubsgyudJKHblz2xMT4X1aZFtZyIJNGq28vLMVDph003QBzaoRamUQMd1nyYQG2wuAMlZ7I",
+      "state": "pending",
+      "added_at": 5,
+      "touch_credentials": [
+        "AAEC"
+      ]
+    },
+    {
+      "id": "d-1111111111111111",
+      "label": "phone",
+      "owner_user": "alice",
+      "public_key": "BC5wByRqK3P6zEqRuCP-VTWaYfpB0vl2minnz8UKeXyqV677DNqhOoYNBpoikzMxMo2p7x6CIHzcZfak8X4y6G4",
+      "state": "revoked",
+      "added_at": 5
+    }
+  ]
+}

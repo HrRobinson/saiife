@@ -1,0 +1,1 @@
+SELECT SUM(i.amount) AS owed, c.credit_limit FROM invoices i JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1 AND i.status = 'open' AND i.issued >= :p2_from AND i.issued < :p2_to
