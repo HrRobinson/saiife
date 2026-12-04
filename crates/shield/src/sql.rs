@@ -150,6 +150,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
+use std::cell::RefCell;
 
 mod subquery;
 
@@ -457,6 +458,46 @@ pub struct Validated {
     /// R50-4: every scalar sub-query of the method, in walk order across
     /// all blocks (the CTEs' first).
     pub scalars: Vec<ScalarSub>,
+    /// Red-team F-3/F-4/F-10: what each outermost output column computes,
+    /// in output order. The answer template's slots are bound to these
+    /// (`bind.rs`): never to the planner's alias.
+    pub outputs: Vec<Output>,
+    /// Red-team F-10 (security review): every snapshot `(table, column)`
+    /// the validator resolved a column reference to, in any block (outputs,
+    /// WHERE, HAVING, joins, CTEs, sub-queries), first-seen order, no
+    /// duplicates. Never an alias, a CTE name or a literal: the template's
+    /// qualifier and schema words are derived from these only.
+    /// An empty column is a table read with no column named (the table of
+    /// a `COUNT(*)` scalar sub-query).
+    pub columns_read: Vec<(String, String)>,
+    /// Security review (bench scalar_cmp-05/06): every GROUP BY key, in any
+    /// block, that the validator itself resolved to a plain snapshot column
+    /// read straight from a base table, as that `(table, column)`; first-seen
+    /// order, no duplicates. Fail closed: a key that names a SELECT alias
+    /// (unqualified), a CTE column, or anything but a plain column is not
+    /// listed. `bind.rs` derives an entity's grain from this set only.
+    pub group_keys_resolved: Vec<(String, String)>,
+    /// The outermost block returns exactly one row: it aggregates without
+    /// GROUP BY, or it has no FROM (red-team F-10).
+    pub one_row: bool,
+}
+
+/// One outermost output column as the validator walked it (snapshot
+/// names, never the planner's words).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    /// The output name (the planner's `AS` alias or the cloud column name).
+    pub name: Option<String>,
+    pub ty: Option<ColType>,
+    /// The structural fingerprint: `table.col`, `sum(table.col)`,
+    /// `count(*)`, `(a / b)`, ... built from snapshot names through CTEs.
+    pub fp: String,
+    /// A share: `(SELECT COUNT|SUM(x) FROM t WHERE c..) / (SELECT
+    /// COUNT|SUM(x) FROM t WHERE ..)`, the same aggregate over the same
+    /// table, the numerator's conditions a strict superset of the
+    /// denominator's (a filtered subset): a value in 0..1 when the summed
+    /// column is not negative. Any other division is not a ratio.
+    pub ratio: bool,
 }
 
 /// R49-4: the row count a validated method's `LIMIT` stands for. A
@@ -643,6 +684,9 @@ fn validate_cols(
         block_fps: Vec::new(),
         sub_halves: Vec::new(),
         scalar_block: false,
+        read: RefCell::new(Vec::new()),
+        group_keys: Vec::new(),
+        one_row: false,
     };
     let out = w.query(&mut q, true)?;
     // Plan 45 final review part 3 (ruling F-h): a date range applied by one
@@ -736,6 +780,34 @@ fn validate_cols(
             order_outputs: w.order_outputs,
             subqueries: w.subqueries,
             scalars,
+            outputs: out
+                .iter()
+                .map(|c| Output {
+                    name: c.name.clone(),
+                    ty: c.ty,
+                    fp: c.fp.clone(),
+                    ratio: c.ratio,
+                })
+                .collect(),
+            columns_read: {
+                let mut read: Vec<(String, String)> = Vec::new();
+                for c in w.read.into_inner() {
+                    if !read.contains(&c) {
+                        read.push(c);
+                    }
+                }
+                read
+            },
+            group_keys_resolved: {
+                let mut keys: Vec<(String, String)> = Vec::new();
+                for k in w.group_keys {
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+                keys
+            },
+            one_row: w.one_row,
         },
         out.len(),
     ))
@@ -793,6 +865,11 @@ struct Item {
     /// Identifier column (by origin through CTEs), or a date function,
     /// non-COUNT aggregate or arithmetic over one.
     ident: bool,
+    /// `Scalar` only: (its table, its aggregate's fingerprint, its sorted
+    /// conjunct fingerprints), to tell a share (red-team F-4).
+    share: Option<(String, String, Vec<String>)>,
+    /// A share `S(subset) / S(all)` ([`Output::ratio`]).
+    ratio: bool,
 }
 
 impl Item {
@@ -810,6 +887,8 @@ impl Item {
             norm: None,
             key_count: false,
             ident: false,
+            share: None,
+            ratio: false,
         }
     }
 
@@ -851,6 +930,8 @@ struct OutCol {
     fp: String,
     /// It yields an Identifier-class value (R45-13).
     ident: bool,
+    /// A share ([`Output::ratio`]).
+    ratio: bool,
 }
 
 #[derive(Debug)]
@@ -1188,6 +1269,12 @@ struct Walk<'a> {
     /// being walked: an arithmetic operand is a scalar sub-query, and
     /// nothing else is.
     scalar_block: bool,
+    /// Every snapshot column a reference resolved to ([`Validated::columns_read`]).
+    read: RefCell<Vec<(String, String)>>,
+    /// [`Validated::group_keys_resolved`].
+    group_keys: Vec<(String, String)>,
+    /// [`Validated::one_row`].
+    one_row: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -1458,9 +1545,18 @@ impl<'a> Walk<'a> {
         match group_by {
             GroupByExpr::Expressions(es, mods) if mods.is_empty() => {
                 for e in es {
+                    // An unqualified key that names a SELECT alias is the
+                    // alias's expression, not a column: never a grain key.
+                    let via_alias = matches!(e, Expr::Identifier(id)
+                        if sc.aliases.iter().any(|(a, _, _)| a.eq_ignore_ascii_case(&id.value)));
                     let it = self.term(e, &sc, true)?;
                     if !it.is_col() {
                         return construct();
+                    }
+                    if !via_alias && it.kind == Kind::Col && it.base {
+                        if let Some(o) = &it.origin {
+                            self.group_keys.push(o.clone());
+                        }
                     }
                     groups.push((it.src, it.fp));
                 }
@@ -1530,6 +1626,11 @@ impl<'a> Walk<'a> {
         // Addendum (a): in an aggregating block a plain column is grouped,
         // or (outermost only) a column of the source a `key = :pN` pins.
         let aggregating = self.agg_seen || !groups.is_empty() || having.is_some();
+        if outer {
+            // Red-team F-10: an aggregating outermost block without GROUP
+            // BY, or one with no FROM, returns exactly one row.
+            self.one_row = (aggregating && groups.is_empty()) || sc.sources.is_empty();
+        }
         let mut out = Vec::with_capacity(items.len());
         for (name, it) in items {
             // M2: COUNT(DISTINCT key) is not a value a CTE passes on.
@@ -1557,6 +1658,7 @@ impl<'a> Walk<'a> {
                 unique: it.kind == Kind::Col && groups.len() == 1 && grouped,
                 fp: it.fp,
                 ident: it.ident,
+                ratio: it.ratio,
             });
         }
         Ok(out)
@@ -1905,12 +2007,20 @@ impl<'a> Walk<'a> {
         match self.column_in(src, &c.value) {
             Some(Ok((rendered, mut it))) => {
                 it.src = Some(at);
+                self.note_read(&it);
                 Ok((
                     Expr::CompoundIdentifier(vec![quoted(&src.render), quoted(&rendered)]),
                     it,
                 ))
             }
             _ => Err(MethodError::named(ErrorClass::UnknownColumn, &c.value)),
+        }
+    }
+
+    /// Record the snapshot column a resolved reference reads (red-team F-10).
+    fn note_read(&self, it: &Item) {
+        if let Some(o) = &it.origin {
+            self.read.borrow_mut().push(o.clone());
         }
     }
 
@@ -1938,10 +2048,13 @@ impl<'a> Walk<'a> {
             .filter(|(a, _, _)| a.eq_ignore_ascii_case(name))
             .collect();
         match (col, alias_ci.as_slice()) {
-            (Some((src, rendered, it)), []) => Ok((
-                Expr::CompoundIdentifier(vec![quoted(&src), quoted(&rendered)]),
-                it,
-            )),
+            (Some((src, rendered, it)), []) => {
+                self.note_read(&it);
+                Ok((
+                    Expr::CompoundIdentifier(vec![quoted(&src), quoted(&rendered)]),
+                    it,
+                ))
+            }
             // The alias renders as its expression: no bare name is left for
             // SQLite to bind to a source column the cloud never saw.
             (None, [(a, expr, it)]) if a == name => Ok((expr.clone(), it.clone())),
@@ -2134,9 +2247,25 @@ impl<'a> Walk<'a> {
                     ty
                 };
                 let fp = format!("({fa} {sym} {fb})");
+                // Red-team F-4: a share is `S(subset) / S(all)`: two scalar
+                // sub-queries with the same COUNT or SUM over the same
+                // table, the numerator's conditions a strict superset of
+                // the denominator's.
+                let ratio = divide
+                    && match (&a.share, &b.share) {
+                        (Some((ta, fa, ca)), Some((tb, fb, cb))) => {
+                            ta == tb
+                                && fa == fb
+                                && (fa.starts_with("count") || fa.starts_with("sum("))
+                                && ca.len() > cb.len()
+                                && cb.iter().all(|c| ca.contains(c))
+                        }
+                        _ => false,
+                    };
                 let mut it = Item::new(Kind::Arith, Some(ty), fp);
                 it.nullable = a.nullable || b.nullable || divide;
                 it.ident = a.ident || b.ident;
+                it.ratio = ratio;
                 Ok(it)
             }
             Expr::Value(v) => match v.value {

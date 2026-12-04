@@ -8,7 +8,10 @@ control. Forwarding sends every record to such a copy, and `saiife audit
 verify --external` compares the two.
 
 Forwarding is off by default and is configured in
-`/etc/saiife/config.toml` (not in a drop-in, and never in a project).
+`/etc/saiife/config.toml` (not in a drop-in, and never in a project). On
+Windows that file is `C:\ProgramData\saiife\etc\config.toml`, and a `syslog`
+target to a local socket (`unix:`) is refused; `tls://`, `file` and `https` work
+([Windows](windows.md#the-audit-log)).
 
 ## Targets
 

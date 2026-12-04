@@ -12,6 +12,10 @@ your Codex settings for this.
 saiife hooks into the agent (Codex), not into the model. So the guard works
 the same whether Codex talks to a cloud model or to a local one.
 
+This recipe is for Codex on your own machine. It does not work in a box: a
+Codex box reaches its model only through saiife's gateway, which forwards to
+OpenAI's API (see [boxes and models](../boxes-models.md)).
+
 ## 1. Start Ollama with a model
 
 Install [Ollama](https://ollama.com), download a model that can use tools,

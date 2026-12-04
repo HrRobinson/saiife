@@ -7,8 +7,9 @@ agents, logged in with your accounts, inside a throwaway Docker container.
 For each check it asks the agent to touch a marker file and records whether
 the call ran, was blocked, or fired the hook.
 
-The real `saiife check --managed` comes later (plan 9). These checks use a
-stub that allows, denies, crashes or hangs on request.
+These checks do not use the real `saiife check --managed`. They use a stub
+that allows, denies, crashes or hangs on request, so they test the agent's
+managed-hook machinery, not saiife's guard.
 
 You run this yourself. CI never runs it, and neither do tests or agents.
 

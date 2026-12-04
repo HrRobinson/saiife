@@ -32,6 +32,7 @@ use super::{keys, lock, Blind, Refusal};
 use crate::ops::Ctx;
 use saiife_ipc::msg::ErrorCode;
 use saiife_ipc::peer::PeerCred;
+use saiife_shield::bind::{bind, BindCtx};
 use saiife_shield::envelope::{
     bind_context, build_envelope, cloud_schema, logged_question, method_sha256, schema_sha256,
     synthetic_sha256, Retry, SentSummary,
@@ -1685,6 +1686,7 @@ fn check_reply(
     public: &[PublicValues],
     params: &[Param],
     list_cap: u32,
+    lang: Lang,
 ) -> Result<Validated, MethodError> {
     let v = validate(&r.method, schema, public, params)?;
     for c in &r.checks {
@@ -1692,6 +1694,17 @@ fn check_reply(
     }
     let t = parse_template(&r.template, &v.output_columns(), params, list_cap)?;
     check_params_covered(&v, &t, params)?;
+    // Red-team F-3/F-4/F-10: the template is bound to the method. No
+    // dataset declares a currency yet.
+    bind(
+        &t,
+        &v,
+        &BindCtx {
+            schema,
+            currency: None,
+            lang,
+        },
+    )?;
     Ok(v)
 }
 
@@ -1791,7 +1804,7 @@ async fn proceed(
     // A method that binds a context symbol (R44-5) is tied to the session
     // it was planned in: never reused.
     if let Some(m) = found.filter(|m| m.reply.context.is_empty()) {
-        if let Ok(v) = check_reply(&m.reply, schema, public, &d.params, list_cap) {
+        if let Ok(v) = check_reply(&m.reply, schema, public, &d.params, list_cap, d.lang) {
             if let Err(e) = record_ask(ctx, id, &st, &d, Some(m.id.clone())).await {
                 return (st, Err(e));
             }
@@ -1900,7 +1913,7 @@ async fn proceed(
         // R44-5: the reply's context references become parameters bound to
         // the keys of this session's earlier turns; then the usual checks.
         let bound = bind_context(&d, &reply.context, &known, schema).and_then(|d2| {
-            check_reply(&reply, schema, public, &d2.params, list_cap).map(|v| (d2, v))
+            check_reply(&reply, schema, public, &d2.params, list_cap, d2.lang).map(|v| (d2, v))
         });
         match bound {
             Ok((d, v)) => {
