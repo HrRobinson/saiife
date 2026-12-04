@@ -1,8 +1,15 @@
 # Install saiife
 
-saiife is one file. It makes no network calls. Only `install.sh` downloads anything.
+saiife is one file. The guard and the audit log make no network calls. What does is
+listed in [Network use](#network-use).
 
 ## Quick install
+
+The latest published release is v0.1.1 (developer mode, Linux and macOS). 0.2.0
+is not tagged yet. Until it is, the 0.2.0 file names on this page, `install.ps1`
+and the packages are not on the releases page, and the newer features need a
+build from source ([Build from source](#build-from-source)). Locked mode installs
+only a static release build (see [Locked mode (Linux)](#install)).
 
 ```sh
 curl -fsSL https://github.com/HrRobinson/saiife/releases/latest/download/install.sh | sh
@@ -70,10 +77,13 @@ If you do not want to pipe a script into your shell:
 | Windows 11 23H2 or later, Server 2022 or later, x64 | `x86_64-pc-windows-msvc` |
 | Windows 11 23H2 or later, Server 2022 or later, ARM64 | `aarch64-pc-windows-msvc` |
 
-On Windows, use `install.ps1`, not `install.sh`, for developer mode:
-`powershell -ExecutionPolicy Bypass -File .\install.ps1`. For locked mode, see
-[Locked mode (Windows)](#locked-mode-windows). Neither has run on Windows outside CI's
-runners. See [Windows](windows.md).
+On Windows the release has a zip per architecture and an MSI. Use `install.ps1`, not
+`install.sh`, for developer mode:
+`powershell -ExecutionPolicy Bypass -File .\install.ps1`. It installs to
+`%LOCALAPPDATA%\Programs\saiife\bin`. For locked mode, see
+[Locked mode (Windows)](#locked-mode-windows); for the MSI, see
+[fleet](fleet.md#windows). None of these has run on Windows outside CI's runners. See
+[Windows](windows.md).
 
 ## Build from source
 
@@ -95,10 +105,12 @@ This puts `saiife` in `~/.cargo/bin`.
      absolute path, that folder is used. Otherwise the default is:
      - Linux: `~/.local/share/saiife` (or `$XDG_DATA_HOME/saiife` if that is set)
      - macOS: `~/Library/Application Support/saiife`
+     - Windows: `%LOCALAPPDATA%\saiife`
    - The audit log has its own setting. If `SAIIFE_AUDIT_DIR` is set to an absolute
      path, that folder is used. Otherwise the default is:
      - Linux: `~/.local/share/saiife/audit` (or `$XDG_DATA_HOME/saiife/audit`)
      - macOS: `~/Library/Application Support/saiife/audit`
+     - Windows: `%LOCALAPPDATA%\saiife\audit`
 
      `SAIIFE_DATA_DIR` does not move the audit log. If you set only `SAIIFE_DATA_DIR`,
      the log stays at the default path.
@@ -181,6 +193,11 @@ A release build does not have it. Never use it in production.
 - `--approvers <list>` sets the approvers in a new default config (user
   names, or `group:<name>`).
 - `--non-interactive` for scripts and configuration tools.
+- `--boxes` also sets up boxes (Linux, preview): the `saiife-box` user,
+  `/var/lib/saiife-box`, the pinned Cloud Hypervisor in `/opt/saiife/vmm` and
+  the box units. `--vmm-dir <dir>` copies Cloud Hypervisor and its firmware
+  from a folder (checked against the pinned digests) instead of downloading
+  them. See [Models in a box](boxes-models.md).
 
 Install creates the `saiife` user and the `saiife` and `saiife-audit`
 groups, copies the binary to `/opt/saiife/bin/saiife`, writes `/etc/saiife`
@@ -230,8 +247,8 @@ set and `NO_PROXY` does not include `127.0.0.1`.
 Codex and Gemini CLI have no co-signer. For them, and for Claude Code, a
 hook that ends without a verdict (killed, crashed or timed out) becomes a
 `hook` record with decision `no_verdict`, and `doctor` warns
-(`hooks.no-verdict`). Nothing locks down by itself. Look at them with
-`saiife audit --kind hook`.
+(`hooks.no-verdict`). Nothing locks down by itself. They show in `saiife audit`
+and in the HTML report as "No verdict (hook ended)".
 
 Once it runs, you can forward the audit elsewhere
 ([forwarding](forwarding.md)), give auditors read access ([auditors](auditors.md))
@@ -247,8 +264,10 @@ warning. Check the files with `SHA256SUMS` and `SHA256SUMS.asc` first. See
 [Fleet install](fleet.md) for the fleet files, upgrades, removal, Ansible and
 Intune.
 
-On Linux the package also ships `/usr/libexec/saiife/saiife-fido`, the helper
-that gives the static `saiife` FIDO key support (see [Touch](touch.md#7-builds)).
+On Linux the package also ships two helpers that the tarballs do not have:
+`/usr/libexec/saiife/saiife-fido`, which gives the static `saiife` FIDO key
+support (see [Touch](touch.md#7-builds)), and `/usr/libexec/saiife/saiife-ner`,
+the sandboxed name detector of [Data Shield](data-shield.md).
 The deb depends on `libc6 (>= 2.31)` and `libudev1`; the rpm requires glibc 2.31
 and `libudev.so.1()(64bit)`.
 
@@ -272,15 +291,18 @@ How well a managed hook holds depends on the agent and the platform. The
 labels come from the live lock check ([lock-check](lock-check.md)); `doctor`
 and `status` show them.
 
-| Agent | Linux | macOS |
-|---|---|---|
-| Claude Code | lockable | unverified |
-| Codex | unverified | unverified |
-| Gemini CLI | unverified | unverified |
+| Agent | Linux | macOS | Windows |
+|---|---|---|---|
+| Claude Code | lockable | unverified | unverified |
+| Codex | unverified | unverified | unverified |
+| Gemini CLI | unverified | unverified | unverified |
 
 An unverified agent still gets its managed hook, and `doctor` warns. The
-macOS labels stay unverified until the lock check has been run in a macOS
-VM ([lock-check](lock-check.md#macos-in-a-throwaway-vm)).
+macOS and Windows labels stay unverified until the lock check has been run in
+a VM ([macOS](lock-check.md#macos-in-a-throwaway-vm),
+[Windows](lock-check.md#windows-in-a-throwaway-vm)). On Windows, Claude Code is
+still not a preview: the service judges each call itself
+([Windows](windows.md#locked-mode)).
 
 ### Uninstall
 
@@ -337,8 +359,8 @@ extract the tarball as root, for example into root's home:
 
 ```sh
 sudo mkdir -m 0700 /var/root/saiife-install
-sudo tar xzf saiife-0.3.0-aarch64-apple-darwin.tar.gz -C /var/root/saiife-install
-sudo /var/root/saiife-install/saiife-0.3.0-aarch64-apple-darwin/saiife system install \
+sudo tar xzf saiife-0.2.0-aarch64-apple-darwin.tar.gz -C /var/root/saiife-install
+sudo /var/root/saiife-install/saiife-0.2.0-aarch64-apple-darwin/saiife system install \
   --agents claude,codex,gemini --approvers alice
 ```
 
@@ -500,6 +522,24 @@ second account, from a separate session ([approvals](approvals.md#windows)).
 
 ## Network use
 
-saiife makes no network calls. Only `install.sh` downloads files, and only when you run it.
+The guard, the hooks and the audit log make no network calls. `install.sh` and
+`install.ps1` download the release, and only when you run them.
+
+These parts use the network, and only when you set them up:
+
+- **Connectors and the MCP gateway** (locked mode and the personal broker): the
+  daemon sends the API calls you allowed, to the services you connected.
+- **Audit forwarding** to syslog or HTTPS ([forwarding](forwarding.md)).
+- **The Workspace** (Linux, macOS): `saiife workspace serve` listens on
+  `127.0.0.1:47810`, and with `--hub` it also connects to the saiife hub relay
+  ([Workspace](workspace.md)).
+- **Boxes** (Linux): the model gateway forwards a box's model calls to the
+  provider, `saiife box image build` downloads the base image, and
+  `system install --boxes` downloads Cloud Hypervisor unless you pass
+  `--vmm-dir`.
+- **Data Shield** (Linux): `saiife blind ask` sends the planner request (stand-ins
+  and structure, no real personal value) to Anthropic with your API key
+  ([Data Shield](data-shield.md#what-leaves-in-exact-mode)).
+
 In locked mode the daemon also listens on `127.0.0.1:7433`, loopback only, for
 Claude Code's co-sign requests.

@@ -20,6 +20,8 @@ The package owns these paths:
 - `/usr/libexec/saiife/saiife-fido`, the FIDO helper for key support (it needs
   libc 2.31 or newer and libudev: the deb depends on `libc6 (>= 2.31)` and
   `libudev1`, the rpm requires glibc 2.31 and `libudev.so.1()(64bit)`);
+- `/usr/libexec/saiife/saiife-ner`, the static, sandboxed name detector of
+  [Data Shield](data-shield.md);
 - docs under `/usr/share/doc/saiife/`.
 
 It ships nothing under `/opt/saiife`, `/etc`, `/var`, `/run` or
@@ -315,6 +317,8 @@ exits 0 or 1. A `doctor` exit of 2, or a missing install, is non-compliant.
 - **No apt or yum repository yet.** Install from the release files.
 - **Secrets are per machine.** The vault is local. Add secrets on each machine
   with `sudo saiife secret add`.
+- **No boxes.** `--fleet` never sets up boxes (`system install --boxes`, a
+  preview; see [Models in a box](boxes-models.md)).
 
 ## macOS (v2.1)
 

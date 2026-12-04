@@ -102,7 +102,13 @@ and never fall back to the personal broker.
   same user.
 - `saiife audit --broker` reads the broker's audit, and
   `saiife audit verify --broker` checks it.
-- `saiife env use` (spec 6.11) comes in a later release.
+- `saiife env use <name>` writes `env = "<name>"` into the project's
+  `.saiife/config.toml`, and `saiife api` sends it to the broker, whose own
+  config defines the environments ([environments](environments.md)).
+- `saiife touch` enrols FIDO2 keys for touch approvals with the broker too
+  ([touch](touch.md)).
+- The broker loads your own packs from `policy.d/packs` next to its config
+  ([never-rules](never-rules.md)).
 - Your own user is the admin and the approver. A same-user approval needs no
   re-authentication.
 - Project overlays may `allow`, as in developer mode.
