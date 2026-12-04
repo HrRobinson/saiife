@@ -1128,3 +1128,70 @@ fn masked_cols_fail_closed() {
         ErrorClass::TemplateSlot
     );
 }
+
+// ---- plan 49 T9a (owner decision 2026-12-03): an empty hidden cell ----
+
+#[test]
+fn masked_null_shows_none() {
+    use saiife_shield::template::{NONE_MARK_DA, NONE_MARK_EN};
+    assert_eq!(NONE_MARK_EN, "[none]");
+    assert_eq!(NONE_MARK_DA, "[ingen]");
+    let m = [mcol("email", "customers.email")];
+    let t = parse_masked("{list(email, n)}", &["email", "n"], &m).unwrap();
+    let r = rs(
+        &["email", "n"],
+        vec![
+            vec![CellValue::Null, CellValue::Int(4)],
+            vec![text(""), CellValue::Int(3)],
+            vec![text("  "), CellValue::Int(2)],
+            vec![text("a@b.dk"), CellValue::Int(1)],
+            vec![CellValue::Null, CellValue::Int(1)],
+        ],
+    );
+    let f = fill(&t, &r, &[], Lang::En).unwrap();
+    assert_eq!(
+        f.text,
+        "- [none] · 4\n- [none] · 3\n- [none] · 2\n- [hidden A] · 1\n- [none] · 1"
+    );
+    // The marker is a masked span (like a label) and holds no digit.
+    let marks: Vec<&str> = f
+        .printed
+        .iter()
+        .filter(|p| p.masked)
+        .map(|p| &f.text[p.start..p.end])
+        .collect();
+    assert_eq!(
+        marks,
+        vec!["[none]", "[none]", "[none]", "[hidden A]", "[none]"]
+    );
+    let f = fill(&t, &r, &[], Lang::Da).unwrap();
+    assert_eq!(
+        f.text,
+        "- [ingen] · 4\n- [ingen] · 3\n- [ingen] · 2\n- [skjult A] · 1\n- [ingen] · 1"
+    );
+}
+
+#[test]
+fn none_mark_not_revealable() {
+    let m = [mcol("email", "customers.email")];
+    let t = parse_masked("{list(email)}", &["email"], &m).unwrap();
+    let r = rs(
+        &["email"],
+        vec![vec![CellValue::Null], vec![text(" ")], vec![text("x@y.dk")]],
+    );
+    let f = fill(&t, &r, &[], Lang::En).unwrap();
+    // Only the real value has a label and a Hidden entry; the marker never
+    // shares a label with it.
+    assert_eq!(f.hidden.len(), 1);
+    assert_eq!(f.hidden[0].label, "A");
+    assert_eq!(f.hidden[0].value.as_str(), "x@y.dk");
+    assert_eq!(f.text, "- [none]\n- [none]\n- [hidden A]");
+    // Only NULL and empty rows: nothing to reveal at all.
+    let r = rs(&["email"], vec![vec![CellValue::Null], vec![text("")]]);
+    let f = fill(&t, &r, &[], Lang::En).unwrap();
+    assert!(f.hidden.is_empty());
+    assert!(saiife_shield::template::is_none_mark("[none]"));
+    assert!(saiife_shield::template::is_none_mark("[ingen]"));
+    assert!(!saiife_shield::template::is_none_mark("[none A]"));
+    assert!(!saiife_shield::template::is_label("[none]"));
+}

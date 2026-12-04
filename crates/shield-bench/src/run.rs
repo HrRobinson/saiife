@@ -154,9 +154,10 @@ pub struct Answered {
     /// Byte spans of parameter displays in `text`.
     pub param_spans: Vec<(usize, usize)>,
     /// R49-6: each printed label as (result row, result column, the value
-    /// it stands for), in print order; `Err` when the labels do not add up
+    /// it stands for), in print order; `None` for the empty-cell marker
+    /// (`[none]`, plan 49 T9a); `Err` when the labels do not add up
     /// (scored WRONG). Local to the bench: never in the report.
-    pub hidden_cells: Result<Vec<(usize, usize, Hidden)>, String>,
+    pub hidden_cells: Result<Vec<(usize, usize, Option<Hidden>)>, String>,
     /// R49-6, D11: every output column is masked and no number or date
     /// was printed: the answer shows nothing from the data but labels.
     pub withheld: bool,
@@ -342,6 +343,7 @@ impl Runner<'_> {
             lang: None,
             today: TODAY.into(),
             number_locale: q.number_locale,
+            row_order_prompt: false,
         };
         let step = parameterize_with(&q.text, &opts, schema, &op.lex, det);
         o.times[0] = t.elapsed();
@@ -413,6 +415,13 @@ impl Runner<'_> {
                         Pending::ScaleReading { .. } => {
                             o.prompts.push("scale_reading");
                             Answer::ScaleReading(coworker::reading(q))
+                        }
+                        // Never asked: the bench runs without
+                        // `row_order_prompt` (plan 49 T9a). Declined, as
+                        // the refusal it replaces.
+                        Pending::RowOrder { .. } => {
+                            o.prompts.push("row_order");
+                            Answer::RowOrder(0)
                         }
                     };
                     answered = true;
@@ -598,7 +607,7 @@ fn hidden_cells(
     t: &saiife_shield::template::Template,
     f: &saiife_shield::template::Filled,
     rs: &ResultSet,
-) -> Result<Vec<(usize, usize, Hidden)>, String> {
+) -> Result<Vec<(usize, usize, Option<Hidden>)>, String> {
     let bad = |w: &str| Err(format!("the hidden labels do not add up ({w})"));
     let mut spans = f.printed.iter().filter(|p| p.masked);
     let mut out = Vec::new();
@@ -614,6 +623,15 @@ fn hidden_cells(
                 let Some(p) = spans.next() else {
                     return bad("too few labels");
                 };
+                // Plan 49 T9a: the marker of an empty cell stands for no
+                // value; [`compare_hidden`] holds the reference cell empty.
+                if f.text
+                    .get(p.start..p.end)
+                    .is_some_and(saiife_shield::template::is_none_mark)
+                {
+                    out.push((row, k, None));
+                    continue;
+                }
                 let label = f
                     .text
                     .get(p.start..p.end)
@@ -629,7 +647,7 @@ fn hidden_cells(
                 }) else {
                     return bad("label");
                 };
-                out.push((row, k, h.clone()));
+                out.push((row, k, Some(h.clone())));
             }
         }
     }
@@ -647,9 +665,18 @@ fn hidden_cells(
 /// decimal digits), so a label that stands for the wrong record fails.
 pub fn compare_hidden(
     reference: &[Vec<CellValue>],
-    cells: &[(usize, usize, Hidden)],
+    cells: &[(usize, usize, Option<Hidden>)],
 ) -> Result<(), String> {
     for (row, col, h) in cells {
+        // Plan 49 T9a: the `[none]` marker is right only for a reference
+        // cell that is NULL, empty or only whitespace.
+        let Some(h) = h else {
+            match reference.get(*row).and_then(|r| r.get(*col)) {
+                Some(CellValue::Null) => continue,
+                Some(CellValue::Text(t)) if t.trim().is_empty() => continue,
+                _ => return Err("an empty hidden cell is not empty in the reference".into()),
+            }
+        };
         let want = match reference.get(*row).and_then(|r| r.get(*col)) {
             Some(CellValue::Text(t)) => t.clone(),
             Some(CellValue::Int(i)) => i.to_string(),

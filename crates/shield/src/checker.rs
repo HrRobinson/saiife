@@ -35,7 +35,8 @@ use crate::lang::{
 use crate::schema::{Bound, Decimal, Lang, Param};
 use crate::sql::{ErrorClass, Validated};
 use crate::template::{
-    check_params_covered, entity_display_ok, is_label, masked_cols, Filled, Printed, Template,
+    check_params_covered, entity_display_ok, is_label, is_none_mark, masked_cols, Filled, Printed,
+    Template,
 };
 
 /// How many numbers and dates each source accounted for. A found number or
@@ -391,7 +392,10 @@ fn check_text_with(
             .printed
             .iter()
             .any(|q| !q.masked && !q.from_param && q.start <= p.start && p.end <= q.end);
-        let label = text.get(p.start..p.end).is_some_and(is_label);
+        // Plan 49 T9a: or the marker of an empty masked cell.
+        let label = text
+            .get(p.start..p.end)
+            .is_some_and(|l| is_label(l) || is_none_mark(l));
         if !in_slot || !label || p.from_param || !p.values.is_empty() || !p.dates.is_empty() {
             return Err(refuse(SPAN_REASON.into()));
         }

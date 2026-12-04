@@ -1341,3 +1341,50 @@ fn credit_balance_checks() {
     let f = fill(&t, &rs, &[], Lang::En).unwrap();
     check(&bal, &t, &[], &f, "What is the balance?", Lang::En, &[]).unwrap();
 }
+
+/// Plan 49 T9a: the `[none]` / `[ingen]` marker of an empty hidden cell is
+/// a masked span the checker accepts like a label.
+#[test]
+fn checker_passes_none_mark() {
+    use saiife_shield::template::{parse_template_masked, MaskedCol};
+    let cols: Vec<String> = ["email", "n"].map(String::from).to_vec();
+    let m = [MaskedCol {
+        name: "email".into(),
+        column: "customers.email".into(),
+    }];
+    let rs = ResultSet {
+        columns: cols.clone(),
+        rows: vec![
+            vec![CellValue::Null, CellValue::Int(2)],
+            vec![CellValue::Text("a@b.dk".into()), CellValue::Int(1)],
+        ],
+        truncated: false,
+        total_rows: None,
+        ms: 0,
+        row_band: "1-9".into(),
+        tie_at_cut: None,
+    };
+    let t = parse_template_masked("{list(email, n)}", &cols, &m, &[], 100).unwrap();
+    for (lang, q) in [
+        (Lang::En, "List the customers."),
+        (Lang::Da, "Vis kunderne."),
+    ] {
+        let f = fill(&t, &rs, &[], lang).unwrap();
+        let rep = check_text(&f, q, lang).unwrap();
+        assert_eq!(rep.numbers, 2);
+    }
+    // A forged marker outside a slot still refuses.
+    let forged = Filled {
+        text: "- [none]".into(),
+        printed: vec![Printed {
+            start: 2,
+            end: 8,
+            values: vec![],
+            dates: vec![],
+            from_param: false,
+            masked: true,
+        }],
+        hidden: vec![],
+    };
+    assert!(check_text(&forged, "Total?", Lang::En).is_err());
+}

@@ -15,6 +15,10 @@
 //! formatter, `date`, `cmp`) naming one is `template_slot`. The values stay
 //! in [`Filled::hidden`] (zeroized on drop; `Debug` shows labels and
 //! columns only), local to the ask, for the touch-gated reveal.
+//! Plan 49 T9a (owner decision 2026-12-03): a masked cell that is NULL,
+//! empty or only whitespace prints the fixed marker en `[none]`, da
+//! `[ingen]` ([`NONE_MARK_EN`], [`NONE_MARK_DA`]): no label, nothing to
+//! reveal.
 
 use crate::calc::{CellValue, ResultSet};
 use crate::grammar::{grammar_ok, Seg};
@@ -144,6 +148,26 @@ fn label_text(label: &str, lang: Lang) -> String {
         Lang::En => format!("[hidden {label}]"),
         Lang::Da => format!("[skjult {label}]"),
     }
+}
+
+/// Plan 49 T9a (owner decision 2026-12-03): what a masked cell that is
+/// NULL, empty or only whitespace prints, en and da. No label, no
+/// [`Hidden`] entry (nothing to reveal), no digit; the checker treats its
+/// span like a label span.
+pub const NONE_MARK_EN: &str = "[none]";
+pub const NONE_MARK_DA: &str = "[ingen]";
+
+fn none_mark(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => NONE_MARK_EN,
+        Lang::Da => NONE_MARK_DA,
+    }
+}
+
+/// Plan 49 T9a: whether `s` is exactly the empty-cell marker
+/// ([`NONE_MARK_EN`] or [`NONE_MARK_DA`]).
+pub fn is_none_mark(s: &str) -> bool {
+    s == NONE_MARK_EN || s == NONE_MARK_DA
 }
 
 /// R49-6: whether `s` is exactly one label (`[hidden A]`, `[skjult AB]`):
@@ -940,17 +964,22 @@ pub fn format_date(x: &CellValue, lang: Lang) -> Option<(String, String)> {
 
 // ---- filling ----
 
-fn cell<'a>(r: &'a ResultSet, c: &CellRef) -> Result<&'a CellValue, MethodError> {
+/// The cell `c` of `r`, NULL included (only a masked list cell may be
+/// NULL: it prints the empty-cell marker, plan 49 T9a).
+fn cell_or_null<'a>(r: &'a ResultSet, c: &CellRef) -> Result<&'a CellValue, MethodError> {
     let col = r
         .columns
         .iter()
         .position(|n| *n == c.col)
         .ok_or_else(check_failed)?;
-    let v = r
-        .rows
+    r.rows
         .get(c.row)
         .and_then(|row| row.get(col))
-        .ok_or_else(check_failed)?;
+        .ok_or_else(check_failed)
+}
+
+fn cell<'a>(r: &'a ResultSet, c: &CellRef) -> Result<&'a CellValue, MethodError> {
+    let v = cell_or_null(r, c)?;
     if matches!(v, CellValue::Null) {
         return Err(check_failed());
     }
@@ -1113,11 +1142,23 @@ fn fill_slot(
                         row,
                         col: col.clone(),
                     };
-                    // R49-6: a masked column prints its value's label.
+                    // R49-6: a masked column prints its value's label; an
+                    // empty one (NULL, '' or only whitespace) the marker
+                    // (plan 49 T9a), with no label and nothing to reveal.
                     if let Some(m) = masked.iter().find(|m| m.name == *col) {
-                        let label = label_for(cell(r, &c)?, &m.column, hidden)?;
+                        let v = cell_or_null(r, &c)?;
+                        let empty = match v {
+                            CellValue::Null => true,
+                            CellValue::Text(t) => t.trim().is_empty(),
+                            _ => false,
+                        };
                         let start = o.text.len();
-                        o.text.push_str(&label_text(&label, lang));
+                        if empty {
+                            o.text.push_str(none_mark(lang));
+                        } else {
+                            let label = label_for(v, &m.column, hidden)?;
+                            o.text.push_str(&label_text(&label, lang));
+                        }
                         o.labels.push((start, o.text.len()));
                         continue;
                     }

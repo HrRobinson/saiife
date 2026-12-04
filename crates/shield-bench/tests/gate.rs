@@ -397,6 +397,36 @@ fn printed_scale_is_checked() {
     assert!(compare(&reference, &rs, &[zero], None).is_ok());
 }
 
+/// Plan 49 T9a: the `[none]` marker of an empty hidden cell is right only
+/// when the reference cell is NULL, empty or only whitespace; never a
+/// mismatch counted as correct.
+#[test]
+fn none_mark_compares_with_an_empty_reference() {
+    use saiife_shield::calc::CellValue;
+    use saiife_shield::template::Hidden;
+    use saiife_shield_bench::run::compare_hidden;
+    let reference = vec![
+        vec![CellValue::Null],
+        vec![CellValue::Text(String::new())],
+        vec![CellValue::Text("  ".into())],
+        vec![CellValue::Text("a@b.dk".into())],
+    ];
+    let none: Vec<(usize, usize, Option<Hidden>)> = (0..3).map(|r| (r, 0, None)).collect();
+    assert!(compare_hidden(&reference, &none).is_ok());
+    // The marker for a cell that holds a value: wrong.
+    assert!(compare_hidden(&reference, &[(3, 0, None)]).is_err());
+    // A marker past the reference: wrong.
+    assert!(compare_hidden(&reference, &[(9, 0, None)]).is_err());
+    // A value where the reference is NULL: wrong, as before.
+    let h = Hidden {
+        label: "A".into(),
+        column: "customers.email".into(),
+        value: zeroize::Zeroizing::new("a@b.dk".into()),
+    };
+    assert!(compare_hidden(&reference, &[(0, 0, Some(h.clone()))]).is_err());
+    assert!(compare_hidden(&reference, &[(3, 0, Some(h))]).is_ok());
+}
+
 /// Plan 49 Task 4 (`questions/literals.rs`): every unit, period and ordinal
 /// case is answered correctly or, when it must be refused, refused by a
 /// real rule; the year-less periods go through the `PeriodYear` prompt.
@@ -513,7 +543,6 @@ fn t5_number_cases_are_correct_or_refused() {
         ("How many invoices are over 1.500?", vec!["number_reading"]),
         ("Show the first 3 cities by amount.", vec![]),
         ("Vis de 4 første byer efter total.", vec![]),
-        ("Vis de 3 første byer efter januar.", vec![]),
     ] {
         let o = by_text(t);
         assert_eq!(o.res, Res::Correct, "{} {t}: {:?}", o.id, o.reason);
@@ -569,6 +598,12 @@ fn t5_number_cases_are_correct_or_refused() {
         ),
         (
             "Vis de 5 sidste byer efter Anna.",
+            saiife_shield::question::ROW_ORDER_MISSING,
+        ),
+        // Plan 49 T9a: a month name after `efter` is a period value
+        // ("after January"), not an order: ambiguous, refused.
+        (
+            "Vis de 3 første byer efter januar.",
             saiife_shield::question::ROW_ORDER_MISSING,
         ),
     ] {

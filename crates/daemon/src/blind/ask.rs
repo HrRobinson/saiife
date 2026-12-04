@@ -1519,6 +1519,13 @@ fn pending_step(counts: &mut Counts, d: &Draft, schema: &Schema) -> Option<Step>
             head_nothing_sent(d.lang),
             question::ONE_SCALE_TWO_NUMBERS.to_string(),
         )),
+        // Never asked yet (the daemon leaves `row_order_prompt` off; plan
+        // 49 T9b wires it): the refusal the prompt replaces.
+        Pending::RowOrder { .. } => Some(Step::refused(
+            code::BAD_LITERAL,
+            head_nothing_sent(d.lang),
+            question::ROW_ORDER_MISSING.to_string(),
+        )),
     }
 }
 

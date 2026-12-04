@@ -801,6 +801,12 @@ fn check(step: Result<Step, saiife_shield::ShieldError>, f: &Fx, r: &mut Rng, t:
                 let n = r.below(4) as usize;
                 (Answer::ScaleReading(n), n > 2)
             }
+            // `answer` takes only 0 here (plan 49 T9a); n > 0 is
+            // `answer_row_order`'s.
+            Pending::RowOrder { .. } => {
+                let n = r.below(2) as usize;
+                (Answer::RowOrder(n), n > 0)
+            }
         };
         answered = true;
         match answer(d, a, &f.lex) {
@@ -1545,6 +1551,7 @@ fn run_on(f: &Fx, q: &str, today: &str) -> Step {
         lang: None,
         today: today.into(),
         number_locale: None,
+        row_order_prompt: false,
     };
     parameterize_with(q, &o, &f.schema, &f.lex, &none()).unwrap()
 }
@@ -1768,6 +1775,7 @@ fn relative_periods_bind() {
         lang: None,
         today: "2026-13-01".into(),
         number_locale: None,
+        row_order_prompt: false,
     };
     assert!(parameterize_with("in Q3", &o, &f.schema, &f.lex, &none()).is_err());
 }
@@ -2602,6 +2610,7 @@ fn run_opts(f: &Fx, q: &str, lang: Option<Lang>, locale: Option<NumberLocale>) -
         lang,
         today: "2026-11-18".into(),
         number_locale: locale,
+        row_order_prompt: false,
     };
     parameterize_with(q, &o, &f.schema, &f.lex, &none()).unwrap()
 }
@@ -2994,11 +3003,12 @@ fn first_or_last_n_needs_an_order() {
             Lang::Da,
             "Vis de :p1 sidste kunder efter city",
         ),
-        // Owner decision 4: a period word of the period lexicon counts.
+        // Owner decision 4: a period unit word counts (plan 49 T9a: a
+        // period value such as `januar` does not).
         (
-            "Vis de 5 første kunder efter januar",
+            "Vis de 5 første kunder efter måned",
             Lang::Da,
-            "Vis de :p1 kunder efter januar",
+            "Vis de :p1 kunder efter måned",
         ),
         (
             "Show the first 5 customers by month",
@@ -3347,4 +3357,326 @@ fn unclosed_quote() {
     // Empty quotes carry nothing: they stay text.
     let d = ready(run(&f, "How many notes say '' or \" \"?", &none()));
     assert!(d.params.is_empty());
+}
+
+// ------------- plan 49 T9a: "efter januar" and the O-2 row-order prompt ----
+
+use saiife_shield::question::answer_row_order;
+use saiife_shield::schema::{KeyJoin, RowKey};
+
+/// The fixture's schema plus an `invoices` table: a row key, a foreign key,
+/// a date, a measure, an identifier number, an aliased date and a measure
+/// whose name holds a digit.
+fn order_schema(f: &Fx) -> Schema {
+    let mut s = f.schema.clone();
+    let col = |n: &str, ty: ColType, class: ColumnClass, alias: Option<&str>| ColumnInfo {
+        name: n.into(),
+        ty,
+        class,
+        alias: alias.map(str::to_string),
+    };
+    s.tables.push(TableInfo {
+        name: "invoices".into(),
+        alias: None,
+        rows: 50,
+        columns: vec![
+            col("id", ColType::Integer, ColumnClass::Public, None),
+            col("customer_id", ColType::Integer, ColumnClass::Public, None),
+            col("issued", ColType::Date, ColumnClass::Quasi, None),
+            col("total", ColType::Real, ColumnClass::Public, None),
+            col("cpr_no", ColType::Integer, ColumnClass::Identifier, None),
+            col("note", ColType::Text, ColumnClass::FreeText, None),
+            col("paid_on", ColType::Date, ColumnClass::Quasi, Some("betalt")),
+            col("rev_2025", ColType::Real, ColumnClass::Public, None),
+            col("credit_limit", ColType::Real, ColumnClass::Public, None),
+        ],
+    });
+    s.joins = vec![KeyJoin {
+        entity: "customers".into(),
+        key: "id".into(),
+        table: "invoices".into(),
+        column: "customer_id".into(),
+    }];
+    s.row_keys = vec![RowKey {
+        table: "invoices".into(),
+        column: "id".into(),
+    }];
+    s
+}
+
+fn run_rows(f: &Fx, s: &Schema, q: &str, lang: Lang, prompt: bool) -> Step {
+    let o = ParamOptions {
+        lang: Some(lang),
+        today: "2026-12-03".into(),
+        number_locale: None,
+        row_order_prompt: prompt,
+    };
+    parameterize_with(q, &o, s, &f.lex, &none()).unwrap()
+}
+
+/// The RowOrder step of a draft: (written, choices).
+fn row_order(d: &Draft) -> (String, Vec<String>) {
+    match &d.pending[0] {
+        Pending::RowOrder {
+            written, choices, ..
+        } => (written.clone(), choices.clone()),
+        other => panic!("expected RowOrder, got {other:?}"),
+    }
+}
+
+#[test]
+fn efter_month_name_is_not_an_order() {
+    let f = fx();
+    let s = order_schema(&f);
+    for (q, lang) in [
+        ("Vis de 5 sidste kunder efter januar", Lang::Da),
+        ("Show the first 5 customers by january", Lang::En),
+        ("Vis de første 3 fakturaer efter 2025", Lang::Da),
+        ("Show the last 3 invoices by Q1", Lang::En),
+        ("Vis de 5 første kunder efter mandag", Lang::Da),
+        ("Show the first 5 customers by first", Lang::En),
+    ] {
+        assert_eq!(
+            bad_literal_why(run_rows(&f, &s, q, lang, false)),
+            ROW_ORDER_MISSING,
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn by_unit_is_an_order() {
+    let f = fx();
+    let s = order_schema(&f);
+    for (q, lang, text) in [
+        (
+            "Show the first 5 invoices by date",
+            Lang::En,
+            "Show the :p1 invoices by date",
+        ),
+        (
+            "Vis de 5 første fakturaer efter måned",
+            Lang::Da,
+            "Vis de :p1 fakturaer efter måned",
+        ),
+        (
+            "Vis de 3 sidste fakturaer efter kvartal",
+            Lang::Da,
+            "Vis de :p1 sidste fakturaer efter kvartal",
+        ),
+        (
+            "Show the last 3 invoices by year",
+            Lang::En,
+            "Show the last :p1 invoices by year",
+        ),
+        (
+            "Show the first 5 customers by city",
+            Lang::En,
+            "Show the :p1 customers by city",
+        ),
+    ] {
+        let d = ready(run_rows(&f, &s, q, lang, false));
+        assert_eq!(d.text, text, "{q}");
+        assert_eq!(d.params[0].role, Some(ParamRole::RowCount), "{q}");
+    }
+}
+
+#[test]
+fn row_order_prompt_offers_columns() {
+    let f = fx();
+    let s = order_schema(&f);
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Show the first 10 invoices",
+        Lang::En,
+        true,
+    ));
+    assert_eq!(d.pending.len(), 1);
+    assert!(d.params.is_empty());
+    let (written, choices) = row_order(&d);
+    assert_eq!(written, "the first 10");
+    // Dates and measures in schema order; never an identifier, a row key,
+    // an entity key or a foreign key; the alias when there is one; a name
+    // holding a digit is left out (it would read as a number).
+    assert_eq!(choices, vec!["issued", "total", "betalt", "credit limit"]);
+    // Debug shows no question text.
+    assert!(!format!("{d:?}").contains("first 10"));
+    // Danish shapes ask too, with the phrase as written.
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Vis de 5 sidste fakturaer.",
+        Lang::Da,
+        true,
+    ));
+    assert_eq!(row_order(&d).0, "de 5 sidste");
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Show the last 4 invoices?",
+        Lang::En,
+        true,
+    ));
+    assert_eq!(row_order(&d).0, "the last 4");
+    // At most nine choices.
+    let mut many = s.clone();
+    for i in 0..12 {
+        let name = format!(
+            "measure_{}",
+            ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"][i]
+        );
+        many.tables[1].columns.push(ColumnInfo {
+            name,
+            ty: ColType::Real,
+            class: ColumnClass::Public,
+            alias: None,
+        });
+    }
+    let d = ask(run_rows(
+        &f,
+        &many,
+        "Show the first 10 invoices",
+        Lang::En,
+        true,
+    ));
+    let choices = row_order(&d).1;
+    assert_eq!(choices.len(), 9);
+    assert_eq!(
+        &choices[..5],
+        &["issued", "total", "betalt", "credit limit", "measure a"]
+    );
+}
+
+#[test]
+fn row_order_answer_binds() {
+    let f = fx();
+    let s = order_schema(&f);
+    let want = ready(run_rows(
+        &f,
+        &s,
+        "Show the first 10 invoices by issued",
+        Lang::En,
+        false,
+    ));
+    let o = ParamOptions {
+        lang: Some(Lang::En),
+        today: "2026-12-03".into(),
+        number_locale: None,
+        row_order_prompt: true,
+    };
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Show the first 10 invoices",
+        Lang::En,
+        true,
+    ));
+    let got = ready(answer_row_order(d, 1, &o, &s, &f.lex, &none()).unwrap());
+    assert_eq!(got.text, want.text);
+    assert_eq!(got.params, want.params);
+    assert_eq!(got.original, want.original);
+    // The order goes at the end of the sentence holding the phrase.
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Show the last 4 invoices? Thanks",
+        Lang::En,
+        true,
+    ));
+    let got = ready(answer_row_order(d, 2, &o, &s, &f.lex, &none()).unwrap());
+    assert_eq!(got.text, "Show the last :p1 invoices by total? Thanks");
+    let od = ParamOptions {
+        lang: Some(Lang::Da),
+        ..o.clone()
+    };
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Vis de 5 sidste fakturaer.",
+        Lang::Da,
+        true,
+    ));
+    let got = ready(answer_row_order(d, 3, &od, &s, &f.lex, &none()).unwrap());
+    assert_eq!(got.text, "Vis de :p1 sidste fakturaer efter betalt.");
+    // A choice past the list is a misfit, never a guess.
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Show the first 10 invoices",
+        Lang::En,
+        true,
+    ));
+    assert!(answer_row_order(d.clone(), 5, &o, &s, &f.lex, &none()).is_err());
+    // `answer` takes only 0 for this step (the rebuild needs the schema).
+    assert!(answer(d, Answer::RowOrder(1), &f.lex).is_err());
+}
+
+#[test]
+fn row_order_zero_refuses() {
+    let f = fx();
+    let s = order_schema(&f);
+    let o = ParamOptions {
+        lang: Some(Lang::En),
+        today: "2026-12-03".into(),
+        number_locale: None,
+        row_order_prompt: true,
+    };
+    let q = "Show the first 10 invoices";
+    let d = ask(run_rows(&f, &s, q, Lang::En, true));
+    for step in [
+        answer(d.clone(), Answer::RowOrder(0), &f.lex).unwrap(),
+        answer_row_order(d, 0, &o, &s, &f.lex, &none()).unwrap(),
+    ] {
+        match refusal(step) {
+            Refusal::BadLiteral { span, why } => {
+                assert_eq!(why, ROW_ORDER_MISSING);
+                assert_eq!(&q[span.0..span.1], "the first 10");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn row_order_off_by_default() {
+    let f = fx();
+    let s = order_schema(&f);
+    assert!(!ParamOptions::now(None, None).unwrap().row_order_prompt);
+    let q = "Show the first 10 invoices";
+    assert_eq!(
+        bad_literal_why(run_rows(&f, &s, q, Lang::En, false)),
+        ROW_ORDER_MISSING
+    );
+    assert_eq!(
+        bad_literal_why(parameterize(q, Some(Lang::En), &s, &f.lex, &none()).unwrap()),
+        ROW_ORDER_MISSING
+    );
+}
+
+#[test]
+fn row_order_no_choices_refuses() {
+    // The base fixture has only identifier columns and text: no choice.
+    let f = fx();
+    let q = "Show the first 10 customers";
+    assert_eq!(
+        bad_literal_why(run_rows(&f, &f.schema, q, Lang::En, true)),
+        ROW_ORDER_MISSING
+    );
+}
+
+#[test]
+fn efter_januar_with_prompt_asks() {
+    let f = fx();
+    let s = order_schema(&f);
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Vis de 5 sidste fakturaer efter januar",
+        Lang::Da,
+        true,
+    ));
+    let (written, choices) = row_order(&d);
+    assert_eq!(written, "de 5 sidste");
+    assert_eq!(choices[0], "issued");
 }
