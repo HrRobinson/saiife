@@ -122,6 +122,13 @@ fn fixture_sqlite(root: &Path) -> PathBuf {
         r[1] = first.into();
         r[2] = "Quistgaard".into();
     }
+    // T9b fix round: four names one letter from "Mija Quistrup", each in
+    // its own city, so a 4th as close as the 3rd sets `more`.
+    for (r, (first, city)) in rows.iter_mut().skip(QUISTRUP_ROWS).zip(QUISTRUP) {
+        r[1] = first.into();
+        r[2] = "Quistrup".into();
+        r[5] = city.into();
+    }
     rows[1][9] = "15000.00".into();
     // Plan 49 T9a: Søren has no phone (an empty hidden cell).
     rows[0][4] = String::new();
@@ -909,6 +916,57 @@ async fn did_you_mean_out_of_range_is_misfit() {
     assert!(outbox(&f).is_empty());
 }
 
+/// Four customers one letter from `Mija Quistrup` (rows
+/// [`QUISTRUP_ROWS`]), with their cities: R49-1 lists the first three by
+/// name and sets `more` for the 4th, as close as the 3rd.
+const QUISTRUP: [(&str, &str); 4] = [
+    ("Mia", "Ribe"),
+    ("Mika", "Skagen"),
+    ("Mila", "Tønder"),
+    ("Mira", "Ærøskøbing"),
+];
+const QUISTRUP_ROWS: usize = 64;
+
+#[tokio::test]
+async fn several_suggestions_with_more_step() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    f.ctx
+        .blind
+        .set_test_detector(Some(Arc::new(ListDetector::new(&[(
+            "Mija Quistrup",
+            SpanLabel::Person,
+        )]))));
+    let (id, step) = ask_q(&f, "What is the balance of Mija Quistrup?").await;
+    assert_eq!(
+        step,
+        json!({"kind": "did_you_mean", "word": "customer", "written": "Mija Quistrup",
+               "suggestions": [{"n": 1, "label": "Mia Quistrup, Ribe"},
+                               {"n": 2, "label": "Mika Quistrup, Skagen"},
+                               {"n": 3, "label": "Mila Quistrup, Tønder"}],
+               "more": true})
+    );
+    assert!(outbox(&f).is_empty(), "nothing is sent before the pick");
+    // The 4th (as close, not listed) cannot be picked by number.
+    let v = answer_as(&f, OWN, &id, json!({"did_you_mean": 4})).await;
+    assert_eq!(err(&v).0, "bad_request", "{v}");
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_resolve").is_empty());
+    // 3 binds the third only: the preview names her city, no other's.
+    let step = answer(&f, &id, json!({"did_you_mean": 3})).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    let text = step["text"].as_str().unwrap();
+    assert!(text.contains("Mija Quistrup, Tønder"), "{text}");
+    for other in ["Ribe", "Skagen", "Ærøskøbing"] {
+        assert!(!text.contains(other), "{other} in {text}");
+    }
+    assert_eq!(outbox(&f).len(), 1);
+    let r = records(&f, "blind_resolve");
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0]["did_you_mean"], 1);
+    assert_eq!(r[0]["suggestions"], 3);
+}
+
 #[tokio::test]
 async fn two_suggestions_step() {
     let t = scratch();
@@ -1142,6 +1200,60 @@ async fn prefs_file_mode_0600() {
     assert!(v.get("error").is_none(), "{v}");
     assert_eq!(std::fs::read(&p).unwrap(), br#"{"crm":"da"}"#);
     assert_eq!(std::fs::read(&elsewhere).unwrap(), br#"{"crm": "en"}"#);
+    // T9b review M2: a FIFO (0600, the daemon's own) does not block the
+    // ask: it is no preference, at once. A writer opens it after 4 s, so a
+    // blocking open would end then (and this test would fail on the time).
+    std::fs::remove_file(&p).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &p,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    let fifo = p.clone();
+    std::thread::spawn(move || {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::thread::sleep(Duration::from_secs(4));
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(&fifo);
+    });
+    let t0 = std::time::Instant::now();
+    let (_, step) = ask_nolang_as(&f, OWN, Q_OVER).await;
+    assert_eq!(step["kind"], "number_reading", "{step}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "the prefs FIFO blocked the ask for {:?}",
+        t0.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn reading_remember_write_failure_still_binds() {
+    let t = scratch();
+    let f = fx(t.path(), &[over(), over()]).await;
+    // T9b review M6: a regular file where the prefs dir goes; the store
+    // fails, the user's explicit reading still binds (ruling 2).
+    let dir = f.ctx.blind.root.join("prefs");
+    std::fs::write(&dir, b"not a dir").unwrap();
+    let (id, step) = ask_nolang_as(&f, OWN, Q_OVER).await;
+    assert_eq!(step["kind"], "number_reading", "{step}");
+    let step = answer(&f, &id, json!({"number_reading": 1, "remember": true})).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    assert!(step["text"].as_str().unwrap().contains("10,000"), "{step}");
+    assert_eq!(outbox(&f).len(), 1);
+    // Nothing was stored: the file is as it was, the next ask is asked.
+    assert_eq!(std::fs::read(&dir).unwrap(), b"not a dir");
+    let (_, step) = ask_nolang_as(&f, OWN, Q_OVER).await;
+    assert_eq!(step["kind"], "number_reading", "{step}");
+    // No locale or reading in a record.
+    let logs = raw_dir(&f.audit);
+    for leak in ["number_locale", "\"crm\":\"da\"", "remember"] {
+        assert!(!logs.contains(leak), "{leak} in the audit log");
+    }
 }
 
 #[tokio::test]
