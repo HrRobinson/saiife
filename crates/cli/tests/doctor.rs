@@ -62,7 +62,7 @@ fn doctor_json_exit_matches_report() {
     // On macOS system.supported fails too (locked mode needs Linux).
     let fails = if cfg!(target_os = "linux") { 2 } else { 3 };
     assert!(
-        text.ends_with(&format!("doctor: {fails} failures, 1 warnings\n")),
+        text.contains(&format!("doctor: {fails} failures, 1 warnings\n")),
         "{text}"
     );
 }
@@ -221,5 +221,40 @@ fn doctor_as_user_checks_self() {
         text.contains(&format!("{}: holds a password", netrc.display())),
         cfg!(target_os = "linux"),
         "{text}"
+    );
+}
+
+#[test]
+fn doctor_text_ends_with_one_next_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = doctor(tmp.path(), &[]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap();
+    assert!(last.starts_with("Next: "), "{text}");
+    assert_eq!(
+        text.lines().filter(|l| l.starts_with("Next: ")).count(),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn doctor_json_has_next_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = doctor(tmp.path(), &["--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!v["next_step"].as_str().unwrap_or("").is_empty(), "{v:#}");
+}
+
+/// Locked-only checks are skipped, not failed, with no `installed.toml`.
+#[test]
+fn developer_mode_doctor_not_failed_by_locked_only_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = doctor(tmp.path(), &[]);
+    assert_ne!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
     );
 }
