@@ -180,7 +180,11 @@ fn f10_grouped_key_reads_its_entity() {
         "{int(n)} customers have been invoiced more than the average customer.",
     )
     .unwrap();
-    bound(m, "{int(n)} kunder er faktureret for mere end gennemsnitskunden.").unwrap();
+    bound(
+        m,
+        "{int(n)} kunder er faktureret for mere end gennemsnitskunden.",
+    )
+    .unwrap();
     // The key read outside GROUP BY is no grain: still refused.
     let o = "SELECT COUNT(DISTINCT i.customer_id) AS n FROM invoices i";
     assert!(bound(o, "{int(n)} customers.").is_err());
