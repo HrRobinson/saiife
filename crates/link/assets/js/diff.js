@@ -2,7 +2,8 @@
 // nodes only, through the h() it is given. Every path and line is hostile:
 // the renderer passes them through visible(), never resolves a path and
 // never makes a link.
-import { visible, plural } from "./format.js";
+import { visible } from "./format.js";
+import { t } from "./i18n.js";
 
 export const MAX_LINES = 2000;
 
@@ -144,9 +145,9 @@ function num(x) {
 function title(f) {
   const a = f.oldPath;
   const b = f.newPath;
-  if (a === null && b === null) return "(no name)";
-  if (a === null) return `${visible(b)} (new)`;
-  if (b === null) return `${visible(a)} (deleted)`;
+  if (a === null && b === null) return t("diff.noName");
+  if (a === null) return t("diff.new", { path: visible(b) });
+  if (b === null) return t("diff.deleted", { path: visible(a) });
   if (a !== b) return `${visible(a)} → ${visible(b)}`;
   return visible(b);
 }
@@ -159,9 +160,13 @@ export function render(files, h, { maxLines = MAX_LINES } = {}) {
   const nodes = [];
   let shown = 0;
   let hidden = 0;
-  for (const f of files) {
-    const kids = [h("h3", { class: "path" }, title(f))];
-    if (f.binary) kids.push(h("p", { class: "muted" }, "binary"));
+  for (const [fi, f] of files.entries()) {
+    // h2: a file sits right under the Review screen's h1. The file is one
+    // region, labelled by its heading; its hunks are groups inside it.
+    const name = title(f);
+    const headId = `diff-file-${fi}`;
+    const kids = [h("h2", { class: "path", id: headId }, name)];
+    if (f.binary) kids.push(h("p", { class: "muted" }, t("diff.binary")));
     let cut = 0;
     for (const hk of f.hunks) {
       const take = Math.min(Math.max(0, maxLines - shown), hk.lines.length);
@@ -171,18 +176,19 @@ export function render(files, h, { maxLines = MAX_LINES } = {}) {
       if (hk.header !== null) rows.push(h("span", { class: "hh" }, visible(hk.header) + "\n"));
       for (let i = 0; i < take; i++) {
         const l = hk.lines[i];
-        rows.push(h("span", { class: CLASS[l.kind] }, `${num(l.oldNo)} ${num(l.newNo)} ${l.kind}${visible(l.text)}\n`));
+        // Line numbers are for the eye; a screen reader reads the change.
+        rows.push(h("span", { class: CLASS[l.kind] }, h("span", { "aria-hidden": "true" }, `${num(l.oldNo)} ${num(l.newNo)} `), `${l.kind}${visible(l.text)}\n`));
       }
       shown += take;
-      kids.push(h("div", { class: "hunk" }, h("pre", {}, rows)));
+      // A scroller the keyboard can reach and scroll (WS-A11Y-10).
+      kids.push(h("div", { class: "hunk", tabindex: 0, role: "group", "aria-label": t("diff.changesIn", { name }) }, h("pre", {}, rows)));
     }
-    if (cut > 0) kids.push(h("p", { class: "muted" }, `${plural(cut, "line")} not shown.`));
+    if (cut > 0) kids.push(h("p", { class: "muted" }, t("diff.linesCut", { n: cut })));
     hidden += cut;
-    nodes.push(h("section", { class: "diff" }, kids));
+    nodes.push(h("section", { class: "diff", role: "region", "aria-labelledby": headId }, kids));
   }
   if (hidden > 0) {
-    const what = hidden === 1 ? "1 more line is" : `${hidden} more lines are`;
-    nodes.push(h("p", { class: "muted" }, `${what} not shown here.`));
+    nodes.push(h("p", { class: "muted" }, t("diff.moreHidden", { n: hidden })));
   }
   return { nodes, shownLines: shown, hiddenLines: hidden };
 }
