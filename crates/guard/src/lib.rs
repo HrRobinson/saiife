@@ -32,6 +32,7 @@ pub mod payload;
 pub mod prefilter;
 pub mod profile;
 pub mod pwsh;
+mod shellscan;
 pub mod subst;
 pub mod userpack;
 pub mod winpath;

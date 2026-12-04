@@ -287,7 +287,11 @@ pub fn strip_spelled(program: &str, args: &[String], spelling: Option<&Spelling>
                     let home_ok = spelling.is_none_or(|s| {
                         !s.home_assigned && s.unquoted.get(i + n - 1).copied().unwrap_or(false)
                     });
-                    relative_dir |= names_dir && value.is_none_or(|v| !absolute_dir(v, home_ok));
+                    // The shell expands `~` only at the start of a word:
+                    // `--work-tree=~/x` keeps it.
+                    let separate = n == 2;
+                    relative_dir |= names_dir
+                        && value.is_none_or(|v| !absolute_dir(v, home_ok && separate, home_ok));
                 }
                 i += n;
             }
@@ -308,18 +312,25 @@ pub fn strip_spelled(program: &str, args: &[String], spelling: Option<&Spelling>
     }
 }
 
-/// Only these read as absolute: `/…`, and with `home_ok` (unquoted, `HOME`
-/// not assigned) `~`, `~/…`, `$HOME`, `${HOME}`, each optionally followed by
-/// `/…`. `~name`, `"~/x"`, `'$HOME'` and anything else is relative.
-fn absolute_dir(v: &str, home_ok: bool) -> bool {
+/// Only these read as absolute: `/…`; with `tilde_ok` (a separate,
+/// unquoted word, `HOME` not assigned) `~` and `~/…`; with `home_ok`
+/// (unquoted, `HOME` not assigned) `$HOME` and `${HOME}`, optionally followed
+/// by `/…`. `~name`, `--work-tree=~/x`, `"~/x"`, `'$HOME'` and anything else
+/// is relative.
+fn absolute_dir(v: &str, tilde_ok: bool, home_ok: bool) -> bool {
     if v.starts_with('/') {
         return true;
     }
-    home_ok
-        && ["~", "$HOME", "${HOME}"].iter().any(|p| {
-            v.strip_prefix(p)
-                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
-        })
+    let prefixes: &[&str] = match (tilde_ok, home_ok) {
+        (true, true) => &["~", "$HOME", "${HOME}"],
+        (false, true) => &["$HOME", "${HOME}"],
+        (true, false) => &["~"],
+        (false, false) => &[],
+    };
+    prefixes.iter().any(|p| {
+        v.strip_prefix(p)
+            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    })
 }
 
 fn unknown(tool: &Tool, word: &str) -> Parsed {
@@ -761,6 +772,17 @@ mod tests {
         assert!(matches!(spelled(&[true; 5], true), Parsed::Unknown(_)));
         // A word the spelling does not cover counts as quoted.
         assert!(matches!(spelled(&[], false), Parsed::Unknown(_)));
+        // `~` attached to the option is not expanded: relative.
+        for line in ["-C a --work-tree=~/x status", "-C a --git-dir=~ status"] {
+            assert!(
+                matches!(stripped("git", line), Parsed::Unknown(_)),
+                "{line}"
+            );
+        }
+        assert!(matches!(
+            stripped("git", "-C a --work-tree ~ status"),
+            Parsed::Stripped(_)
+        ));
         // `/abs` is absolute however it is written.
         let abs = args("-C a --work-tree=/x status");
         let s = Spelling {

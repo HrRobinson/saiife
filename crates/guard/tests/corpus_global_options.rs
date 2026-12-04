@@ -314,11 +314,12 @@ fn git_environment_set_earlier_on_the_line_fails_closed() {
         "branch=feature; git checkout \"$branch\"",
         "while read f; do git add \"$f\"; done < list.txt",
         "msg=$(date); git commit -m \"$msg\"",
-        // eval's own segments are judged with what they set.
-        "eval git status",
     ] {
         assert_allow(&e, cmd);
     }
+    // `eval` may set any variable git reads: an opaque construct on a line
+    // that runs git blocks it (ruling 2026-12-04, point 4).
+    assert_deny(&e, "eval git status");
 }
 
 #[test]
