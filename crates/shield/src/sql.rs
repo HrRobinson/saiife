@@ -92,6 +92,16 @@
 //!   `COUNT(*)`, `COUNT(col)` and `COUNT(DISTINCT col)` over an Identifier
 //!   are allowed (ruling F-j); WHERE comparisons, key-pair joins and GROUP BY
 //!   on one stay allowed when it is not output.
+//! - Red-team F-2 (CPR bisection, 2026-12-03): an Identifier value is never
+//!   order-compared. `MIN`/`MAX`/`SUM`/`AVG` over one are
+//!   `identifier_output` in every position (SELECT, HAVING, a CTE, a scalar
+//!   sub-query), and `< <= > >=` with an Identifier subject are
+//!   `identifier_output` in WHERE and HAVING (BETWEEN and LIKE have no
+//!   route). Equality (`= :pN`, `<>`, `IN`) stays. An ISO-date literal is
+//!   accepted only against a DATE value that is not an Identifier
+//!   (`literal_not_allowed` otherwise). `ORDER BY` an Identifier value or
+//!   a person's name column ([`crate::public::person_name_part`]) is
+//!   `identifier_output`, with or without a `LIMIT`.
 //! - `GROUP BY` plain columns or date expressions; `HAVING` an AND of
 //!   `aggregate op (:pN | literal)`; `ORDER BY` any item above, ASC/DESC;
 //!   `LIMIT n` with an integer literal `n >= 1`, or (plan 49 R49-4, the
@@ -870,6 +880,10 @@ struct Item {
     share: Option<(String, String, Vec<String>)>,
     /// A share `S(subset) / S(all)` ([`Output::ratio`]).
     ratio: bool,
+    /// Red-team F-2 follow-up: it reads a person's name column
+    /// ([`crate::public::person_name_part`], by origin through CTEs, date
+    /// functions, aggregates and arithmetic). ORDER BY refuses it.
+    name_like: bool,
 }
 
 impl Item {
@@ -889,6 +903,7 @@ impl Item {
             ident: false,
             share: None,
             ratio: false,
+            name_like: false,
         }
     }
 
@@ -932,6 +947,8 @@ struct OutCol {
     ident: bool,
     /// A share ([`Output::ratio`]).
     ratio: bool,
+    /// It reads a person's name column (red-team F-2 follow-up).
+    name_like: bool,
 }
 
 #[derive(Debug)]
@@ -1018,6 +1035,17 @@ impl Cmp {
             x => x,
         }
     }
+}
+
+/// Red-team F-2 (CPR bisection): no order compare on a value of an
+/// Identifier column (`<`, `<=`, `>`, `>=`; BETWEEN and LIKE have no route
+/// in the grammar at all). Each 0/1 answer would be one bit of the value.
+/// `=`, `<>` and `IN` with a parameter stay (the owner's "compare OK").
+fn ident_range(it: &Item, cmp: Cmp) -> R<()> {
+    if it.ident && matches!(cmp, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge) {
+        return fail(ErrorClass::IdentifierOutput);
+    }
+    Ok(())
 }
 
 /// Which clause a condition sits in.
@@ -1597,6 +1625,16 @@ impl<'a> Walk<'a> {
                 if self.structural(&it) {
                     return construct();
                 }
+                // Red-team F-2 follow-up (fail closed): an order on an
+                // Identifier or a person's name column ranks people, with
+                // or without a LIMIT.
+                let name_like = it
+                    .origin
+                    .as_ref()
+                    .is_some_and(|(_, c)| crate::public::person_name_part(c));
+                if it.ident || it.name_like || name_like {
+                    return fail(ErrorClass::IdentifierOutput);
+                }
                 // R49-4: under a LIMIT, every key is an output column (the
                 // executor compares the cut rows on them).
                 if self.limited && outer {
@@ -1659,6 +1697,7 @@ impl<'a> Walk<'a> {
                 fp: it.fp,
                 ident: it.ident,
                 ratio: it.ratio,
+                name_like: it.name_like,
             });
         }
         Ok(out)
@@ -1954,6 +1993,7 @@ impl<'a> Walk<'a> {
                         it.origin = Some((t.name.clone(), c.name.clone()));
                         it.base = true;
                         it.ident = c.class == ColumnClass::Identifier;
+                        it.name_like = crate::public::person_name_part(&c.name);
                         let cloud = c.alias.clone().unwrap_or_else(|| c.name.clone());
                         (cloud, c.name.clone(), it)
                     })
@@ -1969,6 +2009,7 @@ impl<'a> Walk<'a> {
                     it.repeats = c.repeats;
                     it.unique = c.unique;
                     it.ident = c.ident;
+                    it.name_like = c.name_like;
                     Some((n.clone(), n, it))
                 })
                 .collect(),
@@ -2266,6 +2307,7 @@ impl<'a> Walk<'a> {
                 it.nullable = a.nullable || b.nullable || divide;
                 it.ident = a.ident || b.ident;
                 it.ratio = ratio;
+                it.name_like = a.name_like || b.name_like;
                 Ok(it)
             }
             Expr::Value(v) => match v.value {
@@ -2355,9 +2397,9 @@ impl<'a> Walk<'a> {
             return construct();
         };
         let mut key_count = false;
-        let (arg_ty, arg_fp, base, arg_ident) = match arg {
+        let (arg_ty, arg_fp, base, arg_ident, arg_name) = match arg {
             FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if count && !distinct => {
-                (None, "*".to_string(), true, false)
+                (None, "*".to_string(), true, false, false)
             }
             FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => {
                 // An output alias is not a column here.
@@ -2388,10 +2430,22 @@ impl<'a> Walk<'a> {
                 if matches!(l, "sum" | "avg") && !is_num(it.ty) {
                     return construct();
                 }
-                (it.ty, it.fp, it.base, it.ident)
+                (it.ty, it.fp, it.base, it.ident, it.name_like)
             }
             _ => return construct(),
         };
+        // Red-team F-2 (CPR bisection): MIN / MAX (and SUM / AVG) over an
+        // Identifier return one of its values, wherever they stand (SELECT,
+        // HAVING, a CTE, a scalar sub-query): compared with a threshold,
+        // each answer is one bit of it. Only the COUNTs may take one.
+        if arg_ident && !count {
+            return fail(ErrorClass::IdentifierOutput);
+        }
+        // F-2 follow-up (fail closed): MIN / MAX over a person's name column
+        // whatever its class return one person's name and rank people.
+        if arg_name && !count {
+            return fail(ErrorClass::IdentifierOutput);
+        }
         self.agg_seen = true;
         let ty = match l {
             "count" => Some(ColType::Integer),
@@ -2418,6 +2472,7 @@ impl<'a> Walk<'a> {
         // Ruling F-j: only the COUNTs hide an Identifier; MIN / MAX (and
         // SUM / AVG) return one of its values.
         it.ident = arg_ident && !count;
+        it.name_like = arg_name && !count;
         Ok(it)
     }
 
@@ -2434,6 +2489,7 @@ impl<'a> Walk<'a> {
         }
         let mut src = None;
         let mut ident = false;
+        let mut name_like = false;
         let mut parts = Vec::with_capacity(n);
         for (i, a) in list.args.iter_mut().enumerate() {
             let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a else {
@@ -2446,6 +2502,7 @@ impl<'a> Walk<'a> {
                 }
                 src = it.src;
                 ident = it.ident;
+                name_like = it.name_like;
                 parts.push(it.fp);
                 continue;
             }
@@ -2472,6 +2529,7 @@ impl<'a> Walk<'a> {
         let mut it = Item::new(Kind::DateOf, Some(ty), fp);
         it.src = src;
         it.ident = ident;
+        it.name_like = name_like;
         Ok(it)
     }
 
@@ -2513,6 +2571,7 @@ impl<'a> Walk<'a> {
                     _ => return construct(),
                 };
                 let it = self.subject(subject, sc, having)?;
+                ident_range(&it, cmp)?;
                 self.operand(operand, &it, cmp, entity_ok, pinned)
             }
             Expr::InList {
@@ -2577,6 +2636,7 @@ impl<'a> Walk<'a> {
             return construct();
         }
         let it = self.subject(subject, sc, having)?;
+        ident_range(&it, cmp)?;
         if self.structural(&it) {
             return construct();
         }
@@ -2651,10 +2711,14 @@ impl<'a> Walk<'a> {
     }
 
     /// R45-4: a k-floor public value of the compared plain column, or an ISO
-    /// date.
+    /// date compared with a DATE value (red-team F-2: against a text column
+    /// such as `cpr` an ISO-shaped string is a bisection threshold).
     fn literal(&self, s: &str, partner: &Item) -> R<()> {
         if is_iso_date(s) {
-            return Ok(());
+            if partner.ty == Some(ColType::Date) && !partner.ident {
+                return Ok(());
+            }
+            return fail(ErrorClass::LiteralNotAllowed);
         }
         if let (Kind::Col, Some((t, c))) = (partner.kind, &partner.origin) {
             let key = format!("{t}.{c}");

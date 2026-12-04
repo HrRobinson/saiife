@@ -707,9 +707,14 @@ fn camel_case_id_names_are_never_public() {
         assert_ne!(p(c).guess.class, ColumnClass::Public, "{c}");
         assert_eq!(p(c).public_refusal, Some("holds names or IDs"), "{c}");
     }
-    for c in ["paid", "valid"] {
-        assert_eq!(p(c).public_refusal, None, "{c}");
-    }
+    // `Paid` and `Valid` are not IDs. `valid` (a TEXT category) passes;
+    // `paid` (BOOL) is guessed unknown (Sensitive), so the owner fix-now
+    // rule (2026-12-04) refuses it as public, but never as names or IDs.
+    assert_eq!(p("valid").public_refusal, None);
+    assert_eq!(
+        p("paid").public_refusal,
+        Some(saiife_shield::public::GUESSED_SENSITIVE)
+    );
     let schema_with = |public: &[&str]| -> Schema {
         use saiife_shield::schema::{ColumnInfo, TableInfo};
         let columns = props
@@ -749,7 +754,7 @@ fn camel_case_id_names_are_never_public() {
     restage();
     finish(
         &dir,
-        &schema_with(&["paid", "valid"]),
+        &schema_with(&["valid"]),
         10,
         &key(),
         &mut ok,
@@ -815,7 +820,27 @@ fn orders_csv() -> String {
 fn repeat_customer_stays_in_the_index() {
     let t = tempfile::tempdir().unwrap();
     let dir = ds(t.path());
-    let props = stage_csv(&dir, t.path(), "orders.csv", &orders_csv());
+    // 200 more one-time shop customers in Leeds: `channel` (2 values) is
+    // then guessed a Public category; guessed unknown it could not be made
+    // public at all (owner fix-now rule, 2026-12-04).
+    let mut body = orders_csv();
+    for i in 0..200 {
+        body.push_str(&format!(
+            "{},{},Mette Yy{i}son,Leeds,shop,9.75\n",
+            5000 + i,
+            1000 + i
+        ));
+    }
+    let props = stage_csv(&dir, t.path(), "orders.csv", &body);
+    assert_eq!(
+        props
+            .iter()
+            .find(|p| p.column == "channel")
+            .unwrap()
+            .guess
+            .class,
+        ColumnClass::Public
+    );
     let mut schema = fixtures::accept_all("crm", &props);
     assert!(schema.entities.is_empty());
     for (c, class) in [
@@ -1358,4 +1383,55 @@ fn rebuild_with_repeated_keys_keeps_the_live_build() {
     let e = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap_err();
     assert_repeated_key(&e, "customers", "id", 2);
     assert_eq!(load_manifest(&dir).unwrap(), live);
+}
+
+/// Owner fix-now rule (2026-12-04): a hand-edited policy that marks a
+/// guessed-Sensitive column Public (here `col_7`, first names) fails the
+/// build closed with PUBLIC_REFUSED, and nothing goes live. Public on a
+/// guessed Public or Quasi column still builds.
+#[test]
+fn hand_edited_public_on_a_guessed_sensitive_column_fails_closed() {
+    const NAMES: [&str; 20] = [
+        "Anna", "Mette", "Lars", "Jens", "Hanne", "Soeren", "Kirsten", "Peter", "Birgitte",
+        "Niels", "Susanne", "Henrik", "Lene", "Michael", "Inge", "Thomas", "Marianne", "Rasmus",
+        "Karen", "Ole",
+    ];
+    let t = tempfile::tempdir().unwrap();
+    let dir = ds(t.path());
+    let mut body = String::from("email,col_7,status,city\n");
+    for i in 0..1200 {
+        body.push_str(&format!(
+            "p{i}@example.invalid,{},{},{}\n",
+            NAMES[i % NAMES.len()],
+            ["ok", "bad", "pending"][i % 3],
+            ["Odense", "Aalborg", "Vejle"][i % 3],
+        ));
+    }
+    let props = stage_csv(&dir, t.path(), "people.csv", &body);
+    let p = |c: &str| props.iter().find(|p| p.column == c).unwrap();
+    assert_eq!(p("col_7").guess.class, ColumnClass::Sensitive);
+    assert_eq!(
+        p("col_7").public_refusal,
+        Some(saiife_shield::public::GUESSED_SENSITIVE)
+    );
+    assert_eq!(p("status").guess.class, ColumnClass::Public);
+    assert_eq!(p("status").public_refusal, None);
+    assert_eq!(p("city").guess.class, ColumnClass::Quasi);
+    assert_eq!(p("city").public_refusal, None);
+    let base = fixtures::accept_all("crm", &props);
+
+    let mut schema = base.clone();
+    set_class(&mut schema, "people", "col_7", ColumnClass::Public);
+    match finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}) {
+        Err(ShieldError::Corrupt(why)) => {
+            assert_eq!(why, "a public column holds names, IDs or amounts")
+        }
+        other => panic!("expected PUBLIC_REFUSED, got {other:?}"),
+    }
+    assert!(!dir.live().exists());
+
+    let mut schema = base;
+    set_class(&mut schema, "people", "status", ColumnClass::Public);
+    set_class(&mut schema, "people", "city", ColumnClass::Public);
+    finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap();
 }
