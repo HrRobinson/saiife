@@ -6,6 +6,7 @@ import { visible } from "./format.js";
 import { outcome } from "./actions.js";
 
 export const POLL_MS = 1000; // at most one read per second
+// English source texts (term.ended / term.unreadable in the catalogs).
 export const ENDED = "The terminal has ended";
 export const UNREADABLE = "The terminal cannot be read here";
 // What one pane shows at most, whatever a frame claims (10 000 lines/s
@@ -54,16 +55,19 @@ function shown(s) {
   return cs.length > MAX_COLS ? cs.slice(0, MAX_COLS).join("") + "…" : v;
 }
 
+// -> the screen's lines as the page shows them, a newline after each but
+// the last.
+export function lines(screen) {
+  const ls = screen && Array.isArray(screen.lines) ? screen.lines : [];
+  const n = ls.length;
+  return ls.map((l, i) => shown(l) + (i < n - 1 ? "\n" : ""));
+}
+
 // -> a <pre> with one text node per line. `h` is dom.js's (strings become
-// text nodes, never markup).
-export function render(screen, h) {
-  const lines = screen && Array.isArray(screen.lines) ? screen.lines : [];
-  const n = lines.length;
-  return h(
-    "pre",
-    { class: "term", "aria-label": "Terminal of the box, read only" },
-    ...lines.map((l, i) => shown(l) + (i < n - 1 ? "\n" : "")),
-  );
+// text nodes, never markup). `attrs`: more attributes for the <pre> (the
+// steer screen makes it a labelled, focusable region).
+export function render(screen, h, attrs = {}) {
+  return h("pre", { ...attrs, class: "term" }, ...lines(screen));
 }
 
 // Polls box.term.read for box `id`: the first read and the read after a
