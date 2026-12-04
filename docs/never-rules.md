@@ -233,7 +233,8 @@ huge or malformed answer is one warning, and the import goes on without it.
 ## Sync
 
 `saiife rules sync` (all imported packs, or those named with `--pack <ID>`)
-follows the source files:
+follows the source files. `--llm` runs the same opt-in LLM pass as import on
+the new candidate lines.
 
 - a line that moved keeps its rule; the stored line number is updated
   silently, since that loosens nothing;
@@ -284,18 +285,20 @@ of a typical rules file is something else.
 - A rule you answered `a` (ask) only asks in locked mode with approvers; in
   developer mode it is a plain deny.
 - Obfuscation and interpreters (python -c) can still slip past a command rule.
-- A rule marked "advisory in boxes" is not enforced in a box (see Boxes).
+- A rule marked "advisory in boxes" is not a hard limit in a box (see Boxes).
 - Answers piped to `import` can only add restrictions; they cannot loosen
   anything or skip the `yes` for a broad rule.
 
 ## Boxes
 
-Boxes are a planned use of user packs (see [dev environments](dev.md)). What
-exists today is the box profile itself: `saiife explain --profile box
-"<command>"` shows what a box would decide, and `saiife check --profile box`
-judges with it (the policy hash records `profile box`). The boxes step will
-write the hook that runs inside a box with this profile; until then no box
-runs it.
+Your user packs go into every box too (see [boxes](boxes-models.md)). When a
+box starts, the daemon sends it the packs of its `policy.d/packs` directory,
+and the guard hook inside the box (`saiife check --profile box`) judges with
+them. A pack that cannot be sent (a bad id, too big, past the file limit) is
+skipped with one line in the daemon's log; the box still starts. You can see
+what a box would decide on the host: `saiife explain --profile box
+"<command>"`. The policy hash records `profile box`, so an audit record shows
+which profile judged a call.
 
 Each rule says where it is in force with `where`:
 
@@ -304,20 +307,17 @@ Each rule says where it is in force with `where`:
   when the pack loads, without a warning. Use it for a rule about something
   that only exists on the host, such as a path under your home directory.
 
-Every built-in rule stays in the box profile. The developer policy hash
-records `profile box` when the box profile is used, so an audit record shows
-which profile judged a call.
+Every built-in rule stays in the box profile.
 
 What a user rule does inside a box is one of three things:
 
 | Status | Which rules | What it means |
 | --- | --- | --- |
 | off in boxes (host only) | `where = "host"` | Not enforced in a box. |
-| checked at diff review (planned) | a path rule with `where = "everywhere"` whose access covers writes (`write`, `any`, `replace`, `content`) | The box cannot stop the write. The design is that when the box's changes come back for review, a file such a rule forbids is flagged, and landing the changes needs your approval. The boxes step adds this; nothing flags files yet. |
-| advisory in boxes | every command rule, and read-only path rules | Not enforced in a box. |
+| checked at diff review | a path rule with `where = "everywhere"` whose access covers writes (`write`, `any`, `replace`, `content`) | The box cannot be trusted to stop the write. In `saiife box diff`, each changed file such a rule forbids is flagged (`! <path>: rule <pack>: <reason>`). Landing always takes your touch. If the packs cannot be loaded, every changed file is flagged. |
+| advisory in boxes | every command rule, and read-only path rules | The hook in the box judges them, but the agent has sudo in its box and can get around the hook. |
 
-A rule shown as "advisory in boxes" is not enforced there. Do not count on it
-to stop an agent inside a box. What a box does enforce comes from the box
-itself: it has no network except through the gateway, it holds no secrets,
+Do not count on an "advisory in boxes" rule to stop an agent inside a box.
+What a box does enforce comes from the box itself: it has no network except through the gateway, it holds no secrets,
 and pushing is protected. Those are not user rules, and a user rule does not
 claim them.
