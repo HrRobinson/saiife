@@ -10,6 +10,15 @@ showed a forged allow and a hook kill denied; see [Locked mode](#locked-mode).
 Supported: Windows 11 23H2 (build 22631) or later and Windows Server 2022 (build
 20348) or later, on x64 and ARM64. Windows 10 is not supported.
 
+Each release has a zip per architecture (`saiife.exe`, for developer mode with
+`install.ps1`) and an MSI per architecture (locked mode, see [fleet](fleet.md#windows)).
+
+**Not on Windows yet:** boxes and the Workspace link (`saiife workspace` says
+`the Workspace link is not available on Windows yet`), Data Shield (`saiife blind`
+is Linux only), the MCP gateway, the egress recipe and FIDO2 keys for touch
+approvals (the Windows build refuses with `(a Windows build)`, see
+[touch](touch.md#7-builds)).
+
 ## Developer mode
 
 Developer mode needs no administrator rights. Download `install.ps1` from a release,
@@ -86,6 +95,30 @@ What happens when the guard cannot judge something:
 | From Git Bash, a nested `powershell`, `pwsh` or `cmd` the reader cannot read (`-File x.ps1`, `-enc` that does not decode, a .NET call) | denied, and recorded as a deny |
 | A shell with no command to read, so it runs its stdin (`echo x \| cmd`, `cat f \| bash`, `cmd < f`), or `wsl` with an option the guard does not know | denied, and recorded as a deny |
 | A note from the POSIX reading itself, or from the cmd reading under Codex and Gemini CLI | `error_allowed` |
+
+## Never-rules
+
+Your own packs ([never-rules](never-rules.md)) work on Windows, in developer and
+locked mode. They live in `%LOCALAPPDATA%\saiife\personal\policy.d\packs\` in
+developer mode and in `C:\ProgramData\saiife\etc\policy.d\packs\` in locked mode.
+A pack can add `windows_triggers` and rules with `platform = "windows"`. The
+self-check and the warnings about broad rules judge paths the Windows way (drive
+letters, `\`, case). `saiife rules import` reads `C:\…` paths in rules files as rule
+targets. Windows CI runs this path.
+
+## The audit log
+
+`saiife audit`, `saiife audit verify` and `saiife audit --report` work as on the
+other platforms. Each record carries the hash of the one before it, so `verify`
+finds an edited, deleted, inserted or reordered line ([threats](threats.md)).
+
+- **Developer mode:** the log is in `%LOCALAPPDATA%\saiife\audit`. It has no
+  signing key, as on the other platforms.
+- **Locked mode:** the service writes the log to `C:\ProgramData\saiife\log\audit`
+  and signs checkpoints with `C:\ProgramData\saiife\state\keys\audit.ed25519`.
+  Every record carries the caller's `sid`.
+- **Forwarding** works as on the other platforms, except `syslog` to a local socket
+  ([forwarding](forwarding.md)).
 
 ## Limits
 

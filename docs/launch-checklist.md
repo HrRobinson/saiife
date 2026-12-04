@@ -2,7 +2,7 @@
 
 Only you can do the steps on this list. Claude can't do them because they need your hardware, your accounts, your money, or your decision. Claude builds the rest.
 
-As of 2026-12-01. Repos: [saiife](https://github.com/HrRobinson/saiife) (CLI), [saiife-hub](https://github.com/HrRobinson/saiife-hub), [saiife.com](https://github.com/HrRobinson/saiife.com) (branch `development`) and [saiife-mobile](https://github.com/HrRobinson/saiife-mobile).
+As of 2026-12-01, updated 2026-12-03 for the PRs merged on 2026-12-02 (hub #11, #12, #13, #18, #19; saiife.com #33, #34; saiife-mobile #3). Repos: [saiife](https://github.com/HrRobinson/saiife) (CLI), [saiife-hub](https://github.com/HrRobinson/saiife-hub), [saiife.com](https://github.com/HrRobinson/saiife.com) (branch `development`) and [saiife-mobile](https://github.com/HrRobinson/saiife-mobile).
 
 How to read an item: **action** (~minutes). The *Do* line gives the command or console place, *From* is the source, and *Unblocks* is what can start once it's done. IDs such as `B6` are used for "needs" links. Phases run in order, A then B, C and D; inside a phase, work top to bottom.
 
@@ -40,6 +40,9 @@ Already decided (no action): the 14-day trial is full Pro and starts only from t
 - [x] **Coming-soon app uploaded to Play Internal testing** (2026-12-01). This meets Google's 3 Jan 2027 deadline.
 - [x] **Zlib license allowed in `deny.toml`** (2026-12-01, with the merge of [#49](https://github.com/HrRobinson/saiife/pull/49)).
 - [x] **First CI run of the musl `saiife-ner` helper and the deb packages, green** (2026-12-01, #49 CI).
+- [x] **saiife-mobile CI**: JVM tests, lint, a debug build and the wire vectors run on every PR (2026-12-02, [saiife-mobile #3](https://github.com/HrRobinson/saiife-mobile/pull/3)).
+- [x] **Pre-launch security review fixes merged** in the hub ([#12](https://github.com/HrRobinson/saiife-hub/pull/12), [#13](https://github.com/HrRobinson/saiife-hub/pull/13), [#18](https://github.com/HrRobinson/saiife-hub/pull/18)) and saiife.com ([#34](https://github.com/HrRobinson/saiife.com/pull/34)), 2026-12-02. The saiife side of M1 is [saiife #52](https://github.com/HrRobinson/saiife/pull/52), still open: merge it only after hub #13 is deployed.
+- [x] **Hub account deletion** (Play requirement): web page and API, [hub #11](https://github.com/HrRobinson/saiife-hub/pull/11) (2026-12-02).
 
 ---
 
@@ -130,9 +133,7 @@ Hub first (B1–B12), then saiife.com (B13–B21). The hub's staging `base_domai
   Do: your personal Stripe account (never the work one). Products, then add the price `price_…`. Developers, Webhooks, then the hub endpoint.
   From: [hub #4](https://github.com/HrRobinson/saiife-hub/pull/4).
   Unblocks: B4 (`stripe_price_pro`) and B8 (the Stripe secrets).
-- [ ] **B3. Ask Claude to add the sweep job to Terraform** (~5 min to ask): a Cloud Run job plus a Cloud Scheduler trigger, hourly, running `python -m app.oidc.sweep`.
-  From: [hub infra README](https://github.com/HrRobinson/saiife-hub/blob/main/infra/README.md), owner step 7.
-  Unblocks: B11.
+- [x] **B3. Ask Claude to add the sweep job to Terraform.** Done in [hub #12](https://github.com/HrRobinson/saiife-hub/pull/12) (2026-12-02): `infra/08_sweep_job.tf` adds the Cloud Run job `saiife-hub-sweep` and a daily Cloud Scheduler trigger (03:17) that runs `python -m app.oidc.sweep`. It is written, not applied (B11).
 - [ ] **B4. Fill the hub Terraform variables and validate them** (~20 min).
   Do: `TF_VAR_*` or a tfvars file kept out of git:
   - `project_id`, `region = "europe-west1"` and `base_domain`;
@@ -180,18 +181,15 @@ Hub first (B1–B12), then saiife.com (B13–B21). The hub's staging `base_domai
 
   From: [hub #7](https://github.com/HrRobinson/saiife-hub/pull/7) and the [infra README](https://github.com/HrRobinson/saiife-hub/blob/main/infra/README.md) ("Operational notes").
   Unblocks: safe rate limits and no auth codes in the logs.
-- [ ] **B11. Schedule the OIDC sweep** (~10 min after B3).
-  Do: apply the Terraform from B3, or create it by hand in Cloud Scheduler.
-  From: [hub #7](https://github.com/HrRobinson/saiife-hub/pull/7).
-  Unblocks: expired codes and tokens get cleaned up.
-- [ ] **B12. Ask Claude to run the hub frontend tests** (~5 min to ask). vitest and tsc have never run, and hub CI runs only the backend.
-  From: [hub #7](https://github.com/HrRobinson/saiife-hub/pull/7).
-  Unblocks: confidence in `app.hub`.
-- [ ] **B13. Ask Claude to fix the staging `ENV` bug, then merge the fix** (~5 min). `infra/nonprod` sets `ENV="staging"`, which the backend's settings reject (it allows only dev, test and prod).
-  From: [saiife.com #31](https://github.com/HrRobinson/saiife.com/pull/31), point 5.
-  Unblocks: B17 (staging boots).
-- [ ] **B14. Ask Claude to pass `NEXT_PUBLIC_AUTH_MODE` as a build arg, then merge it** (~5 min). `app/Dockerfile` and `cloudbuild.yaml` don't pass it today, so the app always shows local sign-in. It must match `auth_mode` (ruling R16).
-  From: [saiife.com infra/prod/variables.tf](https://github.com/HrRobinson/saiife.com/blob/development/infra/prod/variables.tf).
+- [ ] **B11. Schedule the OIDC sweep** (~10 min).
+  Do: enable `cloudscheduler.googleapis.com`, run `terraform apply` (it picks up `infra/08_sweep_job.tf`), then run `gcloud run jobs execute saiife-hub-sweep` once to check the job.
+  From: [hub #7](https://github.com/HrRobinson/saiife-hub/pull/7) and [#12](https://github.com/HrRobinson/saiife-hub/pull/12).
+  Unblocks: expired codes and tokens get cleaned up, and account deletions that wait on Stripe are retried ([hub #11](https://github.com/HrRobinson/saiife-hub/pull/11)).
+- [x] **B12. Hub frontend tests in CI.** Done in [hub #12](https://github.com/HrRobinson/saiife-hub/pull/12) (2026-12-02): hub CI has a `frontend` job that runs `tsc --noEmit` and `vitest run`.
+- [x] **B13. Fix the staging `ENV` bug.** Done in [saiife.com #34](https://github.com/HrRobinson/saiife.com/pull/34) (merged to `development` on 2026-12-02): the backend accepts `ENV=staging` with every prod check.
+- [ ] **B14. Set the repo variables `AUTH_MODE` and `STAGING_AUTH_MODE`** (~5 min). The build-arg fix is done in [saiife.com #34](https://github.com/HrRobinson/saiife.com/pull/34) (2026-12-02): `app/Dockerfile` and `cloudbuild.yaml` now pass `NEXT_PUBLIC_AUTH_MODE`, and one `AUTH_MODE` per environment feeds both the image and Terraform `auth_mode` (ruling R16).
+  Do: GitHub, Settings, Variables: set `STAGING_AUTH_MODE` (and later `AUTH_MODE`) to `local`, `both` or `hub` before switching a deploy to hub mode. The default is `local`. Users sign in once after that deploy, because the old cookies are expired, not migrated.
+  From: [saiife.com #34](https://github.com/HrRobinson/saiife.com/pull/34), "Owner steps".
   Unblocks: B17 and C4.
 - [ ] **B15. Bring up staging by following its runbook** (~90 min).
   Do: steps 1 onward of [infra/nonprod/README.md](https://github.com/HrRobinson/saiife.com/blob/development/infra/nonprod/README.md): the staging GitHub App, WIF, the SQL connection name, the runtime service accounts, the secrets and DNS.
@@ -266,9 +264,9 @@ Hub first (B1–B12), then saiife.com (B13–B21). The hub's staging `base_domai
   From: [saiife-mobile #2](https://github.com/HrRobinson/saiife-mobile/pull/2).
   Unblocks: C10 and app phase 3.
 - [ ] **C9. Set `android_app_cert_sha256` on the hub and apply** (~15 min).
-  Do: Play Console, App integrity, App signing. Copy the SHA-256 of the app signing key (plus the upload key if you want it), comma separated. Set the Terraform variable and run `terraform apply`. Then `curl https://api.hub.saiife.com/.well-known/assetlinks.json` returns JSON.
-  From: [hub #10](https://github.com/HrRobinson/saiife-hub/pull/10) and [saiife-mobile #2](https://github.com/HrRobinson/saiife-mobile/pull/2).
-  Unblocks: C10. Without it, Android sign-in can't complete.
+  Do: Play Console, App integrity, App signing. Copy the SHA-256 of the app signing key (plus the upload key if you want it), comma separated. Set the Terraform variable and run `terraform apply`. Then `curl https://api.hub.saiife.com/.well-known/assetlinks.json` returns JSON. Set the same value as `_ANDROID_APP_CERT_SHA256` in saiife.com's `cloudbuild.yaml` (or the deploy substitutions), so `https://workspace.saiife.com/.well-known/assetlinks.json` lets pairing links open the app. The value is public, not a secret.
+  From: [hub #10](https://github.com/HrRobinson/saiife-hub/pull/10), [hub #12](https://github.com/HrRobinson/saiife-hub/pull/12) (M2), [saiife.com #33](https://github.com/HrRobinson/saiife.com/pull/33) and [saiife-mobile #2](https://github.com/HrRobinson/saiife-mobile/pull/2).
+  Unblocks: C10. Until it is set, the hub answers `unauthorized_client` to the Android client, so Android sign-in can't complete.
 - [ ] **C10. Do a real Custom Tab sign-in on the phone** (~20 min). Needs C1 and C9.
   From: [saiife-mobile #2](https://github.com/HrRobinson/saiife-mobile/pull/2).
   Unblocks: push registration testing and the app release.
@@ -278,11 +276,11 @@ Hub first (B1–B12), then saiife.com (B13–B21). The hub's staging `base_domai
 - [ ] **C12. Film the reviewer video and write the review notes** (~60 min): 1–2 minutes of a real phone pairing with a real machine, plus English notes.
   From: [mobile design §11](https://github.com/HrRobinson/saiife-mobile/blob/main/docs/superpowers/specs/2026-11-12-saiife-mobile-design.md#11-stores) (template in R6).
   Unblocks: C14.
-- [ ] **C13. Approve the privacy page update (the app's account and push sections) and get it live on saiife.com** (~20 min).
-  From: [mobile design §12](https://github.com/HrRobinson/saiife-mobile/blob/main/docs/superpowers/specs/2026-11-12-saiife-mobile-design.md#12-phasing-and-dependencies).
+- [ ] **C13. Approve the privacy page update (the app's account and push sections) and get it live on saiife.com** (~20 min plus a legal read). The draft is merged to `development` ([saiife.com #33](https://github.com/HrRobinson/saiife.com/pull/33), 2026-12-02) and goes live with B18 and C4. Have the text checked before launch. The deletion URL it names, `https://app.hub.saiife.com/account/delete`, now exists ([hub #11](https://github.com/HrRobinson/saiife-hub/pull/11)). #33 also suggests setting an explicit Cloud Logging retention; today logs follow the 30-day default.
+  From: [mobile design §12](https://github.com/HrRobinson/saiife-mobile/blob/main/docs/superpowers/specs/2026-11-12-saiife-mobile-design.md#12-phasing-and-dependencies) and [saiife.com #33](https://github.com/HrRobinson/saiife.com/pull/33).
   Unblocks: C14.
 - [ ] **C14. Run the closed test, if C7 says it's needed (12+ testers, 14 days), then release to production** (~30 min of work plus 14 days of waiting).
-  Do: Play Console, Testing, Closed testing. Never promote the coming-soon build beyond Internal testing.
+  Do: Play Console, Testing, Closed testing. Never promote the coming-soon build beyond Internal testing. Fill the listing and the Play Console answers from the store kit in `store/play/` ([saiife-mobile #4](https://github.com/HrRobinson/saiife-mobile/pull/4)); the account deletion URL for Data safety is `https://app.hub.saiife.com/account/delete` ([hub #11](https://github.com/HrRobinson/saiife-hub/pull/11)). The Danish listing needs a native speaker's read.
   From: [mobile design §11](https://github.com/HrRobinson/saiife-mobile/blob/main/docs/superpowers/specs/2026-11-12-saiife-mobile-design.md#11-stores).
   Unblocks: the Android launch.
 
@@ -370,4 +368,4 @@ Hub first (B1–B12), then saiife.com (B13–B21). The hub's staging `base_domai
   From: the saiife monetization notes.
 - [ ] **D10. Measure name-detector latency on arm64** (~20 min).
   From: [docs/data-shield.md](https://github.com/HrRobinson/saiife/blob/main/docs/data-shield.md).
-- [ ] **D11. Housekeeping** (~10 min): delete the leftover build scratch folders `p33-s0w-*`, `p33-t1b-*` and `p37-envtool` in the saiife folder, and optionally drop the local test database `saiife_ghauth_test`.
+- [ ] **D11. Housekeeping** (~5 min): optionally drop the local test database `saiife_ghauth_test`. The scratch folders `p33-s0w-*`, `p33-t1b-*` and `p37-envtool` are already gone from the saiife folder (checked 2026-12-03).
