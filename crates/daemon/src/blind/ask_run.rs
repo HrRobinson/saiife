@@ -22,14 +22,12 @@
 use super::*;
 use crate::blind::calc::{self, Outcome};
 use saiife_shield::answer::{cap_note, footer, method_line};
-use saiife_shield::calc::{Caps, ResultSet};
+use saiife_shield::calc::{tie_note, Caps, ResultSet};
 use saiife_shield::calc_proto::{CalcJob, CALC_JOB_VERSION};
 use saiife_shield::checker;
 use saiife_shield::envelope::turn_for;
 use saiife_shield::sql::IDENTIFIER_OUTPUT_REASON;
-use saiife_shield::template::{
-    answer_params, empty_for_key_reason, empty_result_reason, fill, Filled,
-};
+use saiife_shield::template::{answer_params, empty_for_key_reason, empty_result_reason, fill};
 use saiife_system::sandbox::CALC_LABEL;
 
 /// `{"run": false}` (R48-3).
@@ -211,8 +209,9 @@ async fn execute(
             list_cap: st.opts.list_cap,
             ..Caps::default()
         },
-        // Plan 49 T8: strict until the ask flow masks (T9).
-        mask_identifiers: false,
+        // Plan 49 R49-6: the calculator validates again as the ask did
+        // (strict, or masked after a strict `identifier_output`).
+        mask_identifiers: !v.masked.is_empty(),
     };
     let answer = match calc::run(ctx, &**snap, job).await {
         Ok(a) => a,
@@ -236,12 +235,21 @@ async fn execute(
         }
     };
     let checked = check_answer(st, d, v, reply, result);
+    // Plan 49: what the answer step needs of the result; then the plaintext
+    // result goes (T8 deferral N4), before anything else awaits.
+    let shown = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
+    let note = result
+        .truncated
+        .then(|| cap_note(shown, result.total_rows.unwrap_or(shown), lang));
+    let tie = tie_note(result, lang);
+    let (ms, rows_band) = (result.ms, result.row_band.clone());
+    drop(answer);
     let r = BlindRecord::Run {
         ask: id.to_string(),
         method: approved.map_or_else(|| method_sha256(&reply.method), str::to_string),
         snapshot_sha256: snap.held().sha256().to_string(),
-        ms: result.ms,
-        rows_band: result.row_band.clone(),
+        ms,
+        rows_band,
         calculator: CALC_LABEL,
         landlock_abi: conf.landlock_abi,
         seccomp: conf.seccomp,
@@ -249,22 +257,18 @@ async fn execute(
         answer_mac: checked
             .as_ref()
             .ok()
-            .map(|(f, _)| audit::answer_mac(&index_key, &f.text)),
+            .map(|(text, _, _)| audit::answer_mac(&index_key, text)),
     };
     record(ctx, st, r, RUN_UNRECORDED).await?;
-    let (filled, report) = match checked {
+    let (text, report, hidden) = match checked {
         Ok(x) => x,
         Err((c, reason)) => {
             return Ok(after_run_refusal(ctx, id, st, c, reason, line, lang).await);
         }
     };
-    let shown = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
-    let note = result
-        .truncated
-        .then(|| cap_note(shown, result.total_rows.unwrap_or(shown), lang));
     let n = |x: usize| u32::try_from(x).unwrap_or(u32::MAX);
     Ok(Step::Answer {
-        text: filled.text,
+        text,
         method_line: line,
         cap_note: note,
         footer: footer(approved, st.sent.personal_values, report.numbers, lang),
@@ -274,30 +278,46 @@ async fn execute(
         },
         envelope: None,
         approvable: false,
+        tie_note: tie,
+        hidden,
     })
 }
 
+/// The answer's text, the checker's count and the hidden values' labels.
+type CheckedAnswer = (String, checker::CheckReport, Vec<HiddenItem>);
+
 /// Fill the template with the user's own words for each entity (R48-2b)
-/// and check the answer (ruling F-f: the coverage runs again): the filled
-/// answer and the checker's count, or the refusal's code and reason.
+/// and check the answer (ruling F-f: the coverage runs again): the
+/// answer's text, the checker's count and the labels and columns of its
+/// hidden values (R49-6), or the refusal's code and reason. The hidden
+/// values themselves are dropped (zeroized) here: Task 10 keeps them for
+/// the reveal.
 fn check_answer(
     st: &AskState,
     d: &Draft,
     v: &Validated,
     reply: &PlanReply,
     result: &ResultSet,
-) -> Result<(Filled, checker::CheckReport), (&'static str, String)> {
+) -> Result<CheckedAnswer, (&'static str, String)> {
     let schema = st.snapshot.schema();
     let ap = answer_params(d, schema);
     let failed = |_| (code::CHECK_FAILED, FILL_FAILED.to_string());
-    let t = parse_template(&reply.template, &v.output_columns(), &ap, st.opts.list_cap)
-        .map_err(failed)?;
+    let t = reply_template(reply, v, &ap, st.opts.list_cap).map_err(failed)?;
     let f = fill(&t, result, &ap, d.lang).map_err(failed)?;
-    match checker::check(v, &t, &ap, &f, &d.original, d.lang, &d.param_spans) {
-        Ok(rep) => Ok((f, rep)),
-        Err(e) if e.class == ErrorClass::ParamMisuse => Err((code::PARAM_MISUSE, e.reason)),
-        Err(e) => Err((code::CHECK_FAILED, e.reason)),
-    }
+    let rep = match checker::check(v, &t, &ap, &f, &d.original, d.lang, &d.param_spans) {
+        Ok(rep) => rep,
+        Err(e) if e.class == ErrorClass::ParamMisuse => return Err((code::PARAM_MISUSE, e.reason)),
+        Err(e) => return Err((code::CHECK_FAILED, e.reason)),
+    };
+    let hidden = f
+        .hidden
+        .iter()
+        .map(|h| HiddenItem {
+            label: h.label.clone(),
+            column: h.column.clone(),
+        })
+        .collect();
+    Ok((f.text, rep, hidden))
 }
 
 /// A calculator refusal as the user sees it: (code, reason). The

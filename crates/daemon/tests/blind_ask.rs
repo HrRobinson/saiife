@@ -20,7 +20,7 @@ use saiife_daemon::vault;
 use saiife_daemon::writer::{self, WriterConfig};
 use saiife_ipc::msg::{
     Request, OP_BLIND_ASK, OP_BLIND_ASK_ANSWER, OP_BLIND_DATA_COMMIT, OP_BLIND_DATA_REFRESH,
-    OP_BLIND_DATA_STAGE,
+    OP_BLIND_DATA_STAGE, OP_BLIND_PREFS_SET,
 };
 use saiife_ipc::peer::PeerCred;
 use saiife_policy::{Directory, FixedDirectory, Fsync};
@@ -117,7 +117,14 @@ fn fixture_sqlite(root: &Path) -> PathBuf {
         r[1] = "Ida".into();
         r[2] = "Holm".into();
     }
+    // Plan 49 R49-1: three names one letter from "Mija Quistgaard".
+    for (r, first) in rows.iter_mut().skip(QUIST_ROWS).zip(QUIST) {
+        r[1] = first.into();
+        r[2] = "Quistgaard".into();
+    }
     rows[1][9] = "15000.00".into();
+    // Plan 49 T9a: Søren has no phone (an empty hidden cell).
+    rows[0][4] = String::new();
     for (i, (first, last, city)) in [
         ("Søren", "Østergård", "København"),
         ("Anna", "Berg", "Aarhus"),
@@ -713,9 +720,10 @@ async fn did_you_mean_yes_and_no() {
     assert_eq!(
         step,
         json!({"kind": "did_you_mean", "word": "customer", "written": "Søren Østergåd",
-               "suggestion": "Søren Østergård, København"})
+               "suggestions": [{"n": 1, "label": "Søren Østergård, København"}],
+               "more": false})
     );
-    let step = answer(&f, &id, json!({"did_you_mean": true})).await;
+    let step = answer(&f, &id, json!({"did_you_mean": 1})).await;
     assert_eq!(step["kind"], "preview", "{step}");
     // The user's own words name the customer (R-C2).
     assert_eq!(
@@ -723,10 +731,11 @@ async fn did_you_mean_yes_and_no() {
         plan45_preview(&f, M_BAL, 1, "Søren Østergåd, København").as_str()
     );
     assert_eq!(records(&f, "blind_resolve")[0]["did_you_mean"], 1);
+    assert_eq!(records(&f, "blind_resolve")[0]["suggestions"], 1);
     // No: the name is unknown, so keeping it as text is the next question.
     let (id, step) = ask_q(&f, Q_TYPO).await;
     assert_eq!(step["kind"], "did_you_mean");
-    let step = answer(&f, &id, json!({"did_you_mean": false})).await;
+    let step = answer(&f, &id, json!({"did_you_mean": 0})).await;
     assert_eq!(step, json!({"kind": "keep_name", "name": "Søren Østergåd"}));
     assert_eq!(outbox(&f).len(), 1);
 }
@@ -761,7 +770,7 @@ async fn no_match_refuses_without_sending() {
     // A pick past the list does not fit and leaves the ask as it was.
     let v = answer_as(&f, OWN, &id, json!({"pick": 3})).await;
     assert_eq!(err(&v).0, "bad_request", "{v}");
-    let v = answer_as(&f, OWN, &id, json!({"did_you_mean": true})).await;
+    let v = answer_as(&f, OWN, &id, json!({"did_you_mean": 1})).await;
     assert_eq!(err(&v).0, "bad_request", "{v}");
     // "None of these".
     let step = answer(&f, &id, json!({"pick": 0})).await;
@@ -774,34 +783,138 @@ async fn no_match_refuses_without_sending() {
 }
 
 #[tokio::test]
-async fn yearless_period_refuses_without_sending() {
+async fn period_year_step() {
     let t = scratch();
-    let f = fx(t.path(), &[balance()]).await;
-    // Plan 49 T4 asks for the year; the wire has no such prompt yet, so a
-    // prompt that cannot be shown refuses locally (fail closed).
-    let (id, step) = ask_q(&f, "What was the revenue in Q3?").await;
-    assert_refused(&step, "bad_literal", "no year given");
-    assert!(outbox(&f).is_empty());
-    assert!(records(&f, "blind_send").is_empty());
-    // Final review I2 (residual): the refusal ended the ask.
-    let v = answer_as(&f, OWN, &id, json!({"pick": 1})).await;
+    let m = "SELECT SUM(i.amount) AS total FROM invoices i \
+             WHERE i.issued >= :p1_from AND i.issued < :p1_to";
+    let tpl = "The invoices of {param(p1)} total {money(total, NOK)}.";
+    let f = fx(
+        t.path(),
+        &[reply(m, tpl, "sums the invoices of the period")],
+    )
+    .await;
+    // Plan 49 R49-3: a year-less period asks for its year.
+    let (id, step) = ask_q(&f, "What is the invoice total in Q3?").await;
+    assert_eq!(step["kind"], "period_year", "{step}");
+    assert_eq!(step["written"], "Q3", "{step}");
+    assert_eq!(step["period"], "Q3", "{step}");
+    let y = step["default_year"].as_u64().unwrap();
+    assert!((2025..=2100).contains(&y), "{step}");
+    assert!(outbox(&f).is_empty(), "nothing is sent before the year");
+    // A year out of range or a wrong shape does not fit; the ask goes on.
+    for a in [json!({"period_year": 999}), json!({"pick": 1})] {
+        let v = answer_as(&f, OWN, &id, a.clone()).await;
+        assert_eq!(err(&v).0, "bad_request", "{a}: {v}");
+    }
+    // Another year: bound, then the planner and the preview.
+    let step = answer(&f, &id, json!({"period_year": 2024})).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    assert!(step["text"].as_str().unwrap().contains("Q3 2024"), "{step}");
+    assert_eq!(outbox(&f).len(), 1);
+    // Declined: "no year given", nothing sent, the ask ends.
+    let (id, step) = ask_q(&f, "What is the invoice total in Q3?").await;
+    assert_eq!(step["kind"], "period_year", "{step}");
+    let step = answer(&f, &id, json!({"period_year": null})).await;
+    assert_refused(&step, "bad_literal", question::NO_YEAR);
+    assert_eq!(outbox(&f).len(), 1);
+    let v = answer_as(&f, OWN, &id, json!({"period_year": 2024})).await;
     assert_eq!(
         err(&v),
         ("bad_request".to_string(), ask::NO_SUCH_ASK.to_string()),
         "{v}"
     );
-    assert!(outbox(&f).is_empty());
-    assert!(records(&f, "blind_send").is_empty());
+}
+
+/// Three customers whose names are each one letter from `Mija Quistgaard`
+/// (rows [`QUIST_ROWS`] of the fixture), so a "did you mean" offers three.
+const QUIST: [&str; 3] = ["Mia", "Mika", "Mila"];
+const QUIST_ROWS: usize = 60;
+const Q_MIJA: &str = "What is the balance of Mija Quistgaard?";
+
+fn mija_detector(f: &Fx) {
+    f.ctx
+        .blind
+        .set_test_detector(Some(Arc::new(ListDetector::new(&[(
+            "Mija Quistgaard",
+            SpanLabel::Person,
+        )]))));
 }
 
 #[tokio::test]
-async fn several_suggestions_refuse_without_sending() {
+async fn three_suggestions_step() {
     let t = scratch();
     let f = fx(t.path(), &[balance()]).await;
-    // Final review I2: "Emia Jensen" is equally close to several customers'
-    // names (`Emma`, `Emil`). The wire offers one suggestion only (the
-    // several-suggestion step is plan 49 T6), so it refuses locally instead
-    // of offering just the first.
+    mija_detector(&f);
+    let (id, step) = ask_q(&f, Q_MIJA).await;
+    assert_eq!(step["kind"], "did_you_mean", "{step}");
+    assert_eq!(step["word"], "customer");
+    assert_eq!(step["written"], "Mija Quistgaard");
+    assert_eq!(step["more"], false);
+    // Labels as a pick list's: the display name and the city (never the
+    // key or the email, an Identifier `show` column).
+    let s = step["suggestions"].as_array().unwrap();
+    assert_eq!(s.len(), 3, "{step}");
+    for (i, (item, first)) in s.iter().zip(QUIST).enumerate() {
+        assert_eq!(item["n"], i + 1, "{step}");
+        let label = item["label"].as_str().unwrap();
+        let head = format!("{first} Quistgaard, ");
+        assert!(label.starts_with(&head), "{label}");
+        assert!(!label.contains('@') && !label.contains('#'), "{label}");
+    }
+    assert!(outbox(&f).is_empty(), "nothing is sent before the pick");
+    // The second one: bound, then the preview names it.
+    let step = answer(&f, &id, json!({"did_you_mean": 2})).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    assert!(
+        step["text"].as_str().unwrap().contains("Quistgaard"),
+        "{step}"
+    );
+    assert_eq!(outbox(&f).len(), 1);
+    // `blind_resolve` holds counts, never a name.
+    let r = records(&f, "blind_resolve");
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0]["did_you_mean"], 1);
+    assert_eq!(r[0]["suggestions"], 3);
+    let logs = raw_dir(&f.audit);
+    for n in ["Quistgaard", "Mija", "Mika", "Mila"] {
+        assert!(!logs.contains(n), "{n} in the audit log");
+    }
+}
+
+#[tokio::test]
+async fn did_you_mean_out_of_range_is_misfit() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    mija_detector(&f);
+    let (id, step) = ask_q(&f, Q_MIJA).await;
+    assert_eq!(step["suggestions"].as_array().unwrap().len(), 3, "{step}");
+    // Final review I2: 4 of 3 binds nothing (never "the first one").
+    for a in [
+        json!({"did_you_mean": 4}),
+        json!({"did_you_mean": true}),
+        json!({"pick": 1}),
+    ] {
+        let v = answer_as(&f, OWN, &id, a.clone()).await;
+        assert_eq!(err(&v).0, "bad_request", "{a}: {v}");
+    }
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    assert!(records(&f, "blind_resolve").is_empty());
+    // The ask is still at its step: "none" goes on to keeping the name.
+    let step = answer(&f, &id, json!({"did_you_mean": 0})).await;
+    assert_eq!(
+        step,
+        json!({"kind": "keep_name", "name": "Mija Quistgaard"})
+    );
+    assert!(outbox(&f).is_empty());
+}
+
+#[tokio::test]
+async fn two_suggestions_step() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    // "Emia Jensen" is as close to two names (`Emil`, `Emma`): both are
+    // offered (once a local refusal), and nothing is sent before an answer.
     f.ctx
         .blind
         .set_test_detector(Some(Arc::new(ListDetector::new(&[(
@@ -809,61 +922,291 @@ async fn several_suggestions_refuse_without_sending() {
             SpanLabel::Person,
         )]))));
     let (id, step) = ask_q(&f, "What is the balance of Emia Jensen?").await;
-    assert_refused(
-        &step,
-        "no_match",
-        "no customer named \"Emia Jensen\" (more names are as close; type the name in full)",
-    );
-    assert!(outbox(&f).is_empty());
-    assert!(records(&f, "blind_send").is_empty());
-    // The refusal ended the ask: a later "yes" on the same id binds nothing.
-    for a in [
-        json!({"did_you_mean": true}),
-        json!({"did_you_mean": false}),
-    ] {
-        let v = answer_as(&f, OWN, &id, a).await;
-        assert_eq!(
-            err(&v),
-            ("bad_request".to_string(), ask::NO_SUCH_ASK.to_string()),
-            "{v}"
-        );
-    }
-    assert!(outbox(&f).is_empty());
-    assert!(records(&f, "blind_send").is_empty());
-    // One suggestion keeps the (y/N) step.
-    f.ctx.blind.set_test_detector(Some(detector()));
-    let (_, step) = ask_q(&f, Q_TYPO).await;
     assert_eq!(step["kind"], "did_you_mean", "{step}");
+    assert_eq!(step["more"], false, "{step}");
+    let labels: Vec<&str> = step["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels.len(), 2, "{step}");
+    assert!(labels[0].starts_with("Emil Jensen, "), "{step}");
+    assert!(labels[1].starts_with("Emma Jensen, "), "{step}");
+    assert!(outbox(&f).is_empty());
+    let step = answer(&f, &id, json!({"did_you_mean": 0})).await;
+    assert_eq!(step["kind"], "keep_name", "{step}");
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
 }
 
-#[tokio::test]
-async fn ambiguous_number_refuses_without_sending() {
-    let t = scratch();
-    let f = fx(t.path(), &[balance()]).await;
-    // Plan 49 T5: no `lang` and no locale known, `10.000` could be ten or ten thousand;
-    // the wire has no reading prompt yet, so it refuses locally.
-    let (_, step) = ask_with(
-        &f,
-        json!({"question": "How many invoices over 10.000?", "dataset": "crm"}),
+const M_OVER_N: &str = "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > :p1";
+const T_OVER_N: &str = "{int(n)} invoices are over {param(p1)}.";
+const Q_OVER: &str = "How many invoices are over 10.000?";
+
+fn over() -> String {
+    reply(M_OVER_N, T_OVER_N, "counts the invoices over the amount")
+}
+
+/// `q` asked with no `lang` (so no locale decides `10.000`), as `uid`.
+async fn ask_nolang_as(f: &Fx, uid: u32, q: &str) -> (String, Value) {
+    let v = call_as(
+        f,
+        uid,
+        OP_BLIND_ASK,
+        json!({"question": q, "dataset": "crm"}),
+        vec![],
     )
     .await;
-    assert_refused(&step, "bad_literal", saiife_shield::lang::AMBIGUOUS_NUMBER);
-    assert!(outbox(&f).is_empty());
-    assert!(records(&f, "blind_send").is_empty());
+    assert!(v.get("error").is_none(), "{v}");
+    (v["ask"].as_str().unwrap().to_string(), v["step"].clone())
+}
+
+async fn answer_ok_as(f: &Fx, uid: u32, id: &str, a: Value) -> Value {
+    let v = answer_as(f, uid, id, a).await;
+    assert!(v.get("error").is_none(), "{v}");
+    v["step"].clone()
+}
+
+fn prefs_path(f: &Fx, uid: u32) -> PathBuf {
+    f.ctx.blind.root.join(format!("prefs/{uid}.json"))
 }
 
 #[tokio::test]
-async fn scale_over_two_numbers_refuses_without_sending() {
+async fn reading_remembered() {
     let t = scratch();
-    let f = fx(t.path(), &[balance()]).await;
-    let (_, step) = ask_q(&f, "How many invoices between 1 and 2 million?").await;
-    assert_refused(
-        &step,
-        "bad_literal",
-        saiife_shield::question::ONE_SCALE_TWO_NUMBERS,
+    let f = fx_mode(t.path(), &[over(), over(), over()], Mode::Locked, BOTH).await;
+    // R49-5: no lang, no locale: `10.000` is asked, grouping first.
+    let (id, step) = ask_nolang_as(&f, OWN, Q_OVER).await;
+    assert_eq!(
+        step,
+        json!({"kind": "number_reading", "written": "10.000",
+               "readings": ["10,000", "10"]})
     );
     assert!(outbox(&f).is_empty());
-    assert!(records(&f, "blind_send").is_empty());
+    for a in [json!({"number_reading": 3}), json!({"scale_reading": 1})] {
+        let v = answer_as(&f, OWN, &id, a.clone()).await;
+        assert_eq!(err(&v).0, "bad_request", "{a}: {v}");
+    }
+    let step = answer_ok_as(&f, OWN, &id, json!({"number_reading": 1, "remember": true})).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    assert!(step["text"].as_str().unwrap().contains("10,000"), "{step}");
+    // Remembered for this uid and dataset: `.` groups, so `da`.
+    let p = prefs_path(&f, OWN);
+    let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let dir = std::fs::metadata(p.parent().unwrap()).unwrap();
+    assert_eq!(dir.permissions().mode() & 0o777, 0o700);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    assert_eq!(saved, json!({"crm": "da"}));
+    // The next ask of this uid reads `10.000` with it: no prompt.
+    let (_, step) = ask_nolang_as(&f, OWN, Q_OVER).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    // Another uid has no such preference: asked.
+    let (_, step) = ask_nolang_as(&f, OTHER, Q_OVER).await;
+    assert_eq!(step["kind"], "number_reading", "{step}");
+    assert!(!prefs_path(&f, OTHER).exists());
+}
+
+#[tokio::test]
+async fn reading_remembered_decides_the_second_number() {
+    let t = scratch();
+    let m = "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > :p1 AND i.amount < :p2";
+    let tpl = "{int(n)} invoices are between {param(p1)} and {param(p2)}.";
+    let f = fx(t.path(), &[reply(m, tpl, "counts")]).await;
+    // Two ambiguous numbers with different separators: the first answer,
+    // remembered, decides the second (`da`: `1,500` is 1.5).
+    let q = "How many invoices are between 10.000 and 1,500?";
+    let (id, step) = ask_nolang_as(&f, OWN, q).await;
+    assert_eq!(step["kind"], "number_reading", "{step}");
+    assert_eq!(step["written"], "10.000", "{step}");
+    let step = answer(&f, &id, json!({"number_reading": 1, "remember": true})).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    let text = step["text"].as_str().unwrap();
+    assert!(text.contains("10,000") && text.contains("1.5"), "{text}");
+    // Without remember (and the preference gone) the second is asked.
+    let v = call(
+        &f,
+        OP_BLIND_PREFS_SET,
+        json!({"dataset": "crm", "number_locale": null}),
+        vec![],
+    )
+    .await;
+    assert!(v.get("error").is_none(), "{v}");
+    let (id, _) = ask_nolang_as(&f, OWN, q).await;
+    let step = answer(&f, &id, json!({"number_reading": 1})).await;
+    assert_eq!(
+        step,
+        json!({"kind": "number_reading", "written": "1,500", "readings": ["1,500", "1.5"]})
+    );
+    assert_eq!(outbox(&f).len(), 1);
+}
+
+#[tokio::test]
+async fn prefs_other_uid_isolated() {
+    let t = scratch();
+    let f = fx_mode(t.path(), &[], Mode::Locked, BOTH).await;
+    let set = |uid: u32, l: Value| {
+        call_as(
+            &f,
+            uid,
+            OP_BLIND_PREFS_SET,
+            json!({"dataset": "crm", "number_locale": l}),
+            vec![],
+        )
+    };
+    let v = set(OWN, json!("en")).await;
+    assert!(v.get("error").is_none(), "{v}");
+    let v = set(OTHER, json!("da")).await;
+    assert!(v.get("error").is_none(), "{v}");
+    let read = |uid: u32| -> Value {
+        serde_json::from_slice(&std::fs::read(prefs_path(&f, uid)).unwrap()).unwrap()
+    };
+    assert_eq!(read(OWN), json!({"crm": "en"}));
+    assert_eq!(read(OTHER), json!({"crm": "da"}));
+    // Unset touches only the caller's own file.
+    let v = set(OTHER, Value::Null).await;
+    assert!(v.get("error").is_none(), "{v}");
+    assert_eq!(read(OWN), json!({"crm": "en"}));
+    assert_eq!(read(OTHER), json!({}));
+    // Each uid's ask reads its own: `en` reads `10.000` as ten; the other
+    // is asked.
+    let (_, step) = ask_nolang_as(&f, OTHER, Q_OVER).await;
+    assert_eq!(step["kind"], "number_reading", "{step}");
+    // Bad shapes, an unknown dataset, no role.
+    for (uid, a, code) in [
+        (
+            OWN,
+            json!({"dataset": "crm", "number_locale": "de"}),
+            "bad_request",
+        ),
+        (OWN, json!({"dataset": "crm"}), "bad_request"),
+        (
+            OWN,
+            json!({"dataset": "nope", "number_locale": "da"}),
+            "bad_request",
+        ),
+        (OWN, json!({"number_locale": "da"}), "bad_request"),
+    ] {
+        let v = call_as(&f, uid, OP_BLIND_PREFS_SET, a.clone(), vec![]).await;
+        assert_eq!(err(&v).0, code, "{a}: {v}");
+    }
+    set_policy(&f, &policy_text(true, ME_ONLY));
+    let v = set(OTHER, json!("en")).await;
+    assert_eq!(err(&v).0, "forbidden", "{v}");
+    assert_eq!(read(OTHER), json!({}));
+}
+
+#[tokio::test]
+async fn prefs_file_mode_0600() {
+    let t = scratch();
+    let f = fx(t.path(), &[]).await;
+    let v = call(
+        &f,
+        OP_BLIND_PREFS_SET,
+        json!({"dataset": "crm", "number_locale": "en"}),
+        vec![],
+    )
+    .await;
+    assert!(v.get("error").is_none(), "{v}");
+    let p = prefs_path(&f, OWN);
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&p), 0o600);
+    assert_eq!(mode(p.parent().unwrap()), 0o700);
+    // A file the daemon did not write (group-readable) is no preference:
+    // the user is asked, never a guessed locale.
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (_, step) = ask_nolang_as(&f, OWN, Q_OVER).await;
+    assert_eq!(step["kind"], "number_reading", "{step}");
+    // A link where the file should be is not followed.
+    std::fs::remove_file(&p).unwrap();
+    let elsewhere = t.path().join("elsewhere.json");
+    std::fs::write(&elsewhere, b"{\"crm\": \"en\"}").unwrap();
+    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &p).unwrap();
+    let (_, step) = ask_nolang_as(&f, OWN, Q_OVER).await;
+    assert_eq!(step["kind"], "number_reading", "{step}");
+    // Damaged: no preference; a set replaces it.
+    std::fs::remove_file(&p).unwrap();
+    std::fs::write(&p, b"not json").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (_, step) = ask_nolang_as(&f, OWN, Q_OVER).await;
+    assert_eq!(step["kind"], "number_reading", "{step}");
+    let v = call(
+        &f,
+        OP_BLIND_PREFS_SET,
+        json!({"dataset": "crm", "number_locale": "da"}),
+        vec![],
+    )
+    .await;
+    assert!(v.get("error").is_none(), "{v}");
+    assert_eq!(std::fs::read(&p).unwrap(), br#"{"crm":"da"}"#);
+    assert_eq!(std::fs::read(&elsewhere).unwrap(), br#"{"crm": "en"}"#);
+}
+
+#[tokio::test]
+async fn scale_reading_step() {
+    let t = scratch();
+    let m = "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > :p1 AND i.amount < :p2";
+    let tpl = "{int(n)} invoices are between {param(p1)} and {param(p2)}.";
+    let f = fx(t.path(), &[reply(m, tpl, "counts")]).await;
+    let q = "How many invoices are between 1 and 2 million?";
+    let (id, step) = ask_q(&f, q).await;
+    assert_eq!(
+        step,
+        json!({"kind": "scale_reading", "written": "1 and 2 million",
+               "readings": [["1,000,000", "2,000,000"], ["1", "2,000,000"]]})
+    );
+    assert!(outbox(&f).is_empty());
+    let v = answer_as(&f, OWN, &id, json!({"scale_reading": 3})).await;
+    assert_eq!(err(&v).0, "bad_request", "{v}");
+    let step = answer(&f, &id, json!({"scale_reading": 2})).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    let text = step["text"].as_str().unwrap();
+    assert!(text.contains("2,000,000"), "{text}");
+    // Neither: refused, nothing sent; nothing is remembered.
+    let (id, _) = ask_q(&f, q).await;
+    let step = answer(&f, &id, json!({"scale_reading": 0})).await;
+    assert_refused(&step, "bad_literal", question::ONE_SCALE_TWO_NUMBERS);
+    assert_eq!(outbox(&f).len(), 1);
+    assert!(!prefs_path(&f, OWN).exists());
+}
+
+#[tokio::test]
+async fn row_order_step() {
+    let t = scratch();
+    let m = "SELECT i.amount AS amount FROM invoices i JOIN customers c \
+             ON c.id = i.customer_id WHERE c.id = :p2 ORDER BY i.amount DESC LIMIT :p1";
+    let tpl = "{list(amount)}";
+    let f = fx(t.path(), &[reply(m, tpl, "lists the invoices")]).await;
+    let q = "Show the first 3 invoices of Søren Østergård.";
+    let (id, step) = ask_q(&f, q).await;
+    assert_eq!(step["kind"], "row_order", "{step}");
+    assert_eq!(step["written"], "the first 3", "{step}");
+    let choices = step["choices"].as_array().unwrap().clone();
+    assert!(!choices.is_empty(), "{step}");
+    for (i, c) in choices.iter().enumerate() {
+        assert_eq!(c["n"], i + 1, "{step}");
+        assert!(c["label"].as_str().is_some_and(|l| !l.is_empty()), "{step}");
+    }
+    assert!(outbox(&f).is_empty());
+    let past = choices.len() + 1;
+    let v = answer_as(&f, OWN, &id, json!({ "row_order": past })).await;
+    assert_eq!(err(&v).0, "bad_request", "{v}");
+    // A choice binds: the question is read again with it.
+    let n = choices
+        .iter()
+        .position(|c| c["label"] == "amount")
+        .map_or(1, |i| i + 1);
+    let step = answer(&f, &id, json!({ "row_order": n })).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    assert_eq!(outbox(&f).len(), 1);
+    // 0 refuses with the missing order, nothing sent.
+    let (id, step) = ask_q(&f, q).await;
+    assert_eq!(step["kind"], "row_order", "{step}");
+    let step = answer(&f, &id, json!({"row_order": 0})).await;
+    assert_refused(&step, "bad_literal", question::ROW_ORDER_MISSING);
+    assert_eq!(outbox(&f).len(), 1);
 }
 
 #[tokio::test]
@@ -933,8 +1276,10 @@ async fn invalid_method_retried_then_refused() {
 #[tokio::test]
 async fn identifier_output_ends_with_its_code() {
     let t = scratch();
+    // Plan 49 R49-6: a plain identifier column is masked now; a part of
+    // one is still refused, strict and masked.
     let bad = reply(
-        "SELECT c.email FROM customers c WHERE c.id = :p1",
+        "SELECT substr(c.email, 1, 3) AS email FROM customers c WHERE c.id = :p1",
         "{list(email)}",
         "x",
     );
@@ -2192,4 +2537,148 @@ async fn quoted_phrase_runs_end_to_end() {
         .unwrap();
     assert!(want > 0);
     assert_eq!(step["text"], format!("{want} invoices."));
+}
+
+// ---- plan 49 T9b: the new prompts in the flow ----
+
+#[tokio::test]
+async fn prompts_never_logged() {
+    let t = scratch();
+    let m = "SELECT SUM(i.amount) AS total FROM invoices i \
+             WHERE i.issued >= :p1_from AND i.issued < :p1_to";
+    let tpl = "The invoices of {param(p1)} total {money(total, NOK)}.";
+    let f = fx(
+        t.path(),
+        &[
+            balance(),
+            over(),
+            reply(m, tpl, "sums the invoices of the period"),
+        ],
+    )
+    .await;
+    mija_detector(&f);
+    let (id, step) = ask_q(&f, Q_MIJA).await;
+    assert_eq!(step["kind"], "did_you_mean", "{step}");
+    let step = answer(&f, &id, json!({"did_you_mean": 2})).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    let (id, step) = ask_nolang_as(&f, OWN, Q_OVER).await;
+    assert_eq!(step["kind"], "number_reading", "{step}");
+    let step = answer(&f, &id, json!({"number_reading": 1})).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    let (id, step) = ask_q(&f, "What is the invoice total in Q3?").await;
+    assert_eq!(step["kind"], "period_year", "{step}");
+    let step = answer(&f, &id, json!({"period_year": 1987})).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    let (_, step) = ask_q(&f, "Show the first 3 invoices of Søren Østergård.").await;
+    assert_eq!(step["kind"], "row_order", "{step}");
+    let logs = raw_dir(&f.audit);
+    let ob = raw_dir(&f.ctx.blind.root.join("outbox"));
+    assert_eq!(outbox(&f).len(), 3);
+    assert!(logs.contains("blind_resolve"), "nothing was written");
+    for w in [
+        "Mija",
+        "Quistgaard",
+        "10.000",
+        "10,000",
+        "Q3 1987",
+        "the first 3",
+    ] {
+        assert!(!logs.contains(w), "{w} in the audit log");
+        assert!(!ob.contains(w), "{w} in the outbox");
+    }
+    // Nothing remembered without a yes.
+    assert!(!prefs_path(&f, OWN).exists());
+}
+
+const M_TOP_STATUS: &str = "SELECT i.status AS status, COUNT(*) AS n FROM invoices i \
+    JOIN customers c ON c.id = i.customer_id WHERE c.id = :p2 \
+    GROUP BY i.status ORDER BY n DESC LIMIT :p1";
+
+#[tokio::test]
+async fn tie_note_in_answer() {
+    let t = scratch();
+    let f = fx(
+        t.path(),
+        &[reply(M_TOP_STATUS, "{list(status, n)}", "counts by status")],
+    )
+    .await;
+    if no_calc("tie_note_in_answer") {
+        return;
+    }
+    // Søren has 125 paid and 125 open invoices: the top 1 cuts a tie.
+    let (id, step) = ask_q(
+        &f,
+        "Which are the top 1 invoice statuses of Søren Østergård?",
+    )
+    .await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    let step = answer(&f, &id, json!({"run": true})).await;
+    assert_eq!(step["kind"], "answer", "{step}");
+    assert_eq!(
+        step["tie_note"], "(the next row ties with row 1; the method's order cut the list here)",
+        "{step}"
+    );
+    assert_eq!(step["text"].as_str().unwrap().lines().count(), 1, "{step}");
+    assert!(step.get("hidden").is_none(), "{step}");
+}
+
+/// Søren's email, as the fixture holds it.
+fn soren_email(f: &Fx) -> String {
+    let c = rusqlite::Connection::open(&f.sqlite).unwrap();
+    c.query_row("SELECT email FROM customers WHERE id = 1", [], |r| {
+        r.get::<_, String>(0)
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn masked_answer_lists_hidden() {
+    let t = scratch();
+    let m = "SELECT c.email AS email FROM customers c WHERE c.id = :p1";
+    let f = fx(t.path(), &[reply(m, "{list(email)}", "shows the email")]).await;
+    // R49-6: strictly the method prints an identifier; masked it passes.
+    let (m0, _) = f.ctx.blind.live(&crm()).unwrap();
+    let d = draft_of(&f, Q_SOREN);
+    let e = validate(m, &m0.schema, &m0.public, &d.params).unwrap_err();
+    assert_eq!(e.class, saiife_shield::sql::ErrorClass::IdentifierOutput);
+    if no_calc("masked_answer_lists_hidden") {
+        return;
+    }
+    let (id, step) = ask_q(&f, Q_SOREN).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    let step = answer(&f, &id, json!({"run": true})).await;
+    assert_eq!(step["kind"], "answer", "{step}");
+    assert_eq!(step["text"], "- [hidden A]", "{step}");
+    assert_eq!(
+        step["hidden"],
+        json!([{"label": "A", "column": "customers.email"}]),
+        "{step}"
+    );
+    // The value is nowhere: not in the step, the audit or the outbox.
+    let email = soren_email(&f);
+    assert!(email.contains('@'), "{email}");
+    assert!(!step.to_string().contains(&email), "{step}");
+    let (local, _) = email.split_once('@').unwrap();
+    assert!(!step.to_string().contains(local), "{step}");
+    assert!(!raw_dir(&f.audit).contains(&email));
+    assert!(!raw_dir(&f.ctx.blind.root.join("outbox")).contains(&email));
+    assert!(records(&f, "blind_check_refused").is_empty());
+    assert_eq!(records(&f, "blind_run").len(), 1);
+}
+
+#[tokio::test]
+async fn masked_null_prints_none() {
+    let t = scratch();
+    let m = "SELECT c.phone AS phone FROM customers c WHERE c.id = :p1";
+    let f = fx(t.path(), &[reply(m, "{list(phone)}", "shows the phone")]).await;
+    if no_calc("masked_null_prints_none") {
+        return;
+    }
+    let (id, step) = ask_q(&f, Q_SOREN).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    let step = answer(&f, &id, json!({"run": true})).await;
+    assert_eq!(step["kind"], "answer", "{step}");
+    // Empty: the marker, no label and nothing to reveal.
+    assert_eq!(step["text"], "- [none]", "{step}");
+    assert!(step.get("hidden").is_none(), "{step}");
 }

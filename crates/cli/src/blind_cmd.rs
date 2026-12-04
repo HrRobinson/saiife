@@ -102,6 +102,24 @@ pub enum BlindAction {
         #[command(subcommand)]
         action: admin::DataAction,
     },
+    /// Your own Data Shield preferences.
+    Prefs {
+        #[command(subcommand)]
+        action: PrefsAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PrefsAction {
+    /// How an ambiguous number like 10.000 or 10,000 is read in a
+    /// dataset's questions: da (10.000 is ten thousand), en (10.000 is
+    /// ten), or unset (you are asked each time).
+    NumberLocale {
+        /// The dataset.
+        dataset: String,
+        /// da, en or unset.
+        locale: String,
+    },
 }
 
 /// Where `ask` reads its answers: the terminal, or a test's script.
@@ -184,6 +202,7 @@ pub fn run(config: Option<PathBuf>, a: BlindAction) -> ExitCode {
         BlindAction::Methods { action } => admin::methods(&t, action),
         BlindAction::Data { action } => admin::data(&t, action, &mut prompt::Stdin::new()),
         BlindAction::Init(a) => init::init(&t, *a, &mut prompt::Stdin::new()),
+        BlindAction::Prefs { action } => admin::prefs(&t, action),
     };
     match r {
         Ok(code) => code,

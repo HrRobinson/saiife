@@ -113,6 +113,144 @@ fn did_you_mean_prompt(lang: Lang, word: &str, written: &str, display: &str) -> 
     }
 }
 
+/// R49-1: the head of a list of two or three suggestions.
+fn did_you_mean_head(lang: Lang, word: &str, written: &str) -> String {
+    match lang {
+        Lang::En => format!("No {word} named \"{written}\". Did you mean:"),
+        Lang::Da => format!("Ingen {word} ved navn \"{written}\". Mente du:"),
+    }
+}
+
+/// R49-1: more names were as close as the last one listed.
+fn more_line(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "(more names are as close; type the name in full)",
+        Lang::Da => "(flere navne er lige tæt på; skriv hele navnet)",
+    }
+}
+
+/// A numbered list's prompt where Enter is "none".
+fn which_or_none(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Which one? (Enter for none) ",
+        Lang::Da => "Hvilken? (Enter for ingen) ",
+    }
+}
+
+/// R49-5: an ambiguous number's two readings.
+fn reading_prompt(lang: Lang, written: &str, a: &str, b: &str) -> String {
+    match lang {
+        Lang::En => format!("\"{written}\" can be read two ways: 1) {a}  2) {b}. Which one? "),
+        Lang::Da => format!("\"{written}\" kan læses på to måder: 1) {a}  2) {b}. Hvilken? "),
+    }
+}
+
+/// R49-5: remember the chosen reading for the dataset.
+fn remember_prompt(lang: Lang, dataset: &str) -> String {
+    match lang {
+        Lang::En => format!("Read numbers like this from now on in {dataset}? (y/N) "),
+        Lang::Da => format!("Læs tal sådan fremover i {dataset}? (j/N) "),
+    }
+}
+
+/// R49-5: one scale word for two numbers.
+fn scale_prompt(lang: Lang, written: &str, r: [[&str; 2]; 2]) -> String {
+    let [[a1, b1], [a2, b2]] = r;
+    match lang {
+        Lang::En => format!("\"{written}\": 1) {a1} to {b1}  2) {a2} to {b2}. Which one? "),
+        Lang::Da => format!("\"{written}\": 1) {a1} til {b1}  2) {a2} til {b2}. Hvilken? "),
+    }
+}
+
+/// R49-3: a period with no year.
+fn period_prompt(lang: Lang, written: &str, period: &str, year: u64) -> String {
+    match lang {
+        Lang::En => format!(
+            "\"{written}\" has no year. {period} {year} (the last finished one)? (Y/n, or type a year) "
+        ),
+        Lang::Da => format!(
+            "\"{written}\" har intet år. {period} {year} (det seneste afsluttede)? (J/n, eller skriv et år) "
+        ),
+    }
+}
+
+/// O-2: a first/last N with no order.
+fn row_order_head(lang: Lang, written: &str) -> String {
+    match lang {
+        Lang::En => format!("\"{written}\" needs an order. First by what?"),
+        Lang::Da => format!("\"{written}\" mangler en rækkefølge. Første efter hvad?"),
+    }
+}
+
+/// A no to a `(y/N)` or `(Y/n)` prompt: n, no, nej.
+fn is_no(a: &str) -> bool {
+    matches!(a.to_lowercase().as_str(), "n" | "no" | "nej")
+}
+
+/// The answer to a period prompt: `Some(year)` (Enter or yes: `default`),
+/// `None` for no; `Err` asks again.
+fn period_answer(a: &str, default: u64) -> Result<Option<u64>, ()> {
+    if a.is_empty() || is_yes(a) {
+        return Ok(Some(default));
+    }
+    if is_no(a) {
+        return Ok(None);
+    }
+    match a.parse::<u64>() {
+        Ok(y) if (1000..=9998).contains(&y) => Ok(Some(y)),
+        _ => Err(()),
+    }
+}
+
+/// A number from 1 to `max`, or 0 for none (Enter, or no answer, is
+/// none). A wrong answer asks again.
+fn choose(p: &mut dyn Prompter, prompt: &str, max: usize) -> usize {
+    loop {
+        let got = match p.line(prompt) {
+            Ok(l) => l,
+            Err(_) => return 0,
+        };
+        if got.is_empty() {
+            return 0;
+        }
+        match got.parse::<usize>() {
+            Ok(n) if n <= max => return n,
+            _ => eprintln!("type a number from 1 to {max} (0 or Enter: none of these)"),
+        }
+    }
+}
+
+/// A list step's items (`n`, `label`), sanitized.
+fn items(step: &Value, key: &str) -> Vec<(u64, String)> {
+    step.get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            (
+                c.get("n").and_then(Value::as_u64).unwrap_or(0),
+                sanitize(s(c, "label")),
+            )
+        })
+        .collect()
+}
+
+/// The strings of `step[key]` (a list), sanitized.
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|x| sanitize(x.as_str().unwrap_or_default()))
+        .collect()
+}
+
+/// R48-3 for the plan 49 prompts: no terminal, so the count only.
+fn needs_terminal(what: String) -> Stop {
+    Stop::Refused(format!(
+        "{what}: choosing one needs a terminal: run saiife blind ask in a terminal"
+    ))
+}
+
 fn keep_name_prompt(name: &str, dataset: &str) -> String {
     format!(
         "\"{name}\" is not in {dataset}. Send it as plain text to the planner? This needs a touch (blind:name). (y/N) "
@@ -205,7 +343,11 @@ pub(super) fn end_quietly(t: &Target, id: &str, mut step: Value) {
     for _ in 0..4 {
         let a = match s(&step, "kind") {
             "pick" => json!({"pick": 0}),
-            "did_you_mean" => json!({"did_you_mean": false}),
+            "did_you_mean" => json!({"did_you_mean": 0}),
+            "number_reading" => json!({"number_reading": 0}),
+            "scale_reading" => json!({"scale_reading": 0}),
+            "period_year" => json!({"period_year": null}),
+            "row_order" => json!({"row_order": 0}),
             "keep_name" => json!({"keep_name": false}),
             "preview" => json!({"run": false}),
             _ => return,
@@ -287,6 +429,13 @@ fn keep_name_touch(t: &Target, id: &str, name: &str) -> Result<Value, Stop> {
     Ok(reply(v)?.1)
 }
 
+/// A step the daemon sent without what it needs.
+fn bad_step(kind: &str) -> Stop {
+    Stop::Unavailable(format!(
+        "the saiife daemon sent a {kind} step this saiife cannot show"
+    ))
+}
+
 /// What the loop does after a step.
 enum Next {
     Answer(Value),
@@ -352,22 +501,127 @@ fn handle(
             Ok(Next::Answer(json!({"pick": n})))
         }
         "did_you_mean" => {
+            let word = sanitize(s(step, "word"));
+            let written = sanitize(s(step, "written"));
+            let list = items(step, "suggestions");
+            let more = step.get("more").and_then(Value::as_bool) == Some(true);
             if !p.is_interactive() {
                 end_quietly(t, id, step.clone());
-                return Err(Stop::Refused(format!(
-                    "no {} named \"{}\" (one close match): choosing it needs a terminal: run saiife blind ask in a terminal",
-                    sanitize(s(step, "word")),
-                    sanitize(s(step, "written"))
+                if list.len() == 1 && !more {
+                    return Err(Stop::Refused(format!(
+                        "no {word} named \"{written}\" (one close match): choosing it needs a terminal: run saiife blind ask in a terminal"
+                    )));
+                }
+                return Err(needs_terminal(format!(
+                    "no {word} named \"{written}\" ({} close matches)",
+                    list.len()
                 )));
             }
-            let q = did_you_mean_prompt(
-                lang,
-                &sanitize(s(step, "word")),
-                &sanitize(s(step, "written")),
-                &sanitize(s(step, "suggestion")),
-            );
-            let yes = p.line(&q).map(|l| is_yes(&l)).unwrap_or(false);
-            Ok(Next::Answer(json!({"did_you_mean": yes})))
+            // One suggestion keeps plan 48's (y/N); a yes is its number.
+            if let ([(_, label)], false) = (list.as_slice(), more) {
+                let q = did_you_mean_prompt(lang, &word, &written, label);
+                let yes = p.line(&q).map(|l| is_yes(&l)).unwrap_or(false);
+                return Ok(Next::Answer(json!({"did_you_mean": usize::from(yes)})));
+            }
+            eprintln!("{}", did_you_mean_head(lang, &word, &written));
+            for (n, label) in &list {
+                eprintln!("  {n}) {label}");
+            }
+            if more {
+                eprintln!("{}", more_line(lang));
+            }
+            let n = choose(p, which_or_none(lang), list.len());
+            Ok(Next::Answer(json!({ "did_you_mean": n })))
+        }
+        "number_reading" => {
+            let written = sanitize(s(step, "written"));
+            if !p.is_interactive() {
+                end_quietly(t, id, step.clone());
+                return Err(needs_terminal(format!(
+                    "\"{written}\" can be read two ways"
+                )));
+            }
+            let r = strings(&step["readings"]);
+            let (Some(a1), Some(b1)) = (r.first(), r.get(1)) else {
+                return Err(bad_step("number_reading"));
+            };
+            let n = choose(p, &reading_prompt(lang, &written, a1, b1), 2);
+            let mut remember = false;
+            if n > 0 {
+                let ds = mine(t, a.dataset.as_deref())
+                    .name
+                    .unwrap_or_else(|| "this dataset".into());
+                remember = p
+                    .line(&remember_prompt(lang, &sanitize(&ds)))
+                    .map(|l| is_yes(&l))
+                    .unwrap_or(false);
+            }
+            Ok(Next::Answer(
+                json!({"number_reading": n, "remember": remember}),
+            ))
+        }
+        "scale_reading" => {
+            let written = sanitize(s(step, "written"));
+            if !p.is_interactive() {
+                end_quietly(t, id, step.clone());
+                return Err(needs_terminal(format!(
+                    "\"{written}\" can be read two ways"
+                )));
+            }
+            let r: Vec<Vec<String>> = step["readings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(strings)
+                .collect();
+            let pair = |i: usize| -> Option<[&str; 2]> {
+                let x = r.get(i)?;
+                Some([x.first()?.as_str(), x.get(1)?.as_str()])
+            };
+            let (Some(r1), Some(r2)) = (pair(0), pair(1)) else {
+                return Err(bad_step("scale_reading"));
+            };
+            let n = choose(p, &scale_prompt(lang, &written, [r1, r2]), 2);
+            Ok(Next::Answer(json!({ "scale_reading": n })))
+        }
+        "period_year" => {
+            let written = sanitize(s(step, "written"));
+            if !p.is_interactive() {
+                end_quietly(t, id, step.clone());
+                return Err(needs_terminal(format!("\"{written}\" has no year")));
+            }
+            let Some(year) = step.get("default_year").and_then(Value::as_u64) else {
+                return Err(bad_step("period_year"));
+            };
+            let q = period_prompt(lang, &written, &sanitize(s(step, "period")), year);
+            let y = loop {
+                let got = match p.line(&q) {
+                    Ok(l) => l,
+                    Err(_) => break None,
+                };
+                match period_answer(&got, year) {
+                    Ok(y) => break y,
+                    Err(()) => eprintln!("type y, n or a year from 1000 to 9998"),
+                }
+            };
+            Ok(Next::Answer(json!({ "period_year": y })))
+        }
+        "row_order" => {
+            let written = sanitize(s(step, "written"));
+            let list = items(step, "choices");
+            if !p.is_interactive() {
+                end_quietly(t, id, step.clone());
+                return Err(needs_terminal(format!(
+                    "\"{written}\" needs an order ({} choices)",
+                    list.len()
+                )));
+            }
+            eprintln!("{}", row_order_head(lang, &written));
+            for (n, label) in &list {
+                eprintln!("  {n}) {label}");
+            }
+            let n = choose(p, which_or_none(lang), list.len());
+            Ok(Next::Answer(json!({ "row_order": n })))
         }
         "keep_name" => {
             let name = s(step, "name").to_string();
@@ -417,6 +671,10 @@ fn handle(
         "answer" => {
             print_envelope(step);
             say(s(step, "text"));
+            // R49-4: after the checked answer.
+            if let Some(n) = step.get("tie_note").and_then(Value::as_str) {
+                say(n);
+            }
             if let Some(n) = step.get("cap_note").and_then(Value::as_str) {
                 say(n);
             }
@@ -531,6 +789,91 @@ mod tests {
             approve_hint("ab12"),
             "approve this method for reuse: saiife blind methods approve ab12"
         );
+    }
+
+    #[test]
+    fn plan_49_fixed_texts() {
+        assert_eq!(
+            did_you_mean_head(Lang::En, "customer", "Emia Jensen"),
+            "No customer named \"Emia Jensen\". Did you mean:"
+        );
+        assert_eq!(
+            did_you_mean_head(Lang::Da, "kunde", "Emia Jensen"),
+            "Ingen kunde ved navn \"Emia Jensen\". Mente du:"
+        );
+        assert_eq!(
+            more_line(Lang::En),
+            "(more names are as close; type the name in full)"
+        );
+        assert_eq!(
+            more_line(Lang::Da),
+            "(flere navne er lige tæt på; skriv hele navnet)"
+        );
+        assert_eq!(which_or_none(Lang::En), "Which one? (Enter for none) ");
+        assert_eq!(which_or_none(Lang::Da), "Hvilken? (Enter for ingen) ");
+        assert_eq!(
+            reading_prompt(Lang::En, "10.000", "10,000", "10"),
+            "\"10.000\" can be read two ways: 1) 10,000  2) 10. Which one? "
+        );
+        assert_eq!(
+            reading_prompt(Lang::Da, "10.000", "10 000", "10"),
+            "\"10.000\" kan læses på to måder: 1) 10 000  2) 10. Hvilken? "
+        );
+        assert_eq!(
+            remember_prompt(Lang::En, "crm"),
+            "Read numbers like this from now on in crm? (y/N) "
+        );
+        assert_eq!(
+            remember_prompt(Lang::Da, "crm"),
+            "Læs tal sådan fremover i crm? (j/N) "
+        );
+        assert_eq!(
+            scale_prompt(
+                Lang::En,
+                "1 and 2 million",
+                [["1,000,000", "2,000,000"], ["1", "2,000,000"]]
+            ),
+            "\"1 and 2 million\": 1) 1,000,000 to 2,000,000  2) 1 to 2,000,000. Which one? "
+        );
+        assert_eq!(
+            scale_prompt(Lang::Da, "1 og 2 mio.", [["a", "b"], ["c", "d"]]),
+            "\"1 og 2 mio.\": 1) a til b  2) c til d. Hvilken? "
+        );
+        assert_eq!(
+            period_prompt(Lang::En, "Q3", "Q3", 2026),
+            "\"Q3\" has no year. Q3 2026 (the last finished one)? (Y/n, or type a year) "
+        );
+        assert_eq!(
+            period_prompt(Lang::Da, "andet halvår", "H2", 2025),
+            "\"andet halvår\" har intet år. H2 2025 (det seneste afsluttede)? (J/n, eller skriv et år) "
+        );
+        assert_eq!(
+            row_order_head(Lang::En, "the first 10"),
+            "\"the first 10\" needs an order. First by what?"
+        );
+        assert_eq!(
+            row_order_head(Lang::Da, "de 5 første"),
+            "\"de 5 første\" mangler en rækkefølge. Første efter hvad?"
+        );
+        assert_eq!(period_answer("", 2026), Ok(Some(2026)));
+        assert_eq!(period_answer("J", 2026), Ok(Some(2026)));
+        assert_eq!(period_answer("nej", 2026), Ok(None));
+        assert_eq!(period_answer("2024", 2026), Ok(Some(2024)));
+        assert_eq!(period_answer("999", 2026), Err(()));
+        assert_eq!(period_answer("Q3", 2026), Err(()));
+    }
+
+    #[test]
+    fn choose_takes_a_listed_number_or_none() {
+        let mut p = super::super::prompt::Script {
+            answers: ["4", "x", "2", ""].iter().map(|a| a.to_string()).collect(),
+            prompts: Vec::new(),
+            interactive: true,
+        };
+        assert_eq!(choose(&mut p, "? ", 3), 2);
+        assert_eq!(choose(&mut p, "? ", 3), 0);
+        // No answer at all is none.
+        assert_eq!(choose(&mut p, "? ", 3), 0);
     }
 
     #[test]

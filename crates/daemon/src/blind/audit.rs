@@ -31,6 +31,9 @@ pub enum BlindRecord {
         /// (tag, candidates).
         params: Vec<(String, u32)>,
         did_you_mean: u32,
+        /// Plan 49 R49-1: the suggestions the "did you mean" steps offered
+        /// (a count; never a name).
+        suggestions: u32,
         kept_names: u32,
     },
     Preview {
@@ -195,6 +198,7 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
             ask,
             params,
             did_you_mean,
+            suggestions,
             kept_names,
         } => (
             "blind_resolve",
@@ -202,6 +206,7 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
                 ("ask", json!(ask)),
                 ("params", json!(params)),
                 ("did_you_mean", json!(did_you_mean)),
+                ("suggestions", json!(suggestions)),
                 ("kept_names", json!(kept_names)),
             ],
         ),
