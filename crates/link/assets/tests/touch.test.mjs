@@ -145,7 +145,8 @@ test("short code shows before the dialog", async () => {
   assert.equal(a.ok, true);
   assert.equal(seen.atGet.length, 1, "the prompt was mounted before credentials.get");
   const shown = seen.atGet[0];
-  assert.ok(shown.includes("042917"), shown);
+  // Spaced digits: a screen reader says each one (WS-A11Y-3).
+  assert.ok(shown.includes("0 4 2 9 1 7"), shown);
   assert.ok(shown.includes("Touch now"), shown);
   assert.ok(shown.includes("box.steer box b-run"), shown);
   assert.ok(shown.includes("b-run"), shown);
