@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
@@ -323,12 +327,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       # 0.20.2 is from 2026-07-09, older than the 14 day rule.
       - run: cargo install cargo-deny --locked --version 0.20.2
-      # Dated guard: the time-boxed RUSTSEC-2026-0620 ignore must go by 2026-12-13.
+      # Dated guard: the time-boxed RUSTSEC-2026-0620 (ed25519-dalek) and
+      # RUSTSEC-2026-0628 (calamine) ignores must go by 2026-12-13.
       - name: time-boxed ignore guard
         run: |
-          if [ "$(date -u +%F)" \> "2026-12-13" ] && grep -q RUSTSEC-2026-0620 deny.toml; then
-            echo "::error::remove the time-boxed RUSTSEC-2026-0620 ignore and upgrade ed25519-dalek"
-            exit 1
+          if [ "$(date -u +%F)" \> "2026-12-13" ]; then
+            fail=0
+            if grep -q RUSTSEC-2026-0620 deny.toml; then
+              echo "::error::remove the time-boxed RUSTSEC-2026-0620 ignore and upgrade ed25519-dalek"
+              fail=1
+            fi
+            if grep -q RUSTSEC-2026-0628 deny.toml; then
+              echo "::error::remove the time-boxed RUSTSEC-2026-0628 ignore and upgrade calamine to 0.39.0"
+              fail=1
+            fi
+            exit $fail
           fi
       - run: cargo deny check advisories licenses bans sources
 
