@@ -949,6 +949,42 @@ async fn loosen_grant_then_refresh_applies() {
     );
 }
 
+/// Owner fix-now rule (2026-12-04): a loosen to Public of a column
+/// guessed Sensitive (`invoices.issued`, the unknown fallback) is refused
+/// before any touch begins; a guessed-Public column (`customers.segment`,
+/// quasi in policy) may still begin one.
+#[tokio::test]
+async fn loosen_to_public_refused_for_a_guessed_sensitive_column() {
+    let t = scratch();
+    let f = fx(t.path(), &[]).await;
+    let _s = enrol(&f, OWN);
+    let v = begin_as(
+        &f,
+        OWN,
+        json!({"purpose": "loosen", "dataset": "crm", "column": "invoices.issued", "to": "public"}),
+    )
+    .await;
+    let (code, msg) = err(&v);
+    assert_eq!(code, "bad_request", "{v}");
+    assert!(
+        msg.starts_with("invoices.issued cannot be public: it was guessed sensitive"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("a confirmed override to allow this is planned"),
+        "{msg}"
+    );
+    assert_eq!(pending(&f), 0);
+    let b = begin_as(
+        &f,
+        OWN,
+        json!({"purpose": "loosen", "dataset": "crm", "column": "customers.segment", "to": "public"}),
+    )
+    .await;
+    ok(&b);
+    assert_eq!(b["class"], "blind:loosen");
+}
+
 /// Touch challenges are bound to the uid: another uid's commit is
 /// `touch_mismatch` and leaves the owner's touch to commit.
 #[tokio::test]

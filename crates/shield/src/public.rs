@@ -3,7 +3,7 @@
 
 use crate::classify::{
     checks, guess, id_shaped, identifier_share, looks_like_identifier, source_id_shaped,
-    sqlite_err, ColumnStats, UNKNOWN,
+    sqlite_err, ColumnStats,
 };
 use crate::error::ShieldError;
 use crate::norm::{normalize, skeleton_tokens};
@@ -16,10 +16,6 @@ use std::sync::OnceLock;
 
 const MAX_VALUES: usize = 1000;
 
-/// The most distinct values an unknown column may have and still pass as a
-/// category (S4).
-const UNKNOWN_MAX_DISTINCT: u64 = 50;
-
 /// Why a `public` mark must be refused for this column, or `None`. The
 /// gate (S4), first rule that holds wins:
 /// 1. an ID-shaped name ([`id_shaped`]): "holds names or IDs";
@@ -27,12 +23,12 @@ const UNKNOWN_MAX_DISTINCT: u64 = 50;
 ///    the sample passes an identifier check: "holds names or IDs";
 /// 3. an amount name or a REAL column: "holds amounts";
 /// 4. the guess is FreeText: "holds free text";
-/// 5. the guess is the unknown fallback (Sensitive 0.5, [`UNKNOWN`]) and
-///    the column is not a small category (TEXT, INTEGER or BOOL, at most
-///    50 distinct values, each on at least 2 rows on average): "unknown
-///    means sensitive".
+/// 5. the guess is Sensitive or Identifier at any confidence, the
+///    [`UNKNOWN`](crate::classify::UNKNOWN) fallback included (owner fix-now rule, 2026-12-04):
+///    [`GUESSED_SENSITIVE`] or [`GUESSED_IDENTIFIER`]. A confirmed
+///    override is an approved follow-up; until then it is refused.
 ///
-/// The Public, Quasi and other Sensitive guesses pass on to the k-floor.
+/// Only the Public and Quasi guesses pass on to the k-floor.
 /// [`public_gate`] adds the entity columns; `propose` and `finish` both
 /// go through it with the same seeded sample.
 pub fn public_refusal(
@@ -57,15 +53,22 @@ pub fn public_refusal(
     if g.class == ColumnClass::FreeText {
         return Some("holds free text");
     }
-    let small_category = matches!(ty, ColType::Text | ColType::Integer | ColType::Bool)
-        && st.non_null > 0
-        && st.distinct <= UNKNOWN_MAX_DISTINCT
-        && st.distinct.saturating_mul(2) <= st.non_null;
-    if g.class == ColumnClass::Sensitive && g.reason == UNKNOWN && !small_category {
-        return Some("unknown means sensitive");
+    match g.class {
+        ColumnClass::Sensitive => Some(GUESSED_SENSITIVE),
+        ColumnClass::Identifier => Some(GUESSED_IDENTIFIER),
+        _ => None,
     }
-    None
 }
+
+/// The refusal of a column guessed Sensitive (rule 5 of
+/// [`public_refusal`]); read after "cannot be public: it".
+pub const GUESSED_SENSITIVE: &str =
+    "was guessed sensitive (a confirmed override to allow this is planned)";
+
+/// The refusal of a column guessed Identifier below 0.85 (rule 5 of
+/// [`public_refusal`]); read after "cannot be public: it".
+pub const GUESSED_IDENTIFIER: &str =
+    "was guessed an identifier (a confirmed override to allow this is planned)";
 
 /// C1 (spec §2.1.2): an entity's key or name column, or a foreign key
 /// named `<entity table stem>_id`, is never public.

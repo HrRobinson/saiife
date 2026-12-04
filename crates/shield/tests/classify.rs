@@ -652,3 +652,83 @@ fn name_sources_do_not_depend_on_headers_or_identifier_class() {
     let pv = public_values(&c, "t", "seg", 10, &PeopleCount::rows(), &people).unwrap();
     assert_eq!(pv.passing, vec!["erhverv"]);
 }
+
+/// Owner fix-now rule (2026-12-04): a column guessed Sensitive or
+/// Identifier is never public, at any confidence; the unknown fallback
+/// (Sensitive 0.5) included, even when it is a small category. Only the
+/// Public and Quasi guesses go on to the k-floor.
+#[test]
+fn guessed_sensitive_or_identifier_is_never_public() {
+    use saiife_shield::public::{GUESSED_IDENTIFIER, GUESSED_SENSITIVE};
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch("CREATE TABLE t (_rowid INTEGER PRIMARY KEY, v TEXT, w TEXT)")
+        .unwrap();
+    // 30 values on 600 rows: a small category by count, but too many per
+    // row for the Public guess, so the unknown fallback.
+    for i in 0..600 {
+        c.execute(
+            "INSERT INTO t (v, w) VALUES (?1, ?2)",
+            [
+                format!("kind{}", i % 30),
+                ["a", "b", "c"][i % 3].to_string(),
+            ],
+        )
+        .unwrap();
+    }
+    let st = stats(&c, "t", "v", ColType::Text).unwrap();
+    let sm = sample(&c, "t", "v").unwrap();
+    let g = guess("v", ColType::Text, &st, &sm);
+    assert_eq!(
+        (g.class, g.reason),
+        (Sensitive, saiife_shield::classify::UNKNOWN)
+    );
+    assert_eq!(
+        public_refusal("v", ColType::Text, &st, &sm),
+        Some(GUESSED_SENSITIVE)
+    );
+    // A Public guess still passes; so does a Quasi one (by its name).
+    let st = stats(&c, "t", "w", ColType::Text).unwrap();
+    let sm = sample(&c, "t", "w").unwrap();
+    assert_eq!(guess("w", ColType::Text, &st, &sm).class, Public);
+    assert_eq!(public_refusal("w", ColType::Text, &st, &sm), None);
+    assert_eq!(guess("city", ColType::Text, &st, &sm).class, Quasi);
+    assert_eq!(public_refusal("city", ColType::Text, &st, &sm), None);
+    // Both messages say why, and that an override comes later.
+    for m in [GUESSED_SENSITIVE, GUESSED_IDENTIFIER] {
+        assert!(
+            m.starts_with("was guessed ") && m.contains("override"),
+            "{m}"
+        );
+    }
+}
+
+/// Red-team regression: `col_7` holds customers' first names (a greeting
+/// field), common enough to clear k = 10. No identifier check matches a
+/// bare first name, so it is guessed Sensitive (unknown) and refused,
+/// before any k-floor list is made.
+#[test]
+fn col_7_of_first_names_is_never_public() {
+    const NAMES: [&str; 20] = [
+        "Anna", "Mette", "Lars", "Jens", "Hanne", "Søren", "Kirsten", "Peter", "Birgitte", "Niels",
+        "Susanne", "Henrik", "Lene", "Michael", "Inge", "Thomas", "Marianne", "Rasmus", "Karen",
+        "Ole",
+    ];
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch("CREATE TABLE customers (_rowid INTEGER PRIMARY KEY, col_7 TEXT)")
+        .unwrap();
+    for i in 0..400 {
+        c.execute(
+            "INSERT INTO customers (col_7) VALUES (?1)",
+            [NAMES[i % NAMES.len()]],
+        )
+        .unwrap();
+    }
+    let st = stats(&c, "customers", "col_7", ColType::Text).unwrap();
+    let sm = sample(&c, "customers", "col_7").unwrap();
+    let g = guess("col_7", ColType::Text, &st, &sm);
+    assert!(matches!(g.class, Sensitive | Identifier), "{g:?}");
+    assert!(
+        public_refusal("col_7", ColType::Text, &st, &sm).is_some(),
+        "col_7 of first names must be refused"
+    );
+}

@@ -310,11 +310,11 @@ fn init_interactive_columns() {
         "--skip-test",
     ]);
     // The uncertain columns in order (customers.segment,
-    // invoices.customer_id, invoices.status): segment asked public (no
-    // value passes, so it stays sensitive, F-1), the
-    // other two kept; then email asked public (refused) and nothing more;
-    // no aliases; the entity guess kept.
-    let stdin = "public\n\n\ny\ncustomers.email\n\nn\n\n";
+    // invoices.customer_id, invoices.status): segment asked public
+    // (refused: it was guessed sensitive), then kept; the other two kept;
+    // then email asked public (refused) and nothing more; no aliases; the
+    // entity guess kept.
+    let stdin = "public\n\n\n\ny\ncustomers.email\n\nn\n\n";
     let o = w.blind(&args, stdin, true);
     let (out, err) = text(&o);
     assert_eq!(code(&o), 0, "{out}\n{err}");
@@ -323,10 +323,13 @@ fn init_interactive_columns() {
         err.contains("customers.segment") && err.contains("looks like: sensitive?"),
         "{err}"
     );
-    // F-1: a column guessed Sensitive/Identifier counts as a person source,
-    // so it cannot be made public interactively; safe self-exclusion is a
-    // follow-up needing an owner ruling.
-    assert!(err.contains("(0 of 3 values pass k = 10)"), "{err}");
+    // Owner fix-now rule (2026-12-04): a column guessed Sensitive or
+    // Identifier is never made public; a confirmed override comes later.
+    assert!(
+        err.contains("customers.segment cannot be public: it was guessed sensitive"),
+        "{err}"
+    );
+    assert!(!err.contains("(3 of 3 values pass k = 10)"), "{err}");
     assert!(err.contains("Mark more columns public? (y/N) "), "{err}");
     assert!(
         err.contains("customers.email cannot be public: it holds names or IDs"),
@@ -711,7 +714,7 @@ fn data_add_writes_and_commits() {
             "--class",
             "invoices.customer_id=identifier",
             "--public",
-            "customers.segment",
+            "invoices.status",
         ]),
         "",
         false,
@@ -722,7 +725,8 @@ fn data_add_writes_and_commits() {
     assert!(out.contains("crm is live"), "{out}");
     let d = w.dropin_dir().join("blind-crm.toml");
     assert_eq!(class_of(&d, "invoices.customer_id"), "identifier");
-    assert_eq!(class_of(&d, "customers.segment"), "public");
+    assert_eq!(class_of(&d, "invoices.status"), "public");
+    assert_eq!(class_of(&d, "customers.segment"), "sensitive");
     assert!(!w.dropin_dir().join("blind.toml").exists());
     assert_eq!(w.crm_status()["state"], "live");
     // A name or ID is never public, by flag either.
@@ -748,6 +752,76 @@ fn data_add_writes_and_commits() {
         "{err}"
     );
     assert!(!w.dropin_dir().join("blind-crm2.toml").exists());
+}
+
+/// Owner fix-now rule (2026-12-04): a column guessed sensitive
+/// (`customers.segment`) is refused as public by `--public` and by
+/// `--class x=public`, with no prompt, and nothing is written.
+#[test]
+fn guessed_sensitive_public_refused_by_flags() {
+    let w = world(
+        Opts {
+            ner_in_config: true,
+            secret: true,
+        },
+        &[],
+    );
+    let db = w.crm(false);
+    for flag in [
+        ["--public", "customers.segment"],
+        ["--class", "customers.segment=public"],
+    ] {
+        let mut args = s(&[
+            "data",
+            "add",
+            "--dataset",
+            "crm",
+            "--file",
+            db.to_str().unwrap(),
+            "--accept-guesses",
+            "--entity",
+            ENTITY,
+        ]);
+        args.extend(s(&flag));
+        let o = w.blind(&args, "", false);
+        let (out, err) = text(&o);
+        assert_eq!(code(&o), 2, "{flag:?}: {out}\n{err}");
+        assert!(
+            err.contains("customers.segment cannot be public: it was guessed sensitive"),
+            "{flag:?}: {err}"
+        );
+        assert!(
+            err.contains("a confirmed override to allow this is planned"),
+            "{err}"
+        );
+        assert!(!w.dropin_dir().join("blind-crm.toml").exists(), "{flag:?}");
+    }
+    // `init` takes the same flags the same way.
+    let mut args = s(&[
+        "init",
+        "--dataset",
+        "crm",
+        "--file",
+        db.to_str().unwrap(),
+        "--accept-guesses",
+        "--entity",
+        ENTITY,
+        "--class",
+        "customers.segment=public",
+        "--cloud-secret",
+        SECRET,
+        "--yes",
+        "--skip-test",
+    ]);
+    args.extend(w.ner_flags());
+    let o = w.blind(&args, "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 2, "{out}\n{err}");
+    assert!(
+        err.contains("customers.segment cannot be public: it was guessed sensitive"),
+        "{err}"
+    );
+    assert!(!w.dropin_dir().join("blind-crm.toml").exists());
 }
 
 #[test]
