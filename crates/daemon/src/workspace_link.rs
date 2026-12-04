@@ -18,14 +18,15 @@ use crate::workspace::SignPurpose;
 use saiife_audit::{DecisionKind, Record};
 use saiife_ipc::msg::{
     err, err_with, ok, ErrorCode, Request, LINK_OPS, OP_HELLO, OP_WORKSPACE_FRAME,
-    OP_WORKSPACE_HELLO, OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE,
+    OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_OUTBOX, OP_WORKSPACE_HUB_RELEASED,
+    OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE,
 };
 use saiife_ipc::peer::comm;
 use saiife_wire::device::DeviceState;
 use saiife_wire::frame::{parse_body, SignedFrame, TouchProof};
 use saiife_wire::level::{actions as a, spawn_level, Level};
 use saiife_wire::pair::PairRequest;
-use saiife_wire::seal::{machine_hello_msg, SealBinding};
+use saiife_wire::seal::{hub_claim_msg, hub_release_msg, machine_hello_msg, SealBinding};
 use saiife_wire::source::{
     check_text, BoxError, BoxId, BoxSource, Decision, SpawnReq, Start, MAX_STEER_BYTES,
     MAX_TASK_BYTES,
@@ -129,8 +130,9 @@ const MAX_NAME_BYTES: usize = 256;
 const HUB_NONCE: std::ops::RangeInclusive<usize> = 16..=64;
 
 /// `link.sock`: `hello`, `workspace.hello`, `workspace.pair.finish`,
-/// `workspace.frame`, `workspace.sign` and `workspace.wake`. Any other op is `unknown_op`,
-/// with nothing read and nothing recorded.
+/// `workspace.frame`, `workspace.sign`, `workspace.wake`, `workspace.hub.outbox`
+/// and `workspace.hub.released`. Any other op is `unknown_op`, with nothing
+/// read and nothing recorded.
 pub async fn dispatch_link(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     if !LINK_OPS.contains(&req.op.as_str()) {
         return unknown(&req);
@@ -142,6 +144,8 @@ pub async fn dispatch_link(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         OP_WORKSPACE_FRAME => frame(ctx, conn, req).await,
         OP_WORKSPACE_SIGN => sign(ctx, conn, req).await,
         OP_WORKSPACE_WAKE => wake(ctx, conn, req).await,
+        OP_WORKSPACE_HUB_OUTBOX => hub_outbox(ctx, conn, req).await,
+        OP_WORKSPACE_HUB_RELEASED => hub_released(ctx, conn, req).await,
         _ => unknown(&req),
     }
 }
@@ -281,16 +285,27 @@ async fn passkey_for(
     .map_err(|m| Refused::new(ErrorCode::BadRequest, "passkey_refused", m))
 }
 
-/// `workspace.pair.finish {pair_id, device_pub, label, proof, passkey?}` ->
-/// `{device_id, short_code}`. No peer check: the offer's proof is the
-/// authority. Records `pair_request`; a refused request is not recorded
-/// (it proves nothing about who sent it).
+/// `workspace.pair.finish {pair_id, device_pub, label, proof, passkey?,
+/// hub_session?}` -> `{device_id, short_code}`. No peer check: the offer's
+/// proof is the authority. `hub_session` (set by link for a request that
+/// came over a hub pairing session, never by the device) is the hub's id of
+/// that session: once the owner accepts, the hub claim names it. Records
+/// `pair_request`; a refused request is not recorded (it proves nothing
+/// about who sent it).
 async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
     if ctx.workspace.locked() {
         return locked().answer(id);
     }
-    let pr: PairRequest = match serde_json::from_value(Value::Object(req.args)) {
+    let mut args = req.args;
+    let hub_session = match args.remove("hub_session") {
+        None => None,
+        Some(Value::String(s)) if valid_hub_session(&s) => Some(s),
+        Some(_) => {
+            return bad("hub_session is 1..=255 characters of [A-Za-z0-9_-]").answer(id);
+        }
+    };
+    let pr: PairRequest = match serde_json::from_value(Value::Object(args)) {
         Ok(p) => p,
         Err(e) => {
             return bad(format!(
@@ -310,23 +325,30 @@ async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
             Err(r) => return r.answer(id),
         },
     };
-    let (device, short_code) = match ctx.workspace.finish_pair_with(&pr, passkey, now) {
-        Ok(x) => x,
-        Err(e) => {
-            let code = match &e {
-                WireError::Malformed(_) => ErrorCode::BadRequest,
-                WireError::PairFull => ErrorCode::Busy,
-                WireError::Store(_) => ErrorCode::Unavailable,
-                _ => ErrorCode::Forbidden,
-            };
-            return Refused::new(code, e.rule(), e.to_string()).answer(id);
-        }
-    };
+    let (device, short_code) =
+        match ctx
+            .workspace
+            .finish_pair_via(&pr, passkey, hub_session.as_deref(), now)
+        {
+            Ok(x) => x,
+            Err(e) => {
+                let code = match &e {
+                    WireError::Malformed(_) => ErrorCode::BadRequest,
+                    WireError::PairFull => ErrorCode::Busy,
+                    WireError::Store(_) => ErrorCode::Unavailable,
+                    _ => ErrorCode::Forbidden,
+                };
+                return Refused::new(code, e.rule(), e.to_string()).answer(id);
+            }
+        };
     let mut rec = base_record(ctx, Some(conn), "pair_request").await;
     rec.extra.insert("device".into(), device.id.clone().into());
     rec.extra
         .insert("label".into(), device.label.clone().into());
     rec.extra.insert("pair_id".into(), pr.pair_id.into());
+    if hub_session.is_some() {
+        rec.extra.insert("via".into(), Via::Hub.as_str().into());
+    }
     if has_passkey {
         rec.extra.insert("passkey".into(), true.into());
     }
@@ -1205,6 +1227,109 @@ async fn wake(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     ok(req.id, m)
 }
 
+/// A hub session id as the hub makes them (b64u), at most 255 bytes (the
+/// claim statement's one-byte length).
+fn valid_hub_session(s: &str) -> bool {
+    (1..=255).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Whether the peer may hold the hub link (as for a `hub_hello` sign).
+async fn may_hold_hub_link(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
+    owns_active_device(ctx, conn.peer.uid).await || may_pair(ctx, &conn.peer).await
+}
+
+/// `workspace.hub.outbox {nonce}` -> `{claims, release}`: what the hub link
+/// sends on its current connection (whose challenge was `nonce`). A claim
+/// exists only for a hub pairing whose device proved the offer's secret and
+/// that the owner then accepted; the peer gets the claims of offers its own
+/// user began. Never recorded (the accept and the release request are).
+async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
+    let id = req.id;
+    if ctx.workspace.locked() {
+        return locked().answer(id);
+    }
+    if let Some(k) = req.args.keys().find(|k| k.as_str() != "nonce") {
+        return bad(format!("workspace.hub.outbox does not take {k:?}")).answer(id);
+    }
+    let nonce = match req
+        .args
+        .get("nonce")
+        .and_then(Value::as_str)
+        .and_then(|s| b64::dec(s).ok())
+    {
+        Some(n) if HUB_NONCE.contains(&n.len()) => n,
+        _ => return bad("nonce is 16..=64 bytes, b64u").answer(id),
+    };
+    if !may_hold_hub_link(ctx, conn).await {
+        return forbidden(
+            "no_active_device",
+            "the hub outbox is only for a user with a paired device or one who may pair",
+        )
+        .answer(id);
+    }
+    let now = ctx.workspace.now();
+    let mid = ctx.workspace.machine_id();
+    let mut claims = Vec::new();
+    for c in ctx.workspace.hub_claims(now) {
+        if uid_of(ctx, &c.owner_user).await != Some(conn.peer.uid) {
+            continue;
+        }
+        let Ok(msg) = hub_claim_msg(&nonce, &mid, &c.pair_session, &c.pair_id, &c.device_id) else {
+            continue;
+        };
+        let Ok(sig) = ctx.workspace.sign(SignPurpose::HubClaim, &msg) else {
+            return locked().answer(id);
+        };
+        claims.push(json!({
+            "pair_session": c.pair_session,
+            "pair_id": c.pair_id,
+            "device_id": c.device_id,
+            "sig": b64::enc(&sig),
+        }));
+    }
+    // Only the link of the admin who asked for the release gets it.
+    let (release, release_id) = match ctx.workspace.hub_release_for(conn.peer.uid, now) {
+        Some(rid) => match ctx
+            .workspace
+            .sign(SignPurpose::HubRelease, &hub_release_msg(&nonce, &mid))
+        {
+            Ok(sig) => (Value::String(b64::enc(&sig)), Value::String(rid)),
+            Err(_) => return locked().answer(id),
+        },
+        None => (Value::Null, Value::Null),
+    };
+    let mut m = Map::new();
+    m.insert("claims".into(), Value::Array(claims));
+    m.insert("release".into(), release);
+    m.insert("release_id".into(), release_id);
+    ok(id, m)
+}
+
+/// `workspace.hub.released {release}` -> `{}`: the hub confirmed the
+/// release whose `release_id` the outbox gave. Counts only from the uid of
+/// the admin who asked for it and only with that release's id (else
+/// ignored, still `{}`).
+async fn hub_released(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
+    if let Some(k) = req.args.keys().find(|k| k.as_str() != "release") {
+        return bad(format!("workspace.hub.released does not take {k:?}")).answer(req.id);
+    }
+    let Some(rid) = req
+        .args
+        .get("release")
+        .and_then(Value::as_str)
+        .filter(|s| (1..=64).contains(&s.len()))
+    else {
+        return bad("release is the outbox's release_id").answer(req.id);
+    };
+    if !may_hold_hub_link(ctx, conn).await {
+        return forbidden("no_active_device", "only the hub link reports a release").answer(req.id);
+    }
+    ctx.workspace.note_hub_released(conn.peer.uid, rid);
+    ok(req.id, Map::new())
+}
+
 async fn sign_inner(
     ctx: &Arc<Ctx>,
     conn: &Conn,
@@ -1217,6 +1342,7 @@ async fn sign_inner(
     if let Some(k) = args.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return Err(bad(format!("workspace.sign does not take {k:?}")));
     }
+    // Claims and releases are signed only by `workspace.hub.outbox`.
     let purpose = match args.get("purpose").and_then(Value::as_str) {
         Some("seal") => SignPurpose::Seal,
         Some("hub_hello") => SignPurpose::HubHello,
@@ -1242,6 +1368,9 @@ async fn sign_inner(
     };
     let mut m = Map::new();
     let msg = match purpose {
+        SignPurpose::HubClaim | SignPurpose::HubRelease => {
+            return Err(bad("purpose is \"seal\" or \"hub_hello\""))
+        }
         SignPurpose::HubHello => {
             if device_id.is_some() || pair_id.is_some() {
                 return Err(bad("a hub hello takes no device_id or pair_id"));
@@ -1307,10 +1436,19 @@ async fn sign_inner(
                     let now = ctx.workspace.now();
                     // An offer that was spent (confirmed or rejected) is
                     // Expired even while its owner entry lingers.
-                    let open = !matches!(
-                        ctx.workspace.pair_status(&pid, now),
-                        saiife_wire::pair::PairStatus::Expired
-                    );
+                    let status = ctx.workspace.pair_status(&pid, now);
+                    if matches!(status, saiife_wire::pair::PairStatus::Requested { .. }) {
+                        // A device's request holds the offer: no further
+                        // pairing session, so sessions opened by someone who
+                        // knows only the pair_id cannot push the real
+                        // device's out of the hub's bounded list (the hub
+                        // claim names that session).
+                        return Err(forbidden(
+                            "pair_requested",
+                            "this pairing offer already holds a request",
+                        ));
+                    }
+                    let open = !matches!(status, saiife_wire::pair::PairStatus::Expired);
                     let Some(owner) = ctx.workspace.offer_owner(&pid, now).filter(|_| open) else {
                         return Err(forbidden(
                             "pair_expired",

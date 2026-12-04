@@ -14,8 +14,9 @@ use saiife_daemon::writer::{self, WriterConfig};
 use saiife_ipc::frame::{body_len_max, encode_max, MAX_ANSWER_FRAME, MAX_FRAME};
 use saiife_ipc::msg::{
     Request, LINK_OPS, LINK_SOCKET_NAME, OP_HELLO, OP_STATUS, OP_WORKSPACE_FRAME,
-    OP_WORKSPACE_HELLO, OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM,
-    OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_REVOKE, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE, PROTO,
+    OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_OUTBOX, OP_WORKSPACE_HUB_RELEASED,
+    OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_FINISH,
+    OP_WORKSPACE_REVOKE, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE, PROTO,
 };
 use saiife_ipc::peer::PeerCred;
 use saiife_policy::{Directory, Fsync, GroupEntry, UserEntry};
@@ -1242,6 +1243,78 @@ async fn seal_for_a_pairing_offer() {
     )
     .await;
     assert_eq!(a["rule"], "pair_expired", "{a}");
+}
+
+/// Once a device's request holds the offer, no further pairing session is
+/// sealed for it (review of the M1 fix): someone who knows only the
+/// pair_id cannot open sessions while the owner decides and push the real
+/// device's session out of the hub's bounded list of pairing sessions.
+#[tokio::test]
+async fn no_seal_for_an_offer_that_holds_a_request() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let ws = &w.ctx.workspace;
+    let now = ws.now();
+    let o = ws.begin_pair(ME, None, now).unwrap();
+    let seal = json!({"purpose": "seal", "data": b64::enc(&seal_data()), "pair_id": o.pair_id});
+    assert_eq!(sign(&mut link, seal.clone()).await["ok"], true);
+    let d = TestDevice::generate();
+    let pubkey = d.public_raw();
+    let req = pair::PairRequest {
+        pair_id: o.pair_id.clone(),
+        device_pub: b64::enc(&pubkey),
+        label: "phone".into(),
+        proof: b64::enc(&pair::proof(&o.secret, &o.pair_id, &pubkey)),
+        passkey: None,
+    };
+    ws.finish_pair(&req, now).unwrap();
+    let a = sign(&mut link, seal).await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "pair_requested", "{a}");
+}
+
+/// A pending hub release goes only to the link of the admin who asked for
+/// it, and `workspace.hub.released` counts only from that uid and only
+/// with the id of that release (coordinator review of the M1 fix): another
+/// local user can neither fetch the signed release nor fake or cancel its
+/// confirmation, and a stale confirmation does not count.
+#[tokio::test]
+async fn hub_release_is_bound_to_the_requester_and_its_id() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let nonce = b64::enc(&[1u8; 32]);
+    let ws = &w.ctx.workspace;
+    // Asked for by another uid: this link gets nothing to send.
+    ws.request_hub_release(ws.now(), me().wrapping_add(5));
+    let a = link
+        .call(OP_WORKSPACE_HUB_OUTBOX, json!({"nonce": nonce}))
+        .await;
+    assert_eq!(a["release"], Value::Null, "{a}");
+    assert_eq!(a["release_id"], Value::Null, "{a}");
+    // Asked for by this uid: the release and its id.
+    let before = ws.request_hub_release(ws.now(), me());
+    let a = link
+        .call(OP_WORKSPACE_HUB_OUTBOX, json!({"nonce": nonce}))
+        .await;
+    assert!(a["release"].is_string(), "{a}");
+    let id = a["release_id"].as_str().unwrap().to_string();
+    // A confirmation without the id, or with another one: refused or ignored.
+    let a = link.call(OP_WORKSPACE_HUB_RELEASED, json!({})).await;
+    assert_eq!(a["error"], "bad_request", "{a}");
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_RELEASED,
+            json!({"release": "AAAAAAAAAAAAAAAAAAAAAA"}),
+        )
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(ws.hub_releases(), before);
+    assert!(ws.hub_release_pending(ws.now()));
+    let a = link
+        .call(OP_WORKSPACE_HUB_RELEASED, json!({"release": id}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(ws.hub_releases(), before + 1);
 }
 
 #[tokio::test]
@@ -3203,8 +3276,19 @@ async fn approval_approve_needs_touch_and_approver() {
     assert_eq!(field(rec, "workspace")["device"], d.device_id(), "{rec}");
     assert_eq!(field(rec, "workspace")["label"], "phone", "{rec}");
     assert_eq!(field(rec, "by_uid"), me(), "{rec}");
+    // An approved connector request is sent by a task spawned with the
+    // answer, which may already have moved it on to Sent or SendFailed
+    // (here: the test vault cannot seal its result). Both are reached only
+    // from Approved, so any of the three proves the approval took.
     let s = w.ctx.approvals.as_ref().unwrap().get(r.id).unwrap();
-    assert_eq!(s.state, saiife_daemon::approvals::State::Approved);
+    {
+        use saiife_daemon::approvals::State;
+        assert!(
+            matches!(s.state, State::Approved | State::Sent | State::SendFailed),
+            "{:?}",
+            s.state
+        );
+    }
     // Approved once: a second decision finds it decided.
     let a = send(
         &w,
@@ -3382,4 +3466,70 @@ async fn later_list_matches_remote() {
     for n in ["approval.list", "approval.reject"] {
         assert!(HANDLED.contains(&n), "{n}");
     }
+}
+
+/// `workspace.hub.outbox` (security review 2026-12-01, M1): strict args, a
+/// 16..=64 byte nonce, nothing to send on a fresh machine, never recorded;
+/// and `workspace.sign` cannot be asked for a claim or a release, so link
+/// gets a claim only for a pairing the owner accepted.
+#[tokio::test]
+async fn hub_outbox_is_strict_and_sign_makes_no_claims() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let before = records(&w).len();
+    let nonce = b64::enc(&[1u8; 32]);
+    let a = link
+        .call(OP_WORKSPACE_HUB_OUTBOX, json!({"nonce": nonce}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["claims"], json!([]), "{a}");
+    assert_eq!(a["release"], Value::Null, "{a}");
+    assert_eq!(a["release_id"], Value::Null, "{a}");
+    for bad in [
+        json!({}),
+        json!({"nonce": b64::enc(&[1u8; 15])}),
+        json!({"nonce": b64::enc(&[1u8; 65])}),
+        json!({"nonce": nonce, "x": 1}),
+    ] {
+        let a = link.call(OP_WORKSPACE_HUB_OUTBOX, bad.clone()).await;
+        assert_eq!(a["error"], "bad_request", "{bad} {a}");
+    }
+    for purpose in ["hub_claim", "hub_release"] {
+        let a = link
+            .call(
+                OP_WORKSPACE_SIGN,
+                json!({"purpose": purpose, "data": b64::enc(&[1u8; 64])}),
+            )
+            .await;
+        assert_eq!(a["error"], "bad_request", "{purpose} {a}");
+    }
+    let a = link
+        .call(OP_WORKSPACE_HUB_RELEASED, json!({"release": "x", "x": 1}))
+        .await;
+    assert_eq!(a["error"], "bad_request", "{a}");
+    assert_eq!(records(&w).len(), before);
+}
+
+/// Only a user who may hold the hub link reads the outbox.
+#[tokio::test]
+async fn hub_outbox_needs_a_device_or_pairing_right() {
+    if me() == 0 {
+        return; // root is always an admin
+    }
+    let tmp = scratch();
+    let state = tmp.path().join("state");
+    let (ws, _) = Workspace::open(dir_in(&state));
+    let w = build_as(tmp, state, ws, DaemonMode::Locked, me().wrapping_add(1)).await;
+    let mut link = Link::open(&w).await;
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_OUTBOX,
+            json!({"nonce": b64::enc(&[1u8; 32])}),
+        )
+        .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    let a = link
+        .call(OP_WORKSPACE_HUB_RELEASED, json!({"release": "x"}))
+        .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
 }
