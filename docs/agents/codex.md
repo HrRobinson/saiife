@@ -168,6 +168,17 @@ with exit 0 by another process) becomes a `hook` record with decision
 runs, and nothing locks down by itself. "Recorded" in the table means this.
 See `saiife audit --kind hook`.
 
+## In a box (beta)
+
+Codex can also run in a box: a VM where it works on a copy of the repo
+(`saiife box spawn --template codex`). Boxes need a build with the `boxes`
+feature; the release builds do not have it. The image must be built with
+`saiife box image build --with codex` and a pinned `[codex]` section. In a box,
+saiife's hook is baked in as root-owned `/etc/codex/requirements.toml` and
+`/etc/codex/managed_config.toml`. Codex in a box takes an API key only (vault
+service `box-model-openai`); ChatGPT sign-in is not built. See
+[boxes and models](../boxes-models.md).
+
 ## Not yet verified live
 
 saiife's Codex support is built from Codex's docs and source code. It has not
