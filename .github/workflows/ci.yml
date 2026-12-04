@@ -804,7 +804,7 @@ jobs:
       - name: fuzz each target for 60 s
         run: |
           set -euo pipefail
-          for t in ipc_frame proxy_path params gateway_request; do
+          for t in ipc_frame proxy_path params gateway_request org_statement; do
             cargo fuzz run "$t" -- -max_total_time=60
           done
       - name: upload crashes
