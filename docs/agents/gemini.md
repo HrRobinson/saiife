@@ -193,6 +193,19 @@ server unknown on Gemini" when that field is missing. That covers a name
 starting `mcp_`, a name containing `__`, or any payload with `mcp_context`.
 The field name has not yet been checked against a live Gemini CLI.
 
+## In a box (beta)
+
+Gemini CLI can also run in a box: a VM where it works on a copy of the repo
+(`saiife box spawn --template gemini`). Boxes need a build with the `boxes`
+feature; the release builds do not have it. The image must be built with
+`saiife box image build --with gemini` and a pinned `[gemini]` section (Gemini
+CLI and node). In a box, saiife's hook is baked in as root-owned
+`/etc/gemini-cli/settings.json`. Gemini in a box takes an API key only (vault
+service `box-model-google`); "Login with Google" is not built. Use a
+billing-enabled key for private code: on the free tier Google may use prompts
+and responses to improve its products. See
+[boxes and models](../boxes-models.md).
+
 ## Not yet verified live
 
 saiife's Gemini CLI support is built from Gemini CLI's docs and source code.

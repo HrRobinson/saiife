@@ -1,6 +1,51 @@
-# Models in a box
+# Boxes and models
 
-A box runs one coding agent. The agent never holds your model key. It talks to a gateway on the host (127.0.0.1:3129 in the box), which replaces a per-box placeholder with the real key and forwards the call to the provider. The key stays in the vault.
+A box is a small VM (Cloud Hypervisor, on Linux with KVM) where one coding agent works on a copy of a repo. You review what it changed and land it with a touch of your key. This page covers how to get boxes running, the commands, and how the agent reaches its model.
+
+The agent never holds your model key. It talks to a gateway on the host (127.0.0.1:3129 in the box), which replaces a per-box placeholder with the real key and forwards the call to the provider. The key stays in the vault.
+
+## Which builds have boxes
+
+Boxes are a preview. Real boxes need a saiife built with the `boxes` Cargo feature:
+
+```
+cargo build --release -p saiife --features boxes
+```
+
+The release builds do not turn this feature on. On Linux their `saiife box` commands that need the daemon answer "boxes are not available in this version (boxes are not enabled in this build)" and exit 5, and `saiife doctor` says "this build has boxes disabled". macOS and Windows have no boxes.
+
+## Getting started
+
+1. Get the pinned Cloud Hypervisor and firmware. On a locked host: `sudo saiife system install --boxes` (it also creates the `saiife-box` user, `/var/lib/saiife-box`, the `saiife-box-<tier>@` units and a polkit rule; `--vmm-dir <dir>` copies the files from a directory instead of downloading them). In developer mode: `saiife box vmm fetch`. `saiife box vmm status` shows the pins and whether the files match.
+2. Build a base image: `saiife box image build`. It needs `/dev/kvm`, `passt`, `qemu-img`, `mtools`, `curl` and `gpgv`, and puts a static saiife binary (by default the running one; `--saiife-bin` picks another) in the image. The recipe must pin the Claude Code release: a field left `UNPINNED` stops the build. `--recipe <file>` uses your own recipe.
+3. Import it as the default: `saiife box image import <out-dir>/base-<sha256>.raw --default`. If boxes were unavailable when the daemon started, restart the daemon.
+4. Store the model key (see [Store the key](#store-the-key)).
+5. Start a box: `saiife box spawn --template claude-code --repo . --task "fix the failing test"`.
+
+## Commands
+
+```
+saiife box spawn [--template T] [--repo DIR] [--task TEXT] [--now]   # alias: run-agent
+saiife box ls [--json] [--all]          # --all: every user's boxes (admins)
+saiife box attach <id>                  # watch the terminal, read-only (q quits)
+saiife box say <id> "<message>"
+saiife box pause <id> | resume <id> | stop <id> [--keep] | done <id>
+saiife box revise <id> "<comment>"      # send a finished box back to work
+saiife box diff <id> [--stat] [--json]
+saiife box land <id> [--files a,b] [--allow-git-config]   # a touch; commit on saiife/box-<id>
+saiife box apply <id>                   # write the commits of lands approved in the Workspace
+saiife box push <id> [--remote origin]  # a touch
+saiife box discard <id> [--yes] [--force]
+saiife box reorder <id>...              # every queued box once, head first
+saiife box templates [--json]
+saiife box gc
+saiife box image build | import | ls | default <id> | rm <id>
+saiife box vmm fetch [--dir DIR] | status
+```
+
+A spawn queues the box when the machine is full; `--now` fails instead. Exit codes: 0 ok, 2 refused (not found, wrong state, invalid, busy, lockdown), 5 the daemon cannot be reached or has no boxes. The [Workspace](workspace.md) shows the same boxes in a browser.
+
+Templates of your own go in `templates.d`: beside `/etc/saiife/config.toml` in locked mode (root's files only), or `~/.config/saiife/templates.d` in developer mode (your own files only). Never in a project.
 
 ## Providers and templates
 
@@ -18,7 +63,7 @@ A rebuilt image is not used until you import it and make it the default. The bui
 saiife box image import <out-dir>/base-<sha256>.raw --default
 ```
 
-or import it without `--default`, and then `saiife box image default base-<sha256>`. A box whose image lacks its agent refuses to boot and prints these commands. Gemini also needs the `[node]` pin to be set; Codex needs only `[codex]`.
+or import it without `--default`, and then `saiife box image default base-<sha256>`. A box whose image lacks its agent refuses to boot and prints these commands. `--with` turns the agent's section on for that build even when it says `enabled = false`, but every pin in it must be set: Codex needs `version`, `url` and `sha256` in `[codex]`; Gemini needs those and `node_version`, `node_url` and `node_sha256` in `[gemini]`.
 
 saiife's guard hooks in a box are baked into the image as each agent's root-owned managed settings: `/etc/claude-code/managed-settings.json` for Claude Code (only managed hooks and permission rules, no MCP servers, no repo helper commands, the gateway URL, provider and proxy pinned), `/etc/codex/requirements.toml` and `/etc/codex/managed_config.toml` for Codex, and `/etc/gemini-cli/settings.json` for Gemini. A repo's own `.claude/settings.json` or `.claude/settings.local.json`, or an edit of `~/.claude/settings.json`, cannot turn them off. A Claude Code box on an image built before this change is refused with "rebuild the image (saiife box image build) and import it as default". Every saiife hook in a box runs as `/usr/bin/env -i PATH=... HOME=/home/agent USER=agent LANG=C.UTF-8 /usr/local/bin/saiife ...`, so no variable a repo or the agent sets reaches the guard; the pinned and blanked variables are a floor, and the VM and its host gateway stay the boundary. Every agent starts with an explicit environment allowlist, the same for Claude Code, Codex and Gemini except each one's own model variables: `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `TERM`, `LANG`, the egress proxy variables, git's forced config and the model variables the host sends. A setup that names any other variable (`LD_PRELOAD`, `BASH_ENV`, `NODE_OPTIONS`, a `GIT_*` program variable, ...) is refused. git in a box reads `/etc/saiife/gitconfig` (root-owned) as its global config and no system file, and the same keys are forced again through `GIT_CONFIG_COUNT`, which outranks a repo's `.git/config`: ssh only through the baked root-owned wrapper `/usr/local/libexec/saiife-ssh` (it runs `/usr/bin/ssh` with saiife's `/etc/ssh/saiife_ssh_config` alone: no `ProxyCommand`, `LocalCommand`, askpass or security-key library; `~/.ssh/config` is never read), no askpass or credential helper, no fsmonitor or pager, `ext::` remotes never and local or unknown protocols only when typed, signing programs `/bin/false`, editors `true`, and `core.hooksPath=/dev/null`, so repo hooks never run on the agent's git commands. `diff.external` is not forced: git has no value that turns it off, so a repo's `diff.external` (or an injected `GIT_EXTERNAL_DIFF`) still runs in the box when the agent diffs, a residual inside the boundary below. A protocol pin, where one is set, lists `git:http:https:ssh` only, so a submodule's `file://` URL is never cloned. An agent setting that can still change its tools' environment after launch pins the same values: Claude Code's managed `env` (against a repo's `.claude/settings.json` `env`) and Codex's managed `shell_environment_policy.set`. The same file gives a default commit identity (`saiife box agent <agent@box.invalid>`), which a repo's own `user.name`/`user.email` overrides; `git config --global` fails in a box (the file is root-owned), so set those in the repo's config. Images built before this change keep the earlier per-agent pins until rebuilt.
 
@@ -53,6 +98,8 @@ login = "subscription" is not available for <kind>: only "api-key" (the gateway 
 ```
 
 ChatGPT sign-in for Codex and "Login with Google" for Gemini are not built.
+
+Claude Code boxes use an API key too (`login = "api-key"` in the built-in template). A Claude Code template with `login = "subscription"` is refused for now: "subscription login is waiting for the owner's terms check (spec §7.9); use login = \"api-key\"".
 
 ## Gemini notice
 

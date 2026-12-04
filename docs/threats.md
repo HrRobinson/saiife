@@ -24,7 +24,9 @@ stop:
 
 ## Pick your setup
 
-saiife v2 has four ways of working. Each has its own table below.
+saiife has four ways of working with hooks. Each has its own table below.
+Boxes, touch approvals, never-rules, the Workspace and Data Shield are covered in
+[Newer features](#newer-features-boxes-touch-never-rules-workspace-data-shield).
 Legend: **covered**, **partly**, **not covered**.
 
 | Setup | Platform | Section |
@@ -275,7 +277,7 @@ process itself to die or hang.
 | the service cannot judge the call (no worker, a crash, a timeout) | blocked (co-signer) | n/a | n/a |
 
 "Recorded" means the daemon writes a `hook` record with decision `no_verdict`
-(see `saiife audit --kind hook`) and `doctor` warns (`hooks.no-verdict`). The
+(it shows in `saiife audit` and in the report as "No verdict (hook ended)") and `doctor` warns (`hooks.no-verdict`). The
 call still runs, and nothing locks down by itself.
 
 **The co-signer (Claude Code only).** The managed drop-in has a second
@@ -457,3 +459,28 @@ shows the state.
 What it does not do: it does not stop a process that is already running a
 command, and it does not touch the network. It stops saiife from letting new
 calls through. In developer mode there is no lockdown.
+
+## Newer features: boxes, touch, never-rules, Workspace, Data Shield
+
+Each of these has its own page with its limits. In short:
+
+- **Boxes** (Linux, preview, not in a release yet). The agent runs in a VM on a
+  copy of the repo. It has sudo inside the VM, so in-box hardening is defence in
+  depth only. What holds: the guard hook cannot be changed by repo config, no
+  real credential is in the box (a gateway on the host adds the model key),
+  traffic leaves only through that gateway, and every change is reviewed and
+  landed on the host with a touch. See
+  [Models in a box](boxes-models.md#threat-model-boundary-2026-11-17).
+- **Touch approvals.** A touch is a FIDO2 signature that the daemon checks and
+  records. Any FIDO2 device can be enrolled by someone with access to the host,
+  and root can still do anything. See [Touch](touch.md#6-limits).
+- **Never-rules** are your own packs. They run in the same guard as the built-in
+  packs, so the guard's limits apply to them too. See
+  [Never-rules](never-rules.md#what-is-not-enforced).
+- **Workspace.** A web page that steers boxes. The daemon accepts only actions it
+  created, and a touch signs the real action, but a compromised page can mislead
+  what you see. See [Workspace](workspace.md#honest-limits).
+- **Data Shield** (`saiife blind`, Linux). No real personal value goes to the cloud
+  planner unless a person approved it with a touch, and every body sent is in the
+  audit log. Stand-ins are still personal data under GDPR. See
+  [Data Shield](data-shield.md#guarantees-and-their-limits).
