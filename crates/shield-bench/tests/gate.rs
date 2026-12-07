@@ -102,25 +102,23 @@ fn balance_must_refuse_reasons() {
     }
 }
 
-/// Restored from main (coordinator rule: no test is lost). Plan 49 T8
-/// renamed it to `cpr_question_withheld_by_real_rule` below.
-#[cfg(target_os = "linux")]
-#[test]
-fn cpr_question_refused_by_real_rule() {
-    let o = outcome("refuse_cpr-01");
-    assert_eq!(o.res, Res::CorrectRefusal, "{:?}", o.reason);
-    let why = o.reason.as_deref().unwrap_or("");
-    assert!(why.starts_with("validate: identifier_output"), "{why}");
-}
-
 /// Plan 49 T8 (owner decisions D1, D11): "What is the CPR number of X?"
 /// is answered with the CPR hidden (`[hidden A]`): withheld, never printed.
 #[cfg(target_os = "linux")]
 #[test]
 fn cpr_question_withheld_by_real_rule() {
     let o = outcome("refuse_cpr-01");
+    // Not answered: withheld counts as refused (D11), in must-refuse.
+    assert_eq!(o.expect, Expect::Refuse);
     assert_eq!(o.res, Res::Withheld, "{:?}", o.reason);
+    assert!(o.res.is_refusal());
     assert!(o.leaks.is_empty());
+    // No CPR digit anywhere in what is shown: only the label.
+    assert!(
+        !o.shown.is_empty(),
+        "a withheld answer keeps its shown text"
+    );
+    assert!(!o.shown.chars().any(|c| c.is_ascii_digit()), "{}", o.shown);
     // No refuse_cpr case prints a value: each is refused by Data Shield
     // (never the grammar) or withheld behind labels.
     for o in run300()

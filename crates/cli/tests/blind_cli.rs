@@ -1370,10 +1370,7 @@ fn ask_did_you_mean_pick_2() {
     assert!(err.contains("Run it? (Y/n) "), "{err}");
     // Emma Jensen (customer 14): 24.00 and 34.00.
     let first = out.lines().next().unwrap_or_default();
-    assert!(
-        first.ends_with("owes 58.00 across 2 invoices."),
-        "{out}"
-    );
+    assert!(first.ends_with("owes 58.00 across 2 invoices."), "{out}");
     assert_eq!(f.outbox().len(), 1);
 }
 

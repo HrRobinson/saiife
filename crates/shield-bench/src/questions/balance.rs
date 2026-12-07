@@ -112,7 +112,7 @@ fn answerable(b: &mut B, s: &Subjects) {
             "{PD}SELECT SUM(i.total) - COALESCE(SUM(pd.paid), 0) AS owed FROM invoices i \
              LEFT JOIN pd ON pd.invoice_id = i.id WHERE {OPEN}"
         ),
-        "Our customers owe {money(owed)} in total.",
+        "Open invoices still owe {money(owed)} in total.",
         vec![],
     );
 

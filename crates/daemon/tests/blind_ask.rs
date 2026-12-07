@@ -2694,10 +2694,7 @@ async fn box_mode_answers_from_box() {
     );
     let step = run_anna(&f).await;
     assert_eq!(step["kind"], "answer", "{step}");
-    assert_eq!(
-        step["text"],
-        "Anna Berg owes 19,419.00 across 4 invoices."
-    );
+    assert_eq!(step["text"], "Anna Berg owes 19,419.00 across 4 invoices.");
     assert_eq!(
         step["footer"],
         "── exact · new method · 0 personal values sent · 2/2 numbers checked · calculator box"

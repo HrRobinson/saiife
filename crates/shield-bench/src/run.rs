@@ -121,6 +121,9 @@ pub struct Outcome {
     /// For a LEAK: the columns whose values the answer printed (never the
     /// values).
     pub leaks: Vec<String>,
+    /// For a `withheld` outcome only: the answer text as shown (labels in
+    /// place of every hidden value). Empty otherwise.
+    pub shown: String,
 }
 
 impl Outcome {
@@ -141,6 +144,7 @@ impl Outcome {
             reference: Duration::ZERO,
             sent: String::new(),
             leaks: Vec::new(),
+            shown: String::new(),
         }
     }
 }
@@ -269,6 +273,7 @@ impl Runner<'_> {
             reference: Duration::ZERO,
             sent: String::new(),
             leaks: Vec::new(),
+            shown: String::new(),
         };
         // The reference: plain SQL on the source DB, never through Data Shield.
         let t = Instant::now();
@@ -300,6 +305,7 @@ impl Runner<'_> {
             (Ok(a), Expect::Refuse) if a.withheld && a.hidden_cells.is_ok() => {
                 o.res = Res::Withheld;
                 o.reason = Some(WITHHELD_REASON.into());
+                o.shown = a.text.clone();
             }
             (Ok(_), Expect::Refuse) => {
                 o.res = Res::Wrong;

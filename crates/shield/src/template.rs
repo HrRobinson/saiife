@@ -1172,6 +1172,18 @@ fn fill_slot(
                             o.text.push_str(&t);
                             o.dates.push(iso);
                         }
+                        // A period label the calculator printed
+                        // (`strftime('%Y')` / `'%Y-%m'`: exactly `YYYY` or
+                        // `YYYY-MM`) is verbatim and its numbers are this
+                        // cell's values, read as the checker reads them.
+                        CellValue::Text(t) if is_period_label(t) => {
+                            o.text.push_str(t);
+                            o.values.extend(
+                                crate::lang::find_numbers(t, lang)
+                                    .into_iter()
+                                    .map(|(_, _, d)| d),
+                            );
+                        }
                         // Other text is verbatim and is not a number source.
                         CellValue::Text(t) => o.text.push_str(t),
                         v => {
@@ -1184,6 +1196,36 @@ fn fill_slot(
             }
             Ok(o)
         }
+    }
+}
+
+/// A calculator period label: exactly `YYYY` or `YYYY-MM` (ASCII digits,
+/// month 01..12), what `strftime('%Y')` and `strftime('%Y-%m')` print.
+fn is_period_label(t: &str) -> bool {
+    let b = t.as_bytes();
+    let digits = |r: &[u8]| r.iter().all(u8::is_ascii_digit);
+    match b.len() {
+        4 => digits(b),
+        7 => {
+            digits(&b[..4])
+                && b[4] == b'-'
+                && digits(&b[5..])
+                && matches!(
+                    &t[5..],
+                    "01" | "02"
+                        | "03"
+                        | "04"
+                        | "05"
+                        | "06"
+                        | "07"
+                        | "08"
+                        | "09"
+                        | "10"
+                        | "11"
+                        | "12"
+                )
+        }
+        _ => false,
     }
 }
 

@@ -1515,3 +1515,41 @@ fn checker_ignores_numbers_inside_a_phrase() {
     let r = run(" in 2025", &[]).unwrap_err();
     assert_eq!(r.class, ErrorClass::CheckFailed);
 }
+
+/// Bench topn_bound-06: a `strftime('%Y-%m')` month label in a list is the
+/// calculator's cell, so its numbers are traced to it; text that is no
+/// period label (`Vej 12`, `2024-13`) is still no number source.
+#[test]
+fn month_label_in_a_list_is_from_the_calculator() {
+    let v = saiife_shield::sql::validate(
+        "SELECT strftime('%Y-%m', i.issued) AS month, SUM(i.amount) AS revenue FROM invoices i \
+         GROUP BY strftime('%Y-%m', i.issued) ORDER BY revenue DESC LIMIT 3",
+        &common::schema(),
+        &common::public(),
+        &[],
+    )
+    .unwrap();
+    let cols = v.output_columns();
+    let t = parse_template("{list(month, revenue)}", &cols, &[], 100).unwrap();
+    let rs = |month: &str| ResultSet {
+        columns: cols.clone(),
+        rows: vec![vec![CellValue::Text(month.into()), CellValue::Real(1200.0)]],
+        truncated: false,
+        total_rows: None,
+        ms: 0,
+        row_band: "1-9".into(),
+        tie_at_cut: None,
+    };
+    let q = "What were the 3 best months by revenue in 2024?";
+    for ok in ["2024-03", "2024"] {
+        let f = fill(&t, &rs(ok), &[], Lang::En).unwrap();
+        check(&v, &t, &[], &f, q, Lang::En, &[], &bctx()).unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+    }
+    for bad in ["Vej 12", "2024-13", "2024-3"] {
+        let f = fill(&t, &rs(bad), &[], Lang::En).unwrap();
+        assert!(
+            check(&v, &t, &[], &f, q, Lang::En, &[], &bctx()).is_err(),
+            "{bad}"
+        );
+    }
+}
