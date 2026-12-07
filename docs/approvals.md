@@ -1,6 +1,6 @@
 # Approvals
 
-Locked mode or the personal broker (Linux, macOS, Windows). An `ask` rule does not allow or deny a call. It parks the
+Locked mode (Linux and macOS). An `ask` rule does not allow or deny a call. It parks the
 call until a person you named decides. Two kinds of call can wait:
 
 - a connector request, when its capability is in a service's `ask` list;
@@ -217,15 +217,8 @@ request, with no second record or notification.
 
 Records keep `rule` as the regular expression that matched. They also carry
 `rule_id`, a stable name such as `core.git/force-push`, which is what `[guard]
-ask` lists. Only a rule with an id can be put in `ask`, and an entry that names
-no rule of an active pack makes the policy invalid. The built-in ids meant for
-`ask` are those of `core.git` (`reset-hard`, `clean-force`, `force-push`,
-`branch-force-delete`, `checkout-dot`), `db.postgres` (`drop-database`,
-`drop-schema`, `drop-table`, `truncate`, `delete-without-where`, `dropdb`) and
-`container.k8s/delete-namespace`. `core.lock`, `core.filesystem`,
-`core.process`, `core.secrets` and `core.self` carry ids too, mostly on their
-Windows rules. A rule that `saiife rules import` writes with the `a` answer is
-marked `ask = true` in its own pack instead ([never-rules](never-rules.md)). A
+ask` lists. In v2.0 only the `core.git` and `db.postgres` packs and the
+Kubernetes delete-namespace rule have ids, so only those can be put in `ask`. A
 project config cannot define packs or ids.
 
 The design spec's example guard record (section 8.5) shows `"rule":"force-push"`.

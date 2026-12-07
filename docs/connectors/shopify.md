@@ -109,8 +109,8 @@ amount_per_day = { max = 500, currency = "EUR" }
 fields = ["customer.email", "customer.phone"]
 ```
 
-An `ask` call waits for an approver and is sent once approved
-([approvals](../approvals.md#connector-requests)). To let an unattended agent issue small
+Until plan 11 ships approvals, an `ask` is answered with a deny
+(`rule = "approval_not_available"`). To let an unattended agent issue small
 refunds, move `refunds:write` from `ask` to `allow`: `amount_per_day` still
 caps the total, in EUR major units, and a refund in another currency is
 denied.

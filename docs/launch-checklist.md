@@ -211,7 +211,7 @@ Hub first (B1–B12), then saiife.com (B13–B21). The hub's staging `base_domai
   Unblocks: C1 to C4 (the prod login switch).
 - [ ] **B20. On an iPhone: pair the hosted Workspace with a passkey (Face ID) and approve one action** (~20 min).
   Do:
-  - Add the staging Workspace origin to your daemon's `[workspace] origins`; `saiife workspace pair --hosted` prints the line to add.
+  - Add the staging Workspace origin to your daemon's `[workspace] origins`; `saiife workspace pair` prints the line to add.
   - Open the pair link on the phone.
 
   From: [saiife.com plan, rollout 5](https://github.com/HrRobinson/saiife.com/blob/development/docs/superpowers/plans/2026-11-17-workspace-and-hub-login.md#order-rollout-and-owner-steps) and [saiife #48](https://github.com/HrRobinson/saiife/pull/48).
@@ -243,7 +243,7 @@ Hub first (B1–B12), then saiife.com (B13–B21). The hub's staging `base_domai
   From: [saiife.com #31](https://github.com/HrRobinson/saiife.com/pull/31).
   Unblocks: C5 and the public sign-up.
 - [ ] **C5. Add `https://workspace.saiife.com` to your own daemon and pair a phone over the hub** (~15 min).
-  Do: copy the `[workspace] origins` line that `saiife workspace pair --hosted` prints into the system config.
+  Do: copy the `[workspace] origins` line that `saiife workspace pair` prints into the system config.
   From: [saiife #48](https://github.com/HrRobinson/saiife/pull/48) and [docs/workspace.md](https://github.com/HrRobinson/saiife/blob/main/docs/workspace.md).
   Unblocks: the hosted Workspace demo for launch.
 

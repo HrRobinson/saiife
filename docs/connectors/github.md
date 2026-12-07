@@ -79,9 +79,9 @@ allow = ["repos:read", "issues:read", "pulls:read"]
 ask   = ["issues:write", "pulls:write"]
 ```
 
-Each `ask` call waits for an approver: `saiife api` exits 3 with the request
-id, and the write is sent once it is approved
-([approvals](../approvals.md#connector-requests)).
+Until plan 11 (approvals) an `ask` is answered as a deny with
+`rule = "approval_not_available"`, so this policy behaves like the read-only
+one today and starts asking when approvals ship.
 
 To open writes on one organization only:
 
