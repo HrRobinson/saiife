@@ -36,6 +36,8 @@ static VEC: LazyLock<Vector> = LazyLock::new(|| {
             state: DeviceState::Active,
             added_at: 1,
             touch_credentials: vec![],
+            read_key: None,
+            touch_key: None,
         },
         machine_id: f.machine_id.clone(),
         epoch: f.epoch.clone(),

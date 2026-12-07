@@ -78,6 +78,7 @@ static V: LazyLock<Vector> = LazyLock::new(|| {
         sign_count: 0,
         created: CREATED.into(),
         aaguid: "8446ccb9ab1db374750b2367ff6f3a1f".into(),
+        app_attest: None,
     };
     let fido = Credential {
         kind: "fido2".into(),

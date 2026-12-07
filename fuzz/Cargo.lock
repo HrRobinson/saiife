@@ -1568,6 +1568,8 @@ dependencies = [
 name = "saiife-boxhost"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
  "ring",
  "rustix",
  "saiife-agents",
@@ -1833,6 +1835,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

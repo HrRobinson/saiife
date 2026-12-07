@@ -111,6 +111,7 @@ fn entity_named(name: &str, key: i64) -> Param {
         },
         bound: Some(Bound::Keys(vec![key])),
         display: format!("Customer #{key}"),
+        role: None,
     }
 }
 
@@ -127,12 +128,14 @@ fn params(sel: u8) -> Vec<Param> {
                 ty: ParamType::DateRange,
                 bound: Some(Bound::DateRange("2026-02-01".into(), "2026-03-06".into())),
                 display: "Feb 2026".into(),
+                role: None,
             },
             Param {
                 name: "p3".into(),
                 ty: ParamType::Integer,
                 bound: Some(Bound::Integer(100)),
                 display: "100".into(),
+                role: None,
             },
         ],
     }
