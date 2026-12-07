@@ -54,6 +54,9 @@ const ALL: [(Tool, &str, &str); 9] = [
     (Tool::Git, "SAIIFE_TOOL_GIT", "git"),
 ];
 
+/// Where the host tools are looked for, in this order.
+pub const TOOL_DIRS: [&str; 3] = ["/usr/bin", "/usr/sbin", "/sbin"];
+
 const STDERR_CAP: usize = 4096;
 
 fn cut(bytes: &[u8]) -> String {
@@ -75,13 +78,26 @@ fn drain<R: io::Read + Send + 'static>(mut r: R) -> std::thread::JoinHandle<Vec<
 
 impl Tools {
     pub fn system(vmm_dir: &Path) -> Tools {
+        Tools::system_with(vmm_dir, &|p| p.exists())
+    }
+
+    /// [`Tools::system`] with the existence check given (the test seam).
+    /// Each host tool is the first of [`TOOL_DIRS`], in that fixed order,
+    /// where it exists, else the `/usr/bin` path (so a missing tool is
+    /// reported there). Never looked up through `PATH`: e2fsprogs live in
+    /// `/usr/sbin` on Debian and Ubuntu, in `/usr/bin` elsewhere.
+    pub fn system_with(vmm_dir: &Path, exists: &dyn Fn(&Path) -> bool) -> Tools {
         let paths = ALL
             .iter()
             .map(|(t, _, name)| {
                 let p = if *t == Tool::Ch {
                     vmm_dir.join(name)
                 } else {
-                    Path::new("/usr/bin").join(name)
+                    TOOL_DIRS
+                        .iter()
+                        .map(|d| Path::new(d).join(name))
+                        .find(|p| exists(p))
+                        .unwrap_or_else(|| Path::new(TOOL_DIRS[0]).join(name))
                 };
                 (*t, p)
             })
@@ -196,7 +212,7 @@ mod tests {
 
     #[test]
     fn system_paths() {
-        let t = Tools::system(Path::new("/v"));
+        let t = Tools::system_with(Path::new("/v"), &|_| false);
         assert_eq!(t.path(Tool::Ch), Path::new("/v/cloud-hypervisor"));
         assert_eq!(t.path(Tool::QemuImg), Path::new("/usr/bin/qemu-img"));
         assert_eq!(t.path(Tool::Mke2fs), Path::new("/usr/bin/mke2fs"));
@@ -208,9 +224,41 @@ mod tests {
         assert_eq!(t.path(Tool::Git), Path::new("/usr/bin/git"));
     }
 
+    /// P1: the lookup order is /usr/bin, /usr/sbin, /sbin; the first that
+    /// exists wins, none gives the /usr/bin path.
+    #[test]
+    fn system_lookup_order() {
+        let at = |have: &'static [&'static str]| {
+            Tools::system_with(Path::new("/v"), &move |p| {
+                have.iter().any(|h| Path::new(h) == p)
+            })
+        };
+        let m = |t: &Tools| t.path(Tool::Mke2fs).to_path_buf();
+        assert_eq!(m(&at(&["/usr/sbin/mke2fs"])), Path::new("/usr/sbin/mke2fs"));
+        assert_eq!(m(&at(&["/sbin/mke2fs"])), Path::new("/sbin/mke2fs"));
+        assert_eq!(
+            m(&at(&[
+                "/sbin/mke2fs",
+                "/usr/sbin/mke2fs",
+                "/usr/bin/mke2fs"
+            ])),
+            Path::new("/usr/bin/mke2fs")
+        );
+        assert_eq!(
+            m(&at(&["/sbin/mke2fs", "/usr/sbin/mke2fs"])),
+            Path::new("/usr/sbin/mke2fs")
+        );
+        assert_eq!(m(&at(&[])), Path::new("/usr/bin/mke2fs"));
+        // the VMM is never searched for
+        assert_eq!(
+            at(&["/usr/bin/cloud-hypervisor"]).path(Tool::Ch),
+            Path::new("/v/cloud-hypervisor")
+        );
+    }
+
     #[test]
     fn map_paths_reroots_every_tool() {
-        let t = Tools::system(Path::new("/v"))
+        let t = Tools::system_with(Path::new("/v"), &|_| false)
             .map_paths(&|p| Path::new("/r").join(p.strip_prefix("/").unwrap()));
         assert_eq!(t.path(Tool::Ch), Path::new("/r/v/cloud-hypervisor"));
         assert_eq!(t.path(Tool::Mke2fs), Path::new("/r/usr/bin/mke2fs"));
@@ -219,7 +267,7 @@ mod tests {
     #[test]
     fn env_override_is_debug_only() {
         let env = |k: &str| (k == "SAIIFE_TOOL_QEMU_IMG").then(|| OsString::from("/x/qi"));
-        let t = Tools::system(Path::new("/v")).with_env(&env);
+        let t = Tools::system_with(Path::new("/v"), &|_| false).with_env(&env);
         let want = if cfg!(debug_assertions) {
             "/x/qi"
         } else {

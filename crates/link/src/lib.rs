@@ -56,6 +56,9 @@ pub struct HubOpts {
     /// At most one `{"t":"wake"}` this often; the events in between are
     /// coalesced into one wake when it ends.
     pub wake_interval: std::time::Duration,
+    /// How often the daemon is asked for hub claims and a release to send
+    /// (`workspace.hub.outbox`) while the hub link is up.
+    pub outbox_poll: std::time::Duration,
 }
 
 /// A token-bucket rate: `per_sec` a second, bursts of `burst`.

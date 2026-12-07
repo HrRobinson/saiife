@@ -768,6 +768,7 @@ mod tests {
             mem_mib: 1024,
             base: PathBuf::from("/i/base"),
             repo: true,
+            data: false,
             boot: Boot::Firmware {
                 fw: PathBuf::from("/v/CLOUDHV.fd"),
             },
