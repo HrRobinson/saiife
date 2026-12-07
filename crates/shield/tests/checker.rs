@@ -1510,6 +1510,8 @@ fn checker_ignores_numbers_inside_a_phrase() {
         let r = run(fixed, &spans).unwrap_err();
         assert_eq!(r.class, ErrorClass::CheckFailed, "{fixed}");
     }
-    // Without spans (a hand-built draft) the question reads as written.
-    run(" in 2025", &[]).unwrap();
+    // Without spans (a hand-built draft): ruling Q3 (red-team F-5) makes no
+    // number of the question a source of the fixed text, so it refuses too.
+    let r = run(" in 2025", &[]).unwrap_err();
+    assert_eq!(r.class, ErrorClass::CheckFailed);
 }

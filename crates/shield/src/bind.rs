@@ -560,13 +560,22 @@ fn is_value_slot(s: &Slot) -> bool {
 /// Bind `t` to `method` (see the module docs). `Err` is `template_slot`
 /// with a short fixed reason: the planner may retry, and the checker refuses.
 pub fn bind(t: &Template, method: &Validated, ctx: &BindCtx) -> Result<(), MethodError> {
+    // Plan 51 R51-2: the balance item (`bal(..)`, a parent sum less a child
+    // sum, proved by the validator and listed in `method.balance`) is an
+    // amount: Arith. Only that output; any other `bal(` fingerprint stays
+    // Unknown.
+    let bal_at = method.balance.as_ref().map(|b| b.output);
     let outputs: Vec<(String, Measure, Option<ColType>, String)> = method
         .outputs
         .iter()
-        .filter_map(|o| {
-            o.name
-                .clone()
-                .map(|n| (n, measure_of(o), o.ty, o.fp.clone()))
+        .enumerate()
+        .filter_map(|(i, o)| {
+            let m = if bal_at == Some(i) && o.fp.starts_with("bal(") {
+                Measure::Arith
+            } else {
+                measure_of(o)
+            };
+            o.name.clone().map(|n| (n, m, o.ty, o.fp.clone()))
         })
         .collect();
     if outputs.len() != method.outputs.len() {
