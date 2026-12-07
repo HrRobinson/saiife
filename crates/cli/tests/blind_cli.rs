@@ -1371,7 +1371,7 @@ fn ask_did_you_mean_pick_2() {
     // Emma Jensen (customer 14): 24.00 and 34.00.
     let first = out.lines().next().unwrap_or_default();
     assert!(
-        first.ends_with("owes 58.00 NOK across 2 invoices."),
+        first.ends_with("owes 58.00 across 2 invoices."),
         "{out}"
     );
     assert_eq!(f.outbox().len(), 1);
@@ -1606,7 +1606,7 @@ fn ask_did_you_mean_single_yes() {
     // amounts are Søren Østergård's (customer 1).
     assert_eq!(
         out.lines().next().unwrap_or_default(),
-        "Søren Østergåd owes 600.00 NOK across 3 invoices.",
+        "Søren Østergåd owes 600.00 across 3 invoices.",
         "{out}"
     );
     assert_eq!(f.outbox().len(), 1);
@@ -1656,7 +1656,7 @@ fn ask_did_you_mean_more_line() {
     };
     let first = out.lines().next().unwrap_or_default();
     assert!(
-        first.ends_with(&format!("owes {amount} NOK across 1 invoices.")),
+        first.ends_with(&format!("owes {amount} across 1 invoices.")),
         "{third}: {out}"
     );
     assert_eq!(f.outbox().len(), 1);
