@@ -945,7 +945,10 @@ fn main() -> ExitCode {
             }
             (dev_user_pack_list(profile), found)
         }
-        Cmd::Setup { .. } => (dev_user_pack_list(profile), project::ProjectPacks::default()),
+        Cmd::Setup { .. } => (
+            dev_user_pack_list(profile),
+            project::ProjectPacks::default(),
+        ),
         _ => (Vec::new(), project::ProjectPacks::default()),
     };
     let enabled: Vec<String> = cli
