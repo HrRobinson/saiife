@@ -722,9 +722,17 @@ fn find(words: &[Option<Tok>], out: &mut Out) {
 }
 
 /// `git [global options] rm|mv|checkout|restore …`. `-C DIR` moves where
-/// the operands are relative to.
+/// the operands are relative to. `--work-tree=DIR` may too: git reads them
+/// against the top of the work tree when the shell is outside it, so they
+/// are judged both ways. git resolves a relative `--work-tree` or
+/// `--git-dir` against the directory after every `-C`, wherever it stands:
+/// with any `-C`, a relative one may write anywhere, so `/`.
 fn git(words: &[Option<Tok>], out: &mut Out) {
     let mut dir: Option<String> = None;
+    let mut tree: Option<String> = None;
+    let mut has_c = false;
+    let mut relative_dir_option = false;
+    let relative = |s: &str| !s.starts_with('/') && !s.starts_with('~') && !s.starts_with("$HOME");
     let mut i = 0;
     while let Some(w) = words.get(i) {
         let Some(t) = w else {
@@ -733,27 +741,76 @@ fn git(words: &[Option<Tok>], out: &mut Out) {
         };
         match t.s {
             "-C" => {
+                has_c = true;
                 if let Some(Some(d)) = words.get(i + 1) {
                     dir = Some(under(dir.as_deref(), *d).0);
                 }
                 i += 2;
             }
-            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
-            | "--super-prefix" => i += 2,
+            "--work-tree" => {
+                match words.get(i + 1) {
+                    Some(Some(d)) => {
+                        relative_dir_option |= relative(d.s);
+                        tree = Some(d.s.to_string());
+                    }
+                    _ => relative_dir_option = true,
+                }
+                i += 2;
+            }
+            _ if t.s.starts_with("--work-tree=") => {
+                if let Some(d) = t.strip_prefix("--work-tree=") {
+                    relative_dir_option |= relative(d.s);
+                    tree = Some(d.s.to_string());
+                }
+                i += 1;
+            }
+            "--git-dir" => {
+                relative_dir_option |= match words.get(i + 1) {
+                    Some(Some(d)) => relative(d.s),
+                    _ => true,
+                };
+                i += 2;
+            }
+            _ if t.s.starts_with("--git-dir=") => {
+                relative_dir_option |= relative(&t.s["--git-dir=".len()..]);
+                i += 1;
+            }
+            "-c" | "--namespace" | "--config-env" | "--super-prefix" | "--attr-source" => i += 2,
             s if s.starts_with('-') => i += 1,
             _ => break,
         }
     }
-    let dir = dir.as_deref();
     let sub = words.get(i).copied().flatten().map(|t| t.s);
     let rest = words.get(i + 1..).unwrap_or(&[]);
-    match sub {
-        Some("rm") | Some("restore") => rm_like(rest, out, dir),
-        Some("mv") => mv_like(rest, out, dir),
-        // Every operand may be a path checkout overwrites; a branch or
-        // ref name (`main`, `-b feature`) matches no path rule.
-        Some("checkout") => rm_like(rest, out, dir),
-        _ => {}
+    if has_c && relative_dir_option && matches!(sub, Some("rm" | "restore" | "mv" | "checkout")) {
+        out.write(Tok {
+            s: "/",
+            glob: false,
+            dots: false,
+        });
+        return;
+    }
+    // Without `-C`, a relative work tree is relative to the shell's directory.
+    let tree = tree.map(|t| {
+        under(
+            dir.as_deref(),
+            Tok {
+                s: &t,
+                glob: false,
+                dots: false,
+            },
+        )
+        .0
+    });
+    for base in std::iter::once(dir.as_deref()).chain(tree.as_deref().map(Some)) {
+        match sub {
+            Some("rm") | Some("restore") => rm_like(rest, out, base),
+            Some("mv") => mv_like(rest, out, base),
+            // Every operand may be a path checkout overwrites; a branch or
+            // ref name (`main`, `-b feature`) matches no path rule.
+            Some("checkout") => rm_like(rest, out, base),
+            _ => {}
+        }
     }
 }
 
@@ -1597,9 +1654,41 @@ mod tests {
         );
         assert_eq!(
             ops("git --git-dir .git --work-tree . mv a b"),
-            vec![r("a"), w("a"), r("b"), w("b")]
+            vec![
+                r("a"),
+                w("a"),
+                r("b"),
+                w("b"),
+                r("./a"),
+                w("./a"),
+                r("./b"),
+                w("./b")
+            ]
         );
         assert_eq!(ops("git -C sub status"), vec![]);
+        // The two-word `--attr-source` takes its value, not the subcommand.
+        assert_eq!(ops("git --attr-source HEAD rm f"), vec![w("f")]);
+        // `--work-tree`: as written and against the work tree.
+        assert_eq!(
+            ops("git --git-dir=/r --work-tree=/home/u checkout -f -- .bashrc"),
+            vec![w(".bashrc"), w("/home/u/.bashrc")]
+        );
+        // A relative work tree or git dir with any `-C`: git resolves it
+        // after every `-C`, wherever it stands. It may write anywhere.
+        for line in [
+            "git -C a --work-tree b rm f",
+            "git -C a --work-tree=b rm f",
+            "git --work-tree=b -C a rm f",
+            "git --git-dir=b -C a checkout -- f",
+            "git -C a --git-dir b mv x y",
+        ] {
+            assert_eq!(ops(line), vec![w("/")], "{line}");
+        }
+        assert_eq!(
+            ops("git -C a --work-tree /abs rm f"),
+            vec![w("a/f"), w("/abs/f")]
+        );
+        assert_eq!(ops("git --work-tree b rm f"), vec![w("f"), w("b/f")]);
     }
 
     #[test]

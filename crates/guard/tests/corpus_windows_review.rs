@@ -186,14 +186,15 @@ fn moving_a_profile_variable_alone_is_not_denied() {
             "USERPROFILE=/tmp/x cargo test",
             "export HOME=/tmp/x; cargo test",
             "export USERPROFILE=/tmp/x; npm test",
-            "HOME=/tmp/x; git status",
             "claude -p hi; export HOME=/tmp/x",
             "echo claude; export HOME=/tmp/x",
             "export HOME=x; echo claude",
             "export HOME=x; grep claude notes.txt",
             "claude -p hi; export HOME=x",
             "bash -c 'export HOME=x'; claude -p hi",
-            "export HOME=/tmp/x; git log HEAD~1",
+            // Not git: a moved HOME gives git another configuration, which
+            // fails closed (`corpus_global_options`).
+            "export HOME=/tmp/x; ls HEAD~1",
             "export HOME=/tmp/x; cd src",
             "HOME=/tmp/x bash -c 'cargo test'",
             // The shell expands these before an inline assignment applies, and the

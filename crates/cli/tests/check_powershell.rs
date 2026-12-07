@@ -75,8 +75,17 @@ fn a_backtick_means_what_it_means_to_powershell() {
         assert_eq!(code, 2, "{cmd}: {stderr}");
         assert!(stderr.contains("BLOCKED by core."), "{cmd}: {stderr}");
         // The same text as Bash is not what was judged above.
+        // To POSIX it is an unterminated substitution: the guard cannot
+        // tell what the line runs (git, or a variable git reads), so it
+        // fails closed, by another rule than the one above (on Windows the
+        // unreadable line may be refused first by W5).
         let (code, stderr) = call(dir.path(), "Bash", cmd);
-        assert_eq!(code, 0, "{cmd}: {stderr}");
+        assert_eq!(code, 2, "{cmd}: {stderr}");
+        assert!(stderr.contains("BLOCKED by "), "{cmd}: {stderr}");
+        assert!(
+            cfg!(windows) || stderr.contains("BLOCKED by saiifeguard.globalopts"),
+            "{cmd}: {stderr}"
+        );
     }
 }
 
