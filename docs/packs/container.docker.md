@@ -30,9 +30,7 @@ file (the `core.self` pack blocks it).
   their network connection.
 
 These rules also apply with global options before the subcommand
-(`docker --context prod volume rm ...`, `docker -Htcp://host volume rm ...`)
-and through `sudo`. A global option saiife does not know is blocked, because
-saiife cannot tell which subcommand runs.
+(`docker --context prod volume rm ...`) and through `sudo`.
 
 ## Allowed on purpose
 

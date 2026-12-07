@@ -32,11 +32,6 @@ file (the `core.self` pack blocks it).
   can no longer be read.
 - Any other `gcloud ... delete`.
 
-These rules also apply with global options before the command group
-(`gcloud --project prod projects delete ...`, `gsutil -o Section:k=v rb ...`).
-A global option saiife does not know in that place is blocked, because saiife
-cannot tell which command runs.
-
 ## Allowed on purpose
 
 - Read commands: `gcloud projects list`, `gcloud sql instances describe`,
@@ -49,9 +44,6 @@ cannot tell which command runs.
 
 ## Not covered
 
-- A global option between the command group and the command
-  (`gcloud projects --quiet remove-iam-policy-binding ...`) is not removed
-  before the rules match, so only the `... delete` catch-all sees through it.
 - Only `gcloud` and `gsutil` are judged. Changes made in the Cloud Console,
   through Terraform (see `iac.terraform`) or SDK scripts are not seen.
 - Deleting a single stored file (`gsutil rm gs://bucket/file`) is allowed.
