@@ -1000,10 +1000,12 @@ fn is_subscript_assignment(text: &str) -> bool {
 }
 
 /// Where the command word of a simple command is: past reserved words,
-/// assignments and `builtin`/`command` (with their options).
+/// assignments and `builtin`/`command` (with their options). `command -v`
+/// and `-V` only print where a name is found: no command runs.
 fn command_index(cmd: &[TWord]) -> Option<usize> {
     let mut at = 0;
     let mut wrapped = false;
+    let mut command = false;
     while let Some(w) = cmd.get(at) {
         let t = w.text.as_str();
         let plain = !w.quoted && !w.expands;
@@ -1011,8 +1013,16 @@ fn command_index(cmd: &[TWord]) -> Option<usize> {
             at += 1;
         } else if plain && (t == "builtin" || t == "command") {
             wrapped = true;
+            command |= t == "command";
             at += 1;
         } else if wrapped && t.starts_with('-') {
+            if command
+                && plain
+                && t[1..].bytes().all(|c| b"pvV".contains(&c))
+                && t.contains(['v', 'V'])
+            {
+                return None;
+            }
             at += 1;
         } else {
             return Some(at);
@@ -1642,6 +1652,8 @@ mod tests {
             "stat -A GIT_DIR f; git status",
             // Any word off the known lists: a function or alias may assign.
             "mytool; git status",
+            "command mytool; git status",
+            "command -p mytool; git status",
             // Builtins whose arguments mean other things in zsh.
             "set -P; git status",
             "set -T; git status",
@@ -1710,6 +1722,8 @@ mod tests {
             "umask u=rwx,g=rx; git status",
             "export -p; git status",
             "which git; git status",
+            "command -v mytool && git status",
+            "git log \"$(command -v mytool)\"",
             "git log $(which python)",
             "cargo test && git commit -m m",
             "./build.sh && git status",
