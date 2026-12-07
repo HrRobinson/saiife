@@ -2,11 +2,24 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 class Node_ {
-  constructor(tag) { this.tag = tag; this.children = []; this.attrs = {}; this.listeners = {}; this.className = ""; }
+  constructor(tag) { this.tag = tag; this.children = []; this.attrs = {}; this.listeners = {}; this.className = ""; this.parent = null; }
   setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null; }
   addEventListener(t, f) { this.listeners[t] = f; }
-  append(...k) { this.children.push(...k); }
-  replaceChildren(...k) { this.children = k.filter((x) => x !== "").map((x) => (typeof x === "string" ? { text: x } : x)); }
+  _own(k) { if (k instanceof Node_) { if (k.parent && k.parent !== this) k.parent._drop(k); k.parent = this; } return k; }
+  _drop(k) { this.children = this.children.filter((x) => x !== k); }
+  append(...k) { this.children.push(...k.map((x) => this._own(x))); }
+  replaceChildren(...k) { this.children = k.filter((x) => x !== "").map((x) => this._own(typeof x === "string" ? { text: x } : x)); }
+  insertBefore(n, ref) {
+    this._drop(n);
+    this._own(n);
+    const i = ref ? this.children.indexOf(ref) : -1;
+    if (i < 0) this.children.push(n);
+    else this.children.splice(i, 0, n);
+    return n;
+  }
+  remove() { if (this.parent) this.parent._drop(this); this.parent = null; }
+  contains(x) { for (let n = x; n; n = n.parent) if (n === this) return true; return false; }
 }
 const texts = (n) => (n.text !== undefined ? [n.text] : n.children.flatMap(texts));
 function find(n, f) {

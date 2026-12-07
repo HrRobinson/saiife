@@ -19,13 +19,13 @@ const DETAIL_MAX: usize = 120;
 type Formatter<'a> = &'a dyn Fn(&CellValue, Lang) -> Option<(String, Decimal)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CellRef {
-    row: usize,
-    col: String,
+pub(crate) struct CellRef {
+    pub(crate) row: usize,
+    pub(crate) col: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Slot {
+pub(crate) enum Slot {
     Money(CellRef, Option<String>),
     Number(CellRef),
     Int(CellRef),
@@ -41,7 +41,7 @@ enum Slot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Part {
+pub(crate) enum Part {
     Text(String),
     Slot(Slot),
 }
@@ -49,7 +49,7 @@ enum Part {
 /// A parsed template: fixed text and slots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Template {
-    parts: Vec<Part>,
+    pub(crate) parts: Vec<Part>,
 }
 
 /// One printed span of `Filled.text` (byte offsets on char boundaries) and the

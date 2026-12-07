@@ -1,13 +1,15 @@
-# Workspace (localhost)
+# Workspace
 
 The Workspace is a web page that shows your boxes and lets you steer them from
-a browser. Today it runs on your own machine, at `http://localhost:47810`. When
-the hub ships, the same page will also be served from workspace.saiife.com
-(see [Workspace on workspace.saiife.com](#workspace-on-workspacesaiifecom)).
+a browser. It runs on your own machine, at `http://localhost:47810`. The same
+page is also served from workspace.saiife.com, and reaches your machine
+through the saiife hub (see
+[Workspace on workspace.saiife.com](#workspace-on-workspacesaiifecom)).
 
-Boxes run on Linux only and are not in a release yet. Where the daemon runs no
-boxes, the page has nothing to show, except on the demo build (see
-[Try it before boxes ship](#try-it-before-boxes-ship)).
+The Workspace link (`saiife workspace`) runs on Linux and macOS. It is not
+available on Windows yet. Boxes run on Linux only and are not in a release
+yet. Where the daemon runs no boxes, the page has nothing to show, except on
+the demo build (see [Try it before boxes ship](#try-it-before-boxes-ship)).
 
 ## Start it
 
@@ -66,7 +68,7 @@ page forgets its key and shows the pair screen:
 | Overview | See boxes, load and free slots. Reorder queued boxes. "Lockdown on" (`lockdown.on`) asks "Stop every agent on this machine?" first. The page asks again every 3 s while the tab is visible. It does not use push. |
 | Review | Read the diff and the test result of a finished box. Approve it with a touch (lands it), send it back with a comment (Revise, a touch), or reject it (discards the box). |
 | Spawn | Start a box from a template. A template with secrets or external egress asks for a touch. |
-| Inbox | See what waits for you: a box's land (opens its Review screen) and approval requests you may decide (Approve with a touch). The page asks again every 5 s while the tab is visible. |
+| Inbox | See what waits for you: a box's land (opens its Review screen) and approval requests you may decide. A request with a touch mark has "Approve with touch"; any other request says "Decide this request on the machine." The page asks again every 5 s while the tab is visible. |
 | Steer | Pause or stop a box. Sending a message, Revise and Resume need a touch (one touch covers a 10-minute window, see [The steer window](#the-steer-window)). The box's terminal is shown read only, updated at most once a second while the tab is visible. |
 | Pair | Pair this browser. |
 
@@ -149,9 +151,13 @@ instead.
 - **Spawn.** A template with secrets asks for the secret-sensitive touch; one
   with external egress asks for the egress touch. A template with neither
   needs no touch.
-- **Approvals.** `approval.approve` needs a touch. `approval.reject` and
-  `approval.list` need only the signed browser key. `[approval] same_user`
-  still applies: with `"deny"` (the default) the requester cannot approve
+- **Approvals.** `approval.approve` needs a touch, so the page can approve
+  only a request that has a touch class (a [touch mark](approvals.md#touch-marks)
+  on a connector call). A command request, or a connector request with no
+  mark, is decided on the machine with `saiife approve`. A request whose body
+  was shown cut cannot be approved from the browser either.
+  `approval.reject` and `approval.list` need only the signed browser key.
+  `[approval] same_user` still applies: with `"deny"` (the default) the requester cannot approve
   their own request, from the page either. With `"reauth"` the touch replaces
   the polkit password prompt, because it already proves presence and user
   verification. See [approvals](approvals.md).
@@ -218,8 +224,10 @@ same fixed alert for every event.
   Events from before the link started send none.
 - Without a hub link (`serve` without `--hub`, or the hub unreachable)
   nothing is sent. Turning `push` off stops wakes at the next check.
-- Devices register for pushes in the hub, not on the machine. The hub limits
-  wakes as well.
+- Devices register for pushes in the hub, not on the machine. The hub sends
+  wakes only on a plan with push (Pro or the trial, see [Plans](#plans)), and
+  only for a machine that is active on that plan. It also limits wakes: 6 a
+  minute per machine, and one push per registered device every 30 seconds.
 
 ## The steer window
 
@@ -249,7 +257,8 @@ one is refused.
 
 Every change from the page is recorded by the daemon: reorder, stop, pause,
 discard, spawn, lockdown on and so on. Each record has the device id and
-`via: "local"`. A frame that needed a touch also carries a `touch` object: the
+`via`: `"local"` for the localhost page, `"hub"` for a frame that came over
+the hub. A frame that needed a touch also carries a `touch` object: the
 credential, `uv`, the challenge and the signature, with `via: "web"`, so
 `saiife audit verify` and an auditor can check it. A frame covered by a
 steer window has `window: true` instead. A frame refused after its
@@ -273,54 +282,140 @@ SAIIFE_WORKSPACE_FAKE_BOXES=1 cargo run -p saiife-daemon --features fake-boxes
 ## Workspace on workspace.saiife.com
 
 The same page is also served at `https://workspace.saiife.com`. It reaches
-your machine over the hub, so it works away from your desk.
+your machine through the saiife hub, so it works away from your desk.
 
-- Sign in at app.saiife.com first. The Workspace page links there when you are
-  signed out and brings you back.
-- Run `saiife workspace serve --hub <wss url>` on the machine, so it is
-  connected to the hub.
-- Run `saiife workspace pair` (without `--local`). It shows a QR code and a
-  link that starts with `https://workspace.saiife.com/#pair=`. Open it in the
-  browser you want to pair. The check of the short code and the accept in the
-  terminal are the same as on localhost.
-- The first pairing claims the machine for your account. A machine your
-  account does not own cannot be reached with a device that is only paired
-  somewhere else.
-- The Workspace over the internet needs Pro. The 14-day trial has no card.
-  When it ends, the page says so. The Workspace on localhost stays free.
-- Touches from this page need its origin in the machine's config. When it
-  is missing, `saiife workspace pair` says so before the QR code and prints
-  the line to add to your `[workspace]` table:
+### How it connects
 
-  ```toml
-  origins = ["http://localhost:47810", "https://workspace.saiife.com"]
-  ```
+The machine opens one outbound connection to the hub's relay:
 
-  Add it, reload the daemon, then run `saiife workspace pair` again. A
-  pairing made without it has no touches: the touch passkey is checked
-  against the origins when the pairing finishes. The built-in default stays
-  `http://localhost:47810`; nothing is added without you. The WebAuthn RP id
-  is then `workspace.saiife.com`, so touch passkeys made there work only on
-  that host. If the Workspace moves to another host, pair the touch passkeys
-  again.
+```
+saiife workspace serve --hub wss://relay.hub.saiife.com
+```
 
-Honest limits of the hosted page:
+Only `wss://` URLs are accepted. The path is `/v1/link`; you can leave it
+out. `serve --hub` still serves the localhost page as well. The link signs in
+to the relay with the machine's key, which the daemon holds; nothing about
+your account is stored on the machine. If the connection drops, the link
+connects again by itself.
+
+The relay passes sealed messages between your browser and your machine. The
+browser and the machine agree on keys between themselves, and the browser
+checks the machine's signature before it sends anything, so the relay can
+neither read nor change what you send. It reads only the first handshake
+message each way, and checks the machine's signature on it. What the hub
+does learn: your account, the machine's id and public key, which paired
+browsers connect to it, when, and how many bytes move.
+
+### Sign in
+
+The hosted page needs a saiife account. Accounts live in the saiife hub,
+which is also the sign-in (OIDC) provider for saiife.com. When you are signed
+out, the page sends you to `https://app.saiife.com/login`, which signs you in
+through the hub and brings you back. A pairing link opened while signed out
+asks you to sign in first and then open the link again.
+
+### Pair a browser
+
+1. On the machine, run `saiife workspace serve --hub wss://relay.hub.saiife.com`
+   and leave it running.
+2. In another terminal, run `saiife workspace pair` (without `--local`). It
+   shows a QR code and a link that starts with
+   `https://workspace.saiife.com/#pair=`.
+3. Open the link in the browser you want to pair, signed in to your account.
+4. Check that the short code in the page matches the one in the terminal, and
+   answer `y`. This is the same check as on localhost.
+
+The secret is in the part of the link after `#`, so it never reaches the hub
+or the web server. The hub sees only the offer's id.
+
+A machine belongs to one saiife account: the account that claimed it. A
+browser signed in to another account cannot reach it, and the hub answers as
+if the machine were offline. A browser that is paired with the machine but
+signed in to an account that does not own it cannot reach it either.
+
+**Claiming needs a newer saiife.** The hub now claims a machine for your
+account only when the machine itself sends a signed claim, after the browser
+proved the pairing secret and you answered `y` in the terminal. This version
+of saiife does not send that claim yet. With it, a pairing over the hub
+finishes on the machine (the browser is in `saiife workspace devices`), but a
+machine that no account has claimed stays unclaimed, and the hosted page
+cannot reach it ("The machine is not connected"). A machine that was claimed
+before keeps working. The localhost page is not affected.
+
+### Plans
+
+Remote access through the hub depends on your account's plan. The localhost
+page is always free and needs no account.
+
+| Plan | Machines reached remotely | Push wakes |
+|---|---|---|
+| Free | 1 | no |
+| Pro | no limit | yes |
+| Trial | no limit | yes |
+
+- The trial is full Pro for 14 days, once per account. It starts only when
+  you press "Start the 14-day trial". Signing in, pairing or connecting a
+  machine never starts it.
+- On the free plan, pairing a second machine over the hub is refused, and the
+  page says "Free accounts reach 1 machine remotely."
+- When Pro or the trial ends, the machine you claimed first stays active. The
+  others keep their claim but cannot be reached until you upgrade or remove
+  the active machine from your account. Nothing is deleted.
+- The hub also caps relay traffic per month (2 GiB on the free plan, 100 GiB
+  on Pro and the trial).
+
+### Your account and the Workspace
+
+Account settings are at `https://app.hub.saiife.com`.
+
+- **Sign out everywhere** (Settings, Security) ends every sign-in. A
+  password reset does too, and a password change ends every sign-in but the
+  one you made it from. Hosted Workspace sessions opened with an ended
+  sign-in are closed within 5 minutes; sign in again. The machine and its
+  paired browsers are not changed. (A password reset also removes the
+  account's sign-in passkeys. The Workspace touch passkeys are kept on the
+  machine and are not affected.)
+- **Deleting your account** (`https://app.hub.saiife.com/account/delete`)
+  releases every machine it claimed. Open sessions close within 5 minutes.
+  The machine stays connected to the relay as an unclaimed machine, and can be
+  paired again with `saiife workspace pair`. The machine's own list of paired
+  browsers is not changed: remove them with `saiife workspace revoke`.
+
+### Touches from the hosted page
+
+Touches from this page need its origin in the machine's config. When it is
+missing, `saiife workspace pair` says so before the QR code and prints the
+line to add to your `[workspace]` table:
+
+```toml
+origins = ["http://localhost:47810", "https://workspace.saiife.com"]
+```
+
+Add it, reload the daemon, then run `saiife workspace pair` again. A pairing
+made without it has no touches: the touch passkey is checked against the
+origins when the pairing finishes. The built-in default stays
+`http://localhost:47810`; nothing is added without you. The WebAuthn RP id is
+then `workspace.saiife.com`, so touch passkeys made there work only on that
+host. If the Workspace moves to another host, pair the touch passkeys again.
+
+### Limits of the hosted page
 
 - It is served by workspace.saiife.com. That is a separate origin from
   app.saiife.com on purpose: the browser's device key and passkeys are kept
   apart from the app's scripts. If workspace.saiife.com is compromised, it can
   still mislead what you see and use the key while the page is open. The
   signature still binds the real action.
-- The hub carries sealed messages. It sees who connects and how much, not what
-  is in them.
+- Forgetting a machine in the page's machine list removes it from this
+  browser only. It does not revoke the browser on the machine; run
+  `saiife workspace revoke` there.
 
 ## Honest limits
 
 - The page is JavaScript served to your browser. If the thing that serves it
   is compromised (on workspace.saiife.com, the hosted page), it can mislead what
   you see. The signature still binds the real action, and the daemon accepts
-  only actions it created. A native app or pinned build would close this. It
-  is not in v3.0. On localhost the page comes from `saiife-link` on your own
+  only actions it created. A native app or pinned build would close this.
+  Neither is available yet. On localhost the page comes from `saiife-link` on your own
   machine.
 - A synced passkey means any of your synced devices, not one phone. A touch
   proves presence. Proving who needs user verification (PIN or biometrics).

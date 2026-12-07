@@ -85,3 +85,16 @@ fn check_fails_open_on_garbage() {
         // permission prompts (Claude) or count as a failed hook (Codex).
         .stdout(predicate::str::is_empty());
 }
+
+#[test]
+fn bare_saiife_says_new_here() {
+    // No subcommand: clap prints the help (stderr, exit 2); the text starts
+    // with the `before_help` line.
+    let out = Command::cargo_bin("saiife").unwrap().output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("New here? Run: saiife setup"), "{text}");
+}

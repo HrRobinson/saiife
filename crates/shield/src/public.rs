@@ -3,19 +3,18 @@
 
 use crate::classify::{
     checks, guess, id_shaped, identifier_share, looks_like_identifier, source_id_shaped,
-    sqlite_err, ColumnStats, UNKNOWN,
+    sqlite_err, ColumnStats,
 };
 use crate::error::ShieldError;
-use crate::norm::normalize;
+use crate::norm::{normalize, skeleton_tokens};
 use crate::schema::{ColType, ColumnClass, EntitySpec, Schema, TableInfo};
 use crate::source::quote_ident as quote;
+use rusqlite::types::ValueRef;
 use rusqlite::Connection;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 const MAX_VALUES: usize = 1000;
-
-/// The most distinct values an unknown column may have and still pass as a
-/// category (S4).
-const UNKNOWN_MAX_DISTINCT: u64 = 50;
 
 /// Why a `public` mark must be refused for this column, or `None`. The
 /// gate (S4), first rule that holds wins:
@@ -24,12 +23,12 @@ const UNKNOWN_MAX_DISTINCT: u64 = 50;
 ///    the sample passes an identifier check: "holds names or IDs";
 /// 3. an amount name or a REAL column: "holds amounts";
 /// 4. the guess is FreeText: "holds free text";
-/// 5. the guess is the unknown fallback (Sensitive 0.5, [`UNKNOWN`]) and
-///    the column is not a small category (TEXT, INTEGER or BOOL, at most
-///    50 distinct values, each on at least 2 rows on average): "unknown
-///    means sensitive".
+/// 5. the guess is Sensitive or Identifier at any confidence, the
+///    [`UNKNOWN`](crate::classify::UNKNOWN) fallback included (owner fix-now rule, 2026-12-04):
+///    [`GUESSED_SENSITIVE`] or [`GUESSED_IDENTIFIER`]. A confirmed
+///    override is an approved follow-up; until then it is refused.
 ///
-/// The Public, Quasi and other Sensitive guesses pass on to the k-floor.
+/// Only the Public and Quasi guesses pass on to the k-floor.
 /// [`public_gate`] adds the entity columns; `propose` and `finish` both
 /// go through it with the same seeded sample.
 pub fn public_refusal(
@@ -54,15 +53,22 @@ pub fn public_refusal(
     if g.class == ColumnClass::FreeText {
         return Some("holds free text");
     }
-    let small_category = matches!(ty, ColType::Text | ColType::Integer | ColType::Bool)
-        && st.non_null > 0
-        && st.distinct <= UNKNOWN_MAX_DISTINCT
-        && st.distinct.saturating_mul(2) <= st.non_null;
-    if g.class == ColumnClass::Sensitive && g.reason == UNKNOWN && !small_category {
-        return Some("unknown means sensitive");
+    match g.class {
+        ColumnClass::Sensitive => Some(GUESSED_SENSITIVE),
+        ColumnClass::Identifier => Some(GUESSED_IDENTIFIER),
+        _ => None,
     }
-    None
 }
+
+/// The refusal of a column guessed Sensitive (rule 5 of
+/// [`public_refusal`]); read after "cannot be public: it".
+pub const GUESSED_SENSITIVE: &str =
+    "was guessed sensitive (a confirmed override to allow this is planned)";
+
+/// The refusal of a column guessed Identifier below 0.85 (rule 5 of
+/// [`public_refusal`]); read after "cannot be public: it".
+pub const GUESSED_IDENTIFIER: &str =
+    "was guessed an identifier (a confirmed override to allow this is planned)";
 
 /// C1 (spec §2.1.2): an entity's key or name column, or a foreign key
 /// named `<entity table stem>_id`, is never public.
@@ -304,16 +310,355 @@ fn refuse(table: &str, column: &str, why: &'static str) -> ShieldError {
     }
 }
 
+/// What a column of person values holds, for [`KnownPeople`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameRole {
+    /// A whole identifying value: an email, a CPR, a full name.
+    Whole,
+    /// A first (or middle) name: one part of a full name.
+    First,
+    /// A last name: one part of a full name.
+    Last,
+}
+
+/// One SQL text expression over one table that yields person values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NameSource {
+    table: String,
+    expr: String,
+    role: NameRole,
+}
+
+/// Red-team F-1: where a dataset keeps its people's identifying values, so
+/// [`public_values`] can drop a candidate value that holds one. Built from
+/// the classes, the column names and the entities ([`KnownPeople::new`]),
+/// TEXT columns only:
+/// - a column whose name says it holds a person's name ([`name_role`],
+///   [`person_name_part`]), whatever its class: a full-name column
+///   (`name`, `navn`, `full_name`, `fulde_navn`) holds whole values, a
+///   first, middle or last name column holds name parts;
+/// - every other column that is not Public and at least as strict as
+///   Identifier (Identifier, FreeText, Sensitive), whatever its name
+///   (`col_7`): whole values;
+/// - the full name of an entity (its `names` columns joined) or of a table
+///   with a first- and a last-name column: whole values; an entity's first
+///   and last `names` are name parts too.
+///
+/// Name parts drop a candidate only together (a first name and a last name
+/// of the dataset at two places of the candidate): one rare name part
+/// alone, such as the surname `Open`, does not drop the status `open`
+/// (M1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownPeople {
+    sources: Vec<NameSource>,
+}
+
+/// The role a column's name gives it, or `None` when the name says nothing.
+fn name_role(column: &str) -> Option<NameRole> {
+    match column.to_ascii_lowercase().as_str() {
+        "name" | "navn" | "full_name" | "fulde_navn" => Some(NameRole::Whole),
+        "first_name" | "given_name" | "fornavn" | "middle_name" | "mellemnavn" => {
+            Some(NameRole::First)
+        }
+        "last_name" | "surname" | "efternavn" => Some(NameRole::Last),
+        // Any other part [`person_name_part`] knows counts as a part.
+        c if person_name_part(c) => Some(NameRole::First),
+        _ => None,
+    }
+}
+
+impl KnownPeople {
+    /// The name sources of `tables` (their classes and column names) and
+    /// `entities`.
+    pub fn new(tables: &[TableInfo], entities: &[EntitySpec]) -> KnownPeople {
+        let mut sources: Vec<NameSource> = Vec::new();
+        let mut add = |table: &str, expr: String, role: NameRole| {
+            let s = NameSource {
+                table: table.to_string(),
+                expr,
+                role,
+            };
+            if !sources.contains(&s) {
+                sources.push(s);
+            }
+        };
+        let full = |cols: &[&str]| {
+            cols.iter()
+                .map(|c| format!("coalesce(CAST({} AS TEXT), '')", quote(c)))
+                .collect::<Vec<_>>()
+                .join(" || ' ' || ")
+        };
+        let strict = ColumnClass::Identifier.strictness();
+        for t in tables {
+            let text = |c: &str| {
+                t.columns
+                    .iter()
+                    .any(|x| x.name == c && x.ty == ColType::Text)
+            };
+            let mut firsts: Vec<&str> = Vec::new();
+            let mut lasts: Vec<&str> = Vec::new();
+            for c in t.columns.iter().filter(|c| c.ty == ColType::Text) {
+                let role = match name_role(&c.name) {
+                    Some(r) => r,
+                    None if c.class != ColumnClass::Public && c.class.strictness() >= strict => {
+                        NameRole::Whole
+                    }
+                    None => continue,
+                };
+                match role {
+                    NameRole::First => firsts.push(c.name.as_str()),
+                    NameRole::Last => lasts.push(c.name.as_str()),
+                    NameRole::Whole => {}
+                }
+                add(&t.name, format!("CAST({} AS TEXT)", quote(&c.name)), role);
+            }
+            if let Some(e) = entities.iter().find(|e| e.table == t.name) {
+                let names: Vec<&str> = e
+                    .names
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|n| text(n))
+                    .collect();
+                if let [only] = names.as_slice() {
+                    add(
+                        &t.name,
+                        format!("CAST({} AS TEXT)", quote(only)),
+                        NameRole::Whole,
+                    );
+                }
+                if let (Some(f), Some(l)) = (names.first(), names.last()) {
+                    if names.len() > 1 {
+                        add(&t.name, full(&names), NameRole::Whole);
+                        add(
+                            &t.name,
+                            format!("CAST({} AS TEXT)", quote(f)),
+                            NameRole::First,
+                        );
+                        add(
+                            &t.name,
+                            format!("CAST({} AS TEXT)", quote(l)),
+                            NameRole::Last,
+                        );
+                    }
+                }
+            }
+            for f in &firsts {
+                for l in &lasts {
+                    add(&t.name, full(&[f, l]), NameRole::Whole);
+                }
+            }
+        }
+        KnownPeople { sources }
+    }
+
+    /// [`KnownPeople::new`] over a schema's tables and entities.
+    pub fn of_schema(schema: &Schema) -> KnownPeople {
+        KnownPeople::new(&schema.tables, &schema.entities)
+    }
+}
+
+/// The most skeleton tokens a candidate may have and still be screened;
+/// a longer one is dropped (fail closed: no category is that long).
+const MAX_CANDIDATE_TOKENS: usize = 32;
+
+/// A token run in order and sorted (order-free), each joined by a space.
+fn run_keys(run: &[String]) -> [String; 2] {
+    let mut sorted = run.to_vec();
+    sorted.sort_unstable();
+    [run.join(" "), sorted.join(" ")]
+}
+
+/// The built-in first names (both sides of the nickname table), as
+/// skeleton tokens. `None` if the compiled-in table does not parse (fail
+/// closed: the caller then drops every candidate of two or more tokens).
+fn builtin_first_names() -> Option<&'static HashSet<String>> {
+    static NAMES: OnceLock<Option<HashSet<String>>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            let pairs = crate::nicknames::pairs().ok()?;
+            let mut set = HashSet::new();
+            for (a, b) in pairs {
+                for n in [a, b] {
+                    if let [one] = skeleton_tokens(n).as_slice() {
+                        set.insert(one.clone());
+                    }
+                }
+            }
+            Some(set)
+        })
+        .as_ref()
+}
+
+/// Red-team F-1: `passing` without the values that hold, or look like, a
+/// person's identifying value. Matching is on look-alike skeleton tokens
+/// ([`crate::norm::skeleton_tokens`]), at the token level and again with
+/// digits trimmed off each token, so titles, extra words, punctuation and
+/// digit suffixes do not hide a name. A value
+/// with a letter is dropped when:
+/// - any contiguous run of its tokens (in order or order-free) equals a
+///   whole value of `people` (an email, a CPR, a full name, a cell of an
+///   Identifier, FreeText or Sensitive column);
+/// - it has two or more tokens and one of them is a built-in first name;
+/// - it has a first name and a last name of the dataset at two different
+///   tokens;
+/// - it has more than [`MAX_CANDIDATE_TOKENS`] tokens.
+///
+/// One streaming pass per source; nothing is kept but the candidates' keys
+/// and the name-part tokens they hold.
+fn drop_people(
+    conn: &Connection,
+    people: &KnownPeople,
+    passing: Vec<String>,
+) -> Result<Vec<String>, ShieldError> {
+    let firsts_builtin = builtin_first_names();
+    let mut drop = vec![false; passing.len()];
+    // Every contiguous token run of every candidate, by its two keys.
+    let mut runs: HashMap<String, Vec<usize>> = HashMap::new();
+    // The tokens of each candidate of two or more tokens.
+    let mut multi: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut max_len = 0usize;
+    for (i, v) in passing.iter().enumerate() {
+        if !v.chars().any(char::is_alphabetic) {
+            continue;
+        }
+        let toks = skeleton_tokens(v);
+        if toks.is_empty() {
+            continue;
+        }
+        if toks.len() > MAX_CANDIDATE_TOKENS {
+            drop[i] = true;
+            continue;
+        }
+        max_len = max_len.max(v.chars().count());
+        // The tokens with digits trimmed off their ends (`jensen2` is
+        // `jensen`; a token of digits only stays), so a digit suffix does
+        // not hide a name.
+        let bare: Vec<String> = toks
+            .iter()
+            .map(|t| {
+                let s = t.trim_matches(|c: char| c.is_ascii_digit());
+                if s.is_empty() {
+                    t.clone()
+                } else {
+                    s.to_string()
+                }
+            })
+            .collect();
+        for form in [&toks, &bare] {
+            for a in 0..form.len() {
+                for b in a + 1..=form.len() {
+                    for key in run_keys(&form[a..b]) {
+                        let ix = runs.entry(key).or_default();
+                        if !ix.contains(&i) {
+                            ix.push(i);
+                        }
+                    }
+                }
+            }
+        }
+        if bare.len() > 1 {
+            match firsts_builtin {
+                Some(set) if !bare.iter().any(|t| set.contains(t)) => multi.push((i, bare)),
+                _ => drop[i] = true,
+            }
+        }
+    }
+    let part_tokens: HashSet<&str> = multi
+        .iter()
+        .flat_map(|(_, toks)| toks.iter().map(String::as_str))
+        .collect();
+    let mut first_hit: HashSet<String> = HashSet::new();
+    let mut last_hit: HashSet<String> = HashSet::new();
+    // A known value inside a candidate is at most about as long as the
+    // candidate; a raw value can be longer than its skeleton (`aa`, `ae`,
+    // punctuation), so the SQL length filter is generous.
+    let hi = (max_len * 3 + 8) as i64;
+    for src in &people.sources {
+        let wanted = match src.role {
+            NameRole::Whole => !runs.is_empty(),
+            NameRole::First | NameRole::Last => !part_tokens.is_empty(),
+        };
+        if !wanted {
+            continue;
+        }
+        let sql = format!(
+            "SELECT {e} FROM {t} WHERE {e} IS NOT NULL AND length({e}) BETWEEN 1 AND ?1",
+            e = src.expr,
+            t = quote(&src.table)
+        );
+        let mut st = conn.prepare(&sql).map_err(|_| sqlite_err())?;
+        let mut rows = st.query([hi]).map_err(|_| sqlite_err())?;
+        while let Some(r) = rows.next().map_err(|_| sqlite_err())? {
+            let ValueRef::Text(b) = r.get_ref(0).map_err(|_| sqlite_err())? else {
+                continue;
+            };
+            let toks = skeleton_tokens(&String::from_utf8_lossy(b));
+            if toks.is_empty() {
+                continue;
+            }
+            match src.role {
+                NameRole::Whole => {
+                    for key in run_keys(&toks) {
+                        if let Some(ix) = runs.get(&key) {
+                            for &i in ix {
+                                drop[i] = true;
+                            }
+                        }
+                    }
+                }
+                NameRole::First | NameRole::Last => {
+                    let hit = if src.role == NameRole::First {
+                        &mut first_hit
+                    } else {
+                        &mut last_hit
+                    };
+                    for t in toks {
+                        if part_tokens.contains(t.as_str()) {
+                            hit.insert(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (i, toks) in &multi {
+        let pair = toks.iter().enumerate().any(|(a, f)| {
+            first_hit.contains(f)
+                && toks
+                    .iter()
+                    .enumerate()
+                    .any(|(b, l)| a != b && last_hit.contains(l))
+        });
+        if pair {
+            drop[*i] = true;
+        }
+    }
+    Ok(passing
+        .into_iter()
+        .zip(drop)
+        .filter_map(|(v, d)| (!d).then_some(v))
+        .collect())
+}
+
 /// The values held by at least `k` people (`count`, from [`people_count`]),
 /// as text, in memory only. More than 1000 of them is not a category: the
 /// mark is refused with a fixed reason. The caller runs `public_refusal`
 /// first; the name check here is a backstop.
+///
+/// Red-team F-1: a name is never a public value (spec §2.2.5 allow-lists
+/// public values, so the guard is here, at the mark). A value that is, or
+/// looks like, a person's identifying value is dropped from `passing` (see
+/// [`KnownPeople`] and `drop_people`); it stays a hidden value, so the
+/// envelope never carries it and the firewall never allow-lists it. The
+/// daemon also runs the name detector over the passing values before a
+/// build goes live (ruling P47-6) and refuses the build on a person span.
 pub fn public_values(
     conn: &Connection,
     table: &str,
     column: &str,
     k: u32,
     count: &PeopleCount,
+    known: &KnownPeople,
 ) -> Result<PublicValues, ShieldError> {
     if checks::amount_name(column) {
         return Err(refuse(table, column, "holds amounts"));
@@ -370,6 +715,7 @@ pub fn public_values(
         .into_iter()
         .filter(|v| crate::lang::text_form_bad(v).is_none())
         .collect();
+    let passing = drop_people(conn, known, passing)?;
     Ok(PublicValues {
         column: format!("{table}.{column}"),
         passing,

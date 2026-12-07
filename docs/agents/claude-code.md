@@ -246,6 +246,17 @@ saiife answers well inside the timeout (an internal deadline of 3 s). The
 full matrix for all three agents is in [threats](../threats.md#fail-closed-matrix).
 What is and is not covered per setup is in [threats](../threats.md).
 
+## In a box (preview)
+
+Claude Code can also run in a box: a VM where it works on a copy of the repo
+(`saiife box spawn --template claude-code`). Boxes need a build with the
+`boxes` feature; the release builds do not have it. In a box, saiife's hook is
+baked into the image as root-owned managed settings
+(`/etc/claude-code/managed-settings.json`), so a repo's `.claude/settings.json`
+cannot turn it off. The box gets an API key placeholder, never the real key,
+and subscription login is not available yet. See
+[boxes and models](../boxes-models.md).
+
 ## Not yet verified live
 
 These come from product docs or research and still need a check on a live

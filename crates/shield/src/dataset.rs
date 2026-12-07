@@ -269,7 +269,8 @@ use crate::index::{
 };
 use crate::lexicon::{build_lexicon, LEXICON_FILE};
 use crate::public::{
-    people_count, public_gate, public_values, table_people_count, PublicValues, NO_IDENTIFIER,
+    people_count, public_gate, public_values, table_people_count, KnownPeople, PublicValues,
+    NO_IDENTIFIER,
 };
 use crate::schema::{
     is_reserved_name, rows_band, ColType, ColumnClass, ColumnInfo, DatasetName, KeyJoin, Schema,
@@ -1014,6 +1015,9 @@ pub fn propose(snapshot: &Path, k: u32) -> Result<Vec<Proposal>, ShieldError> {
                 })
                 .collect(),
         };
+        // Red-team F-1: the preview drops person values as `finish` will,
+        // by the guessed classes of this table.
+        let people = KnownPeople::new(std::slice::from_ref(&guessed), &[]);
         let count = match people_count(&guessed, None, &[]) {
             Ok(c) => Some(c),
             Err(ShieldError::Source {
@@ -1027,7 +1031,7 @@ pub fn propose(snapshot: &Path, k: u32) -> Result<Vec<Proposal>, ShieldError> {
             // M5: no k-floor listing of free text (the gate refuses it, S4).
             if refusal.is_none() && guess.class != ColumnClass::FreeText {
                 match &count {
-                    Some(count) => match public_values(&conn, &table, &column, k, count) {
+                    Some(count) => match public_values(&conn, &table, &column, k, count, &people) {
                         Ok(pv) => preview = Some(pv),
                         Err(ShieldError::Source { why, .. }) => refusal = Some(why),
                         Err(e) => return Err(e),
@@ -1211,6 +1215,8 @@ fn finish_inner(
         .iter()
         .map(|t| table_people_count(&schema, &t.name))
         .collect::<Result<Vec<_>, _>>()?;
+    // Red-team F-1: the people's values that no public value may be.
+    let people = KnownPeople::of_schema(&schema);
     let mut public = Vec::new();
     let mut formats = BTreeMap::new();
     let mut rows_bands = BTreeMap::new();
@@ -1248,7 +1254,7 @@ fn finish_inner(
                 {
                     return Err(ShieldError::Corrupt(PUBLIC_REFUSED));
                 }
-                public.push(public_values(&conn, &t.name, &c.name, k, count)?);
+                public.push(public_values(&conn, &t.name, &c.name, k, count, &people)?);
             }
             formats.insert(format!("{}.{}", t.name, c.name), format_of(c.ty, &sample));
         }

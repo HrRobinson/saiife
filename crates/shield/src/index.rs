@@ -42,7 +42,10 @@
 //! same forms, so the two sides always agree: the normalized text, its
 //! tokens sorted (`berg anna` = `anna berg`), for a value with `æ`, `ø` or
 //! `å` the same two of its ASCII-typed form (`ø→o`, `å→a`, `æ→ae`, so
-//! `Søren Ærø` is also `soren aero`; I2), a number's canonical text
+//! `Søren Ærø` is also `soren aero`; I2), the same two of its look-alike
+//! skeleton ([`crate::norm::skeleton_tokens`], red-team F-6: `æ`/`ä`/`ae`,
+//! `ø`/`ö`/`oe`, `å`/`aa`/`a` and the signable Latin Extended-A
+//! look-alikes fold together, so `Kjär` hits `Kjær`), a number's canonical text
 //! (an integer as `i64` text, `4411`; any other number as Rust's shortest
 //! round-trip `f64` text, so `12.50`, `12,5` and the REAL 12.5 are all
 //! `12.5`, and `3.0` is `3`), and a date's ISO form (`03.05.1980` is
@@ -63,8 +66,8 @@
 
 use crate::dataset::{create_private_file, ensure_private_dir, sync_dir, with_private_part};
 use crate::error::ShieldError;
-use crate::norm::{normalize, tokens};
-use crate::public::{public_values, table_people_count, PeopleCount, PublicValues};
+use crate::norm::{normalize, skeleton_tokens, tokens};
+use crate::public::{public_values, table_people_count, KnownPeople, PeopleCount, PublicValues};
 use crate::schema::{ColType, ColumnClass, Schema};
 use crate::snapshot::{open_ro, parse_date, parse_int, parse_real};
 use crate::source::quote_ident;
@@ -236,6 +239,16 @@ fn value_forms(s: &str) -> Vec<String> {
         } else {
             push(toks.join(" "));
         }
+    }
+    // Red-team F-6: the look-alike skeleton (`Kjær` = `Kjär` = `Kjaer`).
+    let sk = skeleton_tokens(s);
+    if sk.len() > 1 {
+        let mut sorted = sk.clone();
+        sorted.sort_unstable();
+        push(sk.join(" "));
+        push(sorted.join(" "));
+    } else {
+        push(sk.join(" "));
     }
     let t = s.trim();
     if let Some(n) = canonical_number(t) {
@@ -699,15 +712,19 @@ pub fn build_index_with_run_bytes(
 
     // Every public column's k-floor values must read (a column that cannot
     // be a public column refuses the build), though none of them is taken
-    // out of the index (M1).
+    // out of the index (M1). The people of the dataset are passed so a
+    // value that holds one refuses the same way the planner does (F-1).
+    let people = KnownPeople::of_schema(schema);
     for (t, count) in schema.tables.iter().zip(&counts) {
         for c in t.columns.iter().filter(|c| c.class == ColumnClass::Public) {
-            public_values(&snap, &t.name, &c.name, k, count).map_err(|_| ShieldError::Source {
-                file: "snapshot".into(),
-                table: Some(t.name.clone()),
-                column: Some(c.name.clone()),
-                row: None,
-                why: "the public column's values could not be read",
+            public_values(&snap, &t.name, &c.name, k, count, &people).map_err(|_| {
+                ShieldError::Source {
+                    file: "snapshot".into(),
+                    table: Some(t.name.clone()),
+                    column: Some(c.name.clone()),
+                    row: None,
+                    why: "the public column's values could not be read",
+                }
             })?;
         }
     }
@@ -1143,7 +1160,15 @@ mod tests {
         assert_eq!(value_forms("12 34"), vec!["12 34", "1234"]);
         assert_eq!(
             value_forms("Søren Ærø"),
-            vec!["soeren aeroe", "aeroe soeren", "soren aero", "aero soren"]
+            vec![
+                "soeren aeroe",
+                "aeroe soeren",
+                "soren aero",
+                "aero soren",
+                // Red-team F-6: the look-alike skeleton.
+                "soren aro",
+                "aro soren"
+            ]
         );
         assert!(window_forms("a b c d").is_empty());
         // R-22: at most 64 windows per value.
