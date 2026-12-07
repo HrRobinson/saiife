@@ -1500,7 +1500,7 @@ fn between() -> String {
 fn period_total() -> String {
     let m = "SELECT SUM(i.amount) AS total FROM invoices i \
              WHERE i.issued >= :p1_from AND i.issued < :p1_to";
-    let t = "The invoices of {param(p1)} total {money(total, NOK)}.";
+    let t = "The invoices of {param(p1)} total {money(total)}.";
     json!({"method": m, "template": t, "intent": "sums the invoices of the period"}).to_string()
 }
 

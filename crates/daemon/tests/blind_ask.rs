@@ -834,7 +834,7 @@ async fn period_year_step() {
     let t = scratch();
     let m = "SELECT SUM(i.amount) AS total FROM invoices i \
              WHERE i.issued >= :p1_from AND i.issued < :p1_to";
-    let tpl = "The invoices of {param(p1)} total {money(total, NOK)}.";
+    let tpl = "The invoices of {param(p1)} total {money(total)}.";
     let f = fx(
         t.path(),
         &[reply(m, tpl, "sums the invoices of the period")],
@@ -2944,7 +2944,7 @@ async fn prompts_never_logged() {
     let t = scratch();
     let m = "SELECT SUM(i.amount) AS total FROM invoices i \
              WHERE i.issued >= :p1_from AND i.issued < :p1_to";
-    let tpl = "The invoices of {param(p1)} total {money(total, NOK)}.";
+    let tpl = "The invoices of {param(p1)} total {money(total)}.";
     let f = fx(
         t.path(),
         &[
