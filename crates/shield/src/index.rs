@@ -1,13 +1,13 @@
 //! Plan 43 T6: the keyed-hash known-value index, its Bloom filter (R43-9)
 //! and the allow list (R43-10).
 //!
-//! `index.bin`: a 32-byte header (`SAIIFEKI`, u32 version 1, u64 entry
+//! `index.bin`: a 32-byte header (`SAIIFEKI`, u32 version 2, u64 entry
 //! count, 12 zero bytes; little-endian), then sorted, distinct 16-byte
 //! entries `HMAC-SHA-256(key, domain ‖ 0x00 ‖ normalized)[..16]`. `domain`
 //! is `n` for identifier and quasi values (and entity full names), `p` for
 //! free-text phrases.
 //!
-//! `index.bloom`: a 24-byte header (`SAIIFEKB`, u32 version 1, u64 bit
+//! `index.bloom`: a 24-byte header (`SAIIFEKB`, u32 version 2, u64 bit
 //! count, u32 hash count; little-endian), then the bit array (bit `i` is bit
 //! `i % 8` of byte `i / 8`). 20 bits per entry (at least 64, rounded up to a
 //! multiple of 64), 14 hashes by double hashing: `h1` is entry bytes 0..8,
@@ -32,14 +32,20 @@
 //! `. ! ? ; \n`) of 3 to 40 tokens enters whole, however often it occurs
 //! (a common phrase like `paid by card` enters too); a piece of more than 40
 //! tokens does not enter and is counted in `BuildStats::phrases_too_long`
-//! (R-19). Single words of free text never enter. Allow words (schema words, aliases, the k-floor public
-//! values, and `allow.json` if the dataset dir has one) never enter.
+//! (R-19). Single words of free text never enter. The allow list (schema
+//! words, aliases, the k-floor public values, `allow.json`) takes nothing
+//! out of the index (security review 2026-12-03, M1): a schema word that
+//! is also a rare value enters like any value, so the firewall still finds
+//! it in a schema name or the question.
 //!
 //! A value enters in every form of [`value_forms`], and a lookup tries the
 //! same forms, so the two sides always agree: the normalized text, its
 //! tokens sorted (`berg anna` = `anna berg`), for a value with `æ`, `ø` or
 //! `å` the same two of its ASCII-typed form (`ø→o`, `å→a`, `æ→ae`, so
-//! `Søren Ærø` is also `soren aero`; I2), a number's canonical text
+//! `Søren Ærø` is also `soren aero`; I2), the same two of its look-alike
+//! skeleton ([`crate::norm::skeleton_tokens`], red-team F-6: `æ`/`ä`/`ae`,
+//! `ø`/`ö`/`oe`, `å`/`aa`/`a` and the signable Latin Extended-A
+//! look-alikes fold together, so `Kjär` hits `Kjær`), a number's canonical text
 //! (an integer as `i64` text, `4411`; any other number as Rust's shortest
 //! round-trip `f64` text, so `12.50`, `12,5` and the REAL 12.5 are all
 //! `12.5`, and `3.0` is `3`), and a date's ISO form (`03.05.1980` is
@@ -60,8 +66,8 @@
 
 use crate::dataset::{create_private_file, ensure_private_dir, sync_dir, with_private_part};
 use crate::error::ShieldError;
-use crate::norm::{normalize, tokens};
-use crate::public::{public_values, table_people_count, PeopleCount, PublicValues};
+use crate::norm::{normalize, skeleton_tokens, tokens};
+use crate::public::{public_values, table_people_count, KnownPeople, PeopleCount, PublicValues};
 use crate::schema::{ColType, ColumnClass, Schema};
 use crate::snapshot::{open_ro, parse_date, parse_int, parse_real};
 use crate::source::quote_ident;
@@ -85,7 +91,9 @@ pub const DEFAULT_RUN_BYTES: usize = 64 << 20;
 
 const INDEX_MAGIC: &[u8; 8] = b"SAIIFEKI";
 const BLOOM_MAGIC: &[u8; 8] = b"SAIIFEKB";
-const VERSION: u32 = 1;
+/// 2 since security review 2026-12-03 (M1): allow words enter the index,
+/// so an index built before (version 1) refuses to open: rebuild it.
+const VERSION: u32 = 2;
 const ALLOW_VERSION: u32 = 1;
 const HEADER: u64 = 32;
 const BLOOM_HEADER: u64 = 24;
@@ -231,6 +239,16 @@ fn value_forms(s: &str) -> Vec<String> {
         } else {
             push(toks.join(" "));
         }
+    }
+    // Red-team F-6: the look-alike skeleton (`Kjær` = `Kjär` = `Kjaer`).
+    let sk = skeleton_tokens(s);
+    if sk.len() > 1 {
+        let mut sorted = sk.clone();
+        sorted.sort_unstable();
+        push(sk.join(" "));
+        push(sorted.join(" "));
+    } else {
+        push(sk.join(" "));
     }
     let t = s.trim();
     if let Some(n) = canonical_number(t) {
@@ -545,7 +563,6 @@ fn merge(paths: &[PathBuf], w: &mut impl Write) -> Result<u64, ShieldError> {
 
 struct Sorter<'a> {
     key: hmac::Key,
-    allow: BTreeSet<String>,
     buf: Vec<Entry>,
     cap: usize,
     runs: Runs<'a>,
@@ -555,7 +572,7 @@ struct Sorter<'a> {
 
 impl Sorter<'_> {
     fn push(&mut self, domain: u8, norm: &str) -> Result<(), ShieldError> {
-        if norm.is_empty() || self.allow.contains(norm) {
+        if norm.is_empty() {
             return Ok(());
         }
         self.buf.push(entry_of(&self.key, domain, norm));
@@ -693,10 +710,14 @@ pub fn build_index_with_run_bytes(
         .collect::<Result<_, _>>()?;
     let snap = open_ro(snapshot)?;
 
-    let mut allow = schema_words(schema);
+    // Every public column's k-floor values must read (a column that cannot
+    // be a public column refuses the build), though none of them is taken
+    // out of the index (M1). The people of the dataset are passed so a
+    // value that holds one refuses the same way the planner does (F-1).
+    let people = KnownPeople::of_schema(schema);
     for (t, count) in schema.tables.iter().zip(&counts) {
         for c in t.columns.iter().filter(|c| c.class == ColumnClass::Public) {
-            let pv = public_values(&snap, &t.name, &c.name, k, count).map_err(|_| {
+            public_values(&snap, &t.name, &c.name, k, count, &people).map_err(|_| {
                 ShieldError::Source {
                     file: "snapshot".into(),
                     table: Some(t.name.clone()),
@@ -705,19 +726,12 @@ pub fn build_index_with_run_bytes(
                     why: "the public column's values could not be read",
                 }
             })?;
-            allow.extend(pv.passing.iter().map(|v| normalize(v)));
         }
     }
-    let allow_path = out_dir.join(ALLOW_FILE);
-    if std::fs::symlink_metadata(&allow_path).is_ok() {
-        allow.extend(read_allow(&allow_path)?.words);
-    }
-    allow.remove("");
 
     let mut stats = BuildStats::default();
     let mut sorter = Sorter {
         key: hmac_key(key),
-        allow,
         buf: Vec::new(),
         cap: (run_bytes / ENTRY).max(1),
         runs: Runs {
@@ -1036,8 +1050,11 @@ impl KnownIndex {
 
 // --------------------------------------------------------------- allow ----
 
-/// The words that pass the firewall and never enter the index: normalized
-/// schema words, aliases and the k-floor public values.
+/// Normalized schema words, aliases and the k-floor public values: the
+/// words a schema name or public value of an envelope must be, and the
+/// words whose digits are no number hit (`address2`). Since security
+/// review 2026-12-03 (M1) they neither stay out of the index nor switch
+/// the known-value scan off.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct AllowList {
     pub words: BTreeSet<String>,
@@ -1143,7 +1160,15 @@ mod tests {
         assert_eq!(value_forms("12 34"), vec!["12 34", "1234"]);
         assert_eq!(
             value_forms("Søren Ærø"),
-            vec!["soeren aeroe", "aeroe soeren", "soren aero", "aero soren"]
+            vec![
+                "soeren aeroe",
+                "aeroe soeren",
+                "soren aero",
+                "aero soren",
+                // Red-team F-6: the look-alike skeleton.
+                "soren aro",
+                "aro soren"
+            ]
         );
         assert!(window_forms("a b c d").is_empty());
         // R-22: at most 64 windows per value.

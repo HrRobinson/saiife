@@ -32,6 +32,7 @@ use super::{keys, lock, Blind, Refusal};
 use crate::ops::Ctx;
 use saiife_ipc::msg::ErrorCode;
 use saiife_ipc::peer::PeerCred;
+use saiife_shield::bind::{bind, BindCtx};
 use saiife_shield::envelope::{
     bind_context, build_envelope, cloud_schema, logged_question, method_sha256, schema_sha256,
     synthetic_sha256, Retry, SentSummary,
@@ -1106,6 +1107,9 @@ pub async fn begin(
         )
         .map_err(|e| shield_err(&e))?;
     drop(keys);
+    // R49-5: the dataset's number locale reads `10.000` (the user's
+    // remembered one is plan 49 T9).
+    let locale = data::number_locale(ctx, &name);
     let st = AskState {
         uid: peer.uid,
         dataset: name,
@@ -1127,7 +1131,8 @@ pub async fn begin(
     let lang = args.lang;
     let got = tokio::task::spawn_blocking(move || {
         let lex = lock(&snap.open.lexicon);
-        question::parameterize(&q, lang, snap.schema(), &lex, &*det)
+        let o = question::ParamOptions::now(lang, locale)?;
+        question::parameterize_with(&q, &o, snap.schema(), &lex, &*det)
     })
     .await
     .map_err(|_| join_err())?
@@ -1315,16 +1320,35 @@ async fn advance(
                     }
                     Some(question::Answer::Pick(n))
                 }
+                // Final review I2: the wire step offers exactly one
+                // suggestion; several, or `more`, never bind from here: the
+                // ask ends with the local refusal, nothing sent.
                 (
                     Some(Pending::DidYouMean {
-                        param, suggestion, ..
+                        word,
+                        written,
+                        suggestions,
+                        more,
+                        ..
+                    }),
+                    AskAnswer::DidYouMean(_),
+                ) if suggestions.len() != 1 || *more => {
+                    let step = several_suggestions(lang, word, written);
+                    return (st, Ok(step));
+                }
+                (
+                    Some(Pending::DidYouMean {
+                        param, suggestions, ..
                     }),
                     AskAnswer::DidYouMean(yes),
                 ) => {
-                    if yes {
-                        st.chosen.push((param.clone(), suggestion.clone()));
+                    // The wire offers exactly one suggestion: several, or
+                    // `more`, refuse in `pending_step` (final review I2);
+                    // the several-suggestion step is plan 49 T6.
+                    if let (true, Some(s)) = (yes, suggestions.first()) {
+                        st.chosen.push((param.clone(), s.clone()));
                     }
-                    Some(question::Answer::DidYouMean(yes))
+                    Some(question::Answer::DidYouMean(usize::from(yes)))
                 }
                 (Some(Pending::KeepName { .. }), AskAnswer::KeepNameNo) => {
                     Some(question::Answer::KeepName(false))
@@ -1380,6 +1404,13 @@ async fn resolved(
             note_params(&mut st, &d);
             let schema = st.snapshot.schema();
             match pending_step(&mut st.counts, &d, schema) {
+                // Final review I2 (residual): a step `pending_step` refuses
+                // locally ends the ask (phase Done, never stored), so no
+                // later answer on this ask id is accepted.
+                Some(step @ Step::Refused { .. }) => {
+                    st.phase = AskPhase::Done;
+                    (st, Ok(step))
+                }
                 Some(step) => {
                     st.phase = AskPhase::Resolving(d);
                     (st, Ok(step))
@@ -1451,14 +1482,62 @@ fn pending_step(counts: &mut Counts, d: &Draft, schema: &Schema) -> Option<Step>
         Pending::DidYouMean {
             word,
             written,
-            suggestion,
+            suggestions,
+            more,
             ..
         } => {
+            // Final review I2: the wire offers one suggestion with (y/N).
+            // Several, or `more` equally close names, need plan 49 T6's
+            // multi-choice step: until then it stops locally, nothing sent,
+            // rather than offer only the first (maybe someone else).
+            let [one] = suggestions.as_slice() else {
+                return Some(several_suggestions(d.lang, word, written));
+            };
+            if *more {
+                return Some(several_suggestions(d.lang, word, written));
+            }
             counts.did_you_mean += 1;
-            Some(did_you_mean_step(word, written, suggestion, schema))
+            Some(did_you_mean_step(word, written, one, schema))
         }
         Pending::KeepName { name, .. } => Some(Step::KeepName { name: name.clone() }),
+        // The wire has no step for a year-less period yet (plan 49 T6): it
+        // stops with the same refusal as "no year given".
+        Pending::PeriodYear { .. } => Some(Step::refused(
+            code::BAD_LITERAL,
+            head_nothing_sent(d.lang),
+            question::NO_YEAR.to_string(),
+        )),
+        // Plan 49 T5 (R1): no wire step for the reading prompts yet (plan
+        // 49 T9): they stop locally, nothing sent, with the refusal a
+        // "neither" answer gives.
+        Pending::NumberReading { .. } => Some(Step::refused(
+            code::BAD_LITERAL,
+            head_nothing_sent(d.lang),
+            saiife_shield::lang::AMBIGUOUS_NUMBER.to_string(),
+        )),
+        Pending::ScaleReading { .. } => Some(Step::refused(
+            code::BAD_LITERAL,
+            head_nothing_sent(d.lang),
+            question::ONE_SCALE_TWO_NUMBERS.to_string(),
+        )),
     }
+}
+
+/// Final review I2: a did-you-mean with several equally close names, which
+/// the wire cannot offer yet, as a local `no_match` refusal.
+fn several_suggestions(lang: Lang, word: &str, written: &str) -> Step {
+    Step::refused(
+        code::NO_MATCH,
+        head_nothing_sent(lang),
+        match lang {
+            Lang::En => format!(
+                "no {word} named \"{written}\" (more names are as close; type the name in full)"
+            ),
+            Lang::Da => format!(
+                "ingen {word} ved navn \"{written}\" (flere navne er lige tæt på; skriv hele navnet)"
+            ),
+        },
+    )
 }
 
 /// A resolution refusal as the user sees it (nothing was sent).
@@ -1607,6 +1686,7 @@ fn check_reply(
     public: &[PublicValues],
     params: &[Param],
     list_cap: u32,
+    lang: Lang,
 ) -> Result<Validated, MethodError> {
     let v = validate(&r.method, schema, public, params)?;
     for c in &r.checks {
@@ -1614,6 +1694,17 @@ fn check_reply(
     }
     let t = parse_template(&r.template, &v.output_columns(), params, list_cap)?;
     check_params_covered(&v, &t, params)?;
+    // Red-team F-3/F-4/F-10: the template is bound to the method. No
+    // dataset declares a currency yet.
+    bind(
+        &t,
+        &v,
+        &BindCtx {
+            schema,
+            currency: None,
+            lang,
+        },
+    )?;
     Ok(v)
 }
 
@@ -1713,7 +1804,7 @@ async fn proceed(
     // A method that binds a context symbol (R44-5) is tied to the session
     // it was planned in: never reused.
     if let Some(m) = found.filter(|m| m.reply.context.is_empty()) {
-        if let Ok(v) = check_reply(&m.reply, schema, public, &d.params, list_cap) {
+        if let Ok(v) = check_reply(&m.reply, schema, public, &d.params, list_cap, d.lang) {
             if let Err(e) = record_ask(ctx, id, &st, &d, Some(m.id.clone())).await {
                 return (st, Err(e));
             }
@@ -1802,6 +1893,7 @@ async fn proceed(
                 synthetic_sha256: &synth_hash,
                 symbols: &symbols,
                 previous_method_sha256: prev_hash.as_deref(),
+                public,
             },
         };
         let got = planner.plan(ctx, st.uid, id, &st.dataset, &env, &fw).await;
@@ -1822,7 +1914,7 @@ async fn proceed(
         // R44-5: the reply's context references become parameters bound to
         // the keys of this session's earlier turns; then the usual checks.
         let bound = bind_context(&d, &reply.context, &known, schema).and_then(|d2| {
-            check_reply(&reply, schema, public, &d2.params, list_cap).map(|v| (d2, v))
+            check_reply(&reply, schema, public, &d2.params, list_cap, d2.lang).map(|v| (d2, v))
         });
         match bound {
             Ok((d, v)) => {

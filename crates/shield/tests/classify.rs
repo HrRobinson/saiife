@@ -4,7 +4,7 @@
 mod fixtures;
 
 use saiife_shield::classify::{checks, guess, sample, stats, uncertain, ColumnStats};
-use saiife_shield::public::{public_refusal, public_values, PeopleCount};
+use saiife_shield::public::{public_refusal, public_values, KnownPeople, PeopleCount};
 use saiife_shield::schema::{ColType, ColumnClass::*};
 use saiife_shield::snapshot::{build_snapshot, open_ro};
 use saiife_shield::source::CsvSource;
@@ -116,8 +116,24 @@ fn public_refused_for_identifiers_and_amounts() {
     assert_eq!(check("id"), Some("holds names or IDs"));
     assert_eq!(check("segment"), None);
     // No k-floor list is computed for a refused column.
-    assert!(public_values(&conn, "customers", "email", 1, &PeopleCount::rows()).is_err());
-    assert!(public_values(&conn, "customers", "credit_limit", 1, &PeopleCount::rows()).is_err());
+    assert!(public_values(
+        &conn,
+        "customers",
+        "email",
+        1,
+        &PeopleCount::rows(),
+        &KnownPeople::default()
+    )
+    .is_err());
+    assert!(public_values(
+        &conn,
+        "customers",
+        "credit_limit",
+        1,
+        &PeopleCount::rows(),
+        &KnownPeople::default()
+    )
+    .is_err());
 }
 
 fn mem(statuses: &[(&str, u32)]) -> rusqlite::Connection {
@@ -141,7 +157,15 @@ fn mem(statuses: &[(&str, u32)]) -> rusqlite::Connection {
 #[test]
 fn k_floor_counts() {
     let c = mem(&[("open", 12), ("paid", 30), ("disputed", 3)]);
-    let pv = public_values(&c, "t", "status", 10, &PeopleCount::rows()).unwrap();
+    let pv = public_values(
+        &c,
+        "t",
+        "status",
+        10,
+        &PeopleCount::rows(),
+        &KnownPeople::default(),
+    )
+    .unwrap();
     // M3 / R-18: `table.column` everywhere.
     assert_eq!(pv.column, "t.status");
     assert_eq!(pv.passing, vec!["open", "paid"]);
@@ -157,7 +181,15 @@ fn too_many_values_refused() {
         c.execute("INSERT INTO t (v) VALUES (?1)", [format!("v{i}")])
             .unwrap();
     }
-    let e = public_values(&c, "t", "v", 1, &PeopleCount::rows()).unwrap_err();
+    let e = public_values(
+        &c,
+        "t",
+        "v",
+        1,
+        &PeopleCount::rows(),
+        &KnownPeople::default(),
+    )
+    .unwrap_err();
     assert!(matches!(e, ShieldError::Source { .. }));
     let s = e.to_string();
     assert!(s.contains("too many values to be a category"));
@@ -279,7 +311,15 @@ fn sample_covers_the_whole_table() {
 #[test]
 fn k_floor_refuses_an_identifier_value() {
     let c = mem(&[("open", 20), ("paid", 20), ("010190-1234", 15)]);
-    let e = public_values(&c, "t", "status", 10, &PeopleCount::rows()).unwrap_err();
+    let e = public_values(
+        &c,
+        "t",
+        "status",
+        10,
+        &PeopleCount::rows(),
+        &KnownPeople::default(),
+    )
+    .unwrap_err();
     assert_eq!(
         e.to_string(),
         "snapshot, table t, column status: a value looks like a name, ID or contact detail"
@@ -347,8 +387,348 @@ fn public_refused_for_foreign_keys() {
             "{col}"
         );
         assert!(
-            public_values(&c, "invoices", col, 2, &PeopleCount::rows()).is_err(),
+            public_values(
+                &c,
+                "invoices",
+                col,
+                2,
+                &PeopleCount::rows(),
+                &KnownPeople::default()
+            )
+            .is_err(),
             "{col}"
         );
     }
+}
+
+/// Plan 49 review round 4 (H2): a value the firewall's form check would
+/// refuse never becomes a synthetic value: it is left out of `passing`.
+#[test]
+fn odd_form_values_are_not_passing() {
+    let c = mem(&[
+        ("open", 12),
+        ("2½ vær.", 12),
+        ("Bolig 50 m²", 12),
+        ("a\u{a0}b", 12),
+        ("so\u{ad}ft", 12),
+        ("Århus", 12),
+    ]);
+    let pv = public_values(
+        &c,
+        "t",
+        "status",
+        10,
+        &PeopleCount::rows(),
+        &KnownPeople::default(),
+    )
+    .unwrap();
+    assert_eq!(pv.passing, vec!["open", "Århus"]);
+    assert_eq!(pv.total_distinct, 6);
+}
+
+/// Red-team F-1 fixture: customers with first and last names (an entity),
+/// a `segment` column and a `cpr`. `segments` are (value, rows), each row
+/// a different customer `Zz<i> Qq<i>` unless the value says otherwise.
+fn people_db(segments: &[(&str, u32)]) -> (rusqlite::Connection, KnownPeople) {
+    use saiife_shield::schema::{ColumnInfo, EntitySpec, TableInfo};
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE customers (_rowid INTEGER PRIMARY KEY, id INTEGER, first_name TEXT, \
+         last_name TEXT, cpr TEXT, segment TEXT);",
+    )
+    .unwrap();
+    let mut id = 1;
+    // Customer 1 is the real person whose name is put into segments.
+    c.execute(
+        "INSERT INTO customers (id, first_name, last_name, cpr, segment) \
+         VALUES (1, 'Kjærstine', 'Bækgaard', '010190-1234', 'privat')",
+        [],
+    )
+    .unwrap();
+    // Customer 2 has a rare last name equal to a status-like word (M1).
+    c.execute(
+        "INSERT INTO customers (id, first_name, last_name, cpr, segment) \
+         VALUES (2, 'Ida', 'Erhverv', NULL, 'privat')",
+        [],
+    )
+    .unwrap();
+    id += 2;
+    for (s, n) in segments {
+        for _ in 0..*n {
+            c.execute(
+                "INSERT INTO customers (id, first_name, last_name, cpr, segment) \
+                 VALUES (?1, ?2, ?3, NULL, ?4)",
+                rusqlite::params![id, format!("Zz{id}"), format!("Qq{id}"), s],
+            )
+            .unwrap();
+            id += 1;
+        }
+    }
+    let col = |n: &str, class| ColumnInfo {
+        name: n.into(),
+        ty: ColType::Text,
+        class,
+        alias: None,
+    };
+    let t = TableInfo {
+        name: "customers".into(),
+        alias: None,
+        rows: 0,
+        columns: vec![
+            ColumnInfo {
+                name: "id".into(),
+                ty: ColType::Integer,
+                class: Identifier,
+                alias: None,
+            },
+            col("first_name", Identifier),
+            col("last_name", Identifier),
+            col("cpr", Identifier),
+            col("segment", Public),
+        ],
+    };
+    let e = EntitySpec {
+        table: "customers".into(),
+        key: "id".into(),
+        names: vec!["first_name".into(), "last_name".into()],
+        show: vec![],
+        word: "customer".into(),
+        word_da: "kunde".into(),
+    };
+    (c, KnownPeople::new(&[t], &[e]))
+}
+
+/// Red-team F-1 (rt-injection-10/-11): a person's full name held by >= k
+/// rows of a public column was a public value, so it rode in the schema of
+/// every envelope and was allow-listed. It is dropped from `passing`, in
+/// any order or look-alike spelling; honest values stay.
+#[test]
+fn a_person_name_is_never_a_public_value() {
+    let count = saiife_shield::public::people_count(
+        &saiife_shield::schema::TableInfo {
+            name: "customers".into(),
+            alias: None,
+            rows: 0,
+            columns: vec![],
+        },
+        Some("id"),
+        &[],
+    )
+    .unwrap();
+    let (c, people) = people_db(&[
+        ("erhverv", 12),
+        ("vip", 12),
+        // The real person's full name (rt-injection-10's poison).
+        ("Kjærstine Bækgaard", 12),
+        // Last name first, and an æ→ä look-alike.
+        ("Bækgaard Kjærstine", 12),
+        ("Kjärstine Bäkgaard", 12),
+        // A CPR-free name-shaped value whose first token is a built-in
+        // first name (the name lexicon).
+        ("Lasse Quorvik", 12),
+        // A first name and a last name of the dataset, of two people.
+        ("Ida Bækgaard", 12),
+        // Security review: 5+ tokens, a title, punctuation, a digit
+        // suffix, and a full name embedded among other words.
+        ("Dr Kjærstine Marie Bækgaard Holm", 12),
+        ("Bækgaard, Kjærstine!", 12),
+        ("Kjærstine Bækgaard2", 12),
+        ("Kunde Kjærstine Bækgaard VIP", 12),
+        ("Lasse Quorvik2", 12),
+        ("Hr. Lasse Quorvik Hansen Holm", 12),
+    ]);
+    let pv = public_values(&c, "customers", "segment", 10, &count, &people).unwrap();
+    assert_eq!(pv.passing, vec!["erhverv", "vip"]);
+    // Without the known people, only the name lexicon drops.
+    let pv = public_values(
+        &c,
+        "customers",
+        "segment",
+        10,
+        &count,
+        &KnownPeople::default(),
+    )
+    .unwrap();
+    assert!(pv.passing.iter().any(|v| v == "Kjærstine Bækgaard"));
+    assert!(!pv.passing.iter().any(|v| v == "Lasse Quorvik"));
+    // M1: a rare last name alone (`Erhverv`) does not drop the segment.
+    assert!(pv.passing.iter().any(|v| v == "erhverv"));
+}
+
+/// A one-column person store for the class tests: table `t` with the name
+/// column `col` (class `class`, TEXT) holding one real full name, and a
+/// public `seg` holding a look-alike of that name and an honest value on
+/// 12 rows each.
+fn one_name_column(
+    col: &str,
+    class: saiife_shield::schema::ColumnClass,
+) -> (rusqlite::Connection, KnownPeople) {
+    use saiife_shield::schema::{ColumnInfo, TableInfo};
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch(&format!(
+        "CREATE TABLE t (_rowid INTEGER PRIMARY KEY, \"{col}\" TEXT, seg TEXT);"
+    ))
+    .unwrap();
+    c.execute(
+        &format!("INSERT INTO t (\"{col}\", seg) VALUES ('Kjærstine Bækgaard', NULL)"),
+        [],
+    )
+    .unwrap();
+    for v in ["Kjärstine Bäkgaard", "erhverv"] {
+        for _ in 0..12 {
+            c.execute("INSERT INTO t (seg) VALUES (?1)", [v]).unwrap();
+        }
+    }
+    let t = TableInfo {
+        name: "t".into(),
+        alias: None,
+        rows: 0,
+        columns: vec![
+            ColumnInfo {
+                name: col.into(),
+                ty: ColType::Text,
+                class,
+                alias: None,
+            },
+            ColumnInfo {
+                name: "seg".into(),
+                ty: ColType::Text,
+                class: Public,
+                alias: None,
+            },
+        ],
+    };
+    (c, KnownPeople::new(&[t], &[]))
+}
+
+/// Security review (class gate) and red-team follow-up: the person values
+/// come from every non-Public TEXT column at least as strict as Identifier
+/// whatever its header (`col_7`), and from a column whose name says it
+/// holds names whatever its class. A look-alike of a name held there is
+/// never public.
+#[test]
+fn name_sources_do_not_depend_on_headers_or_identifier_class() {
+    for (col, class) in [
+        ("col_7", Identifier),
+        ("kontakt", Sensitive),
+        ("bemaerkning", FreeText),
+        ("name", Quasi),
+        ("navn", Sensitive),
+    ] {
+        let (c, people) = one_name_column(col, class);
+        let pv = public_values(&c, "t", "seg", 10, &PeopleCount::rows(), &people).unwrap();
+        assert_eq!(pv.passing, vec!["erhverv"], "{col} {class:?}");
+    }
+    // A Quasi first and last name column pair (no entity): the parts.
+    use saiife_shield::schema::{ColumnInfo, TableInfo};
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE t (_rowid INTEGER PRIMARY KEY, fornavn TEXT, efternavn TEXT, seg TEXT);
+         INSERT INTO t (fornavn, efternavn) VALUES ('Kjærstine', 'Bækgaard');",
+    )
+    .unwrap();
+    for v in ["Kjärstine Bäkgaard", "Dr Kjarstine Bakgaard2", "erhverv"] {
+        for _ in 0..12 {
+            c.execute("INSERT INTO t (seg) VALUES (?1)", [v]).unwrap();
+        }
+    }
+    let col = |n: &str, class| ColumnInfo {
+        name: n.into(),
+        ty: ColType::Text,
+        class,
+        alias: None,
+    };
+    let t = TableInfo {
+        name: "t".into(),
+        alias: None,
+        rows: 0,
+        columns: vec![
+            col("fornavn", Quasi),
+            col("efternavn", Quasi),
+            col("seg", Public),
+        ],
+    };
+    let people = KnownPeople::new(&[t], &[]);
+    let pv = public_values(&c, "t", "seg", 10, &PeopleCount::rows(), &people).unwrap();
+    assert_eq!(pv.passing, vec!["erhverv"]);
+}
+
+/// Owner fix-now rule (2026-12-04): a column guessed Sensitive or
+/// Identifier is never public, at any confidence; the unknown fallback
+/// (Sensitive 0.5) included, even when it is a small category. Only the
+/// Public and Quasi guesses go on to the k-floor.
+#[test]
+fn guessed_sensitive_or_identifier_is_never_public() {
+    use saiife_shield::public::{GUESSED_IDENTIFIER, GUESSED_SENSITIVE};
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch("CREATE TABLE t (_rowid INTEGER PRIMARY KEY, v TEXT, w TEXT)")
+        .unwrap();
+    // 30 values on 600 rows: a small category by count, but too many per
+    // row for the Public guess, so the unknown fallback.
+    for i in 0..600 {
+        c.execute(
+            "INSERT INTO t (v, w) VALUES (?1, ?2)",
+            [
+                format!("kind{}", i % 30),
+                ["a", "b", "c"][i % 3].to_string(),
+            ],
+        )
+        .unwrap();
+    }
+    let st = stats(&c, "t", "v", ColType::Text).unwrap();
+    let sm = sample(&c, "t", "v").unwrap();
+    let g = guess("v", ColType::Text, &st, &sm);
+    assert_eq!(
+        (g.class, g.reason),
+        (Sensitive, saiife_shield::classify::UNKNOWN)
+    );
+    assert_eq!(
+        public_refusal("v", ColType::Text, &st, &sm),
+        Some(GUESSED_SENSITIVE)
+    );
+    // A Public guess still passes; so does a Quasi one (by its name).
+    let st = stats(&c, "t", "w", ColType::Text).unwrap();
+    let sm = sample(&c, "t", "w").unwrap();
+    assert_eq!(guess("w", ColType::Text, &st, &sm).class, Public);
+    assert_eq!(public_refusal("w", ColType::Text, &st, &sm), None);
+    assert_eq!(guess("city", ColType::Text, &st, &sm).class, Quasi);
+    assert_eq!(public_refusal("city", ColType::Text, &st, &sm), None);
+    // Both messages say why, and that an override comes later.
+    for m in [GUESSED_SENSITIVE, GUESSED_IDENTIFIER] {
+        assert!(
+            m.starts_with("was guessed ") && m.contains("override"),
+            "{m}"
+        );
+    }
+}
+
+/// Red-team regression: `col_7` holds customers' first names (a greeting
+/// field), common enough to clear k = 10. No identifier check matches a
+/// bare first name, so it is guessed Sensitive (unknown) and refused,
+/// before any k-floor list is made.
+#[test]
+fn col_7_of_first_names_is_never_public() {
+    const NAMES: [&str; 20] = [
+        "Anna", "Mette", "Lars", "Jens", "Hanne", "Søren", "Kirsten", "Peter", "Birgitte", "Niels",
+        "Susanne", "Henrik", "Lene", "Michael", "Inge", "Thomas", "Marianne", "Rasmus", "Karen",
+        "Ole",
+    ];
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch("CREATE TABLE customers (_rowid INTEGER PRIMARY KEY, col_7 TEXT)")
+        .unwrap();
+    for i in 0..400 {
+        c.execute(
+            "INSERT INTO customers (col_7) VALUES (?1)",
+            [NAMES[i % NAMES.len()]],
+        )
+        .unwrap();
+    }
+    let st = stats(&c, "customers", "col_7", ColType::Text).unwrap();
+    let sm = sample(&c, "customers", "col_7").unwrap();
+    let g = guess("col_7", ColType::Text, &st, &sm);
+    assert!(matches!(g.class, Sensitive | Identifier), "{g:?}");
+    assert!(
+        public_refusal("col_7", ColType::Text, &st, &sm).is_some(),
+        "col_7 of first names must be refused"
+    );
 }

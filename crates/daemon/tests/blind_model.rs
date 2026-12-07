@@ -478,6 +478,7 @@ impl Fx {
                 synthetic_sha256: &self.synth_hash,
                 symbols: &[],
                 previous_method_sha256: None,
+                public: &[],
             },
         }
     }
@@ -551,7 +552,7 @@ fn pin_envelope() -> Envelope {
 
 /// The SYSTEM_PROMPT is pinned by its hash; the body around it by bytes.
 const PROMPT_SHA256: &str =
-    "sha256:7f86f4190edc8395d23fd460fe9f1f00d63fa0b5bf26b5a5210db066b3a1559c";
+    "sha256:13603b2582f81794dbaf3913c396587703e889fdcc4509aeb85fc64ac90b24ec";
 
 const PINNED_BODY: &str = concat!(
     r#"{"model":"claude-opus-5-5","max_tokens":16000,"system":<SYSTEM>,"#,

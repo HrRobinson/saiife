@@ -33,6 +33,7 @@ use saiife_shield::dataset::{
     MANIFEST_VERSION,
 };
 use saiife_shield::index::{read_allow, KnownIndex, ALLOW_FILE};
+use saiife_shield::lang::NumberLocale;
 use saiife_shield::lexicon::Lexicon;
 use saiife_shield::methods::MethodStore;
 use saiife_shield::ner::{DetectError, NameDetector, SpanLabel};
@@ -392,6 +393,14 @@ pub async fn revoke(
     let mut a = Map::new();
     a.insert("revoked".into(), Value::Bool(true));
     Ok(Value::Object(a))
+}
+
+/// Plan 49 R49-5: the dataset's `number_locale` in the policy in force
+/// (`"da"`/`"en"`, validated at load); absent or unknown is `None` (the
+/// user is asked). The user's remembered locale comes first (plan 49 T9).
+pub(crate) fn number_locale(ctx: &Ctx, name: &DatasetName) -> Option<NumberLocale> {
+    let (cfg, _) = policy_dataset(ctx, name)?;
+    NumberLocale::parse(cfg.number_locale.as_deref()?)
 }
 
 /// The dataset in the policy in force, and its `k`.

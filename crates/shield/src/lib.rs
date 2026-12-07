@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod answer;
+pub mod bind;
 pub mod calc;
 pub mod calc_proto;
 pub mod checker;
@@ -18,6 +19,7 @@ pub mod lexicon;
 pub mod methods;
 pub mod ner;
 pub mod ner_proto;
+pub mod nicknames;
 pub mod norm;
 pub mod plan;
 pub mod preview;

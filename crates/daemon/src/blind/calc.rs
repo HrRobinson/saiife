@@ -489,6 +489,7 @@ mod tests {
                 truncated: false,
                 ms: 3,
                 row_band: "1-9".into(),
+                tie_at_cut: None,
             },
             confinement: ConfinementInfo {
                 landlock_abi: 6,
@@ -527,6 +528,7 @@ mod tests {
                 truncated: false,
                 ms: 0,
                 row_band: String::new(),
+                tie_at_cut: None,
             },
             confinement: ConfinementInfo {
                 landlock_abi: 0,

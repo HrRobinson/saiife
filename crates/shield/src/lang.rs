@@ -1224,6 +1224,162 @@ fn int_literal(d: Decimal) -> Option<i64> {
 /// The reason a number is refused under ruling P-27.
 pub const AMBIGUOUS_NUMBER: &str = "ambiguous number; write 10 000 or pass --lang";
 
+/// Plan 49 R49-5: how an ambiguous grouping (`10.000`, `10,000`) reads: by
+/// the Danish convention (`.` groups thousands, `,` is the decimal mark) or
+/// the English one. Set per dataset (`number_locale`) or per user; never
+/// guessed from the detected language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NumberLocale {
+    Da,
+    En,
+}
+
+impl NumberLocale {
+    /// `"da"` or `"en"` (the policy's spelling); anything else is `None`.
+    pub fn parse(s: &str) -> Option<NumberLocale> {
+        match s {
+            "da" => Some(NumberLocale::Da),
+            "en" => Some(NumberLocale::En),
+            _ => None,
+        }
+    }
+
+    /// The locale of a language given explicitly (`--lang`).
+    pub fn of(lang: Lang) -> NumberLocale {
+        match lang {
+            Lang::Da => NumberLocale::Da,
+            Lang::En => NumberLocale::En,
+        }
+    }
+
+    /// The locale in which separator `sep` (`.` or `,`) groups thousands.
+    pub fn grouping_with(sep: u8) -> NumberLocale {
+        if sep == b'.' {
+            NumberLocale::Da
+        } else {
+            NumberLocale::En
+        }
+    }
+}
+
+/// Per separator, how an ambiguous grouping reads: `Some(true)` groups
+/// thousands, `Some(false)` is the decimal mark, `None` is not decided.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Readings {
+    pub dot: Option<bool>,
+    pub comma: Option<bool>,
+}
+
+impl Readings {
+    /// Both separators decided by `locale`; `None` decides nothing.
+    pub fn of(locale: Option<NumberLocale>) -> Readings {
+        match locale {
+            Some(NumberLocale::Da) => Readings {
+                dot: Some(true),
+                comma: Some(false),
+            },
+            Some(NumberLocale::En) => Readings {
+                dot: Some(false),
+                comma: Some(true),
+            },
+            None => Readings::default(),
+        }
+    }
+
+    pub fn get(self, sep: u8) -> Option<bool> {
+        if sep == b'.' {
+            self.dot
+        } else {
+            self.comma
+        }
+    }
+
+    pub fn set(&mut self, sep: u8, grouping: bool) {
+        if sep == b'.' {
+            self.dot = Some(grouping);
+        } else {
+            self.comma = Some(grouping);
+        }
+    }
+
+    /// Every undecided separator set to `grouping`.
+    pub fn or_all(self, grouping: bool) -> Readings {
+        Readings {
+            dot: self.dot.or(Some(grouping)),
+            comma: self.comma.or(Some(grouping)),
+        }
+    }
+}
+
+/// An ambiguous grouping in a text (R49-5): the digit run's byte span and
+/// its two readings, grouping (`10.000` = 10000) and decimal (= 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ambiguous {
+    pub start: usize,
+    pub end: usize,
+    pub grouping: Decimal,
+    pub decimal: Decimal,
+}
+
+/// The two readings of the ambiguous run at `i` (see
+/// [`ambiguous_grouping`]): (separator, grouping, decimal).
+fn ambiguous_values(text: &str, i: usize) -> Option<(u8, Decimal, Decimal)> {
+    let b = text.as_bytes();
+    let n = digits_at(b, i);
+    let sep = *b.get(i + n)?;
+    let first = text.get(i..i + n)?;
+    let three = text.get(i + n + 1..i + n + 4)?;
+    let g = Decimal::parse_plain(&format!("{first}{three}"))?;
+    let d = Decimal::parse_plain(&format!("{first}.{three}"))?;
+    Some((sep, g, d))
+}
+
+/// The canonical form of a value read from an ambiguous number (R49-5),
+/// in `lang`: no trailing zeros; en `10,000.5`, da `10 000,5` (a space
+/// groups, so the Danish form is never ambiguous again).
+pub fn canonical_number(d: Decimal, lang: Lang) -> String {
+    let mut d = d;
+    while d.scale > 0 && d.units % 10 == 0 {
+        d.units /= 10;
+        d.scale -= 1;
+    }
+    let (group, point) = match lang {
+        Lang::En => (',', '.'),
+        Lang::Da => (' ', ','),
+    };
+    let plain = d.to_plain();
+    let (neg, rest) = match plain.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, plain.as_str()),
+    };
+    let (int, frac) = match rest.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (rest, None),
+    };
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    let n = int.len();
+    for (k, c) in int.chars().enumerate() {
+        if k > 0 && (n - k).is_multiple_of(3) {
+            out.push(group);
+        }
+        out.push(c);
+    }
+    if let Some(f) = frac {
+        out.push(point);
+        out.push_str(f);
+    }
+    out
+}
+
+/// How [`literals`] treats an ambiguous grouping no [`Readings`] decide:
+/// refuse it, or (for [`find_ambiguous`] and the parameterizer's
+/// provisional pass) record it and read it as a grouping.
+type Seen<'a> = Option<&'a mut Vec<Ambiguous>>;
+
 /// Ruling P-27: `10,000` / `10.000` (1-3 digits, one `,` or `.`, exactly
 /// three digits, nothing more) reads as ten thousand in one language and as
 /// ten in the other. `end` is where [`scan_digits`] stopped.
@@ -1268,14 +1424,47 @@ fn digit_literal(
     lang: Lang,
     prefix_cur: Option<&'static str>,
     span_start: usize,
-    detected: bool,
+    readings: Readings,
+    seen: &mut Seen<'_>,
 ) -> Result<(usize, Literal), LiteralError> {
-    let (end, mut value, grouped) =
-        scan_digits(text, i, lang).map_err(|(s, e)| lit_err(s, e, "bad digit grouping"))?;
-    if detected && ambiguous_grouping(text, i, end) {
-        return Err(lit_err(span_start, end, AMBIGUOUS_NUMBER));
-    }
-    let digits_len = end - i;
+    // R49-3: `½`, `1½`, `2¾` are amounts.
+    let (end, mut value, grouped, digits_len) = if let Some((fe, fv)) = fraction_at(text, i) {
+        (fe, fv, false, 0)
+    } else {
+        let (end, mut value, mut grouped) =
+            scan_digits(text, i, lang).map_err(|(s, e)| lit_err(s, e, "bad digit grouping"))?;
+        // R49-5: an ambiguous grouping reads by `readings` only (an
+        // explicit language, a locale or the user's answer); never by the
+        // detected language.
+        if ambiguous_grouping(text, i, end) {
+            let (sep, g, d) = ambiguous_values(text, i)
+                .ok_or_else(|| lit_err(span_start, end, AMBIGUOUS_NUMBER))?;
+            let as_grouping = match (readings.get(sep), seen.as_deref_mut()) {
+                (Some(x), _) => x,
+                (None, Some(v)) => {
+                    v.push(Ambiguous {
+                        start: i,
+                        end,
+                        grouping: g,
+                        decimal: d,
+                    });
+                    true
+                }
+                (None, None) => return Err(lit_err(span_start, end, AMBIGUOUS_NUMBER)),
+            };
+            (value, grouped) = if as_grouping { (g, true) } else { (d, false) };
+        }
+        match fraction_at(text, end) {
+            Some((fe, fv)) => {
+                let v = (end - i == digits_at(text.as_bytes(), i))
+                    .then(|| add_fraction(value, fv))
+                    .flatten()
+                    .ok_or_else(|| lit_err(span_start, fe, NON_ASCII_DIGIT))?;
+                (fe, v, false, 0)
+            }
+            None => (end, value, grouped, end - i),
+        }
+    };
     let mut end = end;
     let mut currency: Option<&'static str> = prefix_cur;
     let mut scaled = false;
@@ -1388,8 +1577,8 @@ fn word_literal(text: &str, i: usize, lang: Lang) -> Option<(usize, Literal)> {
 /// its byte span. A literal that does not parse refuses the question.
 ///
 /// `lang` was given explicitly (`--lang`): `10,000` and `10.000` read by its
-/// decimal mark. Use [`find_literals_detected`] when `lang` came from
-/// [`detect_lang`].
+/// decimal mark ([`find_literals_with`] and the locale of `lang`). Use
+/// [`find_literals_detected`] when `lang` came from [`detect_lang`].
 ///
 /// Ruling P-29: a digit run glued to a word (`address2`, `B2B`, `abc12`:
 /// a letter right before it, or a letter right after it other than the
@@ -1397,7 +1586,7 @@ fn word_literal(text: &str, i: usize, lang: Lang) -> Option<(usize, Literal)> {
 /// word) is not a literal; it stays text (the firewall's allow-list word
 /// exemption applies to it, and any other glued digit is a `number` hit).
 pub fn find_literals(text: &str, lang: Lang) -> Result<Vec<LiteralSpan>, LiteralError> {
-    literals(text, lang, false)
+    find_literals_with(text, lang, Some(NumberLocale::of(lang)))
 }
 
 /// [`find_literals`] for a language [`detect_lang`] chose (ruling P-27): a
@@ -1405,13 +1594,65 @@ pub fn find_literals(text: &str, lang: Lang) -> Result<Vec<LiteralSpan>, Literal
 /// first group of 1-3 digits (`10,000`, `1.500`) is ambiguous and refused
 /// ([`AMBIGUOUS_NUMBER`]), never read as a guess.
 pub fn find_literals_detected(text: &str, lang: Lang) -> Result<Vec<LiteralSpan>, LiteralError> {
-    literals(text, lang, true)
+    find_literals_with(text, lang, None)
 }
 
-fn literals(text: &str, lang: Lang, detected: bool) -> Result<Vec<LiteralSpan>, LiteralError> {
-    // Fail closed: a digit this parser cannot read is never passed through.
-    if let Some(&(st, en)) = non_ascii_numeric_runs(text).first() {
-        return Err(lit_err(st, en, "non-ASCII digit"));
+/// Plan 49 R49-5: [`find_literals`] with the number locale that reads an
+/// ambiguous grouping (`10.000`: one `.` or `,`, exactly three digits after
+/// it, 1-3 before). `None`: such a number refuses with
+/// [`AMBIGUOUS_NUMBER`] (the caller asks the user). An unambiguous form
+/// (`10.000,50`, `12,345.67`, `10 000`) reads the same in every locale. The
+/// caller maps an explicit language to its locale.
+pub fn find_literals_with(
+    text: &str,
+    lang: Lang,
+    locale: Option<NumberLocale>,
+) -> Result<Vec<LiteralSpan>, LiteralError> {
+    literals(text, lang, Readings::of(locale), &mut None)
+}
+
+/// [`find_literals`] with a reading per separator. With `seen`, an
+/// undecided ambiguous grouping is recorded there and read as a grouping
+/// (the parameterizer's provisional pass); without, it refuses.
+pub fn find_literals_read(
+    text: &str,
+    lang: Lang,
+    readings: Readings,
+    seen: Option<&mut Vec<Ambiguous>>,
+) -> Result<Vec<LiteralSpan>, LiteralError> {
+    let mut seen = seen;
+    literals(text, lang, readings, &mut seen)
+}
+
+/// Plan 49 R49-5: the ambiguous groupings of `text` that a literal holds,
+/// in order, each with both readings. Read in the detected language; a
+/// text that does not parse lists those found before the bad literal.
+pub fn find_ambiguous(text: &str) -> Vec<Ambiguous> {
+    let mut v = Vec::new();
+    let _ = literals(
+        text,
+        detect_lang(text),
+        Readings::default(),
+        &mut Some(&mut v),
+    );
+    v
+}
+
+fn literals(
+    text: &str,
+    lang: Lang,
+    readings: Readings,
+    seen: &mut Seen<'_>,
+) -> Result<Vec<LiteralSpan>, LiteralError> {
+    // Fail closed: a digit this parser cannot read is never passed through
+    // (R49-3: a `²`/`³` inside a unit token and a lone or glued vulgar
+    // fraction are read).
+    let units = unit_spans(text);
+    if let Some(&(st, en)) = non_ascii_numeric_runs(text)
+        .iter()
+        .find(|&&(s, e)| !inside_any(&units, s, e) && !fraction_ok(text, s, e))
+    {
+        return Err(lit_err(st, en, NON_ASCII_DIGIT));
     }
     let mut out = Vec::new();
     let mut i = 0;
@@ -1423,6 +1664,11 @@ fn literals(text: &str, lang: Lang, detected: bool) -> Result<Vec<LiteralSpan>, 
         let starts_word = c.is_alphabetic() && word_start(text, i);
         if c.is_alphabetic() && !starts_word {
             i += w;
+            continue;
+        }
+        // R49-3: a unit token (`m2`, `km²`) is a unit, not a number.
+        if let Some(e) = starts_word.then(|| unit_at(text, i)).flatten() {
+            i = e;
             continue;
         }
         // P-29: a digit glued to the letter before it stays text.
@@ -1441,8 +1687,12 @@ fn literals(text: &str, lang: Lang, detected: bool) -> Result<Vec<LiteralSpan>, 
             .then(|| currency_prefix(text, i))
             .flatten()
         {
-            let (end, lit) = digit_literal(text, p, lang, Some(cur), i, detected)?;
+            let mark = seen.as_ref().map_or(0, |v| v.len());
+            let (end, lit) = digit_literal(text, p, lang, Some(cur), i, readings, seen)?;
             if glued_after(text, end) {
+                if let Some(v) = seen.as_deref_mut() {
+                    v.truncate(mark);
+                }
                 // P-29: the currency stays text with the glued run.
                 i = glued_end(text, p);
                 continue;
@@ -1451,9 +1701,13 @@ fn literals(text: &str, lang: Lang, detected: bool) -> Result<Vec<LiteralSpan>, 
             i = end;
             continue;
         }
-        if c.is_ascii_digit() {
-            let (end, lit) = digit_literal(text, i, lang, None, i, detected)?;
+        if c.is_ascii_digit() || vulgar(c).is_some() {
+            let mark = seen.as_ref().map_or(0, |v| v.len());
+            let (end, lit) = digit_literal(text, i, lang, None, i, readings, seen)?;
             if glued_after(text, end) {
+                if let Some(v) = seen.as_deref_mut() {
+                    v.truncate(mark);
+                }
                 // P-29: `12abc` stays text.
                 i = glued_end(text, i);
                 continue;
@@ -1495,6 +1749,15 @@ pub fn find_numbers(text: &str, lang: Lang) -> Vec<(usize, usize, Decimal)> {
         if c.is_ascii_digit() {
             match scan_digits(text, i, lang) {
                 Ok((mut end, mut value, _)) => {
+                    // `1½`: one number.
+                    if let Some((fe, fv)) = fraction_at(text, end) {
+                        if end - i == digits_at(b, i) {
+                            if let Some(v) = add_fraction(value, fv) {
+                                value = v;
+                                end = fe;
+                            }
+                        }
+                    }
                     match attached_suffix(text, end) {
                         Some((e, Suffix::Pow(p))) => match mul_pow10(value, p) {
                             Some(v) => {
@@ -1534,7 +1797,11 @@ pub fn find_numbers(text: &str, lang: Lang) -> Vec<(usize, usize, Decimal)> {
         if c.is_numeric() {
             // non-ASCII numeric run (ASCII digits were handled above)
             let e = non_ascii_run_end(text, i);
-            if let Some(v) = folded_value(&text[i..e]) {
+            if let Some(v) = folded_value(&text[i..e]).or_else(|| {
+                fraction_at(text, i)
+                    .filter(|&(fe, _)| fe == e)
+                    .map(|(_, v)| v)
+            }) {
                 out.push((i, e, v));
             }
             i = e;
@@ -1542,6 +1809,10 @@ pub fn find_numbers(text: &str, lang: Lang) -> Vec<(usize, usize, Decimal)> {
         }
         if c.is_alphabetic() {
             let (_, we) = word_at(text, i).unwrap_or((i, i + w));
+            if let Some(e) = unit_at(text, i) {
+                i = e;
+                continue;
+            }
             if word_start(text, i) {
                 if let Some((end, v)) = number_words(lang).parse_at(text, i) {
                     out.push((i, end, v));
@@ -1601,6 +1872,690 @@ pub fn find_unreadable_numerics(text: &str) -> Vec<(usize, usize)> {
         .into_iter()
         .filter(|&(s, e)| folded_value(&text[s..e]).is_none())
         .collect()
+}
+
+// ------------------------------------------------- plan 49 R49-3: units ----
+
+/// The reason a numeric character the parser cannot read refuses.
+pub const NON_ASCII_DIGIT: &str = "non-ASCII digit";
+
+/// R49-3: the closed list of unit tokens. A whole token of this list (any
+/// case) is a unit, not a number, for [`find_literals`], [`find_numbers`]
+/// and the firewall's number scan.
+pub const UNIT_TOKENS: &[&str] = &[
+    "m2", "m3", "km2", "cm2", "cm3", "dm3", "m²", "m³", "km²", "cm²", "cm³", "dm³",
+];
+
+/// True when `word` is a unit token of [`UNIT_TOKENS`], in any case.
+pub fn is_unit_token(word: &str) -> bool {
+    UNIT_TOKENS.contains(&word.to_lowercase().as_str())
+}
+
+/// End of the run of letters and digits (including `²`) starting at `i`.
+fn alnum_end(text: &str, i: usize) -> usize {
+    let n: usize = text
+        .get(i..)
+        .unwrap_or("")
+        .chars()
+        .take_while(|c| c.is_alphanumeric())
+        .map(char::len_utf8)
+        .sum();
+    i + n
+}
+
+/// The end of a whole unit token starting at `i`: no letter or digit right
+/// before or after it (`10m2` and `m2x` are no unit).
+fn unit_at(text: &str, i: usize) -> Option<usize> {
+    if !text.is_char_boundary(i) || prev_char(text, i).is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    let e = alnum_end(text, i);
+    (e > i && is_unit_token(text.get(i..e)?)).then_some(e)
+}
+
+/// Every whole unit token in the text, as byte spans.
+pub fn unit_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(c) = text.get(i..).and_then(|t| t.chars().next()) {
+        if c.is_alphanumeric() {
+            let e = alnum_end(text, i);
+            if unit_at(text, i) == Some(e) {
+                out.push((i, e));
+            }
+            i = e;
+        } else {
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
+/// `²` → `2` and `³` → `3` inside unit tokens only; everything else as is.
+pub fn fold_units(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (a, b) in unit_spans(text) {
+        out.push_str(&text[at..a]);
+        out.extend(text[a..b].chars().map(|c| match c {
+            '²' => '2',
+            '³' => '3',
+            c => c,
+        }));
+        at = b;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn inside_any(spans: &[(usize, usize)], s: usize, e: usize) -> bool {
+    spans.iter().any(|&(a, b)| a <= s && e <= b)
+}
+
+// --------------------------------------------- plan 49 R49-3: fractions ----
+
+/// The value of a vulgar fraction `½`, `¼` or `¾`.
+fn vulgar(c: char) -> Option<Decimal> {
+    let (units, scale) = match c {
+        '½' => (5, 1),
+        '¼' => (25, 2),
+        '¾' => (75, 2),
+        _ => return None,
+    };
+    Some(Decimal { units, scale })
+}
+
+/// A vulgar fraction at `i`: its end and value.
+fn fraction_at(text: &str, i: usize) -> Option<(usize, Decimal)> {
+    let c = text.get(i..)?.chars().next()?;
+    Some((i + c.len_utf8(), vulgar(c)?))
+}
+
+/// `int + f` for an integer `int`, exact.
+fn add_fraction(int: Decimal, f: Decimal) -> Option<Decimal> {
+    if int.scale != 0 {
+        return None;
+    }
+    let units = int
+        .units
+        .checked_mul(10i128.checked_pow(u32::from(f.scale))?)?
+        .checked_add(f.units)?;
+    Some(Decimal {
+        units,
+        scale: f.scale,
+    })
+}
+
+/// The non-ASCII numeric run `s..e` is one vulgar fraction, alone or glued
+/// to a plain digit run (`1½`), with no letter, digit or decimal mark around
+/// the whole (`x½`, `½2`, `1,5½` refuse).
+fn fraction_ok(text: &str, s: usize, e: usize) -> bool {
+    if fraction_at(text, s).map(|x| x.0) != Some(e) {
+        return false;
+    }
+    let b = text.as_bytes();
+    let mut p = s;
+    while p > 0 && b[p - 1].is_ascii_digit() {
+        p -= 1;
+    }
+    let before_ok = prev_char(text, p).is_none_or(|c| !c.is_alphanumeric())
+        && !(p < s && matches!(prev_char(text, p), Some('.' | ',')));
+    let after_ok = text
+        .get(e..)
+        .and_then(|t| t.chars().next())
+        .is_none_or(|c| !c.is_alphanumeric());
+    before_ok && after_ok
+}
+
+// ---------------------------------------------- plan 49 R49-3: ordinals ----
+
+/// Ordinal number words, English and Danish (first..twelfth, twentieth,
+/// hundredth, første..tolvte: those the number lexers know). Review round 3: always a number unless a period or
+/// date literal holds it.
+#[rustfmt::skip]
+pub const ORDINAL_WORDS: &[&str] = &[
+    "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+    "tenth", "eleventh", "twelfth", "twentieth", "hundredth", "første", "anden", "andet",
+    "tredje", "fjerde", "femte", "sjette", "syvende", "ottende", "niende", "tiende", "ellevte",
+    "tolvte",
+];
+
+/// Review round 3: a Unicode format character (general category Cf: soft
+/// hyphen, zero-width space and joiners, word joiner, BOM, bidi controls,
+/// tags, ...). Such a character can hide a word from every lexical check.
+pub fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// The app/daemon signable charset (owner decision 5, 2026-12-02): the
+/// exact ranges of `shown` in `crates/touch/src/showable.rs` (branch
+/// `daemon-app-approvals`, saiife PR #53): Basic Latin printable, the
+/// Latin-1 letters U+00C0..U+00FF except `×` (U+D7) and `÷` (U+F7), and
+/// Latin Extended-A U+0100..U+017F. Duplicated here until #53 merges;
+/// keep the two in step (`signable_ranges_match_showable` pins them).
+pub const SIGNABLE_RANGES: &[(char, char)] = &[
+    ('\u{21}', '\u{7E}'),
+    ('\u{C0}', '\u{D6}'),
+    ('\u{D8}', '\u{F6}'),
+    ('\u{F8}', '\u{17F}'),
+];
+
+/// Letters inside [`SIGNABLE_RANGES`] that still never leave: plain
+/// look-alikes of an ASCII letter that NFKC keeps (`ı` U+0131 in `fırst`,
+/// `ĸ` U+0138 in `ĸvartal`). They would hide a number or period word from
+/// every lexical check. (`ſ`, `Ĳ`, `ŉ`, `Ŀ` are refused by the NFKC rule
+/// of [`char_form_ok`].)
+const LOOK_ALIKES: &[char] = &['\u{131}', '\u{138}'];
+
+/// In the signable charset ([`SIGNABLE_RANGES`]).
+pub fn signable_char(c: char) -> bool {
+    SIGNABLE_RANGES.iter().any(|&(a, b)| (a..=b).contains(&c))
+}
+
+/// Review round 4, made an allowlist by owner decision 2026-12-03: one
+/// character of outgoing free text is in form only when it is in the
+/// app/daemon signable text charset (`showable_text` in
+/// `crates/touch/src/showable.rs`: the plain space and
+/// [`SIGNABLE_RANGES`]: printable ASCII, the Latin-1 letters without `×`
+/// `÷`, Latin Extended-A), is not one of the [`LOOK_ALIKES`] (`ı`, `ĸ`),
+/// and is NFKC on its own (so `ſ` `Ĳ` `ŉ` `Ŀ` refuse). Nothing else
+/// leaves: no other whitespace (tab, line break, NBSP, U+1680: the
+/// parameterizer folds whitespace to `' '`), no symbol or punctuation
+/// outside ASCII (`€`, `–`, `°`, `«`, `ª`, `µ`), no format, control or
+/// combining character, no Latin Extended-B or Additional, Greek or
+/// Cyrillic.
+pub fn char_form_ok(c: char) -> bool {
+    c == ' '
+        || (signable_char(c)
+            && !LOOK_ALIKES.contains(&c)
+            && unicode_normalization::UnicodeNormalization::nfkc(std::iter::once(c))
+                .eq(std::iter::once(c)))
+}
+
+/// Words the question parser and the firewall read by spelling, besides
+/// the number words: relative periods, row-count and order words.
+#[rustfmt::skip]
+const KEYWORDS: &[&str] = &[
+    "this", "dette", "denne", "indeværende", "last", "sidste", "forrige", "next", "næste",
+    "previous", "first", "top", "bottom", "by", "efter", "percent", "procent", "kr", "kroner",
+];
+
+/// A letter folded to ASCII for the disguise check: marks dropped (NFKD),
+/// lower case, the stroke and ligature letters spelled out. With `da`
+/// false, `æ` `ø` `å` fold too.
+fn fold_word(w: &str, da: bool) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    let mut out = String::new();
+    for c in w.chars().flat_map(char::to_lowercase) {
+        if da && matches!(c, 'æ' | 'ø' | 'å') {
+            out.push(c);
+            continue;
+        }
+        let s = match c {
+            'ł' | 'ŀ' => "l",
+            'đ' | 'ð' => "d",
+            'ħ' => "h",
+            'ŧ' => "t",
+            'ŋ' => "n",
+            'ı' => "i",
+            'ĸ' => "k",
+            'œ' => "oe",
+            'ĳ' => "ij",
+            'ſ' => "s",
+            'ø' => "o",
+            'æ' => "ae",
+            'ß' => "ss",
+            'þ' => "th",
+            _ => {
+                out.extend(
+                    std::iter::once(c)
+                        .nfkd()
+                        .filter(|d| !unicode_normalization::char::is_combining_mark(*d)),
+                );
+                continue;
+            }
+        };
+        out.push_str(s);
+    }
+    out
+}
+
+/// A word the parsers read by spelling: a number or ordinal word (English
+/// or Danish), a period, scale, unit or keyword.
+fn lexical_word(w: &str) -> bool {
+    use crate::question::{
+        ORDINAL_UNITS, PERIOD_CODES, RANGE_JOINS, ROW_COUNT_AFTER_DA, ROW_COUNT_AFTER_EN,
+        ROW_COUNT_TIME, SCALE_WORDS, SPLIT_WORDS,
+    };
+    number_words(Lang::En).is_number_word(w)
+        || number_words(Lang::Da).is_number_word(w)
+        || [
+            KEYWORDS,
+            ORDINAL_WORDS,
+            ORDINAL_UNITS,
+            PERIOD_CODES,
+            RANGE_JOINS,
+            ROW_COUNT_AFTER_DA,
+            ROW_COUNT_AFTER_EN,
+            ROW_COUNT_TIME,
+            SCALE_WORDS,
+            SPLIT_WORDS,
+            UNIT_TOKENS,
+        ]
+        .iter()
+        .any(|l| l.contains(&w))
+}
+
+/// Review of owner decision 5 (I1): the words of `s` (runs of letters)
+/// that are no lexical word as written but whose non-ASCII letters fold
+/// to one (`ŧwo`, `fíve`, `łast`, `FİVE`, `ħundred`): each would read to
+/// the planner as the word it hides from every lexical check. Byte spans.
+pub fn disguised_words(s: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, c) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
+        match (c.is_alphabetic(), start) {
+            (true, None) => start = Some(i),
+            (false, Some(a)) => {
+                start = None;
+                let w = &s[a..i];
+                if w.is_ascii() {
+                    continue;
+                }
+                let lw = w.to_lowercase();
+                if lexical_word(&lw) {
+                    continue;
+                }
+                if [fold_word(w, true), fold_word(w, false)]
+                    .iter()
+                    .any(|f| *f != lw && lexical_word(f))
+                {
+                    out.push((a, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Review round 4: THE text-form rule, shared by the outgoing firewall
+/// (`text_form` hits) and the parameterizer (which refuses a draft locally
+/// rather than send one the firewall blocks). `None` when the text is in
+/// form; otherwise the byte span of the first character out of form, or
+/// the whole text when only the text as a whole is not NFKC.
+pub fn text_form_bad(s: &str) -> Option<(usize, usize)> {
+    if let Some((i, c)) = s.char_indices().find(|&(_, c)| !char_form_ok(c)) {
+        return Some((i, i + c.len_utf8()));
+    }
+    if let Some(&w) = disguised_words(s).first() {
+        return Some(w);
+    }
+    (!unicode_normalization::is_nfkc(s)).then_some((0, s.len()))
+}
+
+// ------------------------------------------------ plan 49 R49-3: periods ----
+
+/// A quarter or a half-year by its number (which may be out of range in a
+/// period [`find_open_periods`] found: `Q5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeriodKind {
+    Quarter(u8),
+    Half(u8),
+}
+
+impl PeriodKind {
+    fn period(self) -> (Period, u32) {
+        match self {
+            PeriodKind::Quarter(n) => (Period::Quarter, u32::from(n)),
+            PeriodKind::Half(n) => (Period::Half, u32::from(n)),
+        }
+    }
+
+    /// True for `Quarter(1..=4)` and `Half(1..=2)`.
+    pub fn is_valid(self) -> bool {
+        match self {
+            PeriodKind::Quarter(n) => (1..=4).contains(&n),
+            PeriodKind::Half(n) => (1..=2).contains(&n),
+        }
+    }
+
+    /// `Q3`, `H2`.
+    pub fn code(self) -> String {
+        match self {
+            PeriodKind::Quarter(n) => format!("Q{n}"),
+            PeriodKind::Half(n) => format!("H{n}"),
+        }
+    }
+
+    /// The fixed reason a bad number or year refuses: `not a quarter`,
+    /// `not a half-year`.
+    pub fn why(self) -> &'static str {
+        match self {
+            PeriodKind::Quarter(_) => "not a quarter",
+            PeriodKind::Half(_) => "not a half-year",
+        }
+    }
+
+    /// The period in `year` as a `DateRange`; `None` for a bad number or a
+    /// year outside 1000..=9998.
+    pub fn range(self, year: u32) -> Option<Literal> {
+        let (unit, n) = self.period();
+        unit.range(year, n, 0, 0).ok()
+    }
+}
+
+/// A year-less period in a question: its byte span and kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPeriod {
+    pub start: usize,
+    pub end: usize,
+    pub kind: PeriodKind,
+}
+
+/// The period word at `i` (`quarter`, `kvartal`, `half`, `halvår`,
+/// `halvdel`): its end and unit.
+fn period_word_at(text: &str, i: usize) -> Option<(usize, Period)> {
+    let (ws, we) = word_at(text, i)?;
+    let p = Period::word(&text[ws..we].to_lowercase())?;
+    (!glued_after(text, we) && !text[we..].starts_with(|c: char| c.is_ascii_digit()))
+        .then_some((we, p))
+}
+
+/// A year after a period ending at `end`: `/2026`, `-2026`, ` 2026`,
+/// ` of 2026`, ` af 2026`.
+fn year_follows(text: &str, end: usize) -> bool {
+    let mut p = end;
+    if matches!(text.as_bytes().get(p), Some(b'/' | b'-')) {
+        p += 1;
+    }
+    let q = skip_ws(text, p);
+    year_at(text, q).is_some() || (q > p && year_at(text, skip_of(text, q)).is_some())
+}
+
+/// A period-shaped form with no year at `i`: `Q3`, `H1`, `3. kvartal`,
+/// `3rd quarter`, `første kvartal`, `second half`. The number may be out of
+/// range (`Q5`).
+fn open_period_at(text: &str, i: usize) -> Option<(usize, PeriodKind)> {
+    if !text.is_char_boundary(i) || prev_char(text, i).is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    let b = text.as_bytes();
+    let kind = |p: Period, n: u32| {
+        let n = u8::try_from(n).ok()?;
+        Some(match p {
+            Period::Quarter => PeriodKind::Quarter(n),
+            Period::Half => PeriodKind::Half(n),
+        })
+    };
+    // `Q3`, `h2`: one letter and one digit, a whole token.
+    if let (Some(l), Some(d)) = (b.get(i), b.get(i + 1)) {
+        let unit = match l {
+            b'Q' | b'q' => Some(Period::Quarter),
+            b'H' | b'h' => Some(Period::Half),
+            _ => None,
+        };
+        if let Some(unit) = unit {
+            if d.is_ascii_digit() && alnum_end(text, i) == i + 2 {
+                return Some((i + 2, kind(unit, u32::from(d - b'0'))?));
+            }
+            return None;
+        }
+    }
+    // `3. kvartal`, `3rd quarter`.
+    if b.get(i).is_some_and(u8::is_ascii_digit) {
+        let n = digits_at(b, i);
+        if n > 2 || matches!(prev_char(text, i), Some('.' | ',')) {
+            return None;
+        }
+        let v = parse_u32(&text[i..i + n])?;
+        let e = if b.get(i + n) == Some(&b'.') {
+            i + n + 1
+        } else {
+            match attached_suffix(text, i + n) {
+                Some((e, Suffix::Ordinal)) => e,
+                _ => return None,
+            }
+        };
+        let p = skip_ws(text, e);
+        if p == e {
+            return None;
+        }
+        let (pe, unit) = period_word_at(text, p)?;
+        return Some((pe, kind(unit, v)?));
+    }
+    // `første kvartal`, `second half`.
+    let (ws, we) = word_at(text, i)?;
+    let w = text[ws..we].to_lowercase();
+    if !ORDINAL_WORDS.contains(&w.as_str()) {
+        return None;
+    }
+    let v = match number_words(Lang::En)
+        .lex(&w)
+        .or_else(|| number_words(Lang::Da).lex(&w))
+    {
+        Some(Tok::Ord(v)) => u32::try_from(v).ok()?,
+        _ => return None,
+    };
+    let p = skip_ws(text, we);
+    if p == we {
+        return None;
+    }
+    let (pe, unit) = period_word_at(text, p)?;
+    Some((pe, kind(unit, v)?))
+}
+
+/// R49-3 (owner decision D3): the year-less periods in the text, in order,
+/// outside every dated literal: `Q1`–`Q4`, `H1`/`H2`, `1.`–`4. kvartal`,
+/// `første`…`fjerde kvartal`, `first`…`fourth quarter`, `første`/`andet
+/// halvår`, `first`/`second half`. Ordinal words of both languages are
+/// read. A form whose number is out of range (`Q5`, `5. kvartal`) is
+/// reported too, with or without a year after it, so the caller refuses
+/// it. Relative periods (`last quarter`) are not here: see
+/// [`relative_period`].
+pub fn find_open_periods(text: &str, lang: Lang) -> Vec<OpenPeriod> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        if !text.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let c = text[i..].chars().next().unwrap_or('\0');
+        if c.is_ascii_digit() || (c.is_alphabetic() && word_start(text, i)) {
+            if let Ok(Some((end, _))) = date_at(text, i, lang) {
+                i = end;
+                continue;
+            }
+            if let Some((end, kind)) = open_period_at(text, i) {
+                if !kind.is_valid() || !year_follows(text, end) {
+                    out.push(OpenPeriod {
+                        start: i,
+                        end,
+                        kind,
+                    });
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += c.len_utf8().max(1);
+        if c.is_alphanumeric() {
+            i = alnum_end(text, i);
+        }
+    }
+    out
+}
+
+/// A number word of either language at `q`, except Danish `to` (English
+/// `to`: `this quarter to date`).
+fn number_after(text: &str, q: usize) -> bool {
+    let Some((ws, we)) = word_at(text, q) else {
+        return false;
+    };
+    !text[ws..we].eq_ignore_ascii_case("to")
+        && (number_words(Lang::En).parse_at(text, q).is_some()
+            || number_words(Lang::Da).parse_at(text, q).is_some())
+}
+
+/// A valid ISO date `YYYY-MM-DD`.
+pub fn parse_iso_date(s: &str) -> Option<(u32, u32, u32)> {
+    let b = s.as_bytes();
+    if s.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let digits = |r: std::ops::Range<usize>| -> Option<u32> {
+        let t = s.get(r)?;
+        t.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| parse_u32(t))?
+    };
+    let (y, m, d) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    valid_ymd(y, m, d).then_some((y, m, d))
+}
+
+/// The latest year in which `kind` has fully ended on `today` (ISO): on
+/// 2026-11-18, `Q3` is 2026 and `Q4` 2025; on 2026-10-01, `Q3` is 2026.
+/// A `today` that is not a date gives 0.
+pub fn default_year(kind: PeriodKind, today: &str) -> u32 {
+    let Some((y, _, _)) = parse_iso_date(today) else {
+        return 0;
+    };
+    match kind.range(y) {
+        Some(Literal::DateRange { to_exclusive, .. }) if to_exclusive.as_str() <= today => y,
+        _ => y.saturating_sub(1),
+    }
+}
+
+/// The words of a relative period at `at` (`last quarter`, `dette
+/// halvår`, `this half-year`): their end, whether it is `last`, and the
+/// unit. What follows is not looked at.
+fn relative_head(text: &str, at: usize) -> Option<(usize, bool, Period)> {
+    if !text.is_char_boundary(at) || !word_start(text, at) {
+        return None;
+    }
+    let (ws, we) = word_at(text, at)?;
+    if ws != at {
+        return None;
+    }
+    let last = match text[ws..we].to_lowercase().as_str() {
+        "this" | "dette" | "indeværende" => false,
+        "last" | "sidste" | "forrige" => true,
+        _ => return None,
+    };
+    let p = skip_ws(text, we);
+    if p == we {
+        return None;
+    }
+    let (nws, nwe) = word_at(text, p)?;
+    let noun = text[nws..nwe].to_lowercase();
+    let (unit, end) = match noun.as_str() {
+        "quarter" | "kvartal" => (Period::Quarter, nwe),
+        "halvår" => (Period::Half, nwe),
+        "half" => {
+            let rest = &text[nwe..];
+            let sep = rest.chars().next().filter(|c| *c == '-' || *c == ' ')?;
+            let (yws, ywe) = word_at(text, nwe + sep.len_utf8())?;
+            if !text[yws..ywe].eq_ignore_ascii_case("year") {
+                return None;
+            }
+            (Period::Half, ywe)
+        }
+        _ => return None,
+    };
+    Some((end, last, unit))
+}
+
+/// The end of a relative-period phrase at `at` (`last quarter`, `dette
+/// kvartal`) whatever follows it. A caller refuses one that
+/// [`relative_period`] does not bind (review F3: the cloud never resolves
+/// a relative period with its own clock).
+pub fn relative_phrase_end(text: &str, at: usize) -> Option<usize> {
+    relative_head(text, at).map(|h| h.0)
+}
+
+/// R49-3: a relative period at `at`, resolved on `today` (ISO):
+/// `this quarter`/`dette kvartal`/`indeværende kvartal` (the quarter that
+/// holds today), `last quarter`/`sidste kvartal`/`forrige kvartal` (the last
+/// full one), and the same with `half-year`/`half year`/`halvår`. Both
+/// languages' words are read. It binds only when no year, `of`/`af` or
+/// number follows; `last quarter of 2025`, `sidste kvartal 2025` and
+/// `sidste halvår 2025` are the last quarter or half of that year. Any
+/// other year form (`this quarter of 2025`) is `None`.
+pub fn relative_period(
+    text: &str,
+    at: usize,
+    _lang: Lang,
+    today: &str,
+) -> Option<(usize, Literal)> {
+    let (ty, mo, _) = parse_iso_date(today)?;
+    let (end, last, unit) = relative_head(text, at)?;
+    if text[end..].starts_with(|c: char| c.is_alphanumeric()) {
+        return None;
+    }
+    let count = match unit {
+        Period::Quarter => 4,
+        Period::Half => 2,
+    };
+    // What follows: a year, `of`/`af`, a number, or none of these.
+    let q = skip_ws(text, end);
+    let mut year = None;
+    let mut yend = end;
+    if q > end {
+        if let Some((ofs, ofe)) = word_at(text, q) {
+            if matches!(text[ofs..ofe].to_lowercase().as_str(), "of" | "af") {
+                let r = skip_ws(text, ofe);
+                let (e, y) = year_at(text, r).filter(|_| r > ofe)?;
+                year = Some(y);
+                yend = e;
+            }
+        }
+        if year.is_none() {
+            if let Some((e, y)) = year_at(text, q) {
+                year = Some(y);
+                yend = e;
+            } else if text[q..].starts_with(|c: char| c.is_ascii_digit()) || number_after(text, q) {
+                return None;
+            }
+        }
+    }
+    if let Some(y) = year {
+        if !last || text[yend..].starts_with(|c: char| c.is_alphanumeric()) {
+            return None;
+        }
+        return unit.range(y, count, 0, 0).ok().map(|l| (yend, l));
+    }
+    let months = 12 / count;
+    let current = (mo - 1) / months + 1;
+    let (y, n) = match (last, current) {
+        (false, n) => (ty, n),
+        (true, 1) => (ty.checked_sub(1)?, count),
+        (true, n) => (ty, n - 1),
+    };
+    unit.range(y, n, 0, 0).ok().map(|l| (end, l))
 }
 
 #[cfg(test)]
