@@ -1223,7 +1223,13 @@ pub async fn begin(
     // R49-5: the user's remembered number locale for the dataset, else
     // the dataset's, reads `10.000` (an explicit `lang` still wins, in
     // the parameterizer).
-    let remembered = prefs::load(ctx, peer.uid).number_locale(&name);
+    let remembered = {
+        let (c, uid) = (Arc::clone(ctx), peer.uid);
+        tokio::task::spawn_blocking(move || prefs::load(&c, uid))
+            .await
+            .map_err(|_| join_err())?
+            .number_locale(&name)
+    };
     let locale = remembered.or_else(|| data::number_locale(ctx, &name));
     // O-2: the daemon asks for a missing row order instead of refusing.
     let o = match question::ParamOptions::now(args.lang, locale) {
@@ -1470,6 +1476,7 @@ async fn advance(
     match std::mem::replace(&mut st.phase, AskPhase::Done) {
         AskPhase::Resolving(d) => {
             let lang = d.lang;
+            let mut to_remember: Option<(String, bool)> = None;
             let fit = match (d.pending.first(), a) {
                 (
                     Some(Pending::Pick {
@@ -1501,8 +1508,9 @@ async fn advance(
                     Some(Pending::NumberReading { written, .. }),
                     AskAnswer::NumberReading { n, remember },
                 ) if n <= 2 => {
+                    // M4 (T9b review): stored only once the reading applied.
                     if remember && n > 0 {
-                        remember_reading(ctx, &mut st, written, n == 1).await;
+                        to_remember = Some((written.clone(), n == 1));
                     }
                     Some(Work::Answer(question::Answer::NumberReading(n)))
                 }
@@ -1554,7 +1562,12 @@ async fn advance(
             })
             .await;
             match got {
-                Ok(Ok(s)) => resolved(ctx, id, st, s, lang).await,
+                Ok(Ok(s)) => {
+                    if let Some((written, grouping)) = to_remember {
+                        remember_reading(ctx, &mut st, &written, grouping).await;
+                    }
+                    resolved(ctx, id, st, s, lang).await
+                }
                 Ok(Err(e)) => (st, Err(shield_err(&e))),
                 Err(_) => (st, Err(join_err())),
             }

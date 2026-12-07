@@ -54,7 +54,14 @@ fn read(p: &std::path::Path) -> io::Result<Option<Prefs>> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        // M2 (T9b review): a FIFO or device planted at the path must not
+        // block the open; the fstat below refuses anything but a file.
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::NOCTTY)
+                .bits() as i32,
+        )
         .open(p);
     let f = match f {
         Ok(f) => f,
