@@ -1313,18 +1313,18 @@ fn checker_ties_masked_outputs_to_the_template() {
     let plain = parse_template(tpl, &cols, &[], 100).unwrap();
     let f = fill(&plain, &rs, &[], Lang::En).unwrap();
     assert!(f.text.contains("Anna"));
-    let e = check(&v, &plain, &[], &f, q, Lang::En, &[]).unwrap_err();
+    let e = check(&v, &plain, &[], &f, q, Lang::En, &[], &bctx()).unwrap_err();
     assert_eq!(e.reason, "the answer does not hide every identifier output");
     // Parsed with one masked column only: refused too.
     let m = masked_cols(&v).unwrap();
     let half = parse_template_masked(tpl, &cols, &m[..1], &[], 100).unwrap();
     let f = fill(&half, &rs, &[], Lang::En).unwrap();
-    assert!(check(&v, &half, &[], &f, q, Lang::En, &[]).is_err());
+    assert!(check(&v, &half, &[], &f, q, Lang::En, &[], &bctx()).is_err());
     // Parsed with the method's masked columns: labels, and the check passes.
     let masked = parse_template_masked(tpl, &cols, &m, &[], 100).unwrap();
     let f = fill(&masked, &rs, &[], Lang::En).unwrap();
     assert_eq!(f.text, "- [hidden A] · [hidden B] · 1,200.00");
-    check(&v, &masked, &[], &f, q, Lang::En, &[]).unwrap();
+    check(&v, &masked, &[], &f, q, Lang::En, &[], &bctx()).unwrap();
     // A strict method with a template that masks something: refused.
     let strict = saiife_shield::sql::validate(
         "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city",
@@ -1355,7 +1355,17 @@ fn checker_ties_masked_outputs_to_the_template() {
         tie_at_cut: None,
     };
     let f = fill(&t, &rs, &[], Lang::En).unwrap();
-    assert!(check(&strict, &t, &[], &f, "Which cities?", Lang::En, &[]).is_err());
+    assert!(check(
+        &strict,
+        &t,
+        &[],
+        &f,
+        "Which cities?",
+        Lang::En,
+        &[],
+        &bctx()
+    )
+    .is_err());
 }
 
 // ---- plan 51 Task 5: a credit (negative) balance passes the checker ----
@@ -1390,7 +1400,17 @@ fn credit_balance_checks() {
     assert!(bal.balance.is_some());
     let t = parse_template("The balance is {money(owed)}.", &cols, &[], 100).unwrap();
     let f = fill(&t, &rs, &[], Lang::En).unwrap();
-    check(&bal, &t, &[], &f, "What is the balance?", Lang::En, &[]).unwrap();
+    check(
+        &bal,
+        &t,
+        &[],
+        &f,
+        "What is the balance?",
+        Lang::En,
+        &[],
+        &bctx(),
+    )
+    .unwrap();
 }
 
 /// Plan 49 T9a: the `[none]` / `[ingen]` marker of an empty hidden cell is
@@ -1483,7 +1503,7 @@ fn checker_ignores_numbers_inside_a_phrase() {
     let run = |fixed: &str, spans: &[(String, usize, usize)]| {
         let tpl = parse_template(&format!("{{int(n)}} invoices{fixed}."), &cols, &ps, 100).unwrap();
         let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
-        check(&method, &tpl, &ps, &f, q, Lang::En, spans)
+        check(&method, &tpl, &ps, &f, q, Lang::En, spans, &bctx())
     };
     run("", &spans).unwrap();
     for fixed in [" in 2025", " over 100"] {
