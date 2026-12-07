@@ -220,6 +220,7 @@ pub(crate) async fn create(ctx: &Arc<Ctx>, p: &PendingCall, agent: &str) -> Resu
             headers: p.headers.clone(),
             env: p.stored.env.clone(),
             env_base: p.stored.env_recorded && p.stored.env.is_none(),
+            target: p.target.clone(),
             faithful,
         },
     };
@@ -273,6 +274,7 @@ pub(crate) async fn create_mcp(
             headers: Vec::new(),
             env: p.stored.env.clone(),
             env_base: p.stored.env_recorded && p.stored.env.is_none(),
+            target: None,
             // Step 9 refused a tool name or arguments masking would change
             // (`masked_content`); the project must be unchanged too.
             // A cut display is still compared whole by its SHA-256.
@@ -1928,6 +1930,58 @@ async fn finish(ctx: &Arc<Ctx>, r: &ApprovalRequest, to: State, result: Option<V
     }
 }
 
+/// The sealed call `stored` is the one request `r`'s approver signed
+/// (WYSIWYS): the same uid and service, the body hash the touch's action
+/// record bound (`body_sha256`) and the target it showed. The send then
+/// sends only bytes that hash to it, only to that target
+/// (`pipeline::send_approved`), so a body or target changed after the
+/// approval is refused, never sent.
+fn stored_matches(
+    r: &ApprovalRequest,
+    stored: &StoredCall,
+) -> Result<(), (&'static str, &'static str)> {
+    if stored.uid != r.uid {
+        return Err((
+            "stored_request_invalid",
+            "the stored request is another uid's",
+        ));
+    }
+    if r.service.as_deref() != Some(stored.service.as_str()) {
+        return Err((
+            "stored_request_invalid",
+            "the stored request is another service's",
+        ));
+    }
+    if stored.body_sha256 != r.body_sha256 {
+        return Err((
+            "body_changed",
+            "the stored body is not the one the approver was shown",
+        ));
+    }
+    // A display the approver read as the request itself is the sealed
+    // call's: operation, params, headers, project and environment.
+    if r.display_faithful
+        && (r.operation.as_deref() != Some(stored.operation.as_str())
+            || r.params != stored.params
+            || r.headers != stored.headers
+            || r.project != stored.project
+            || r.env != stored.env)
+    {
+        return Err((
+            "stored_request_invalid",
+            "the stored request is not the one the approver was shown",
+        ));
+    }
+    // A shown target is the sealed one; the send then goes only there.
+    if r.target.is_some() && stored.target != r.target {
+        return Err((
+            "target_changed",
+            "the stored target is not the one the approver was shown",
+        ));
+    }
+    Ok(())
+}
+
 /// Send approved request `r` (spec §6.10.1 step 4): only the sealed stored
 /// request, under the policy in force now (decision 2). A stop waits for
 /// it like any connector call.
@@ -1973,14 +2027,8 @@ pub(crate) async fn send(ctx: Arc<Ctx>, r: ApprovalRequest, by: u32) {
         .await;
     };
     drop(exact);
-    if stored.uid != r.uid {
-        return fail(
-            &ctx,
-            &r,
-            "stored_request_invalid",
-            "the stored request is another uid's",
-        )
-        .await;
+    if let Err((rule, why)) = stored_matches(&r, &stored) {
+        return fail(&ctx, &r, rule, why).await;
     }
     let (g, env_name, groups) = match send_env(
         &ctx,
@@ -2495,9 +2543,86 @@ mod tests {
             body_sha256: body_sha256.map(str::to_string),
             amount: None,
             headers: vec![],
+            target: None,
             touch_class: None,
             stored,
         }
+    }
+
+    /// WYSIWYS at send: the sealed call is sent only when its body hash is
+    /// the one the approval's action record bound (and its uid and
+    /// service are the request's). A body changed after the touch is
+    /// refused as `body_changed`.
+    #[test]
+    fn send_binds_the_signed_body_hash() {
+        let sha = "ab".repeat(32);
+        let p = pending(Some("{}"), Some(&sha));
+        let mut r: ApprovalRequest = serde_json::from_value(json!({
+            "id": 1, "created": "c", "expires": "e", "uid": 1000, "user": "u",
+            "session": null, "agent": "a", "project": "/p", "type": "connector",
+            "service": "s3_ask", "operation": "s3.put_object", "capability": null,
+            "params": {}, "input": null, "grant_key": null, "state": "approved",
+            "request_sealed": null, "decided_by": null, "note": null,
+            "body_display": "{}", "body_sha256": sha,
+        }))
+        .unwrap();
+        assert_eq!(stored_matches(&r, &p.stored), Ok(()));
+        // The touch signed this hash (its action record's `body_sha256`).
+        let rec = crate::approvals::action_record(
+            &r,
+            saiife_touch::TouchClass::Deploy,
+            [0; 16],
+            [0; 32],
+            0,
+        );
+        assert_eq!(rec.fields["body_sha256"], sha);
+        // A changed body: the sealed call's hash differs from the signed one.
+        let mut changed = p.stored.clone();
+        changed.body_sha256 = Some("cd".repeat(32));
+        assert_eq!(stored_matches(&r, &changed).unwrap_err().0, "body_changed");
+        changed.body_sha256 = None;
+        assert_eq!(stored_matches(&r, &changed).unwrap_err().0, "body_changed");
+        let mut other = p.stored.clone();
+        other.service = "other".into();
+        assert_eq!(
+            stored_matches(&r, &other).unwrap_err().0,
+            "stored_request_invalid"
+        );
+        other = p.stored.clone();
+        other.uid = 1001;
+        assert_eq!(
+            stored_matches(&r, &other).unwrap_err().0,
+            "stored_request_invalid"
+        );
+        // A faithful display is the sealed call itself.
+        r.display_faithful = true;
+        r.params = p.stored.params.clone();
+        assert_eq!(stored_matches(&r, &p.stored), Ok(()));
+        let mut edited = p.stored.clone();
+        edited.params.insert("key".into(), "other.png".into());
+        assert_eq!(
+            stored_matches(&r, &edited).unwrap_err().0,
+            "stored_request_invalid"
+        );
+        edited = p.stored.clone();
+        edited.headers.push(("x-a".into(), "1".into()));
+        assert_eq!(
+            stored_matches(&r, &edited).unwrap_err().0,
+            "stored_request_invalid"
+        );
+        // The shown target is the sealed one.
+        let t = "PUT https://reports.s3.eu-west-1.amazonaws.com/{key}";
+        r.target = Some(t.into());
+        let mut sealed = p.stored.clone();
+        sealed.target = Some(t.into());
+        assert_eq!(stored_matches(&r, &sealed), Ok(()));
+        sealed.target = Some("PUT https://evil.example/{key}".into());
+        assert_eq!(stored_matches(&r, &sealed).unwrap_err().0, "target_changed");
+        sealed.target = None;
+        assert_eq!(stored_matches(&r, &sealed).unwrap_err().0, "target_changed");
+        r.target = None;
+        r.body_sha256 = None;
+        assert_eq!(stored_matches(&r, &p.stored).unwrap_err().0, "body_changed");
     }
 
     /// The stored class is the stronger of the broker's and the daemon's;
@@ -3054,6 +3179,7 @@ pub(crate) mod touch_tests {
             body_sha256: None,
             amount: None,
             headers: vec![],
+            target: None,
             // The daemon classifies alone here (the broker's class is
             // tested in `connector_create_sets_the_class`).
             touch_class: None,
@@ -3713,6 +3839,8 @@ pub(crate) mod touch_tests {
             state: saiife_wire::device::DeviceState::Active,
             added_at: 0,
             touch_credentials: Vec::new(),
+            read_key: None,
+            touch_key: None,
         }
     }
 

@@ -49,6 +49,8 @@ struct FakeState {
     calls: Vec<FakeCall>,
     /// Boxes that hold a prompt unsent: their next revise drops it.
     held: Vec<BoxId>,
+    /// The next `complete` fails `unavailable` and leaves the action pending.
+    fail_complete: bool,
 }
 
 pub struct FakeBoxSource {
@@ -200,6 +202,10 @@ impl FakeState {
         fields.insert("repo".to_string(), repo.to_string());
         fields.insert("base_commit".to_string(), diff.base_commit.clone());
         fields.insert("diff_sha256".to_string(), diff.diff_sha256.clone());
+        fields.insert(
+            saiife_touch::SHOWN.to_string(),
+            saiife_touch::SHOWN_ALL.to_string(),
+        );
         let request_id = self.next_counter();
         let record = ActionRecord {
             instance_id: INSTANCE_ID,
@@ -301,6 +307,7 @@ impl FakeBoxSource {
                 load: None,
                 calls: Vec::new(),
                 held: Vec::new(),
+                fail_complete: false,
             }),
         }
     }
@@ -406,6 +413,13 @@ impl FakeBoxSource {
         }
     }
 
+    /// Fake-only: the next `complete` fails `unavailable` (as a book that
+    /// cannot write its record would) and leaves the action pending, so a
+    /// resent touch for it reaches the daemon's spent-challenge check.
+    pub fn fail_next_complete(&self) {
+        self.lock().fail_complete = true;
+    }
+
     /// Every mutating call so far, in order (failed calls are recorded too).
     pub fn calls(&self) -> Vec<FakeCall> {
         self.lock().calls.clone()
@@ -447,6 +461,21 @@ impl FakeBoxSource {
         s.push_land(bid.clone(), &repo, &diff);
         s.diffs.insert(bid, diff);
         Ok(())
+    }
+
+    /// Fake-only: the pending action `request_id` gets `summary` (its record
+    /// and its copy), as a source that renders hostile guest text would.
+    /// False when there is no such pending action.
+    pub fn set_pending_summary(&self, request_id: u64, summary: &str) -> bool {
+        let mut s = self.lock();
+        match s.pending.iter_mut().find(|p| p.request_id == request_id) {
+            Some(p) => {
+                p.summary = summary.to_string();
+                p.record.summary = summary.to_string();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Time used for `updated_at` and new boxes from now on.
@@ -648,6 +677,11 @@ impl BoxSource for FakeBoxSource {
         let mut s = self.lock();
         s.calls
             .push(FakeCall::Complete(request_id, decision, evidence.is_some()));
+        if std::mem::take(&mut s.fail_complete) {
+            return Err(BoxError::Unavailable(
+                "the fake failed this complete".into(),
+            ));
+        }
         let pos = s
             .pending
             .iter()

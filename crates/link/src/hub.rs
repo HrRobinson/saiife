@@ -103,6 +103,40 @@
 //! poll send none. The hub limits wakes too (6 a minute per machine, one
 //! push per device registration per 30 s).
 //!
+//! Claims and releases (added after the security review of 2026-12-01,
+//! finding M1; additive, still protocol v1: a hub that does not know them
+//! drops them, as they name no session):
+//! - A pairing session's `p:` seal hello claims nothing. The `pair_id` is
+//!   not a secret (it is in the pairing URL, the QR code and the audit
+//!   log), so the hub must not take a signed `p:` hello as the owner's
+//!   consent. The hub only remembers which account opened the session.
+//! - link → hub `{"t":"claim","pair_session":S,"pair_id","device_id",
+//!   "sig":b64u}`: sent only after (a) a device proved the offer's secret
+//!   over pairing session `S` (its `pair` request; link passes `S` to the
+//!   daemon as `hub_session`, the device cannot set it) and (b) the owner
+//!   then confirmed that pairing at the machine (`saiife workspace pair`,
+//!   `y`). `sig` = the machine key (domain `seal::HUB_CLAIM_DOMAIN`) over
+//!   `seal::hub_claim_msg(nonce, machine_id, S, pair_id, device_id)`, where
+//!   `nonce` is this connection's challenge. The hub claims the machine for
+//!   the account that opened `S`, once, if it is unclaimed. A rejected or
+//!   expired pairing sends nothing, so it claims nothing. The daemon keeps
+//!   the claim for `HUB_CLAIM_TTL_SECS` (600 s) and link sends it once per
+//!   connection (so a reconnect resends it, signed over the new nonce).
+//! - link → hub `{"t":"release","sig":b64u}`: `sig` = the machine key
+//!   (domain `seal::HUB_RELEASE_DOMAIN`) over `seal::hub_release_msg(nonce,
+//!   machine_id)`. Sent while `saiife workspace hub release` waits (it drops
+//!   claims not sent yet), only by a link running as the admin who asked
+//!   for it, once per release id per connection; the hub unclaims the
+//!   machine whoever holds it and answers hub → link `{"t":"released"}`,
+//!   which link reports to the daemon with that release's id
+//!   (`workspace.hub.released {release}`; any other id is ignored).
+//!
+//! The link asks the daemon for both every [`OUTBOX_POLL`] while connected
+//! (`workspace.hub.outbox`, with this connection's nonce). Link never holds
+//! the machine key and cannot make a claim or a release the daemon did not
+//! queue. The hub never learns the pairing secret: it sees `S`, the
+//! `pair_id` and the confirmed `device_id`, nothing else.
+//!
 //! Keepalive: a ping every `ws::PING_INTERVAL`; the connection is dropped
 //! as soon as no pong came for `ws::PONG_TIMEOUT` (a deadline, not checked
 //! only on the ping tick), on any WebSocket error, or when the hub closes,
@@ -114,13 +148,13 @@ use crate::ws::{Message, WsClient, PING_INTERVAL, PONG_TIMEOUT};
 use crate::{Daemon, HubConfig, HubOpts, LinkError, Rate};
 use rustls::pki_types::ServerName;
 use saiife_ipc::msg::{
-    OP_WORKSPACE_FRAME, OP_WORKSPACE_HELLO, OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN,
-    OP_WORKSPACE_WAKE,
+    OP_WORKSPACE_FRAME, OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_OUTBOX, OP_WORKSPACE_HUB_RELEASED,
+    OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE,
 };
 use saiife_wire::b64;
 use saiife_wire::seal::{hub_hello_msg, Channel, MachineHandshake};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -151,6 +185,10 @@ pub const WAKE_POLL: Duration = Duration::from_secs(5);
 /// At most one wake this often (the hub's push coalescing window; well under
 /// its 6 a minute per machine).
 pub const WAKE_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the daemon is asked for claims and a release to send.
+pub const OUTBOX_POLL: Duration = Duration::from_secs(2);
+/// The hub's answer to a `release`, byte for byte.
+pub const RELEASED_MSG: &str = r#"{"t":"released"}"#;
 /// A write to the hub that takes longer drops the connection.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Answers of all sessions waiting to be written.
@@ -230,6 +268,7 @@ impl Default for HubOpts {
             },
             wake_poll: WAKE_POLL,
             wake_interval: WAKE_INTERVAL,
+            outbox_poll: OUTBOX_POLL,
         }
     }
 }
@@ -439,10 +478,10 @@ pub async fn run(cfg: HubConfig, daemon: Daemon) -> Result<(), String> {
     let mut backoff = Backoff::new();
     loop {
         match connect(&target, cfg.connect, &tls, &daemon).await {
-            Ok(ws) => {
+            Ok((ws, nonce)) => {
                 let up = Instant::now();
                 eprintln!("saiife: workspace hub connected");
-                let why = serve(ws, &daemon, &opts, &mut limits).await;
+                let why = serve(ws, nonce, &daemon, &opts, &mut limits).await;
                 backoff.connected_for(up.elapsed());
                 eprintln!("saiife: warning: workspace hub connection ended: {why}");
             }
@@ -466,12 +505,14 @@ fn str_field(m: &Map<String, Value>, k: &str) -> Option<String> {
 }
 
 /// TCP, TLS, WebSocket, challenge, hello; all within [`CONNECT_TIMEOUT`].
+/// The connection and its challenge nonce (claims and releases sent on it
+/// are signed over it).
 async fn connect(
     t: &HubTarget,
     addr: Option<SocketAddr>,
     tls: &TlsConnector,
     daemon: &Daemon,
-) -> Result<Ws, String> {
+) -> Result<(Ws, Vec<u8>), String> {
     let go = async {
         let hello = daemon
             .call(OP_WORKSPACE_HELLO, Map::new())
@@ -517,7 +558,7 @@ async fn connect(
         ws.send(Message::Text(hello.to_string()))
             .await
             .map_err(|e| e.to_string())?;
-        Ok(ws)
+        Ok((ws, nonce))
     };
     tokio::time::timeout(CONNECT_TIMEOUT, go)
         .await
@@ -540,6 +581,8 @@ enum HubMsg {
     Open(String),
     Msg(String, Vec<u8>),
     Close(String),
+    /// `{"t":"released"}`: the hub took the machine's release.
+    Released,
 }
 
 /// `Err(Some(S))`: not a valid message, but it names session `S`.
@@ -547,6 +590,9 @@ fn parse_hub(s: &str) -> Result<HubMsg, Option<String>> {
     let Ok(Value::Object(m)) = serde_json::from_str::<Value>(s) else {
         return Err(None);
     };
+    if m.len() == 1 && m.get("t").and_then(Value::as_str) == Some("released") {
+        return Ok(HubMsg::Released);
+    }
     let session = m.get("session").and_then(Value::as_str).map(str::to_string);
     let Some(sid) = session.clone() else {
         return Err(None);
@@ -578,6 +624,8 @@ enum Out {
     },
     /// `{"t":"wake"}`.
     Wake,
+    /// A connection-level message (a claim, a release), as is.
+    Text(String),
 }
 
 /// A session's task, aborted when its entry goes.
@@ -612,7 +660,13 @@ fn close_msg(session: &str) -> Value {
 /// Relays until the connection fails; returns why. Dropping `sessions`
 /// aborts every session task (their daemon calls still hold their permits
 /// until they end: see [`crate::daemon`]).
-async fn serve(mut ws: Ws, daemon: &Daemon, opts: &HubOpts, limits: &mut Limits) -> String {
+async fn serve(
+    mut ws: Ws,
+    nonce: Vec<u8>,
+    daemon: &Daemon,
+    opts: &HubOpts,
+    limits: &mut Limits,
+) -> String {
     let (out_tx, mut out_rx) = mpsc::channel::<Out>(OUT_QUEUE);
     // Aborted when this connection ends.
     let _wakes = AbortOnDrop(tokio::spawn(poll_wakes(
@@ -620,6 +674,15 @@ async fn serve(mut ws: Ws, daemon: &Daemon, opts: &HubOpts, limits: &mut Limits)
         Arc::clone(&limits.wakes),
         opts.wake_poll,
         out_tx.clone(),
+    )));
+    // The id of the release sent on this connection, for the hub's answer.
+    let release_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let _outbox = AbortOnDrop(tokio::spawn(poll_outbox(
+        daemon.clone(),
+        nonce,
+        opts.outbox_poll,
+        out_tx.clone(),
+        Arc::clone(&release_id),
     )));
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut gen: u64 = 0;
@@ -691,6 +754,25 @@ async fn serve(mut ws: Ws, daemon: &Daemon, opts: &HubOpts, limits: &mut Limits)
                     sessions.remove(&s);
                     Ok(())
                 }
+                Ok(HubMsg::Released) => {
+                    // Only for a release sent on this connection; the daemon
+                    // checks its id. Never blocks the connection on the daemon.
+                    let rid = release_id.lock().ok().and_then(|g| g.clone());
+                    let d = daemon.clone();
+                    tokio::spawn(async move {
+                        let Some(rid) = rid else { return };
+                        let mut a = Map::new();
+                        a.insert("release".into(), rid.into());
+                        if let Err(e) = d.call(OP_WORKSPACE_HUB_RELEASED, a).await {
+                            eprintln!(
+                                "saiife: warning: workspace hub: the release could not be \
+                                 noted: {}",
+                                daemon_err(e)
+                            );
+                        }
+                    });
+                    Ok(())
+                }
                 Err(Some(s)) => {
                     if sessions.remove(&s).is_some() {
                         send_json(&mut ws, close_msg(&s)).await
@@ -717,6 +799,7 @@ async fn serve(mut ws: Ws, daemon: &Daemon, opts: &HubOpts, limits: &mut Limits)
                 }
             }
             Ev::Out(Out::Wake) => send_text(&mut ws, WAKE_MSG.into()).await,
+            Ev::Out(Out::Text(t)) => send_text(&mut ws, t).await,
             Ev::PongDeadline => {
                 if Instant::now() >= ws.last_pong() + opts.pong_timeout {
                     return "no pong from the hub".into();
@@ -773,6 +856,83 @@ async fn poll_wakes(
     }
 }
 
+/// Asks the daemon every `every` for claims and a release to send on this
+/// connection (`workspace.hub.outbox`, signed over its `nonce`), and queues
+/// each once per connection: a claim per (session, offer), a release per
+/// release id. The id of the release sent last goes to `release_id`, for
+/// the hub's `released`. A daemon that does not answer sends nothing.
+async fn poll_outbox(
+    daemon: Daemon,
+    nonce: Vec<u8>,
+    every: Duration,
+    out: mpsc::Sender<Out>,
+    release_id: Arc<Mutex<Option<String>>>,
+) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut sent: HashSet<(String, String)> = HashSet::new();
+    let mut release_sent: Option<String> = None;
+    loop {
+        tick.tick().await;
+        let mut a = Map::new();
+        a.insert("nonce".into(), b64::enc(&nonce).into());
+        let Ok(ans) = daemon.call(OP_WORKSPACE_HUB_OUTBOX, a).await else {
+            continue;
+        };
+        let msgs = outbox_messages(&ans, &mut sent, &mut release_sent);
+        if let Ok(mut g) = release_id.lock() {
+            g.clone_from(&release_sent);
+        }
+        for msg in msgs {
+            if out.send(Out::Text(msg)).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// The link messages for one outbox answer not sent on this connection
+/// yet, the release before the claims.
+fn outbox_messages(
+    ans: &Map<String, Value>,
+    sent: &mut HashSet<(String, String)>,
+    release_sent: &mut Option<String>,
+) -> Vec<String> {
+    let mut v = Vec::new();
+    // The release first: a claim the daemon queued after it (a re-pairing
+    // while the link was down) must not be undone by it. Each release (its
+    // id) goes once per connection.
+    let release = ans.get("release").and_then(Value::as_str);
+    let release_id = ans.get("release_id").and_then(Value::as_str);
+    match (release, release_id) {
+        (Some(sig), Some(rid)) => {
+            if release_sent.as_deref() != Some(rid) {
+                *release_sent = Some(rid.to_string());
+                v.push(json!({"t": "release", "sig": sig}).to_string());
+            }
+        }
+        _ => *release_sent = None,
+    }
+    let claims = ans.get("claims").and_then(Value::as_array);
+    for c in claims.into_iter().flatten() {
+        let (Some(s), Some(p), Some(d), Some(sig)) = (
+            c.get("pair_session").and_then(Value::as_str),
+            c.get("pair_id").and_then(Value::as_str),
+            c.get("device_id").and_then(Value::as_str),
+            c.get("sig").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if sent.insert((s.to_string(), p.to_string())) {
+            v.push(
+                json!({"t": "claim", "pair_session": s, "pair_id": p, "device_id": d, "sig": sig})
+                    .to_string(),
+            );
+        }
+    }
+    v
+}
+
 /// Why a session closed (never sent; the hub only learns `close`).
 type Closed = ();
 
@@ -800,6 +960,8 @@ struct Sealed {
     channel: Channel,
     /// The offer of a pairing session.
     pair_id: Option<String>,
+    /// The hub's id of this session (`S`).
+    session: String,
 }
 
 async fn run_session(
@@ -821,6 +983,7 @@ async fn run_session(
     let mut s = tokio::time::timeout(cfg.handshake_timeout, hs)
         .await
         .map_err(|_| ())??;
+    s.session = id.to_string();
     while let Some(sealed) = rx.recv().await {
         let plain = s.channel.open(&sealed).map_err(|_| ())?;
         let answer = handle(daemon, &s, &plain).await?;
@@ -931,7 +1094,11 @@ where
             ch
         }
     };
-    Ok(Sealed { channel, pair_id })
+    Ok(Sealed {
+        channel,
+        pair_id,
+        session: String::new(),
+    })
 }
 
 /// A daemon answer as the browser reads it.
@@ -981,12 +1148,16 @@ async fn handle(daemon: &Daemon, s: &Sealed, plain: &[u8]) -> Result<Value, Clos
                 plain,
                 "pair",
                 &["pair_id", "device_pub", "label", "proof"],
-                &["passkey"],
+                &["passkey", "app_key", "read_key"],
             )?;
             if s.pair_id.as_deref() != Some(get_str(&m, "pair_id")?) {
                 return Err(());
             }
             m.remove("t");
+            // The session the proof came over: an accepted pairing's hub
+            // claim names it (the device cannot set it: `object` refused
+            // any key of its own).
+            m.insert("hub_session".into(), s.session.clone().into());
             let r = daemon.call(OP_WORKSPACE_PAIR_FINISH, m).await;
             Ok(result(r.map(
                 |m| json!({"device_id": m.get("device_id"), "short_code": m.get("short_code")}),
@@ -1047,6 +1218,54 @@ mod tests {
         ));
         assert!(matches!(parse_hub(r#"{"t":"open"}"#), Err(None)));
         assert!(matches!(parse_hub("nope"), Err(None)));
+        assert!(matches!(parse_hub(RELEASED_MSG), Ok(HubMsg::Released)));
+        assert!(matches!(parse_hub(r#"{"t":"released","x":1}"#), Err(None)));
+    }
+
+    #[test]
+    fn outbox_messages_go_once_per_connection() {
+        let ans = |release: Value| {
+            let id = if release.is_null() {
+                Value::Null
+            } else {
+                json!(format!("id-{release}"))
+            };
+            json!({
+                "claims": [{"pair_session": "S", "pair_id": "P", "device_id": "d-0123456789abcdef", "sig": "SIG"}],
+                "release": release,
+                "release_id": id,
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+        let (mut sent, mut rel) = (HashSet::new(), None);
+        // The release goes first: a claim made after it (a re-pairing while
+        // the link was down) must not be undone by it.
+        let first = outbox_messages(&ans(json!("RSIG")), &mut sent, &mut rel);
+        assert_eq!(
+            first,
+            [
+                r#"{"t":"release","sig":"RSIG"}"#,
+                r#"{"t":"claim","pair_session":"S","pair_id":"P","device_id":"d-0123456789abcdef","sig":"SIG"}"#,
+            ]
+        );
+        assert_eq!(rel.as_deref(), Some(r#"id-"RSIG""#));
+        assert!(outbox_messages(&ans(json!("RSIG")), &mut sent, &mut rel).is_empty());
+        // A new release (a new id) goes too, on the same connection.
+        assert_eq!(
+            outbox_messages(&ans(json!("R2")), &mut sent, &mut rel),
+            [r#"{"t":"release","sig":"R2"}"#]
+        );
+        // The daemon stopped asking for it: nothing waits.
+        assert!(outbox_messages(&ans(Value::Null), &mut sent, &mut rel).is_empty());
+        assert_eq!(rel, None);
+        // A release without its id is not sent (it could never be confirmed).
+        let no_id = json!({"claims": [], "release": "R3", "release_id": null});
+        assert!(outbox_messages(no_id.as_object().unwrap(), &mut sent, &mut rel).is_empty());
+        // A malformed claim is skipped.
+        let bad = json!({"claims": [{"pair_session": "S2"}], "release": null});
+        assert!(outbox_messages(bad.as_object().unwrap(), &mut sent, &mut rel).is_empty());
     }
 
     #[test]

@@ -145,6 +145,7 @@ fn main() {
                 synthetic_sha256: hash,
                 symbols: issued,
                 previous_method_sha256: None,
+                public: &m.public,
             },
         };
         let bytes = e.canonical();
@@ -169,6 +170,7 @@ fn main() {
         original: q.to_string(),
         text: q.to_string(),
         params: vec![],
+        param_spans: vec![],
         pending: vec![],
     };
 
@@ -234,6 +236,7 @@ fn main() {
                 },
                 bound: Some(Bound::Keys(vec![key])),
                 display: String::new(),
+                role: None,
             });
         }
         let (e, hash, issued) = envelope(&d, &mut session);

@@ -134,10 +134,17 @@ pub fn reverify(touch: &Value, enrolled: &Credential) -> Result<(), TouchError> 
                 .and_then(TouchClass::from_name)
         })
         .is_none_or(|c| c.needs_uv());
-    let need_uv = class_uv || matches!(asr, Assertion::WebAuthn { .. }) || cred.kind == "webauthn";
-    let (real_flags, real_count) = verify_parts(&cred, &asr, &cred.rp_id, &challenge, need_uv)?;
+    // As in `verify`: an app key's UV counts only when it is attested (M3).
+    let credible = crate::app::uv_credible(&cred);
+    let need_uv = class_uv
+        || ((matches!(asr, Assertion::WebAuthn { .. }) || cred.kind == "webauthn") && credible);
+    let (real_flags, real_count) =
+        verify_parts(&cred, &asr, &cred.rp_id, &challenge, need_uv && credible)?;
+    if need_uv && !credible {
+        return Err(TouchError::NotVerified);
+    }
     if flags != u64::from(real_flags)
-        || uv != (real_flags & UV != 0)
+        || uv != (credible && real_flags & UV != 0)
         || count != u64::from(real_count)
     {
         return Err(TouchError::Mismatch);

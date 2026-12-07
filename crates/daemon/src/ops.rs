@@ -1411,7 +1411,8 @@ pub async fn dispatch_conn(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         | saiife_ipc::msg::OP_WORKSPACE_PAIR_STATUS
         | saiife_ipc::msg::OP_WORKSPACE_PAIR_CONFIRM
         | saiife_ipc::msg::OP_WORKSPACE_DEVICES
-        | saiife_ipc::msg::OP_WORKSPACE_REVOKE => {
+        | saiife_ipc::msg::OP_WORKSPACE_REVOKE
+        | saiife_ipc::msg::OP_WORKSPACE_HUB_RELEASE => {
             Box::pin(crate::workspace_ops::handle(ctx, conn, req)).await
         }
         op if crate::box_ops::OPS.contains(&op) => {

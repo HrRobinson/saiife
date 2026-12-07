@@ -1,6 +1,7 @@
-//! `saiife workspace pair | devices | revoke | serve` (plan 29, Task 5):
-//! the machine side of the Workspace link. `pair`, `devices` and `revoke`
-//! call the daemon's control-socket ops (`workspace.*`); `serve` runs
+//! `saiife workspace pair | devices | revoke | hub release | serve` (plan
+//! 29, Task 5): the machine side of the Workspace link. `pair`, `devices`,
+//! `revoke` and `hub release` call the daemon's control-socket ops
+//! (`workspace.*`); `serve` runs
 //! `saiife-link`, the user-process half between a browser or phone and the
 //! daemon's `link.sock`. Unix only: on Windows the command says so and
 //! exits 5. Exit codes as `lockdown`: 0 ok, 2 refused or cancelled, 5 the
@@ -44,6 +45,19 @@ pub enum WorkspaceAction {
         #[arg(long)]
         hub: Option<String>,
     },
+    /// This machine's claim on the hub.
+    Hub {
+        #[command(subcommand)]
+        action: HubAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubAction {
+    /// Give up the hub account's claim on this machine (whichever account
+    /// holds it), so it can be paired to your account again. The machine key
+    /// signs it; `saiife workspace serve --hub` must be connected.
+    Release,
 }
 
 #[cfg(unix)]
@@ -113,13 +127,13 @@ pub fn run(config: Option<PathBuf>, action: WorkspaceAction) -> ExitCode {
 
 #[cfg(unix)]
 mod imp {
-    use super::{origins_hint, pair_url, qr_text, WorkspaceAction};
+    use super::{origins_hint, pair_url, qr_text, HubAction, WorkspaceAction};
     use crate::broker::{self, Target};
     use crate::secret_cmd::linux::{call_to, Stop};
     use crate::text::sanitize;
     use saiife_ipc::msg::{
-        OP_WORKSPACE_DEVICES, OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM,
-        OP_WORKSPACE_PAIR_STATUS, OP_WORKSPACE_REVOKE,
+        OP_WORKSPACE_DEVICES, OP_WORKSPACE_HUB_RELEASE, OP_WORKSPACE_PAIR_BEGIN,
+        OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_STATUS, OP_WORKSPACE_REVOKE,
     };
     use serde_json::{json, Map, Value};
     use std::io::{BufRead, IsTerminal, Write};
@@ -140,6 +154,9 @@ mod imp {
             }
             WorkspaceAction::Devices => resolve(config).and_then(|t| devices(&t)),
             WorkspaceAction::Revoke { device } => resolve(config).and_then(|t| revoke(&t, &device)),
+            WorkspaceAction::Hub {
+                action: HubAction::Release,
+            } => resolve(config).and_then(|t| hub_release(&t)),
         };
         match done {
             Ok(()) => ExitCode::SUCCESS,
@@ -377,8 +394,21 @@ mod imp {
         };
         for d in list {
             let s = |k: &str| sanitize(d.get(k).and_then(Value::as_str).unwrap_or(""));
+            // M3: a phone app's touch key, as the machine attested it.
+            let key = match d.get("touch_key").and_then(Value::as_str) {
+                Some("hardware_uv") => {
+                    "  touch key: hardware-backed, user verification (biometric or device PIN)"
+                }
+                Some("hardware_no_uv") => {
+                    "  touch key: hardware-backed, no user verification (cannot approve what needs it)"
+                }
+                Some(_) => {
+                    "  touch key: not hardware-backed (cannot approve what needs user verification)"
+                }
+                None => "",
+            };
             outln!(
-                "{}  {}  {}  {}",
+                "{}  {}  {}  {}{key}",
                 s("id"),
                 s("state"),
                 s("owner_user"),
@@ -395,6 +425,30 @@ mod imp {
         call(OP_WORKSPACE_REVOKE, a)?;
         outln!("Revoked {}", sanitize(device));
         Ok(())
+    }
+
+    /// `saiife workspace hub release`: the daemon queues a machine-signed
+    /// release for the hub link and waits for the hub to confirm it.
+    fn hub_release(t: &Target) -> Result<(), Stop> {
+        // The daemon waits up to 30 s for the hub.
+        let a = crate::secret_cmd::linux::call_within(
+            t,
+            OP_WORKSPACE_HUB_RELEASE,
+            Map::new(),
+            Duration::from_secs(40),
+        )?;
+        if a.get("released").and_then(Value::as_bool) == Some(true) {
+            outln!("Released: the hub no longer counts this machine as any account's.");
+            outln!("Pair it again (`saiife workspace pair`) to claim it for your account.");
+            Ok(())
+        } else {
+            Err(Stop::Unavailable(
+                "the hub has not confirmed the release yet: it stays queued for 10 minutes \
+                 and goes out while `saiife workspace serve --hub` is connected; run this \
+                 again to check"
+                    .into(),
+            ))
+        }
     }
 
     fn serve(config: Option<PathBuf>, port: u16, hub: Option<String>) -> ExitCode {

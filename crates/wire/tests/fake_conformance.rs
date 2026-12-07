@@ -375,6 +375,30 @@ fn landed_box_can_be_discarded_and_stopped() {
 }
 
 #[test]
+fn pending_view_carries_the_signed_action() {
+    let src = FakeBoxSource::demo(NOW);
+    let mut p = src.pending_actions()[0].clone();
+    let v = p.view();
+    assert_eq!(v.action, Some(p.record.signed_action()));
+    assert!(v.app_signable);
+    let j = serde_json::to_value(&v).unwrap();
+    assert_eq!(j["action"]["canonical"], p.record.canonical_action());
+    assert_eq!(j["app_signable"], true);
+    // Text the app cannot show: still carried, flagged not signable.
+    p.record.summary = "land b-done \u{202E}exe.txt".into();
+    let v = p.view();
+    assert_eq!(v.action, Some(p.record.signed_action()));
+    assert!(!v.app_signable);
+    // An older view without the two keys still parses.
+    let mut old = serde_json::to_value(&v).unwrap();
+    let o = old.as_object_mut().unwrap();
+    o.remove("action");
+    o.remove("app_signable");
+    let back: saiife_wire::source::PendingView = serde_json::from_value(old).unwrap();
+    assert_eq!((back.action, back.app_signable), (None, false));
+}
+
+#[test]
 fn pending_view_uses_the_record() {
     let src = FakeBoxSource::demo(NOW);
     let mut p = src.pending_actions()[0].clone();

@@ -677,3 +677,161 @@ fn a_stale_build_lock_is_removed() {
         assert_eq!(w.names("base-").len(), 2, "{:?}", w.names("base-"));
     }
 }
+
+/// The agent image's manifest bytes for a fixed input, captured before plan
+/// 52 Task 4 touched the bake: `built_at` and the saiife version are the
+/// only moving parts and are put back by name.
+#[test]
+fn agent_recipe_unchanged() {
+    let w = world(Ch::Ok);
+    let o = w.pinned(&[("SAIIFE_TEST_BASE_ACTUAL_BYTES", "4096")]);
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}\n{err}");
+    let json = w
+        .names("base-")
+        .into_iter()
+        .find(|p| p.extension().unwrap() == "json")
+        .unwrap();
+    let got = std::fs::read_to_string(json).unwrap();
+    let m = Manifest::parse(&got).unwrap();
+    let want = AGENT_MANIFEST_SNAPSHOT
+        .replace("@VERSION@", env!("CARGO_PKG_VERSION"))
+        .replace("@BUILT_AT@", &m.built_at)
+        .replace("@IMG_SHA@", &w.img_sha)
+        .replace("@CLAUDE_SHA@", &w.claude_sha)
+        .replace("@SAIIFE_SHA@", &sha256_file(&w.saiife_bin).unwrap())
+        .replace("@RECIPE_SHA@", &sha256_file(&w.recipe).unwrap())
+        .replace("@BASE_SHA@", &m.sha256)
+        .replace("@CH_SHA@", pins::CH_SHA256)
+        .replace("@FW_SHA@", pins::FW_SHA256)
+        .replace("@CH_VERSION@", pins::CH_VERSION)
+        .replace("@FW_VERSION@", pins::FW_VERSION);
+    assert_eq!(got, want);
+}
+
+const AGENT_MANIFEST_SNAPSHOT: &str = r#"{
+  "version": 1,
+  "id": "base-@BASE_SHA@",
+  "sha256": "@BASE_SHA@",
+  "virtual_gib": 10,
+  "actual_bytes": 4096,
+  "built_at": "@BUILT_AT@",
+  "builder": "saiife @VERSION@",
+  "recipe_sha256": "@RECIPE_SHA@",
+  "ubuntu": {
+    "release": "release-20261017",
+    "image_sha256": "@IMG_SHA@",
+    "sums_signer": "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
+  },
+  "vmm": {
+    "ch_version": "@CH_VERSION@",
+    "ch_sha256": "@CH_SHA@",
+    "fw_version": "@FW_VERSION@",
+    "fw_sha256": "@FW_SHA@"
+  },
+  "saiife": {
+    "version": "@VERSION@",
+    "sha256": "@SAIIFE_SHA@"
+  },
+  "claude": {
+    "version": "0.0.0-test",
+    "sha256": "@CLAUDE_SHA@"
+  },
+  "capabilities": [
+    "claude_managed_settings"
+  ],
+  "packages": [
+    {
+      "name": "socat",
+      "version": "1.8.0"
+    },
+    {
+      "name": "git",
+      "version": "1:2.43.0"
+    }
+  ],
+  "images": [],
+  "boot": "firmware",
+  "signature": null
+}"#;
+
+/// The shipped shield recipe with the fake image's sha256 for its ubuntu pin.
+fn shield_recipe_text(w: &W) -> String {
+    let t = saiife_boxhost::image::SHIELD_RECIPE;
+    let i = t.find("sha256 = \"").unwrap() + "sha256 = \"".len();
+    format!("{}{}{}", &t[..i], w.img_sha, &t[i + 64..])
+}
+
+fn shield_build(w: &W, extra: &[&str]) -> Output {
+    let s = w.saiife_bin.display().to_string();
+    let r = w.p().join("shield-recipe.toml");
+    std::fs::write(&r, shield_recipe_text(w)).unwrap();
+    let r = r.display().to_string();
+    let mut a = vec!["--shield", "--saiife-bin", &s, "--recipe", &r];
+    a.extend_from_slice(extra);
+    w.build(&a, &[])
+}
+
+#[test]
+fn cli_shield_with_agent_refused() {
+    let w = world(Ch::Ok);
+    for with in ["codex", "gemini"] {
+        let o = shield_build(&w, &["--with", with]);
+        let (_, err) = text(&o);
+        assert_eq!(o.status.code(), Some(2), "{err}");
+        assert!(err.contains("--shield"), "{err}");
+    }
+    assert_eq!(w.log(), "", "nothing ran");
+    w.assert_no_image();
+}
+
+#[test]
+fn cli_shield_build_makes_a_calculator_image() {
+    let w = world(Ch::Ok);
+    let o = shield_build(&w, &[]);
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}\n{err}\n{}", w.log());
+    w.assert_children_gone();
+    let files = w.names("base-");
+    let raw = files
+        .iter()
+        .find(|p| p.extension().unwrap() == "raw")
+        .unwrap();
+    let json = files
+        .iter()
+        .find(|p| p.extension().unwrap() == "json")
+        .unwrap();
+    let m = Manifest::parse(&std::fs::read_to_string(json).unwrap()).unwrap();
+    assert!(m.is_shield_calc());
+    assert_eq!(m.capabilities, vec!["shield-calc".to_string()]);
+    assert!(m.agents.is_empty());
+    assert!(m.agent_names().is_empty(), "an agent box must refuse it");
+    assert_eq!(m.claude.version, "none");
+    assert_eq!(m.claude.sha256, "none");
+    assert_eq!(m.sha256, sha256_file(raw).unwrap());
+    assert_eq!(
+        raw.file_name().unwrap().to_string_lossy(),
+        format!("base-{}.raw", m.sha256)
+    );
+    let k = w.p().join(format!("{}.vmlinuz", m.id));
+    assert_eq!(
+        m.boot,
+        ManifestBoot::Kernel {
+            kernel: format!("{}.vmlinuz", m.id),
+            sha256: sha256_file(&k).unwrap(),
+            cmdline: "console=ttyS0 root=/dev/vda1 rw quiet lsm=landlock,lockdown,yama,integrity,apparmor"
+                .into(),
+        }
+    );
+    assert_eq!(m.recipe_sha256, {
+        use sha2::Digest;
+        let d = sha2::Sha256::digest(shield_recipe_text(&w).as_bytes());
+        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    });
+    assert!(out.contains("Data Shield calculator image"), "{out}");
+    let log = w.log();
+    // no Claude Code download, no agent payload
+    assert!(!log.contains("example.invalid/claude"), "{log}");
+    assert!(log.contains("/saiife-calc.service "), "{log}");
+    assert!(!log.contains("/claude "), "{log}");
+}

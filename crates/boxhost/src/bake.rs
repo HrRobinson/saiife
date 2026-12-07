@@ -3,7 +3,9 @@
 //! The guest side is `assets/box/bake/saiife-bake.sh`, which is only ever run
 //! inside the bake VM. Tokio-free: external tools go through [`Tools`].
 
-use crate::image::{is_sha256, parse_pinned_image, valid_apt_name, PinnedImage, Recipe};
+use crate::image::{
+    is_sha256, parse_pinned_image, valid_apt_name, PinnedImage, Recipe, RecipeKind,
+};
 use crate::tools::{Tool, Tools};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -15,13 +17,54 @@ pub const BAKE_SCRIPT: &str = include_str!("../../../assets/box/bake/saiife-bake
 pub const USER_DATA_TMPL: &str = include_str!("../../../assets/box/bake/user-data.tmpl");
 pub const GROWROOT_UNIT: &str = include_str!("../../../assets/box/bake/saiife-growroot.service");
 
+/// Plan 52: the calculator image's guest bake script and units.
+pub const SHIELD_BAKE_SCRIPT: &str =
+    include_str!("../../../assets/shield/bake/saiife-shield-bake.sh");
+pub const SHIELD_CALC_UNIT: &str = include_str!("../../../assets/shield/units/saiife-calc.service");
+pub const SHIELD_VSOCK_UNIT: &str =
+    include_str!("../../../assets/shield/units/saiife-calc-vsock.service");
+pub const SHIELD_DATA_MOUNT: &str = include_str!("../../../assets/shield/units/data.mount");
+
+/// The kernel command line of an agent image.
+const AGENT_CMDLINE: &str = "console=ttyS0 root=/dev/vda1 rw quiet";
+/// Appended for a calculator image (R52-6): the in-guest calculator refuses
+/// to run without Landlock, so the guest kernel must enforce it.
+const SHIELD_CMDLINE_EXTRA: &str = " lsm=landlock,lockdown,yama,integrity,apparmor";
+
+/// The guest bake script for this kind of image.
+pub fn bake_script(kind: RecipeKind) -> &'static str {
+    match kind {
+        RecipeKind::Agent => BAKE_SCRIPT,
+        RecipeKind::Shield => SHIELD_BAKE_SCRIPT,
+    }
+}
+
+/// The manifest's kernel command line for a direct-boot image.
+pub fn kernel_cmdline(kind: RecipeKind) -> String {
+    match kind {
+        RecipeKind::Agent => AGENT_CMDLINE.to_string(),
+        RecipeKind::Shield => format!("{AGENT_CMDLINE}{SHIELD_CMDLINE_EXTRA}"),
+    }
+}
+
+/// The manifest's `capabilities` for what the bake installs.
+pub fn capabilities(kind: RecipeKind) -> Vec<String> {
+    match kind {
+        // the bake always installs Claude Code's managed settings (FU2)
+        RecipeKind::Agent => vec![crate::image::CLAUDE_MANAGED_SETTINGS.to_string()],
+        RecipeKind::Shield => vec![crate::image::SHIELD_CALC.to_string()],
+    }
+}
+
 pub const SEED_BYTES: u64 = 4 * 1024 * 1024;
 pub const PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct BakeInputs {
+    pub kind: RecipeKind,
     pub saiife_bin: PathBuf,
+    /// Not read for [`RecipeKind::Shield`] (no Claude Code in that image).
     pub claude_bin: PathBuf,
     /// `assets/box/guest`
     pub guest_assets: PathBuf,
@@ -209,6 +252,9 @@ pub fn make_payload(tools: &Tools, out: &Path, inputs: &BakeInputs) -> Result<()
     let env = recipe_env(&inputs.recipe)?;
     let stage = Stage::new(out, "payload")?;
     let s = &stage.0;
+    if inputs.kind == RecipeKind::Shield {
+        return make_shield_payload(tools, out, inputs, &env, s);
+    }
     fs::copy(&inputs.saiife_bin, s.join("saiife"))
         .map_err(|e| format!("copy {}: {e}", inputs.saiife_bin.display()))?;
     fs::copy(&inputs.claude_bin, s.join("claude"))
@@ -276,6 +322,47 @@ pub fn make_payload(tools: &Tools, out: &Path, inputs: &BakeInputs) -> Result<()
     }
     fs::create_dir(s.join("out")).map_err(|e| format!("create out: {e}"))?;
     fs::write(s.join("out").join(".keep"), "").map_err(|e| format!("write .keep: {e}"))?;
+    sized_file(out, PAYLOAD_BYTES)?;
+    run(
+        tools,
+        Tool::MkfsVfat,
+        &[OsStr::new("-n"), OsStr::new("SAIIFE"), out.as_os_str()],
+    )?;
+    let mut args: Vec<OsString> = vec!["-s".into(), "-i".into(), out.into()];
+    args.extend(names.iter().map(|n| s.join(n).into_os_string()));
+    args.push("::".into());
+    let refs: Vec<&OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+    run(tools, Tool::Mcopy, &refs)
+}
+
+/// The calculator image's payload: saiife, the three units, recipe.env and
+/// an empty out/. No Claude Code, no agent, no git files, no guest assets.
+fn make_shield_payload(
+    tools: &Tools,
+    out: &Path,
+    inputs: &BakeInputs,
+    env: &str,
+    s: &Path,
+) -> Result<(), String> {
+    fs::copy(&inputs.saiife_bin, s.join("saiife"))
+        .map_err(|e| format!("copy {}: {e}", inputs.saiife_bin.display()))?;
+    let write = |name: &str, body: &str| {
+        fs::write(s.join(name), body).map_err(|e| format!("write {name}: {e}"))
+    };
+    write("saiife-calc.service", SHIELD_CALC_UNIT)?;
+    write("saiife-calc-vsock.service", SHIELD_VSOCK_UNIT)?;
+    write("data.mount", SHIELD_DATA_MOUNT)?;
+    write("recipe.env", env)?;
+    fs::create_dir(s.join("out")).map_err(|e| format!("create out: {e}"))?;
+    fs::write(s.join("out").join(".keep"), "").map_err(|e| format!("write .keep: {e}"))?;
+    let names = [
+        "saiife",
+        "saiife-calc.service",
+        "saiife-calc-vsock.service",
+        "data.mount",
+        "recipe.env",
+        "out",
+    ];
     sized_file(out, PAYLOAD_BYTES)?;
     run(
         tools,
@@ -478,6 +565,10 @@ mod tests {
         }
     }
 
+    fn shield_recipe() -> Recipe {
+        Recipe::parse_kind(RecipeKind::Shield, crate::image::SHIELD_RECIPE).unwrap()
+    }
+
     #[test]
     fn user_data_embeds_the_script() {
         let ud = render_user_data(USER_DATA_TMPL, BAKE_SCRIPT);
@@ -619,6 +710,7 @@ mod tests {
         fs::write(g.join("units/a.service"), "x").unwrap();
         let payload = d.path().join("payload.img");
         let inputs = BakeInputs {
+            kind: RecipeKind::Agent,
             saiife_bin: saiife,
             claude_bin: claude,
             guest_assets: g,
@@ -710,6 +802,7 @@ mod tests {
             }
             fs::create_dir(p.join("guest")).unwrap();
             let inputs = BakeInputs {
+                kind: RecipeKind::Agent,
                 saiife_bin: p.join("saiife-bin"),
                 claude_bin: p.join("claude-bin"),
                 guest_assets: p.join("guest"),
@@ -1066,5 +1159,164 @@ mod tests {
                 dest.display()
             )
         );
+    }
+
+    #[test]
+    fn shield_payload_has_no_agent() {
+        let (d, tools, log, seen) = keeping_world();
+        let p = d.path();
+        fs::write(p.join("saiife-bin"), "s").unwrap();
+        fs::create_dir(p.join("guest")).unwrap();
+        let inputs = BakeInputs {
+            kind: RecipeKind::Shield,
+            saiife_bin: p.join("saiife-bin"),
+            claude_bin: PathBuf::new(),
+            guest_assets: p.join("guest"),
+            recipe: shield_recipe(),
+            agents: AgentArchives::default(),
+        };
+        make_payload(&tools, &p.join("payload.img"), &inputs).unwrap();
+        let calls = fs::read_to_string(&log).unwrap();
+        let copy = calls.lines().last().unwrap();
+        for n in [
+            "saiife",
+            "saiife-calc.service",
+            "saiife-calc-vsock.service",
+            "data.mount",
+            "recipe.env",
+            "out",
+        ] {
+            assert!(copy.contains(&format!("/{n} ")), "{n}: {copy}");
+        }
+        for n in [
+            "claude",
+            "claude-managed-settings.json",
+            "codex.tar.gz",
+            "gemini.zip",
+            "node.tar.xz",
+            "saiife-ssh",
+            "saiife-gitconfig",
+            "guest",
+        ] {
+            assert!(!copy.contains(&format!("/{n} ")), "{n}: {copy}");
+            assert!(!seen.join(n).exists(), "{n}");
+        }
+        assert_eq!(fs::read_to_string(seen.join("saiife")).unwrap(), "s");
+        assert_eq!(
+            fs::read_to_string(seen.join("saiife-calc.service")).unwrap(),
+            SHIELD_CALC_UNIT
+        );
+        let env = fs::read_to_string(seen.join("recipe.env")).unwrap();
+        assert_eq!(
+            env,
+            "APT_PACKAGES=socat ca-certificates\nPULL_IMAGES=\nDIRECT_KERNEL=1\n"
+        );
+    }
+
+    #[test]
+    fn shield_units_text() {
+        let calc = SHIELD_CALC_UNIT;
+        for l in [
+            "User=calc",
+            "RuntimeDirectory=saiife-calc",
+            "RuntimeDirectoryMode=0700",
+            "ExecStart=/usr/local/bin/saiife __calc-guest",
+            "Requires=data.mount",
+            "After=data.mount",
+            "NoNewPrivileges=yes",
+            "PrivateNetwork=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+        ] {
+            assert!(calc.lines().any(|x| x == l), "calc unit lacks {l}");
+        }
+        let v = SHIELD_VSOCK_UNIT;
+        for l in [
+            "ExecStart=/usr/bin/socat VSOCK-LISTEN:1100,reuseaddr,fork UNIX-CONNECT:/run/saiife-calc/calc.sock",
+            "User=calc",
+            "NoNewPrivileges=yes",
+            "Requires=saiife-calc.service",
+            "After=saiife-calc.service",
+        ] {
+            assert!(v.lines().any(|x| x == l), "vsock unit lacks {l}");
+        }
+        assert!(
+            !v.contains("PrivateNetwork"),
+            "the vsock unit needs AF_VSOCK"
+        );
+        let m = SHIELD_DATA_MOUNT;
+        for l in [
+            "What=LABEL=shield-data",
+            "Where=/data",
+            "Type=ext4",
+            "Options=ro,nodev,nosuid,noexec",
+        ] {
+            assert!(m.lines().any(|x| x == l), "data.mount lacks {l}");
+        }
+        // the ports and paths are the protocol crate's
+        assert!(v.contains(&format!(
+            "VSOCK-LISTEN:{},",
+            saiife_boxproto::calc::CALC_PORT
+        )));
+        assert!(v.contains(saiife_boxproto::calc::GUEST_CALC_SOCK));
+        assert_eq!(m.matches("/data").count(), 1);
+        assert_eq!(saiife_boxproto::calc::GUEST_DATA_DIR, "/data");
+    }
+
+    #[test]
+    fn shield_cmdline_and_capabilities() {
+        assert_eq!(
+            kernel_cmdline(RecipeKind::Agent),
+            "console=ttyS0 root=/dev/vda1 rw quiet"
+        );
+        assert_eq!(
+            kernel_cmdline(RecipeKind::Shield),
+            "console=ttyS0 root=/dev/vda1 rw quiet lsm=landlock,lockdown,yama,integrity,apparmor"
+        );
+        assert_eq!(
+            capabilities(RecipeKind::Agent),
+            vec![crate::image::CLAUDE_MANAGED_SETTINGS.to_string()]
+        );
+        assert_eq!(
+            capabilities(RecipeKind::Shield),
+            vec![crate::image::SHIELD_CALC.to_string()]
+        );
+        assert!(bake_script(RecipeKind::Agent) == BAKE_SCRIPT);
+        assert!(bake_script(RecipeKind::Shield) == SHIELD_BAKE_SCRIPT);
+    }
+
+    #[test]
+    fn bake_script_parses() {
+        let d = tempfile::tempdir().unwrap();
+        for (n, body) in [("agent", BAKE_SCRIPT), ("shield", SHIELD_BAKE_SCRIPT)] {
+            let f = d.path().join(format!("p52-t4-{n}.sh"));
+            fs::write(&f, body).unwrap();
+            let st = std::process::Command::new("bash")
+                .arg("-n")
+                .arg(&f)
+                .status()
+                .unwrap();
+            assert!(st.success(), "{n}");
+        }
+    }
+
+    #[test]
+    fn shield_script_hardens_the_image() {
+        let s = SHIELD_BAKE_SCRIPT;
+        for l in [
+            "useradd -r -s /usr/sbin/nologin calc",
+            "install -m 0755 \"$MNT/saiife\" /usr/local/bin/saiife",
+            "systemctl mask ssh.service getty@.service serial-getty@.service systemd-networkd.service",
+            "passwd -l root",
+            "Storage=volatile",
+            "/etc/systemd/journald.conf.d/volatile.conf",
+        ] {
+            assert!(s.contains(l), "shield script lacks {l}");
+        }
+        assert!(s.contains("openssh-server") && s.contains("snapd"));
+        assert!(s.contains("echo SAIIFE-BAKE-OK >\"$TTY\""));
+        for no in ["docker", "claude", "codex", "gemini", "make_agent_user"] {
+            assert!(!s.contains(no), "shield script mentions {no}");
+        }
     }
 }

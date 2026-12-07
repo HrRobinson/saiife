@@ -92,7 +92,15 @@ pub struct BlindDataset {
     /// follow-up): checked when the dataset is built.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joins: Vec<JoinCfg>,
+    /// Plan 49 R49-5: how an ambiguous grouping (`10.000`, `10,000`) in a
+    /// question reads: `"da"` or `"en"`. Absent (the default), the user is
+    /// asked. Left out of the serialised form while absent (policy hash).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number_locale: Option<String>,
 }
+
+/// The values `number_locale` may take.
+pub const NUMBER_LOCALES: [&str; 2] = ["da", "en"];
 
 /// One declared key relation: the INTEGER column `table.column` holds keys
 /// of the entity whose table is `entity` and key column is `key`.
@@ -325,6 +333,13 @@ impl BlindDataset {
             {
                 return Err(format!(
                     "[[blind.dataset]] {n}: a join needs entity, key, table and column"
+                ));
+            }
+        }
+        if let Some(l) = &self.number_locale {
+            if !NUMBER_LOCALES.contains(&l.as_str()) {
+                return Err(format!(
+                    "[[blind.dataset]] {n}: number_locale must be \"da\" or \"en\""
                 ));
             }
         }
