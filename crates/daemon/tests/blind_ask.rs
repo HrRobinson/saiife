@@ -2696,7 +2696,7 @@ async fn box_mode_answers_from_box() {
     assert_eq!(step["kind"], "answer", "{step}");
     assert_eq!(
         step["text"],
-        "Anna Berg owes 19,419.00 NOK across 4 invoices."
+        "Anna Berg owes 19,419.00 across 4 invoices."
     );
     assert_eq!(
         step["footer"],
