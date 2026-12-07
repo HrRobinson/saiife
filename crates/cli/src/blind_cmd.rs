@@ -107,6 +107,15 @@ pub enum BlindAction {
         #[command(subcommand)]
         action: PrefsAction,
     },
+    /// Show one hidden value ([hidden A]) of your own answer, here only:
+    /// one touch on your key per value (blind:show), recorded without the
+    /// value. An answer is kept 10 minutes.
+    Reveal {
+        /// The ask id the answer printed.
+        ask: String,
+        /// The hidden value's letter: A, B, ...
+        label: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -203,6 +212,7 @@ pub fn run(config: Option<PathBuf>, a: BlindAction) -> ExitCode {
         BlindAction::Data { action } => admin::data(&t, action, &mut prompt::Stdin::new()),
         BlindAction::Init(a) => init::init(&t, *a, &mut prompt::Stdin::new()),
         BlindAction::Prefs { action } => admin::prefs(&t, action),
+        BlindAction::Reveal { ask, label } => ask::reveal(&t, &ask, &label),
     };
     match r {
         Ok(code) => code,

@@ -82,22 +82,24 @@ pub(super) async fn run_or_stop(
             return (st, Err(e));
         }
     }
+    let mut hidden = Vec::new();
     let mut r = execute(
         ctx,
         id,
         &st,
-        &draft,
-        &validated,
-        &reply,
-        &preview,
+        (&draft, &validated, &reply, &preview),
         approved.as_deref(),
+        &mut hidden,
     )
     .await;
     if let Ok(Step::Answer { approvable, .. }) = &mut r {
+        // Plan 49 T10: the hidden values stay with the answered ask for
+        // the reveal, and go (zeroized) with it.
         st.phase = AskPhase::Answered {
             draft,
             reply,
             preview,
+            hidden,
         };
         // T4 M1: what approve would say, decided here, not from the
         // footer's words.
@@ -164,17 +166,15 @@ fn push_turn(ctx: &Ctx, st: &AskState, d: &Draft, keys: &KeySet) -> Result<(), R
     Ok(())
 }
 
-/// The run itself, from the job to the answer step.
-#[allow(clippy::too_many_arguments)]
+/// The run itself, from the job to the answer step. An answer's hidden
+/// values go to `hidden` (plan 49 T10: kept for the reveal).
 async fn execute(
     ctx: &Arc<Ctx>,
     id: &str,
     st: &AskState,
-    d: &Draft,
-    v: &Validated,
-    reply: &PlanReply,
-    preview: &Preview,
+    (d, v, reply, preview): (&Draft, &Validated, &PlanReply, &Preview),
     approved: Option<&str>,
+    hidden: &mut Vec<Hidden>,
 ) -> Result<Step, Refusal> {
     let lang = d.lang;
     let line = method_line(&preview.text, lang);
@@ -260,12 +260,20 @@ async fn execute(
             .map(|(text, _, _)| audit::answer_mac(&index_key, text)),
     };
     record(ctx, st, r, RUN_UNRECORDED).await?;
-    let (text, report, hidden) = match checked {
+    let (text, report, values) = match checked {
         Ok(x) => x,
         Err((c, reason)) => {
             return Ok(after_run_refusal(ctx, id, st, c, reason, line, lang).await);
         }
     };
+    let items = values
+        .iter()
+        .map(|h| HiddenItem {
+            label: h.label.clone(),
+            column: h.column.clone(),
+        })
+        .collect();
+    *hidden = values;
     let n = |x: usize| u32::try_from(x).unwrap_or(u32::MAX);
     Ok(Step::Answer {
         text,
@@ -279,19 +287,19 @@ async fn execute(
         envelope: None,
         approvable: false,
         tie_note: tie,
-        hidden,
+        hidden: items,
     })
 }
 
-/// The answer's text, the checker's count and the hidden values' labels.
-type CheckedAnswer = (String, checker::CheckReport, Vec<HiddenItem>);
+/// The answer's text, the checker's count and the hidden values (labels,
+/// columns and the zeroizing values).
+type CheckedAnswer = (String, checker::CheckReport, Vec<Hidden>);
 
 /// Fill the template with the user's own words for each entity (R48-2b)
 /// and check the answer (ruling F-f: the coverage runs again): the
-/// answer's text, the checker's count and the labels and columns of its
-/// hidden values (R49-6), or the refusal's code and reason. The hidden
-/// values themselves are dropped (zeroized) here: Task 10 keeps them for
-/// the reveal.
+/// answer's text, the checker's count and its hidden values (R49-6), or
+/// the refusal's code and reason. The rest of the fill is dropped here;
+/// the hidden values go to the answered ask for the reveal (Task 10).
 fn check_answer(
     st: &AskState,
     d: &Draft,
@@ -303,20 +311,13 @@ fn check_answer(
     let ap = answer_params(d, schema);
     let failed = |_| (code::CHECK_FAILED, FILL_FAILED.to_string());
     let t = reply_template(reply, v, &ap, st.opts.list_cap).map_err(failed)?;
-    let f = fill(&t, result, &ap, d.lang).map_err(failed)?;
+    let mut f = fill(&t, result, &ap, d.lang).map_err(failed)?;
     let rep = match checker::check(v, &t, &ap, &f, &d.original, d.lang, &d.param_spans) {
         Ok(rep) => rep,
         Err(e) if e.class == ErrorClass::ParamMisuse => return Err((code::PARAM_MISUSE, e.reason)),
         Err(e) => return Err((code::CHECK_FAILED, e.reason)),
     };
-    let hidden = f
-        .hidden
-        .iter()
-        .map(|h| HiddenItem {
-            label: h.label.clone(),
-            column: h.column.clone(),
-        })
-        .collect();
+    let hidden = std::mem::take(&mut f.hidden);
     Ok((f.text, rep, hidden))
 }
 

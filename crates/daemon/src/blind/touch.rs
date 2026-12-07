@@ -17,9 +17,13 @@
 //! | `keys {dataset, action}` | `blind:keys` | an approver or admin | `blind_keys`, then `keys::rotate` / `keys::shred` |
 //! | `data_rm {dataset}` | `blind:keys` | an approver or admin | `blind_keys {delete, dataset removed}`, then the keys shredded and the dataset removed |
 //! | `loosen {dataset, column, to}` | `blind:loosen` | an approver or admin | `blind_loosen`, then the grant in `loosen.json` |
+//! | `reveal {ask, label}` | `blind:show` | the asker | `blind_reveal` (a keyed `value_ref`, never the value), then the one hidden value in the commit's answer |
 //!
-//! There is no `blind:reveal` or `blind:show` purpose here (R-C5: plan
-//! 49's). A touch is bound to the uid it was issued to and is burned when
+//! `blind:show` (plan 49 T10, D2) shows one hidden identifier of the
+//! asker's own answered ask on this machine; nothing leaves. Each value
+//! takes its own touch: the touch is bound to (ask, label). There is no
+//! `blind:reveal` purpose here (a value that would leave: a later stage).
+//! A touch is bound to the uid it was issued to and is burned when
 //! its owner commits it, whatever the outcome; another uid's commit is
 //! `touch_mismatch` and leaves it. Every commit checks the role and the
 //! dataset's place in policy again (R-C12): a policy reload between begin
@@ -111,6 +115,11 @@ enum Action {
         from: ColumnClass,
         to: ColumnClass,
     },
+    /// Plan 49 T10: one hidden value of the asker's answered ask.
+    Reveal {
+        ask: String,
+        label: String,
+    },
 }
 
 impl Action {
@@ -122,6 +131,7 @@ impl Action {
             Action::Keys { .. } => "keys",
             Action::DataRm => "data_rm",
             Action::Loosen { .. } => "loosen",
+            Action::Reveal { .. } => "reveal",
         }
     }
 }
@@ -230,6 +240,13 @@ pub const KEPT_NAME: &str = "this answer kept a name as plain text, so it cannot
 pub const APPROVE_UNRECORDED: &str = "the approval could not be recorded, so it was not kept";
 /// A change whose record failed: not made.
 pub const ACTION_UNRECORDED: &str = "the change could not be recorded, so it was not made";
+
+/// `reveal` of a label the answered ask does not hold, or of an ask that
+/// ended or expired (plan 49 T10).
+pub const NOTHING_TO_REVEAL: &str = "nothing to reveal: the ask has no hidden value with that \
+     label, or it ended or expired (an answer is kept 10 minutes); ask again";
+/// The reveal could not be recorded: the value is not shown.
+pub const REVEAL_UNRECORDED: &str = "the reveal could not be recorded, so the value is not shown";
 
 /// What role a purpose needs.
 #[derive(Clone, Copy)]
@@ -533,6 +550,51 @@ async fn plan_keys(
     })
 }
 
+/// A hidden value's label as the filler writes it: A to Z, then AA...
+fn is_label(s: &str) -> bool {
+    (1..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_uppercase())
+}
+
+/// An ask that is gone (or never was) is "nothing to reveal"; another
+/// uid's stays `forbidden`, one in flight `busy`.
+fn reveal_refusal(r: Refusal) -> Refusal {
+    if r.code == ErrorCode::BadRequest && r.text == ask::NO_SUCH_ASK {
+        bad(NOTHING_TO_REVEAL)
+    } else {
+        r
+    }
+}
+
+/// `reveal {ask, label}` (plan 49 T10): the asker's own answered ask, a
+/// label it holds. The summary names the label and the column, never the
+/// value.
+async fn plan_reveal(ctx: &Ctx, peer: &PeerCred, a: &Map<String, Value>) -> Result<Plan, Refusal> {
+    let id = str_arg(a, "ask")?.to_string();
+    let label = str_arg(a, "label")?.to_string();
+    if !is_label(&label) {
+        return Err(bad("label must be the letters of a hidden value, like A"));
+    }
+    let (ds, column) = lock(&ctx.blind.asks)
+        .peek(&id, peer.uid, |s| {
+            (s.dataset.clone(), s.hidden_column(&label))
+        })
+        .map_err(reveal_refusal)?;
+    need_role(ctx, peer, &ds, Need::Ask).await?;
+    let column = column.ok_or_else(|| bad(NOTHING_TO_REVEAL))?;
+    Ok(Plan {
+        summary: format!("show hidden value {label} ({column}) from your answer in {ds}"),
+        fields: fields(&[
+            ("dataset", ds.as_str()),
+            ("ask", &id),
+            ("label", &label),
+            ("column", &column),
+        ]),
+        class: TouchClass::BlindShow,
+        dataset: ds,
+        action: Action::Reveal { ask: id, label },
+    })
+}
+
 /// `data_rm {dataset}`: the removal `blind.data.rm` refuses without a
 /// touch (plan 48 final review I1). The role is `data rm`'s own (R47-3,
 /// also for a dataset whose policy entry is gone, S3).
@@ -619,20 +681,20 @@ pub async fn begin(
     a: &Map<String, Value>,
 ) -> Result<Value, Failure> {
     let purpose = str_arg(a, "purpose")?;
-    let plan = match purpose {
-        "name" => plan_name(ctx, peer, a).await?,
-        "approve" => plan_approve(ctx, peer, a).await?,
-        "method_rm" => plan_method_rm(ctx, peer, a).await?,
-        "keys" => plan_keys(ctx, peer, a).await?,
-        "data_rm" => plan_data_rm(ctx, peer, a).await?,
-        "loosen" => plan_loosen(ctx, peer, a).await?,
-        _ => {
-            return Err(bad(
-                "purpose must be one of name, approve, method_rm, keys, data_rm, loosen",
+    let plan =
+        match purpose {
+            "name" => plan_name(ctx, peer, a).await?,
+            "approve" => plan_approve(ctx, peer, a).await?,
+            "method_rm" => plan_method_rm(ctx, peer, a).await?,
+            "keys" => plan_keys(ctx, peer, a).await?,
+            "data_rm" => plan_data_rm(ctx, peer, a).await?,
+            "loosen" => plan_loosen(ctx, peer, a).await?,
+            "reveal" => plan_reveal(ctx, peer, a).await?,
+            _ => return Err(bad(
+                "purpose must be one of name, approve, method_rm, keys, data_rm, loosen, reveal",
             )
-            .into())
-        }
-    };
+            .into()),
+        };
     let uid = peer.uid;
     let c = Arc::clone(ctx);
     let creds = tokio::task::spawn_blocking(move || c.touch.credentials_of(uid))
@@ -799,6 +861,7 @@ pub async fn commit(
         Action::Loosen { column, from, to } => {
             commit_loosen(ctx, peer, &ds, column, from, to, touch).await
         }
+        Action::Reveal { ask, label } => commit_reveal(ctx, peer, &ds, ask, label, touch).await,
     };
     if let Err(Failure::Refused(r)) = &r {
         if r.code == ErrorCode::Forbidden {
@@ -879,6 +942,45 @@ async fn commit_name(
     .await?;
     let step = ask::step(ctx, peer, &id, AskAnswer::KeepNameTouched).await?;
     Ok(json!({"ask": id, "step": step.to_value()}))
+}
+
+/// `reveal`: the role again (R-C12), the value from the answered ask
+/// (it may have ended meanwhile), `blind_reveal` before the value is
+/// answered (a reveal that cannot be recorded does not happen). The value
+/// goes only into this commit's answer: no log, no record, no outbox.
+async fn commit_reveal(
+    ctx: &Arc<Ctx>,
+    peer: &PeerCred,
+    ds: &DatasetName,
+    id: String,
+    label: String,
+    touch: Touched,
+) -> Result<Value, Failure> {
+    still_has(ctx, peer, ds, Need::Ask).await?;
+    let (dataset, found) = lock(&ctx.blind.asks)
+        .peek(&id, peer.uid, |s| {
+            (s.dataset.clone(), s.hidden_value(&label))
+        })
+        .map_err(reveal_refusal)?;
+    let (column, value) = match found {
+        Some(f) if dataset == *ds => f,
+        _ => return Err(bad(NOTHING_TO_REVEAL).into()),
+    };
+    let (c, d) = (Arc::clone(ctx), ds.clone());
+    let key = tokio::task::spawn_blocking(move || keys::load(&c, &d).map_err(|e| e.refusal(&d)))
+        .await
+        .map_err(|_| join_err())??
+        .index_key();
+    let r = BlindRecord::Reveal {
+        ask: id.clone(),
+        dataset: ds.to_string(),
+        value_ref: audit::value_ref(&key, &column, &value),
+        column,
+        label: label.clone(),
+        touch: touch.record,
+    };
+    record(ctx, peer.uid, ds, r, REVEAL_UNRECORDED).await?;
+    Ok(json!({"ask": id, "label": label, "value": value.as_str()}))
 }
 
 async fn commit_approve(

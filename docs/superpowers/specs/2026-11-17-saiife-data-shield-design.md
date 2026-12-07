@@ -112,6 +112,7 @@ Data Shield rules are normal saiife policy, in `policy.d/` (locked mode) or the 
 | `blind:loosen` | a column class made less strict |
 | `blind:approve` | a method approved for reuse (§2.3.5); also needs the approver role **[owner]** |
 | `blind:name` | a proper name the dataset doesn't know would be sent in the stripped question (§2.1.7) **[owner]** |
+| `blind:show` | a hidden identifier value is shown locally to the asker; nothing leaves (plan 49 R49-6, D2: one touch per value, user-verified) |
 
 Data inside the dataset can never change policy: what leaves is decided by policy and deterministic code, not by any model (§6.4).
 

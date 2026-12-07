@@ -174,6 +174,49 @@ fn period_prompt(lang: Lang, written: &str, period: &str, year: u64) -> String {
     }
 }
 
+/// Plan 49 T10: printed once after an answer with hidden values.
+fn reveal_hint(lang: Lang, ask: &str) -> String {
+    match lang {
+        Lang::En => {
+            format!("show a hidden value: saiife blind reveal {ask} <letter> (one touch per value)")
+        }
+        Lang::Da => format!(
+            "vis en skjult værdi: saiife blind reveal {ask} <bogstav> (én berøring pr. værdi)"
+        ),
+    }
+}
+
+/// The label of `saiife blind reveal`: the bare letters (`A`, `b`, `AA`),
+/// upper-cased; anything else is refused here.
+fn reveal_label(l: &str) -> Option<String> {
+    ((1..=4).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then(|| l.to_ascii_uppercase())
+}
+
+/// `saiife blind reveal <ask> <label>` (plan 49 T10): one `blind:show`
+/// touch, then the one value on stdout.
+pub(crate) fn reveal(t: &Target, ask: &str, label: &str) -> Result<ExitCode, Stop> {
+    let Some(label) = reveal_label(label) else {
+        return Err(Stop::Refused(
+            "the label is the letter of a hidden value, like A".into(),
+        ));
+    };
+    let r = touch(
+        t,
+        args([
+            ("purpose", json!("reveal")),
+            ("ask", json!(ask)),
+            ("label", json!(label)),
+        ]),
+    )?;
+    let v = r
+        .get("value")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Stop::Unavailable("the saiife daemon sent no value".into()))?;
+    outln!("{}", sanitize(v));
+    Ok(ExitCode::SUCCESS)
+}
+
 /// O-2: a first/last N with no order.
 fn row_order_head(lang: Lang, written: &str) -> String {
     match lang {
@@ -686,6 +729,11 @@ fn handle(
             if approvable && mine(t, a.dataset.as_deref()).approver {
                 eprintln!("{}", approve_hint(&sanitize(id)));
             }
+            // Plan 49 T10: once, when anything is hidden.
+            let hidden = step.get("hidden").and_then(Value::as_array);
+            if hidden.is_some_and(|h| !h.is_empty()) {
+                eprintln!("{}", reveal_hint(lang, &sanitize(id)));
+            }
             Ok(Next::Done(ExitCode::SUCCESS))
         }
         "refused" => {
@@ -861,6 +909,24 @@ mod tests {
         assert_eq!(period_answer("2024", 2026), Ok(Some(2024)));
         assert_eq!(period_answer("999", 2026), Err(()));
         assert_eq!(period_answer("Q3", 2026), Err(()));
+    }
+
+    #[test]
+    fn reveal_texts_and_labels() {
+        assert_eq!(
+            reveal_hint(Lang::En, "ab12"),
+            "show a hidden value: saiife blind reveal ab12 <letter> (one touch per value)"
+        );
+        assert_eq!(
+            reveal_hint(Lang::Da, "ab12"),
+            "vis en skjult værdi: saiife blind reveal ab12 <bogstav> (én berøring pr. værdi)"
+        );
+        assert_eq!(reveal_label("A").as_deref(), Some("A"));
+        assert_eq!(reveal_label("b").as_deref(), Some("B"));
+        assert_eq!(reveal_label("aa").as_deref(), Some("AA"));
+        for bad in ["", "[hidden A]", "A1", "1", "ABCDE", "Æ", "A "] {
+            assert_eq!(reveal_label(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

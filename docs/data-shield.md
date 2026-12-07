@@ -185,12 +185,41 @@ instead: `[hidden A]` (Danish `[skjult A]`). A hidden cell that is empty or
 NULL shows `[none]` (`[ingen]`): that tells you the cell is empty, never a
 value. Anything else that would print an identifier (an ID number, a part of
 one) is refused with the code `identifier_output` and the reason "Data Shield
-doesn't show ID numbers. Revealing one needs a touch on your key." The
-touch-gated reveal comes in a later release.
+doesn't show ID numbers. Revealing one needs a touch on your key." See
+[Hidden values](#hidden-values) for how to show one.
 
 When the method's order cuts a top-N list between two tied rows, the answer
 says so: "(the next row ties with row 3; the method's order cut the list
 here)".
+
+## Hidden values
+
+An answer that would print a plain Identifier column shows labels instead:
+
+- Each distinct value of a column gets a letter: `[hidden A]`, `[hidden B]`,
+  and so on (Danish `[skjult A]`). The same value shows the same letter.
+- An empty or NULL cell shows `[none]` (`[ingen]`). It has no letter, so
+  there is nothing to reveal.
+- The answer then prints a hint once:
+  `show a hidden value: saiife blind reveal <ask-id> <letter> (one touch per value)`.
+
+To see one value:
+
+```
+saiife blind reveal <ask-id> A     # one touch on your key (blind:show)
+```
+
+- Only the user who asked can reveal, and only on this machine. The value is
+  printed to your terminal and goes nowhere else: not to the planner, the
+  outbox, a log or a record.
+- Each value takes its own touch. Revealing `A` never reveals `B`.
+- An answer keeps its hidden values for 10 minutes after its last step (the
+  ask's lifetime). Then they are wiped from memory and `reveal` says "nothing
+  to reveal". Approving the method also ends the ask.
+- Each reveal is recorded as `blind_reveal {ask, dataset, column, label,
+  value_ref, touch}`. `value_ref` is a keyed hash of the value (16 bytes of
+  HMAC-SHA256 under the dataset's index key). Two reveals of the same value
+  link to each other locally; the record never holds the value.
 
 ## Ask steps (wire)
 
@@ -234,6 +263,12 @@ and leaves the ask at its step.
 `blind.prefs.set {dataset, number_locale: "da" | "en" | null}` changes only the
 caller's own remembered locale, for a dataset in policy the caller may ask.
 
+A hidden value is revealed with a touch: `blind.touch.begin {purpose:
+"reveal", ask, label}` (class `blind:show`, the asker only), then
+`blind.touch.commit {request_id, assertion}`, which answers `{ask, label,
+value}` on that connection only. A label the answered ask does not hold, or
+an ask that ended or expired, is `bad_request` with "nothing to reveal".
+
 ## Approved methods
 
 After an answered ask, an approver can approve its method for reuse:
@@ -262,6 +297,7 @@ saiife blind data rm --dataset d             # crypto-shredding, touch (blind:ke
 saiife blind data refresh [--dataset d] [--file f]
 saiife blind data class <dataset> <table.column> <class>
 saiife blind prefs number-locale <dataset> da|en|unset   # your own reading of 10.000
+saiife blind reveal <ask-id> <letter>        # one hidden value of your answer, one touch (blind:show)
 ```
 
 - `data refresh` rebuilds the dataset from its source, shows progress until it
@@ -284,6 +320,8 @@ saiife blind prefs number-locale <dataset> da|en|unset   # your own reading of 1
   - `blind:approve`: approve or remove a method.
   - `blind:keys`: rotate or delete keys, and `data rm`.
   - `blind:loosen`: make a column's class looser.
+  - `blind:show`: show one hidden value of your own answer on this machine
+    (the asker; one touch per value).
 
   `blind:reveal` and `blind:release` are never issued in stage 1.
 

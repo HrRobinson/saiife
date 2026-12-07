@@ -1590,9 +1590,11 @@ fn ask_did_you_mean_single_yes() {
         ),
         "{err}"
     );
+    // R48-2b: the answer names the customer by the user's own words; the
+    // amounts are Søren Østergård's (customer 1).
     assert_eq!(
         out.lines().next().unwrap_or_default(),
-        SOREN_ANSWER,
+        "Søren Østergåd owes 600.00 NOK across 3 invoices.",
         "{out}"
     );
     assert_eq!(f.outbox().len(), 1);
@@ -1617,7 +1619,10 @@ fn ask_did_you_mean_more_line() {
         err.contains("No customer named \"Mija Quistrup\". Did you mean:\n"),
         "{err}"
     );
-    let listed = err.lines().filter(|l| l.contains(" Quistrup, ")).count();
+    let listed = err
+        .lines()
+        .filter(|l| l.starts_with("  ") && l.contains(") ") && l.contains(" Quistrup, "))
+        .count();
     assert_eq!(listed, 3, "{err}");
     assert!(
         err.contains("(more names are as close; type the name in full)\n"),
@@ -1705,8 +1710,9 @@ fn ask_period_year_n_refuses() {
     );
     let (out, err) = text(&o);
     assert_eq!(code(&o), 2, "{out}\n{err}");
-    assert!(err.contains("no year given"), "{err}");
-    assert!(out.is_empty(), "{out}");
+    // The refusal is printed like every refused step: head, then reason.
+    assert!(out.starts_with("refused, nothing sent\n"), "{out}");
+    assert!(out.contains("no year given"), "{out}");
     assert!(f.outbox().is_empty());
 }
 
@@ -1765,4 +1771,84 @@ fn ask_row_order_pick() {
     assert!(err.contains("Which one? (Enter for none) "), "{err}");
     assert!(!out.trim().is_empty(), "{out}");
     assert_eq!(f.outbox().len(), 1);
+}
+
+// ---- plan 49 T10: the touch-gated reveal ----
+
+#[test]
+fn cli_reveal() {
+    let m = "SELECT c.email AS email FROM customers c WHERE c.id = :p1";
+    let r = json!({"method": m, "template": "{list(email)}", "intent": "shows the email"});
+    let f = fx_opts(
+        &[r.to_string(), balance()],
+        "",
+        Opts {
+            email: true,
+            ..Opts::default()
+        },
+    );
+    let key = enrol(&f, "k1");
+    let email = "p1@mail.example";
+    let o = f.blind(&["ask", "--yes", Q_SOREN], "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert_eq!(out.lines().next(), Some("- [hidden A]"), "{out}");
+    assert!(!out.contains("p1@") && !err.contains("p1@"), "{out}\n{err}");
+    // The hint, once, with the ask id.
+    let hint = "show a hidden value: saiife blind reveal ";
+    assert_eq!(err.matches(hint).count(), 1, "{err}");
+    let id = err
+        .split(hint)
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+        .unwrap()
+        .to_string();
+    assert!(
+        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("{hint}{id} <letter> (one touch per value)\n")),
+        "{err}"
+    );
+    // One touch: the value, on stdout only.
+    let o = f.blind_key(&["reveal", &id, "a"], "", false, Some(&key));
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert_eq!(out, format!("{email}\n"));
+    assert!(
+        err.contains(
+            "saiife: touch your key to show hidden value A (customers.email) from your answer in crm (code "
+        ),
+        "{err}"
+    );
+    assert!(!err.contains(email), "{err}");
+    // Recorded without the value; the outbox never had it.
+    let o = f.blind(&["audit", "--json"], "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert!(out.contains("blind_reveal"), "{out}");
+    assert!(!out.contains(email), "{out}");
+    assert!(f.outbox().iter().all(|e| !e.to_string().contains(email)));
+    // A label of another shape is refused here; an unknown one by the
+    // daemon (nothing to reveal), with no touch.
+    let o = f.blind_key(&["reveal", &id, "[hidden A]"], "", false, Some(&key));
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 2, "{out}\n{err}");
+    assert_eq!(
+        err.trim_end(),
+        "saiife: the label is the letter of a hidden value, like A"
+    );
+    let o = f.blind_key(&["reveal", &id, "B"], "", false, Some(&key));
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 2, "{out}\n{err}");
+    assert!(err.contains("nothing to reveal"), "{err}");
+    assert!(!err.contains("touch your key"), "{err}");
+    assert!(out.is_empty(), "{out}");
+    // An answer with nothing hidden prints no hint.
+    let o = f.blind(&["ask", "--yes", Q_SOREN], "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert_eq!(out.lines().next(), Some(SOREN_ANSWER), "{out}");
+    assert!(!err.contains(hint), "{err}");
 }

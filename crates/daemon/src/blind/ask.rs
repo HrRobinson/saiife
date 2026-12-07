@@ -51,7 +51,7 @@ use saiife_shield::sql::{
 use saiife_shield::standin::KeySet;
 use saiife_shield::synth::{os_rng, synthetic_rows};
 use saiife_shield::template::{
-    check_params_covered, entity_label, masked_cols, parse_template_masked, preview_params,
+    check_params_covered, entity_label, masked_cols, parse_template_masked, preview_params, Hidden,
     Template,
 };
 use saiife_shield::ShieldError;
@@ -615,11 +615,15 @@ pub enum AskPhase {
         /// The approved method's id when one was reused.
         approved: Option<String>,
     },
-    /// A checked answer was shown (Task 2); kept for `methods approve`.
+    /// A checked answer was shown (Task 2); kept for `methods approve`
+    /// and, plan 49 T10, for the reveal: the answer's hidden values
+    /// (zeroized when the ask ends: expiry, sweep, approve or room for a
+    /// newer answer). Nothing else of the result is kept.
     Answered {
         draft: Draft,
         reply: PlanReply,
         preview: Preview,
+        hidden: Vec<Hidden>,
     },
     /// Ended: the ask is dropped.
     Done,
@@ -764,6 +768,7 @@ impl AskState {
             draft,
             reply,
             preview,
+            ..
         } = &self.phase
         else {
             return None;
@@ -781,6 +786,32 @@ impl AskState {
             kept_name: !self.released.is_empty() || self.counts.kept_names > 0,
             released: self.planned_released.clone(),
         })
+    }
+}
+
+impl AskState {
+    /// Plan 49 T10: the column of hidden value `label` of this answered
+    /// ask, if it has one (a `[none]` cell has no label).
+    pub fn hidden_column(&self, label: &str) -> Option<String> {
+        self.hidden(label).map(|h| h.column.clone())
+    }
+
+    /// Plan 49 T10: hidden value `label` (its column and a zeroizing copy
+    /// of the value), for the `blind:show` commit only.
+    pub fn hidden_value(&self, label: &str) -> Option<(String, zeroize::Zeroizing<String>)> {
+        self.hidden(label).map(|h| {
+            (
+                h.column.clone(),
+                zeroize::Zeroizing::new(h.value.to_string()),
+            )
+        })
+    }
+
+    fn hidden(&self, label: &str) -> Option<&Hidden> {
+        match &self.phase {
+            AskPhase::Answered { hidden, .. } => hidden.iter().find(|h| h.label == label),
+            _ => None,
+        }
     }
 }
 
