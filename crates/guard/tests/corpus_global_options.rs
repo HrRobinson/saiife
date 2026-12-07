@@ -376,6 +376,49 @@ fn git_env_set_out_of_order_or_by_an_untracked_form_fails_closed() {
 }
 
 #[test]
+fn git_env_set_by_a_named_fd_or_an_assigning_builtin_fails_closed() {
+    let e = engine();
+    for cmd in [
+        // `{NAME}>file` assigns the file descriptor's number to NAME.
+        "exec {GIT_DIR}>x; git status",
+        "{GIT_DIR}>x git status",
+        ": {GIT_INDEX_FILE}<y; git commit -m m",
+        "exec {GIT_DIR}>&-; git status",
+        // A named fd in front of git does not hide what git runs.
+        "{fd}>x git push --force origin main",
+        "{fd}>x git reset --hard",
+        // `wait -p NAME` (bash 5.1+) and `coproc NAME` assign NAME.
+        "wait -p GIT_DIR; git status",
+        "wait -pGIT_DIR; git status",
+        "coproc GIT_DIR { :; }; git status",
+        // A builtin off the known non-assigning list.
+        "set -a; http_proxy=http://x; git fetch",
+        "set -k; git status GIT_DIR=/x",
+        "compgen -V GIT_DIR x; git status",
+        // zsh builtins, and any command word the guard does not know: a
+        // builtin, function or alias may assign.
+        "zformat -f GIT_DIR x; git status",
+        "repeat 1 GIT_DIR=x; git status",
+        "mytool; git status",
+    ] {
+        assert_deny(&e, cmd);
+    }
+    for cmd in [
+        // No git on the line: today's verdict.
+        "exec {fd}>log; echo hi",
+        "exec {fd}>log; git status",
+        "set -euo pipefail; git status",
+        "wait; git status",
+        "cd x && git status",
+        "ls && git status",
+        "./build.sh && git status",
+        "mytool; echo hi",
+    ] {
+        assert_allow(&e, cmd);
+    }
+}
+
+#[test]
 fn a_relative_work_tree_with_a_c_option_fails_closed() {
     let e = engine();
     for cmd in [
