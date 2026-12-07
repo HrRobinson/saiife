@@ -1,0 +1,565 @@
+{
+  "approval": {
+    "action": {
+      "class": "deploy",
+      "expires_at": 1800000000,
+      "fields": {
+        "amount": "1250 EUR",
+        "body": "{\"amount\":1250,\"charge\":\"ch_1\"}",
+        "body_sha256": "107acfb6b26b8e8488ea9bb055c59befa5074f71fdfacf18a6c39e971066a28e",
+        "body_truncated": "false",
+        "capability": "refunds:write",
+        "env": "prod",
+        "header.idempotency-key": "k-7",
+        "operation": "refunds.create",
+        "param.charge": "ch_1",
+        "project": "/home/dev/shop",
+        "service": "stripe",
+        "shown": "all",
+        "target": "POST https://api.stripe.com/v1/refunds",
+        "type": "connector"
+      },
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+      "request_id": "7",
+      "summary": "#7 stripe refunds.create"
+    },
+    "app_signable": true,
+    "auth_data_hex": "0c191cd28b460fd392e179ea0bd2120a15ad0d54de98c28c16556bc2f4928e320500000000",
+    "canonical": "{\"class\":\"deploy\",\"fields\":{\"amount\":\"1250 EUR\",\"body\":\"{\\\"amount\\\":1250,\\\"charge\\\":\\\"ch_1\\\"}\",\"body_sha256\":\"107acfb6b26b8e8488ea9bb055c59befa5074f71fdfacf18a6c39e971066a28e\",\"body_truncated\":\"false\",\"capability\":\"refunds:write\",\"env\":\"prod\",\"header.idempotency-key\":\"k-7\",\"operation\":\"refunds.create\",\"param.charge\":\"ch_1\",\"project\":\"/home/dev/shop\",\"service\":\"stripe\",\"shown\":\"all\",\"target\":\"POST https://api.stripe.com/v1/refunds\",\"type\":\"connector\"},\"summary\":\"#7 stripe refunds.create\"}",
+    "challenge_hex": "97403df0d576e07824b2d35a97b1f2938991395a8c8979d909a50dc4b8a18f23",
+    "client_data_json": "{\"type\":\"webauthn.get\",\"challenge\":\"l0A98NV24HgkstNal7Hyk4mROVqMiXnZCaUNxLihjyM\",\"origin\":\"saiife-app:d-7ff891a49bf7e68b\"}",
+    "credential_id": "dG2cqswCTBfjrEDpmXSsMQ",
+    "device_id": "d-7ff891a49bf7e68b",
+    "note": "A guard approval (approval.approve of a connector call). The app shows every field: target is where it goes, body the exact body (masked as the approver sees it) whole, body_sha256 the SHA-256 of the bytes that will be sent; header.* and param.* what goes with it. shown = all: the fields show the whole call. The daemon sends only bytes that hash to body_sha256 (else body_changed).",
+    "origin": "saiife-app:d-7ff891a49bf7e68b",
+    "preimage_hex": "7361696966652d746f7563682d7631000102030405060708090a0b0c0d0e0f0000000000000007c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0000000006b49d20065f47fd643aba38b4e800275b73884253f8521e2d49245b2319f57d98ed21264",
+    "rp_id": "app.saiife.local",
+    "short_code": "912381",
+    "signature": "MEUCIQD8o5e_twJza4TznhRBMrlDl6_t1fOaUHN2KxG49RA7WgIgEDZ26pWapPqm7My2cO3MzIYLy9m9z_hEfSmiKW1HmA8",
+    "signed_action": {
+      "canonical": "{\"class\":\"deploy\",\"fields\":{\"amount\":\"1250 EUR\",\"body\":\"{\\\"amount\\\":1250,\\\"charge\\\":\\\"ch_1\\\"}\",\"body_sha256\":\"107acfb6b26b8e8488ea9bb055c59befa5074f71fdfacf18a6c39e971066a28e\",\"body_truncated\":\"false\",\"capability\":\"refunds:write\",\"env\":\"prod\",\"header.idempotency-key\":\"k-7\",\"operation\":\"refunds.create\",\"param.charge\":\"ch_1\",\"project\":\"/home/dev/shop\",\"service\":\"stripe\",\"shown\":\"all\",\"target\":\"POST https://api.stripe.com/v1/refunds\",\"type\":\"connector\"},\"summary\":\"#7 stripe refunds.create\"}",
+      "expires_at": 1800000000,
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+      "request_id": "7"
+    },
+    "signed_bytes_hex": "0c191cd28b460fd392e179ea0bd2120a15ad0d54de98c28c16556bc2f4928e320500000000e16679d1cdda1753c06f3561c72fee89101018dde075e0d62d4618533279d70a",
+    "touch_proof": {
+      "authenticator_data": "DBkc0otGD9OS4XnqC9ISChWtDVTemMKMFlVrwvSSjjIFAAAAAA",
+      "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoibDBBOThOVjI0SGdrc3ROYWw3SHlrNG1ST1ZxTWlYblpDYVVOeExpaGp5TSIsIm9yaWdpbiI6InNhaWlmZS1hcHA6ZC03ZmY4OTFhNDliZjdlNjhiIn0",
+      "credential_id": "dG2cqswCTBfjrEDpmXSsMQ",
+      "request_id": "7",
+      "signature": "MEUCIQD8o5e_twJza4TznhRBMrlDl6_t1fOaUHN2KxG49RA7WgIgEDZ26pWapPqm7My2cO3MzIYLy9m9z_hEfSmiKW1HmA8"
+    }
+  },
+  "approval_homoglyph": {
+    "action": {
+      "class": "deploy",
+      "expires_at": 1800000000,
+      "fields": {
+        "amount": "1250 EUR",
+        "body": "{\"amount\":1250,\"charge\":\"ch_1\"}",
+        "body_sha256": "107acfb6b26b8e8488ea9bb055c59befa5074f71fdfacf18a6c39e971066a28e",
+        "body_truncated": "false",
+        "capability": "refunds:write",
+        "env": "prod",
+        "header.idempotency-key": "k-7",
+        "operation": "refunds.create",
+        "param.charge": "ch_1",
+        "project": "/home/dev/shop",
+        "service": "stripe",
+        "shown": "all",
+        "target": "POST https://api.str\u0131pe.com/v1/refunds",
+        "type": "connector"
+      },
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9",
+      "request_id": "9",
+      "summary": "#7 stripe refunds.create"
+    },
+    "app_signable": false,
+    "canonical": "{\"class\":\"deploy\",\"fields\":{\"amount\":\"1250 EUR\",\"body\":\"{\\\"amount\\\":1250,\\\"charge\\\":\\\"ch_1\\\"}\",\"body_sha256\":\"107acfb6b26b8e8488ea9bb055c59befa5074f71fdfacf18a6c39e971066a28e\",\"body_truncated\":\"false\",\"capability\":\"refunds:write\",\"env\":\"prod\",\"header.idempotency-key\":\"k-7\",\"operation\":\"refunds.create\",\"param.charge\":\"ch_1\",\"project\":\"/home/dev/shop\",\"service\":\"stripe\",\"shown\":\"all\",\"target\":\"POST https://api.str\u0131pe.com/v1/refunds\",\"type\":\"connector\"},\"summary\":\"#7 stripe refunds.create\"}",
+    "note": "A guard approval whose target holds U+0131 (dotless i). Every text is in the signable set, but only body, body_summary, input, project, scope, repo and param.* may hold letters beyond ASCII; every other field value is printable ASCII. So app_signable is false.",
+    "signed_action": {
+      "canonical": "{\"class\":\"deploy\",\"fields\":{\"amount\":\"1250 EUR\",\"body\":\"{\\\"amount\\\":1250,\\\"charge\\\":\\\"ch_1\\\"}\",\"body_sha256\":\"107acfb6b26b8e8488ea9bb055c59befa5074f71fdfacf18a6c39e971066a28e\",\"body_truncated\":\"false\",\"capability\":\"refunds:write\",\"env\":\"prod\",\"header.idempotency-key\":\"k-7\",\"operation\":\"refunds.create\",\"param.charge\":\"ch_1\",\"project\":\"/home/dev/shop\",\"service\":\"stripe\",\"shown\":\"all\",\"target\":\"POST https://api.str\u0131pe.com/v1/refunds\",\"type\":\"connector\"},\"summary\":\"#7 stripe refunds.create\"}",
+      "expires_at": 1800000000,
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9",
+      "request_id": "9"
+    }
+  },
+  "approval_unsignable": {
+    "action": {
+      "class": "deploy",
+      "expires_at": 1800000000,
+      "fields": {
+        "body_sha256": "b89eb9f75d79659190eafad5db20a7caa36deb3a86934519ae87e17ff933865b",
+        "body_summary": "{\"memo\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...",
+        "body_truncated": "false",
+        "operation": "refunds.create",
+        "project": "/home/dev/shop",
+        "service": "stripe",
+        "shown": "part",
+        "target": "POST https://api.stripe.com/v1/refunds",
+        "type": "connector"
+      },
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0",
+      "request_id": "8",
+      "summary": "#8 stripe refunds.create"
+    },
+    "app_signable": false,
+    "canonical": "{\"class\":\"deploy\",\"fields\":{\"body_sha256\":\"b89eb9f75d79659190eafad5db20a7caa36deb3a86934519ae87e17ff933865b\",\"body_summary\":\"{\\\"memo\\\":\\\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...\",\"body_truncated\":\"false\",\"operation\":\"refunds.create\",\"project\":\"/home/dev/shop\",\"service\":\"stripe\",\"shown\":\"part\",\"target\":\"POST https://api.stripe.com/v1/refunds\",\"type\":\"connector\"},\"summary\":\"#8 stripe refunds.create\"}",
+    "note": "A guard approval whose body cannot be shown whole (over 512 chars, or chars outside the signable set): body_summary is a showable cut of it, body_sha256 the whole body's hash, and shown = part. An action with shown = part is never app-signable even though every text is showable: the daemon sends app_signable false and refuses an app-key touch (touch_not_signable); the app sends the approver to the web Workspace or the machine.",
+    "signed_action": {
+      "canonical": "{\"class\":\"deploy\",\"fields\":{\"body_sha256\":\"b89eb9f75d79659190eafad5db20a7caa36deb3a86934519ae87e17ff933865b\",\"body_summary\":\"{\\\"memo\\\":\\\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...\",\"body_truncated\":\"false\",\"operation\":\"refunds.create\",\"project\":\"/home/dev/shop\",\"service\":\"stripe\",\"shown\":\"part\",\"target\":\"POST https://api.stripe.com/v1/refunds\",\"type\":\"connector\"},\"summary\":\"#8 stripe refunds.create\"}",
+      "expires_at": 1800000000,
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0",
+      "request_id": "8"
+    }
+  },
+  "attest_challenge": {
+    "challenge_hex": "dcb577e4af9443371d68149f2f9132e166735566095f8175853b21f61074e272",
+    "device_pub": "BJMvjzop0egmqcrf7bn1V0otvZy1dv-RCZg9gBptls4WB2EDos5R4SaveXKOQLaSGMUknYmrvjiYswvQFnTBBEI",
+    "domain": "saiife-pair-app-key-v1 attest\n",
+    "note": "The app makes its touch key with setAttestationChallenge(SHA-256(domain || pair_id ASCII || device_pub)) and sends KeyStore.getCertificateChain as app_key.attestation (base64url DER, leaf first).",
+    "pair_id": "AQIDBAUGBwg"
+  },
+  "clock": "Every expires_at here is 1800000000 (2027-01-15). A consumer must inject its clock (now < expires_at, e.g. now = expires_at - 1000) and never read the system time, so the vectors keep verifying after that date.",
+  "comment": "app touch vectors v1 (CLI-V8). P-256 keys are given as private scalars (hex) and uncompressed publics (b64u). Signatures are frozen (ECDSA is randomized): verify them, never compare. touch pop_sig and the assertion signature are DER; device_sig and read-key sigs are raw r||s 64.",
+  "domains": {
+    "app_key_pop": "saiife-pair-app-key-v1 pop\n",
+    "app_key_sig": "saiife-pair-app-key-v1 sig\n",
+    "note": "Each pop_sig and device_sig signs the bytes domain || key_binding_msg (the domain string's UTF-8 bytes, newline included, then key_binding_msg_*_hex). app_key.pop_sig: the touch key, DER. app_key.device_sig: the device key, raw r||s. read_key.pop_sig: the read key, raw r||s. read_key.device_sig: the device key, raw r||s.",
+    "read_key_pop": "saiife-pair-read-key-v1 pop\n",
+    "read_key_sig": "saiife-pair-read-key-v1 sig\n"
+  },
+  "enrol": {
+    "app_key": {
+      "credential_id": "dG2cqswCTBfjrEDpmXSsMQ",
+      "device_sig": "EjF-QS8__hBlF9DavcpaG05U0YYK33o_y8t1pyge1XrS5mtU-n4OISjXr1-_rWdXcYxOw7bnD2W55Oryx68ROw",
+      "pop_sig": "MEQCIGJglAWIbBnembcarof7xjjucuWpgfivi2hli-aVqSXqAiAUDCI_SyrFqn3sDtVNCpnGbcUgpnIAoIMmVHHAK-Wv6g",
+      "public_key": "BKu8_o7KtehldLaTpviQNAeghXjoBp9Qrnk4Kh5vA0_xsxAOWDTHnqzBsY_blcDLYg1cO2e8t9E8Rf5try7E2EI"
+    },
+    "device_id": "d-7ff891a49bf7e68b",
+    "device_priv_hex": "ef1166e1bcd25ae4941f6a0a9f799401fed2c0bf1ff1d27291476081d3d47738",
+    "device_pub": "BJMvjzop0egmqcrf7bn1V0otvZy1dv-RCZg9gBptls4WB2EDos5R4SaveXKOQLaSGMUknYmrvjiYswvQFnTBBEI",
+    "key_binding_msg_read_hex": "415149444241554742776704932f8f3a29d1e826a9cadfedb9f5574a2dbd9cb576ff9109983d801a6d96ce16076103a2ce51e126af79728e40b69218c5249d89abbe3898b30bd01674c10442048ccbf7d3404cfcdea97cb9c7e9ec53b89da8f5e506b2f267e35e5645f88a7cb8f8a666be03fc64bae231769d11ab5532a7455adb461aefa7cf69fbf6ff1171a9",
+    "key_binding_msg_touch_hex": "415149444241554742776704932f8f3a29d1e826a9cadfedb9f5574a2dbd9cb576ff9109983d801a6d96ce16076103a2ce51e126af79728e40b69218c5249d89abbe3898b30bd01674c1044204abbcfe8ecab5e86574b693a6f8903407a08578e8069f50ae79382a1e6f034ff1b3100e5834c79eacc1b18fdb95c0cb620d5c3b67bcb7d13c45fe6daf2ec4d842",
+    "pair_id": "AQIDBAUGBwg",
+    "read_key": {
+      "device_sig": "N_UdiPVWJfxcmNXnCqtyWM13J6paxCJhMqeLjuzZT-vBv4d-TCNQBQtaCtSWAL-0qWZT85kG0Vms52-qjsJzXg",
+      "pop_sig": "_beyzXeaLf10cOJ-CW5ztWHRm209kYjWBbvECmhQ0x3Qm5k69eWzQ_p_hdgllP9aKu3YolEd5zhK4Y8Rkdpxsw",
+      "public_key": "BIzL99NATPzeqXy5x-nsU7idqPXlBrLyZ-NeVkX4iny4-KZmvgP8ZLriMXadEatVMqdFWttGGu-nz2n79v8Rcak"
+    },
+    "read_priv_hex": "fb2de10ce91fb0a62655c14d2f1de7af9ad8bbb7c428b382617ef04bd099c468",
+    "read_pub": "BIzL99NATPzeqXy5x-nsU7idqPXlBrLyZ-NeVkX4iny4-KZmvgP8ZLriMXadEatVMqdFWttGGu-nz2n79v8Rcak",
+    "touch_priv_hex": "db1528066795b57bbf664059c9d94724763af04fedf2219a4b08769bab35f782",
+    "touch_pub": "BKu8_o7KtehldLaTpviQNAeghXjoBp9Qrnk4Kh5vA0_xsxAOWDTHnqzBsY_blcDLYg1cO2e8t9E8Rf5try7E2EI"
+  },
+  "land_part": {
+    "action": {
+      "class": "land",
+      "expires_at": 1800000000,
+      "fields": {
+        "base_commit": "0123456789abcdef0123456789abcdef01234567",
+        "diff_sha256": "19d8b5e19c0cad535de53ff1ae9cbef585b613b2b6377a848540973719d09bec",
+        "repo": "saiife-cli",
+        "shown": "part",
+        "target_ref": "saiife/box-b14"
+      },
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4",
+      "request_id": "44",
+      "summary": "land b14: 2 files (+2 -0); flagged: ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd..."
+    },
+    "app_signable": false,
+    "canonical": "{\"class\":\"land\",\"fields\":{\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"diff_sha256\":\"19d8b5e19c0cad535de53ff1ae9cbef585b613b2b6377a848540973719d09bec\",\"repo\":\"saiife-cli\",\"shown\":\"part\",\"target_ref\":\"saiife/box-b14\"},\"summary\":\"land b14: 2 files (+2 -0); flagged: ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd...\"}",
+    "note": "A land whose summary the daemon cut at 512 chars (a long path pushed the rest past the cut): shown = part. Only shown = all is app-signable (an allowlist): the daemon sends app_signable false and refuses an app-key touch (touch_not_signable); the machine or the web Workspace approves it.",
+    "signed_action": {
+      "canonical": "{\"class\":\"land\",\"fields\":{\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"diff_sha256\":\"19d8b5e19c0cad535de53ff1ae9cbef585b613b2b6377a848540973719d09bec\",\"repo\":\"saiife-cli\",\"shown\":\"part\",\"target_ref\":\"saiife/box-b14\"},\"summary\":\"land b14: 2 files (+2 -0); flagged: ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd...\"}",
+      "expires_at": 1800000000,
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4",
+      "request_id": "44"
+    }
+  },
+  "signable_field": [
+    {
+      "key": "target",
+      "ok": true,
+      "text": "POST https://api.example.com/v1"
+    },
+    {
+      "key": "target",
+      "ok": false,
+      "text": "POST https://api.exampl\u0131.com"
+    },
+    {
+      "key": "header.host",
+      "ok": false,
+      "text": "\u0110omain"
+    },
+    {
+      "key": "service",
+      "ok": false,
+      "text": "caf\u00e9"
+    },
+    {
+      "key": "diff_sha256",
+      "ok": false,
+      "text": "\u017f"
+    },
+    {
+      "key": "body",
+      "ok": true,
+      "text": "caf\u00e9"
+    },
+    {
+      "key": "body_summary",
+      "ok": true,
+      "text": "caf\u00e9"
+    },
+    {
+      "key": "input",
+      "ok": false,
+      "text": "caf\u00e9"
+    },
+    {
+      "key": "input",
+      "ok": true,
+      "text": "git commit -m 'fix: x'"
+    },
+    {
+      "key": "project",
+      "ok": true,
+      "text": "/home/caf\u00e9"
+    },
+    {
+      "key": "scope",
+      "ok": true,
+      "text": "/home/caf\u00e9"
+    },
+    {
+      "key": "repo",
+      "ok": true,
+      "text": "caf\u00e9"
+    },
+    {
+      "key": "param.memo",
+      "ok": true,
+      "text": "caf\u00e9"
+    },
+    {
+      "key": "paramx",
+      "ok": false,
+      "text": "caf\u00e9"
+    },
+    {
+      "key": "param.memo",
+      "ok": false,
+      "text": "a\u202eb"
+    }
+  ],
+  "signable_name": [
+    {
+      "name": "secret:sensitive",
+      "note": "class name",
+      "ok": true
+    },
+    {
+      "name": "body_sha256",
+      "note": "field key",
+      "ok": true
+    },
+    {
+      "name": "a.b-c",
+      "note": "dot and dash",
+      "ok": true
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "note": "64 chars",
+      "ok": true
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "note": "65 chars",
+      "ok": false
+    },
+    {
+      "name": "Land",
+      "note": "uppercase",
+      "ok": false
+    },
+    {
+      "name": "",
+      "note": "empty",
+      "ok": false
+    },
+    {
+      "name": "\u00e9",
+      "note": "non-ASCII",
+      "ok": false
+    },
+    {
+      "name": "a b",
+      "note": "space",
+      "ok": false
+    },
+    {
+      "name": "a/b",
+      "note": "slash",
+      "ok": false
+    },
+    {
+      "name": "a\n",
+      "note": "newline",
+      "ok": false
+    }
+  ],
+  "signable_text": [
+    {
+      "note": "printable ASCII with single inner spaces",
+      "ok": true,
+      "text": "Land 12 files into main"
+    },
+    {
+      "note": "Latin-1 letter, NFC",
+      "ok": true,
+      "text": "caf\u00e9"
+    },
+    {
+      "note": "Latin Extended-A and Latin-1 mix",
+      "ok": true,
+      "text": "\u0141\u00f3d\u017a"
+    },
+    {
+      "note": "range ends: U+00C0, U+00FF, U+0100, U+017F",
+      "ok": true,
+      "text": "\u00c0\u00ff\u0100\u017f"
+    },
+    {
+      "note": "ASCII punctuation",
+      "ok": true,
+      "text": "a-b_c/d:e"
+    },
+    {
+      "note": "the empty text is allowed",
+      "ok": true,
+      "text": ""
+    },
+    {
+      "note": "exactly 512 chars",
+      "ok": true,
+      "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "note": "513 chars: too long",
+      "ok": false,
+      "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "note": "leading space",
+      "ok": false,
+      "text": " a"
+    },
+    {
+      "note": "trailing space",
+      "ok": false,
+      "text": "a "
+    },
+    {
+      "note": "double space",
+      "ok": false,
+      "text": "a  b"
+    },
+    {
+      "note": "a lone space is leading and trailing",
+      "ok": false,
+      "text": " "
+    },
+    {
+      "note": "multiplication sign U+00D7 is excluded",
+      "ok": false,
+      "text": "a\u00d7b"
+    },
+    {
+      "note": "division sign U+00F7 is excluded",
+      "ok": false,
+      "text": "a\u00f7b"
+    },
+    {
+      "note": "arrow",
+      "ok": false,
+      "text": "main \u2190 feature"
+    },
+    {
+      "note": "euro sign",
+      "ok": false,
+      "text": "\u20ac5"
+    },
+    {
+      "note": "U+0180 is outside Latin Extended-A",
+      "ok": false,
+      "text": "\u0180"
+    },
+    {
+      "note": "bidi override",
+      "ok": false,
+      "text": "a\u202eb"
+    },
+    {
+      "note": "zero width joiner",
+      "ok": false,
+      "text": "a\u200db"
+    },
+    {
+      "note": "combining mark (not NFC)",
+      "ok": false,
+      "text": "e\u0301"
+    },
+    {
+      "note": "no-break space",
+      "ok": false,
+      "text": "a\u00a0b"
+    },
+    {
+      "note": "tab",
+      "ok": false,
+      "text": "a\tb"
+    },
+    {
+      "note": "newline",
+      "ok": false,
+      "text": "a\nb"
+    },
+    {
+      "note": "DEL",
+      "ok": false,
+      "text": "\u007f"
+    },
+    {
+      "note": "fullwidth A",
+      "ok": false,
+      "text": "\uff21"
+    },
+    {
+      "note": "mathematical bold A (astral)",
+      "ok": false,
+      "text": "\ud835\udc00"
+    },
+    {
+      "note": "Hebrew letter (RTL)",
+      "ok": false,
+      "text": "\u05d0"
+    },
+    {
+      "note": "Cyrillic letter",
+      "ok": false,
+      "text": "\u0416"
+    },
+    {
+      "note": "variation selector",
+      "ok": false,
+      "text": "\ufe0f"
+    },
+    {
+      "note": "emoji (astral)",
+      "ok": false,
+      "text": "\ud83d\ude00"
+    },
+    {
+      "note": "NUL",
+      "ok": false,
+      "text": "a\u0000b"
+    },
+    {
+      "note": "C1 control U+009F",
+      "ok": false,
+      "text": "\u009f"
+    },
+    {
+      "note": "no-break space alone",
+      "ok": false,
+      "text": "\u00a0"
+    },
+    {
+      "note": "A + combining grave: decomposed, not NFC",
+      "ok": false,
+      "text": "A\u0300"
+    }
+  ],
+  "touch": {
+    "action": {
+      "class": "land",
+      "expires_at": 1800000000,
+      "fields": {
+        "base_commit": "0123456789abcdef0123456789abcdef01234567",
+        "diff_sha256": "df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad",
+        "repo": "saiife-cli",
+        "shown": "all",
+        "target_ref": "saiife/box-b12"
+      },
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "request_id": "42",
+      "summary": "land b12: 12 files (+30 -4)"
+    },
+    "app_signable": true,
+    "auth_data_hex": "0c191cd28b460fd392e179ea0bd2120a15ad0d54de98c28c16556bc2f4928e320500000000",
+    "canonical": "{\"class\":\"land\",\"fields\":{\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"diff_sha256\":\"df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad\",\"repo\":\"saiife-cli\",\"shown\":\"all\",\"target_ref\":\"saiife/box-b12\"},\"summary\":\"land b12: 12 files (+30 -4)\"}",
+    "challenge_hex": "54d42c140659e13bef938f1b6ed7d59093fc5e6445365781cc73f991397a22c1",
+    "client_data_json": "{\"type\":\"webauthn.get\",\"challenge\":\"VNQsFAZZ4Tvvk48bbtfVkJP8XmRFNleBzHP5kTl6IsE\",\"origin\":\"saiife-app:d-7ff891a49bf7e68b\"}",
+    "credential_id": "dG2cqswCTBfjrEDpmXSsMQ",
+    "device_id": "d-7ff891a49bf7e68b",
+    "note": "authData counter is always 0 (StrongBox/TEE keys do not count). The daemon accepts this assertion every time it is verified; replay protection is the daemon's single-use challenge (nonce spend), expiry and epoch, never the counter. Verify with now < expires_at.",
+    "origin": "saiife-app:d-7ff891a49bf7e68b",
+    "preimage_hex": "7361696966652d746f7563682d7631000102030405060708090a0b0c0d0e0f000000000000002aa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf000000006b49d200d44a8b3afe2fd5ee63ea5098a404f667b2c2fa2141ffe776a742354b892a5480",
+    "rp_id": "app.saiife.local",
+    "short_code": "559340",
+    "signature": "MEYCIQDt72ZOwzxdz7AFPBqT8Y8F_bjXo6VMIHcs-aWbJNOvkAIhAJbGBodHkxhzhf37JG4_TOFPwXTnrIgvdQpzcsO-HDmJ",
+    "signed_action": {
+      "canonical": "{\"class\":\"land\",\"fields\":{\"base_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"diff_sha256\":\"df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad\",\"repo\":\"saiife-cli\",\"shown\":\"all\",\"target_ref\":\"saiife/box-b12\"},\"summary\":\"land b12: 12 files (+30 -4)\"}",
+      "expires_at": 1800000000,
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "request_id": "42"
+    },
+    "signed_bytes_hex": "0c191cd28b460fd392e179ea0bd2120a15ad0d54de98c28c16556bc2f4928e320500000000fa464cb767b5165a2c4f278c1550ac0bd7f5f2efc993c0f280ca71049824715d",
+    "touch_proof": {
+      "authenticator_data": "DBkc0otGD9OS4XnqC9ISChWtDVTemMKMFlVrwvSSjjIFAAAAAA",
+      "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVk5Rc0ZBWlo0VHZ2azQ4YmJ0ZlZrSlA4WG1SRk5sZUJ6SFA1a1RsNklzRSIsIm9yaWdpbiI6InNhaWlmZS1hcHA6ZC03ZmY4OTFhNDliZjdlNjhiIn0",
+      "credential_id": "dG2cqswCTBfjrEDpmXSsMQ",
+      "request_id": "42",
+      "signature": "MEYCIQDt72ZOwzxdz7AFPBqT8Y8F_bjXo6VMIHcs-aWbJNOvkAIhAJbGBodHkxhzhf37JG4_TOFPwXTnrIgvdQpzcsO-HDmJ"
+    }
+  },
+  "unsignable": {
+    "action": {
+      "class": "land",
+      "expires_at": 1800000000,
+      "fields": {
+        "repo": "saiife-cli",
+        "shown": "all",
+        "target_ref": "saiife/box-b13"
+      },
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+      "request_id": "43",
+      "summary": "land main \u2190 feature"
+    },
+    "app_signable": false,
+    "canonical": "{\"class\":\"land\",\"fields\":{\"repo\":\"saiife-cli\",\"shown\":\"all\",\"target_ref\":\"saiife/box-b13\"},\"summary\":\"land main \u2190 feature\"}",
+    "note": "The summary holds U+2190 (an arrow), outside the signable text set: the daemon sends app_signable false, the app must not sign it, and the daemon refuses an app-key touch for it (touch_not_signable). The machine and the web Workspace still approve it.",
+    "signed_action": {
+      "canonical": "{\"class\":\"land\",\"fields\":{\"repo\":\"saiife-cli\",\"shown\":\"all\",\"target_ref\":\"saiife/box-b13\"},\"summary\":\"land main \u2190 feature\"}",
+      "expires_at": 1800000000,
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+      "request_id": "43"
+    }
+  }
+}

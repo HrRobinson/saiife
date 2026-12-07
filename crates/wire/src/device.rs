@@ -10,8 +10,10 @@ pub enum DeviceState {
     Revoked,
 }
 
+/// One paired device. Unknown fields are ignored, not refused, so an older
+/// saiife can still read a devices file that a newer one wrote (a
+/// downgrade); the list itself still has `v` and strict JSON.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Device {
     pub id: String,
     pub label: String,
@@ -23,6 +25,16 @@ pub struct Device {
     /// saiife-touch credential ids (plan 31).
     #[serde(default)]
     pub touch_credentials: Vec<String>,
+    /// b64u of the phone's read key (CLI-K1 storage only; it authorises nothing yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_key: Option<String>,
+    /// The phone app's touch key as the machine attested it at pairing
+    /// (M3): `hardware_uv`, `hardware_no_uv` or `not_hardware`
+    /// ([`AppKeyAttestation::label`](saiife_touch::AppKeyAttestation::label));
+    /// absent when the device has no app touch key. A reader treats any
+    /// other value as `not_hardware`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_key: Option<String>,
 }
 
 impl Device {
@@ -115,6 +127,8 @@ mod tests {
             state,
             added_at: 5,
             touch_credentials: vec![],
+            read_key: None,
+            touch_key: None,
         }
     }
 
@@ -178,5 +192,45 @@ mod tests {
         assert!(DeviceList::parse(br#"{"v":1,"devices":[],"x":1}"#).is_err());
         assert!(DeviceList::parse(b"junk").is_err());
         assert!(DeviceList::parse(br#"{"v":1,"devices":[]}"#).is_ok());
+    }
+
+    /// A downgrade: a devices file a newer saiife wrote, with a field this
+    /// one does not know, still parses (the field is dropped).
+    #[test]
+    fn device_with_unknown_field_parses() {
+        let newer = br#"{"v":1,"devices":[{"id":"d-a","label":"phone","owner_user":"u",
+            "public_key":"AA","state":"active","added_at":5,"touch_credentials":[],
+            "touch_key":"hardware_uv","later_field":{"x":1}}]}"#;
+        let l = DeviceList::parse(newer).unwrap();
+        assert_eq!(l.devices[0].touch_key.as_deref(), Some("hardware_uv"));
+        assert!(!String::from_utf8(l.to_bytes())
+            .unwrap()
+            .contains("later_field"));
+    }
+
+    #[test]
+    fn device_list_without_read_key_parses_and_round_trips() {
+        let old = br#"{
+  "v": 1,
+  "devices": [
+    {
+      "id": "d-a",
+      "label": "phone",
+      "owner_user": "u",
+      "public_key": "AA",
+      "state": "active",
+      "added_at": 5,
+      "touch_credentials": []
+    }
+  ]
+}
+"#;
+        let l = DeviceList::parse(old).unwrap();
+        assert_eq!(l.devices[0].read_key, None);
+        assert_eq!(l.to_bytes(), old.to_vec());
+        let mut l2 = l.clone();
+        l2.devices[0].read_key = Some("BB".into());
+        let back = DeviceList::parse(&l2.to_bytes()).unwrap();
+        assert_eq!(back.devices[0].read_key.as_deref(), Some("BB"));
     }
 }

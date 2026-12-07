@@ -792,3 +792,141 @@ fn reverify_checks_rp_origin_type_and_presence() {
     let v = audit_of(&a, &asr);
     assert_eq!(reverify(&v, &enrolled(&s, true)), Err(TouchError::Mismatch));
 }
+
+mod app {
+    use super::*;
+    use crate::app::tests::point;
+    use crate::app::{app_credential, app_origin, APP_RP_ID};
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+    fn app_assertion(origin: &str, a: &ActionRecord) -> (Credential, Assertion) {
+        let s = SoftAuthenticator::new_es256();
+        let (_, pkcs8, _, _) = s.parts();
+        let kp = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_ASN1_SIGNING,
+            &pkcs8,
+            &SystemRandom::new(),
+        )
+        .unwrap();
+        let p = point(&s);
+        let cred = app_credential(&p, "dev1", "Pixel", 1000, "2026-12-01T00:00:00Z").unwrap();
+        let mut ad = sha256(APP_RP_ID.as_bytes()).to_vec();
+        ad.push(0x05);
+        ad.extend([0u8; 4]);
+        let cdj = format!(
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"{origin}\"}}",
+            crate::codec::b64(&challenge(a))
+        )
+        .into_bytes();
+        let mut msg = ad.clone();
+        msg.extend(sha256(&cdj));
+        let sig = kp
+            .sign(&SystemRandom::new(), &msg)
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        let asr = Assertion::WebAuthn {
+            credential_id: cred.id.clone(),
+            auth_data: ad,
+            signature: sig,
+            client_data_json: cdj,
+            origin: origin.into(),
+        };
+        (cred, asr)
+    }
+
+    use crate::app::{AppKeyAttestation, KeySecurity};
+
+    fn attested(mut c: Credential, security: KeySecurity, user_auth: bool) -> Credential {
+        c.app_attest = Some(AppKeyAttestation {
+            security,
+            user_auth,
+        });
+        c
+    }
+
+    /// M3: an app key the machine has not attested (no chain, an emulator, a
+    /// software keystore) never counts as user verified, whatever its
+    /// authData says, and so cannot touch a class that needs UV.
+    #[test]
+    fn unattested_app_key_has_no_uv() {
+        let a = fixture();
+        assert!(a.class.needs_uv());
+        let (cred, asr) = app_assertion(&app_origin("dev1"), &a);
+        assert_eq!(cred.app_attest, None);
+        assert_eq!(
+            verify(std::slice::from_ref(&cred), &a, &asr, APP_RP_ID, NOW).unwrap_err(),
+            TouchError::NotVerified
+        );
+        let soft = attested(cred.clone(), KeySecurity::Software, true);
+        assert_eq!(
+            verify(&[soft], &a, &asr, APP_RP_ID, NOW).unwrap_err(),
+            TouchError::NotVerified
+        );
+        // A hardware key that does not need user authentication: no UV.
+        let hw = attested(cred.clone(), KeySecurity::Tee, false);
+        assert_eq!(
+            verify(&[hw], &a, &asr, APP_RP_ID, NOW).unwrap_err(),
+            TouchError::NotVerified
+        );
+        // A class that needs no UV: accepted, recorded without UV.
+        let low = action(TouchClass::EgressExternal);
+        let (cred, asr) = app_assertion(&app_origin("dev1"), &low);
+        let ev = verify(std::slice::from_ref(&cred), &low, &asr, APP_RP_ID, NOW).unwrap();
+        assert!(!ev.user_verified);
+        let audit = ev.to_audit();
+        assert_eq!(audit["uv"], false);
+        assert_eq!(reverify(&audit, &cred), Ok(()));
+        // A record claiming the UV the authData bit says: not what was verified.
+        assert_eq!(
+            reverify(&audit_of(&low, &asr), &cred),
+            Err(TouchError::Mismatch)
+        );
+    }
+
+    /// An attested hardware key that needs user authentication: UV as signed.
+    #[test]
+    fn attested_app_key_has_uv() {
+        let a = fixture();
+        for sec in [KeySecurity::Tee, KeySecurity::StrongBox] {
+            let (cred, asr) = app_assertion(&app_origin("dev1"), &a);
+            let cred = attested(cred, sec, true);
+            let ev = verify(std::slice::from_ref(&cred), &a, &asr, APP_RP_ID, NOW).unwrap();
+            assert!(ev.user_verified);
+            assert_eq!(reverify(&audit_of(&a, &asr), &cred), Ok(()));
+            // The auditor's anchor without the attestation: UV is not credible.
+            let mut bare = cred.clone();
+            bare.app_attest = None;
+            assert_eq!(
+                reverify(&audit_of(&a, &asr), &bare),
+                Err(TouchError::NotVerified)
+            );
+        }
+    }
+
+    #[test]
+    fn app_assertion_counter_zero_verifies_twice() {
+        let a = fixture();
+        let (cred, asr) = app_assertion(&app_origin("dev1"), &a);
+        let cred = attested(cred, KeySecurity::StrongBox, true);
+        for _ in 0..2 {
+            let ev = verify(std::slice::from_ref(&cred), &a, &asr, APP_RP_ID, NOW).unwrap();
+            assert_eq!(ev.sign_count, 0);
+            assert!(ev.user_verified);
+            // Audited as the app's touch, not a browser's.
+            assert_eq!(ev.via, "app");
+            assert_eq!(ev.to_audit()["via"], "app");
+        }
+    }
+
+    #[test]
+    fn app_assertion_wrong_device_origin() {
+        let a = fixture();
+        let (cred, asr) = app_assertion(&app_origin("dev2"), &a);
+        assert_eq!(
+            verify(&[cred], &a, &asr, APP_RP_ID, NOW).unwrap_err(),
+            TouchError::Mismatch
+        );
+    }
+}
