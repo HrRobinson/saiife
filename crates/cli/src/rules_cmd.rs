@@ -141,7 +141,7 @@ pub fn run(config: Option<PathBuf>, packs: Vec<String>, action: Option<RulesActi
 }
 
 /// The files `import` looks for when none is named (D6).
-const DEFAULT_FILES: [&str; 3] = ["CLAUDE.md", "AGENTS.md", "GEMINI.md"];
+pub(crate) const DEFAULT_FILES: [&str; 3] = ["CLAUDE.md", "AGENTS.md", "GEMINI.md"];
 
 /// Why `import` stopped: the exit code (1 stopped or refused, 2 bad input)
 /// and the message.
@@ -292,7 +292,7 @@ fn llm_pass(
 /// `file` as an absolute path, the one an import is known by: its directory
 /// resolved (so `../p/CLAUDE.md` and `/p/CLAUDE.md` are one source), its
 /// last component kept as is (a symlink there is refused when it is read).
-fn source_path(file: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn source_path(file: &Path) -> std::io::Result<PathBuf> {
     let abs = std::path::absolute(file)?;
     #[cfg(unix)]
     if let (Some(dir), Some(name)) = (abs.parent(), abs.file_name()) {

@@ -121,7 +121,7 @@ pub(crate) fn parse_spec(spec: &str) -> Result<(String, String), String> {
 
 #[cfg(any(unix, windows, test))]
 /// Copy `r` to `w`, replacing every form of a masked value with
-/// `[MASKED]`. The bytes held back between reads (`max_span - 1`) make a
+/// `[MASKED]`. The bytes held back between reads (about `max_span`) make a
 /// value split across two reads masked whole. A write error stops the
 /// writing but not the reading, so the command never blocks on a full pipe.
 pub(crate) fn pump(
@@ -129,7 +129,7 @@ pub(crate) fn pump(
     mut w: impl std::io::Write,
     masker: &saiife_broker::mask::Masker,
 ) {
-    let mut held: Vec<u8> = Vec::new();
+    let mut carry = saiife_broker::mask::Carry::default();
     let mut chunk = vec![0u8; 8192];
     let mut writing = true;
     let emit = |bytes: &[u8], w: &mut dyn std::io::Write, writing: &mut bool| {
@@ -144,12 +144,10 @@ pub(crate) fn pump(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        held.extend_from_slice(&chunk[..n]);
-        let (out, used) = masker.mask_chunk(&held, false);
-        held.drain(..used);
+        let out = masker.mask_chunk(&mut carry, &chunk[..n], false);
         emit(&out, &mut w, &mut writing);
     }
-    let (out, _) = masker.mask_chunk(&held, true);
+    let out = masker.mask_chunk(&mut carry, &[], true);
     emit(&out, &mut w, &mut writing);
 }
 
