@@ -2891,6 +2891,7 @@ async fn not_built_refuses_box_mode() {
     }
     let step = run_anna(&f).await;
     assert_process_answer(&f, &step);
+}
 
 /// Plan 49 T6 (R49-2): a quoted phrase leaves as `:p1` (tag `phrase`),
 /// binds locally, crosses the calculator job as `Bound::Phrase` and counts
