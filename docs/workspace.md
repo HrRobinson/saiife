@@ -51,10 +51,13 @@ list until you revoke it.
 ```
 saiife workspace devices
 saiife workspace revoke <device id>
+saiife workspace hub release
 ```
 
 `devices` lists paired browsers with their ids (`d-...`). `revoke` removes
-one. Revoking is done on the machine, never from the page.
+one. Revoking is done on the machine, never from the page. `hub release`
+gives up the hub account's claim on this machine (see "Workspace on
+workspace.saiife.com" below).
 
 When the daemon no longer knows a browser (for example, it was revoked), the
 page forgets its key and shows the pair screen:
@@ -333,14 +336,40 @@ browser signed in to another account cannot reach it, and the hub answers as
 if the machine were offline. A browser that is paired with the machine but
 signed in to an account that does not own it cannot reach it either.
 
-**Claiming needs a newer saiife.** The hub now claims a machine for your
-account only when the machine itself sends a signed claim, after the browser
-proved the pairing secret and you answered `y` in the terminal. This version
-of saiife does not send that claim yet. With it, a pairing over the hub
-finishes on the machine (the browser is in `saiife workspace devices`), but a
-machine that no account has claimed stays unclaimed, and the hosted page
-cannot reach it ("The machine is not connected"). A machine that was claimed
-before keeps working. The localhost page is not affected.
+**Claiming.** The first pairing claims the machine for your account, and
+only once you answer `y` in the terminal. The hub claims a machine only when
+the machine sends a claim it signed, and the machine signs one only after a
+browser proved the pairing secret (from the QR code or link) and you then
+confirmed the short code. Someone who only saw the pairing URL's `pair_id`,
+or a pairing you answer `N` to, claims nothing. The hub never learns the
+pairing secret. Once a browser's request holds a pairing offer, the machine
+seals no further pairing session for it.
+
+**Releasing a claim.** If the hub holds the machine for the wrong account
+(for example a claim made by an earlier saiife version, or an account you no
+longer use), run `saiife workspace hub release` on the machine while `saiife
+workspace serve --hub` is connected, as the same user that runs `serve
+--hub`: only that user's link gets the release to send, and only its report
+of the hub's answer (carrying that release's id) counts. The machine key
+signs the release, so only the machine can do it, whichever account holds
+the claim. The hub then drops the claim and closes that account's sessions,
+and you pair again to claim the machine for your own account. Only root and
+`[admin] groups` may run it (an approver could otherwise hand an admin's
+machine to another hub account); it is recorded (`hub_release`). It waits up
+to 30 seconds for the hub; if the hub does not confirm in time, the release
+stays queued for 10 minutes. Claims made before this change stay as they
+are: release them this way if one is wrong.
+
+**On the wire** (link protocol v1, additive): the claim is `{"t":"claim",
+"pair_session","pair_id","device_id","sig"}`, signed by the machine key
+under the domain `saiife-hub-claim-v1` over the hub connection's challenge,
+the hub's id of the pairing session the proof came over, the `pair_id` and
+the confirmed `device_id`. The release is `{"t":"release","sig"}` under
+`saiife-hub-release-v1`, answered `{"t":"released"}`. The byte layout is
+pinned in `crates/wire/tests/vectors/hub-claim-v1.json` and described in
+`crates/link/src/hub.rs`. A hub that does not know these messages drops
+them: it then keeps its older behaviour, and `hub release` stops after 30
+seconds without a confirmation.
 
 ### Plans
 

@@ -12,14 +12,18 @@ use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair}
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::RootCertStore;
 use saiife_ipc::msg::{
-    LINK_SOCKET_NAME, OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_FINISH,
+    LINK_SOCKET_NAME, OP_WORKSPACE_HUB_RELEASE, OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM,
+    OP_WORKSPACE_PAIR_FINISH,
 };
 use saiife_link::hub::{self, Backoff, HUB_PATH, MAX_SESSIONS};
 use saiife_link::ws::server_side::{accept, AcceptOpts, ServerWs};
 use saiife_link::ws::Message;
 use saiife_link::{Daemon, HubConfig, HubOpts, Rate, MAX_DAEMON_CALLS};
 use saiife_wire::frame::{Frame, SignedFrame};
-use saiife_wire::seal::{BrowserChannel, SealBinding, TestBrowserEnd};
+use saiife_wire::seal::{
+    hub_claim_msg, hub_release_msg, BrowserChannel, SealBinding, TestBrowserEnd, HUB_CLAIM_DOMAIN,
+    HUB_HELLO_DOMAIN, HUB_RELEASE_DOMAIN,
+};
 use saiife_wire::sig::{verify_p256_domain, TestDevice};
 use saiife_wire::{b64, pair};
 use serde_json::{json, Value};
@@ -1075,4 +1079,170 @@ async fn no_wake_for_events_from_before_the_link() {
     assert_eq!(c.text_within(Duration::from_millis(800)).await, None);
     // A new one does.
     burst_until_wake(&w, &mut c).await;
+}
+
+// ---- hub claims and releases (security review 2026-12-01, M1) ---------------------------
+
+/// The outbox polled every 20 ms.
+fn claim_opts() -> HubOpts {
+    HubOpts {
+        outbox_poll: Duration::from_millis(20),
+        ..HubOpts::default()
+    }
+}
+
+fn machine_id(w: &World) -> String {
+    w.ctx.workspace.machine_id()
+}
+
+/// The owner's answer at the machine.
+async fn confirm(w: &World, pair_id: &str, accept: bool) -> Value {
+    let a = json!({"pair_id": pair_id, "accept": accept});
+    control(w, OP_WORKSPACE_PAIR_CONFIRM, a).await
+}
+
+/// The next link message must be a claim for `session`, signed by the
+/// machine over this connection's nonce; returns its device id.
+async fn expect_claim(c: &mut Conn, w: &World, session: &str, pair_id: &str) -> String {
+    let v = c.recv().await;
+    assert_eq!(v["t"], "claim", "{v}");
+    let m = v.as_object().unwrap();
+    let mut keys: Vec<&str> = m.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["device_id", "pair_id", "pair_session", "sig", "t"]);
+    assert_eq!(v["pair_session"], session);
+    assert_eq!(v["pair_id"], pair_id);
+    let device_id = v["device_id"].as_str().unwrap().to_string();
+    let msg = hub_claim_msg(&c.nonce, &machine_id(w), session, pair_id, &device_id).unwrap();
+    let sig = b64::dec_n::<64>(v["sig"].as_str().unwrap()).unwrap();
+    assert!(verify_p256_domain(
+        &machine_pub(w),
+        HUB_CLAIM_DOMAIN,
+        &msg,
+        &sig
+    ));
+    device_id
+}
+
+/// Nothing arrives for `d`.
+async fn quiet_for(c: &mut Conn, d: Duration) {
+    let r = tokio::time::timeout(d, c.ws.recv()).await;
+    assert!(r.is_err(), "unexpected: {r:?}");
+}
+
+#[tokio::test]
+async fn a_hub_pairing_claims_only_after_the_proof_and_the_owners_yes() {
+    let (w, _hub, mut c, _) = up_with(claim_opts()).await;
+    let (pair_id, secret) = offer(&w).await;
+    let d = TestDevice::generate();
+    // Someone who learned the pair_id (not the secret) opens a pairing
+    // session: the machine still signs the `p:` hello, but that claims
+    // nothing, and the request without the secret is refused.
+    let mut bc = c.pair_session(&w, "pa", &pair_id).await;
+    let mut bad = pair_request(&pair_id, &[7u8; 32], &d);
+    bad["label"] = "attacker".into();
+    let a = c.ask("pa", &mut bc, bad).await;
+    assert_eq!(a["ok"], false, "{a}");
+    quiet_for(&mut c, Duration::from_millis(300)).await;
+    // The real device proves the secret over its own session: still no claim
+    // until the owner says yes.
+    let mut bc = c.pair_session(&w, "po", &pair_id).await;
+    let a = c
+        .ask("po", &mut bc, pair_request(&pair_id, &secret, &d))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    quiet_for(&mut c, Duration::from_millis(300)).await;
+    let r = confirm(&w, &pair_id, true).await;
+    assert_eq!(r["ok"], true, "{r}");
+    // The claim names the session the proof came over, never the attacker's.
+    let device_id = expect_claim(&mut c, &w, "po", &pair_id).await;
+    assert_eq!(device_id, d.device_id());
+    // Once per connection.
+    quiet_for(&mut c, Duration::from_millis(300)).await;
+}
+
+#[tokio::test]
+async fn a_rejected_hub_pairing_claims_nothing() {
+    let (w, _hub, mut c, _) = up_with(claim_opts()).await;
+    let (pair_id, secret) = offer(&w).await;
+    let d = TestDevice::generate();
+    let mut bc = c.pair_session(&w, "p1", &pair_id).await;
+    let a = c
+        .ask("p1", &mut bc, pair_request(&pair_id, &secret, &d))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    // The secret was known (a leaked QR), but the owner says no.
+    let r = confirm(&w, &pair_id, false).await;
+    assert_eq!(r["ok"], true, "{r}");
+    quiet_for(&mut c, Duration::from_millis(500)).await;
+}
+
+#[tokio::test]
+async fn a_claim_is_sent_again_on_a_new_connection_with_its_nonce() {
+    let w = world().await;
+    let ca = ca();
+    let mut hub = FakeHub::start(&ca).await;
+    let daemon = Daemon::new(w.run.clone(), me());
+    tokio::spawn(hub::run(hub.config(&ca.roots, claim_opts()), daemon));
+    let mut c = hub.next().await;
+    let (pair_id, secret) = offer(&w).await;
+    let d = TestDevice::generate();
+    let mut bc = c.pair_session(&w, "p1", &pair_id).await;
+    c.ask("p1", &mut bc, pair_request(&pair_id, &secret, &d))
+        .await;
+    assert_eq!(confirm(&w, &pair_id, true).await["ok"], true);
+    expect_claim(&mut c, &w, "p1", &pair_id).await;
+    // The hub drops the link before it handled the claim: the next
+    // connection carries it again, signed over its own nonce.
+    c.ws.send(Message::Close(Some(1000))).await.unwrap();
+    drop(c);
+    let mut c2 = hub.next().await;
+    expect_claim(&mut c2, &w, "p1", &pair_id).await;
+}
+
+#[tokio::test]
+async fn release_is_machine_signed_and_confirmed_by_the_hub() {
+    let (w, _hub, mut c, _) = up_with(claim_opts()).await;
+    // A claim waiting to be sent is dropped by the release.
+    let (pair_id, secret) = offer(&w).await;
+    let d = TestDevice::generate();
+    let mut bc = c.pair_session(&w, "p1", &pair_id).await;
+    c.ask("p1", &mut bc, pair_request(&pair_id, &secret, &d))
+        .await;
+    assert_eq!(confirm(&w, &pair_id, true).await["ok"], true);
+    expect_claim(&mut c, &w, "p1", &pair_id).await;
+    let ctx = Arc::clone(&w.ctx);
+    let asked = tokio::spawn(async move {
+        let req = saiife_ipc::msg::Request {
+            id: 9,
+            op: OP_WORKSPACE_HUB_RELEASE.into(),
+            args: Default::default(),
+        };
+        saiife_daemon::ops::dispatch(&ctx, &common::peer(), req).await
+    });
+    let v = c.recv().await;
+    assert_eq!(v["t"], "release", "{v}");
+    assert_eq!(v.as_object().unwrap().len(), 2, "{v}");
+    let sig = b64::dec_n::<64>(v["sig"].as_str().unwrap()).unwrap();
+    let msg = hub_release_msg(&c.nonce, &machine_id(&w));
+    assert!(verify_p256_domain(
+        &machine_pub(&w),
+        HUB_RELEASE_DOMAIN,
+        &msg,
+        &sig
+    ));
+    assert!(!verify_p256_domain(
+        &machine_pub(&w),
+        HUB_HELLO_DOMAIN,
+        &msg,
+        &sig
+    ));
+    // Sent once per connection while it waits.
+    quiet_for(&mut c, Duration::from_millis(200)).await;
+    c.send(json!({"t": "released"})).await;
+    let a = tokio::time::timeout(WAIT, asked).await.unwrap().unwrap();
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["released"], true, "{a}");
+    // Nothing more: the claim it dropped is not sent again.
+    quiet_for(&mut c, Duration::from_millis(300)).await;
 }
