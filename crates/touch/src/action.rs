@@ -472,17 +472,19 @@ mod tests {
                 C::BlindLoosen => 12,
                 C::BlindApprove => 13,
                 C::BlindName => 14,
+                C::BlindShow => 15,
             };
             seen.insert(i);
             assert!(crate::showable::showable_name(c.name()), "{}", c.name());
         }
-        assert_eq!(seen.len(), 15, "a class is missing from the list");
+        assert_eq!(seen.len(), 16, "a class is missing from the list");
     }
 
     #[test]
     fn needs_uv_table() {
         let want = [
             true, false, true, true, false, true, true, true, true, true, true, true, true, true,
+            true,
         ];
         for (c, w) in ALL.iter().zip(want) {
             assert_eq!(c.needs_uv(), w, "{}", c.name());
