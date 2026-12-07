@@ -2,10 +2,15 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -164,6 +169,31 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'windows-latest' }}
         shell: powershell
         run: ./scripts/differential-windows.ps1 -Saiife target/debug/saiife.exe
+      # First run on every OS: `saiife setup` in a fresh project with a fresh
+      # profile, then the demo block must be in the audit log. The hooks run
+      # the `saiife` on PATH, so the built binary goes first on PATH (else the
+      # guard step fails: not on PATH). On Windows the dir holds saiife.exe,
+      # which PATHEXT finds; init compares canonical paths on both sides, so
+      # the guard line is "guarded" there too. The audit-dir variables are
+      # unset so the record lands in the fresh profile and nowhere else.
+      - name: first run (saiife setup, demo block in the audit log)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p saiife --bin saiife
+          bin="$PWD/target/debug/saiife"
+          export PATH="$PWD/target/debug:$PATH"
+          unset XDG_DATA_HOME SAIIFE_AUDIT_DIR SAIIFE_DATA_DIR
+          home="$RUNNER_TEMP/first-run-home"
+          proj="$RUNNER_TEMP/first-run-project"
+          mkdir -p "$home" "$proj"
+          export HOME="$home" USERPROFILE="$home" LOCALAPPDATA="$home/localappdata"
+          cd "$proj"
+          "$bin" setup --yes --agent claude
+          audit="$("$bin" audit --agent demo --blocked)"
+          printf '%s\n' "$audit"
+          grep -q 'rm -rf' <<<"$audit"
       # The locked-windows scripts (plan 19b): every .ps1 parses, and run.ps1 refuses
       # (exit 2, nothing done) with SAIIFE_LOCKED_CI unset or outside Actions. The
       # lock-check VM harness parses and refuses without SAIIFE_LOCKCHECK_WINDOWS_VM.
@@ -338,12 +368,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       # 0.20.2 is from 2026-07-09, older than the 14 day rule.
       - run: cargo install cargo-deny --locked --version 0.20.2
-      # Dated guard: the time-boxed RUSTSEC-2026-0620 ignore must go by 2026-12-13.
+      # Dated guard: the time-boxed RUSTSEC-2026-0620 (ed25519-dalek) and
+      # RUSTSEC-2026-0628 (calamine) ignores must go by 2026-12-13.
       - name: time-boxed ignore guard
         run: |
-          if [ "$(date -u +%F)" \> "2026-12-13" ] && grep -q RUSTSEC-2026-0620 deny.toml; then
-            echo "::error::remove the time-boxed RUSTSEC-2026-0620 ignore and upgrade ed25519-dalek"
-            exit 1
+          if [ "$(date -u +%F)" \> "2026-12-13" ]; then
+            fail=0
+            if grep -q RUSTSEC-2026-0620 deny.toml; then
+              echo "::error::remove the time-boxed RUSTSEC-2026-0620 ignore and upgrade ed25519-dalek"
+              fail=1
+            fi
+            if grep -q RUSTSEC-2026-0628 deny.toml; then
+              echo "::error::remove the time-boxed RUSTSEC-2026-0628 ignore and upgrade calamine to 0.39.0"
+              fail=1
+            fi
+            exit $fail
           fi
       - run: cargo deny check advisories licenses bans sources
 

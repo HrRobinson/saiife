@@ -93,31 +93,47 @@ saiife blind init --dataset sales --file customers.csv \
   --cloud-secret anthropic --yes
 ```
 
-- **Data.** A csv, xlsx or sqlite file, or a Postgres on this machine (a unix
-  socket directory or loopback). A Postgres on another host is refused.
+- **Data.** A csv, xlsx or sqlite file (`--file`), or a Postgres on this
+  machine (`--postgres-host` with a unix socket directory, `localhost`,
+  `127.0.0.1` or `::1`; `--postgres-port`, `--postgres-db`, `--postgres-user`,
+  `--postgres-password-secret <vault secret>`, and `--postgres-tables`, once
+  per table). A Postgres on another host is refused. `--dataset` names the
+  dataset (a-z, 0-9 and -, up to 32).
 - **Columns.** The classifier proposes a class for every column (identifier,
   quasi, sensitive, free_text, public); you accept or change them
   (`--accept-guesses`, `--class table.column=class`, `--public`, `--alias`).
-  `--entity` names the table people are looked up in; `--identifier` names the
-  column that identifies the person in a table.
+  `--entity table:key:name_col[+name_col]:show_col[+…]:word:word_da` names
+  the table people are looked up in; `--identifier table:column` names the
+  column that identifies the person in a table. `--users` (a user or
+  `group:<name>`) and `--approvers` set the roles; both repeat. `--k` sets
+  the dataset's k (default: `[blind] k`, else 10).
 - **Models.** The name detector (below) is fetched and checked against the
   sha256 you pinned; the download shows its progress once a second. `init` and `ask` refuse until model, vocabulary and labels
   are pinned.
-- **Cloud.** The planner's key is an API key in the saiife vault (`--cloud-secret`).
-  API keys only: there is no subscription login.
-- **Rules.** The line reads "exact mode by default · k = 10 · preview before
-  every run · English, Danish". With `--preview-required` off it reads "preview
-  before every run unless --yes".
+- **Cloud.** The planner's key is an Anthropic API key in the saiife vault, as
+  a token secret that allows the service `blind-model`:
+  `saiife secret add anthropic --kind token --service blind-model --from-file <file>`,
+  then `--cloud-secret anthropic` (`--service` repeats, so one secret can
+  allow several services). API keys only: there is no subscription
+  login. `--model` picks the planner's model (default `claude-opus-5-5`).
+- **Rules.** With `--preview-required` the line reads "exact mode by default ·
+  k = 10 · preview before every run · English, Danish". Without it, it reads
+  "preview before every run unless --yes".
 - **Test.** A question built from the schema, to show the whole path works
-  (`--skip-test` leaves it out, `--show-sent` prints the request).
+  (`--skip-test` leaves it out, `--show-sent` prints the request). `--yes`
+  says yes to the model fetch and to running the test question.
 
 A dataset build refuses an entity key with repeated or empty values: a key must
 identify one record.
 
 `init` and `saiife blind data add` keep an existing dataset's settings, and
 refuse to loosen k, users or approvers. That change needs a hand edit of the
-policy file, then `saiife policy reload`. In locked mode `init` must run as root
-(`sudo saiife blind init`), because the policy drop-in directory is root-owned.
+policy file, then `saiife policy reload`.
+
+On a locked host the policy drop-in directory is root-owned, so every command
+that writes policy must run as root: `sudo saiife blind init`,
+`sudo saiife blind data add` and `sudo saiife blind data class …`. A non-root
+approver cannot loosen a column alone.
 
 ## Asking
 
@@ -276,8 +292,8 @@ After an answered ask, an approver can approve its method for reuse:
 
 ```
 saiife blind methods approve <ask-id>     # approver role and a touch (blind:approve)
-saiife blind methods ls
-saiife blind methods rm <id>              # approver role and a touch
+saiife blind methods ls [--dataset d]
+saiife blind methods rm <id> [--dataset d]   # approver role and a touch
 ```
 
 The same question template with the same parameter types then runs the stored
@@ -293,7 +309,7 @@ saiife blind status [--json]                 # datasets, calculator (box or weak
 saiife blind audit [--since 7d] [--user u] [--sent <sha256>] [--json]
 saiife blind keys rotate [--dataset d]       # touch (blind:keys)
 saiife blind keys delete --dataset d         # crypto-shredding, touch, you type the name
-saiife blind data add
+saiife blind data add [the Data and Columns flags of init]
 saiife blind data rm --dataset d             # crypto-shredding, touch (blind:keys), you type the name
 saiife blind data refresh [--dataset d] [--file f]
 saiife blind data class <dataset> <table.column> <class>
@@ -303,8 +319,10 @@ saiife blind reveal <ask-id> <letter>        # one hidden value of your answer, 
 
 - `data refresh` rebuilds the dataset from its source, shows progress until it
   is live and re-validates the approved methods. Older datasets need it.
-- `data class`: a stricter class is written to policy at once; a looser one
-  takes a touch (blind:loosen) first. A move to `public` refuses names, IDs and
+- `data class`: the class is one of identifier, quasi, sensitive, free_text or
+  public. A stricter class is written to policy at once; a looser one takes a
+  touch (blind:loosen) first. Both write policy, so on a locked host run it as
+  root. A move to `public` refuses names, IDs and
   amounts.
 - `data rm` removes the snapshot, the keys and the approved methods. Deleting
   the keys is crypto-shredding, so it takes the same `blind:keys` touch as

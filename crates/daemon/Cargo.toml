@@ -122,7 +122,7 @@ saiife-darwin = { path = "../darwin" }
 tempfile = "3"
 # Soft authenticators for the touch tests (plan 26).
 saiife-touch = { path = "../touch", features = ["soft"] }
-saiife-wire = { path = "../wire", features = ["fake"] }
+saiife-wire = { path = "../wire", features = ["fake", "test-attest"] }
 # The gateway tests: a hyper client over the socket and a loopback TLS
 # upstream; versions as in saiife-broker.
 # test-util: the hook table's tests run on a paused clock (plan 20).

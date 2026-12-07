@@ -40,6 +40,7 @@ fn load() -> Vector {
         sign_count: 0,
         created: "2026-01-01T00:00:00.000Z".into(),
         aaguid: "8446ccb9ab1db374750b2367ff6f3a1f".into(),
+        app_attest: None,
     };
     let asr = Assertion::WebAuthn {
         credential_id: att.credential_id,

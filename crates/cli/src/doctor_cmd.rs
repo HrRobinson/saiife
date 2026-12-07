@@ -4,13 +4,18 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 #[cfg(unix)]
 use saiife_policy::{Directory, Getent};
 use saiife_system::doctor::{self, DoctorOptions, TouchSupport};
 use saiife_system::{host_for, Layout};
 
+use crate::next_step::{next_step, touch_state_for, NextCtx, TouchState};
 use crate::text::sanitize;
+
+/// How long the next step waits for the daemon or broker's `touch.list`.
+const TOUCH_PROBE: Duration = Duration::from_secs(2);
 
 pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode {
     let layout = root.map(Layout::under).unwrap_or_else(Layout::system);
@@ -52,6 +57,9 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
     // The profile comes from the registry by SID: the environment is the caller's.
     #[cfg(windows)]
     let home = None;
+    // Read once: on Linux it may start the key helper (seconds when it is slow).
+    let support = crate::touch_cmd::support();
+    let key_usable = crate::next_step::key_usable(&support);
     let report = doctor::run(
         &layout,
         host.as_ref(),
@@ -59,25 +67,47 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
         &DoctorOptions {
             user,
             home,
-            touch: touch_support(),
+            touch: touch_support(support),
             boxes_enabled: cfg!(feature = "boxes"),
         },
     );
+    let locked = !matches!(
+        saiife_policy::installed::read_installed(&layout.at(saiife_system::layout::INSTALLED)),
+        Ok(None)
+    );
+    let guarded = std::env::current_dir()
+        .map(|d| crate::next_step::guarded(&d))
+        .unwrap_or(false);
+    // The key's state decides the next step only for a guarded project with
+    // no problem to fix; only then is the daemon or broker asked (bounded).
+    let touch = if guarded && report.first_problem().is_none() {
+        touch_state_for(key_usable, None, TOUCH_PROBE)
+    } else {
+        TouchState::Unreachable
+    };
+    let next = next_step(
+        Some(&report),
+        &NextCtx {
+            locked,
+            guarded,
+            touch,
+        },
+    );
     if json {
-        outln!(
-            "{}",
-            serde_json::to_string_pretty(&report.to_json()).unwrap_or_default()
-        );
+        let mut v = report.to_json();
+        v["next_step"] = serde_json::Value::String(next);
+        outln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else {
         out!("{}", report.to_text());
+        outln!("Next: {next}");
     }
     ExitCode::from(report.exit_code())
 }
 
 /// The key support the `touch-*` checks report (plan 41 Task 4).
-fn touch_support() -> TouchSupport {
+fn touch_support(support: crate::touch_cmd::KeySupport) -> TouchSupport {
     use crate::touch_cmd::KeySupport;
-    match crate::touch_cmd::support() {
+    match support {
         KeySupport::Soft | KeySupport::InProcess => TouchSupport::InProcess,
         KeySupport::Helper { version, .. } => TouchSupport::Helper { version },
         KeySupport::HelperBroken(why) => TouchSupport::HelperBroken(why),

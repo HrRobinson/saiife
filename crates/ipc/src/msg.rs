@@ -256,6 +256,31 @@ pub const OP_WORKSPACE_SIGN: &str = "workspace.sign";
 /// `{"t":"wake"}` when `seq` grows. Never recorded; the same peers as a
 /// `hub_hello` sign (an Active device, or a user who may pair).
 pub const OP_WORKSPACE_WAKE: &str = "workspace.wake";
+/// link.sock only (hub claims and releases, security review 2026-12-01 M1):
+/// `{nonce: b64u}` (the hub's challenge of the current link connection,
+/// 16..=64 bytes) -> `{claims: [{pair_session, pair_id, device_id, sig}],
+/// release: b64u | null, release_id: string | null}`. Each claim is a hub pairing the owner accepted
+/// (over a session whose device proved the offer's secret), signed as
+/// `saiife_wire::seal::hub_claim_msg` (domain `HUB_CLAIM_DOMAIN`); only the
+/// claims of offers the peer's user began. `release` is the machine key's
+/// signature of `hub_release_msg(nonce, machine_id)` (domain
+/// `HUB_RELEASE_DOMAIN`) while a release asked for with
+/// [`OP_WORKSPACE_HUB_RELEASE`] waits, given only to a peer with the uid of
+/// the admin who asked for it, with `release_id` (fresh per release). The
+/// same peers as a `hub_hello` sign. Never recorded.
+pub const OP_WORKSPACE_HUB_OUTBOX: &str = "workspace.hub.outbox";
+/// link.sock only: the hub confirmed the release (`{"t":"released"}`).
+/// `{release: release_id}` -> `{}`. The same peers as
+/// [`OP_WORKSPACE_HUB_OUTBOX`]; it counts only from the uid of the admin
+/// who asked for the release and only with that release's id.
+pub const OP_WORKSPACE_HUB_RELEASED: &str = "workspace.hub.released";
+/// Control socket: give up this machine's hub claim (`saiife workspace hub
+/// release`). `{}` -> `{released: bool}` once the hub confirmed it (true) or
+/// after about 30 s without a confirmation (false; the release stays queued
+/// for the hub link for 10 minutes). Root and `[admin] groups` only (the
+/// machine may then be claimed by another hub account), and only the hub
+/// link running as the same uid sends it; recorded (`hub_release`).
+pub const OP_WORKSPACE_HUB_RELEASE: &str = "workspace.hub.release";
 // Frame actions, dispatched inside `workspace.frame` (level from
 // `saiife_wire::level_for`, names equal `saiife_wire::level::actions`).
 pub const OP_BOX_OVERVIEW: &str = "box.overview";
@@ -393,6 +418,8 @@ pub const LINK_OPS: &[&str] = &[
     OP_WORKSPACE_FRAME,
     OP_WORKSPACE_SIGN,
     OP_WORKSPACE_WAKE,
+    OP_WORKSPACE_HUB_OUTBOX,
+    OP_WORKSPACE_HUB_RELEASED,
 ];
 
 /// Largest `rec` that `audit.append` takes, as compact JSON
@@ -578,7 +605,8 @@ mod tests {
 
     #[test]
     fn link_ops_are_few() {
-        assert_eq!(LINK_OPS.len(), 6);
+        assert_eq!(LINK_OPS.len(), 8);
+        assert!(!LINK_OPS.contains(&OP_WORKSPACE_HUB_RELEASE));
         for op in LINK_OPS {
             assert!(
                 !op.starts_with("workspace.pair.") || *op == OP_WORKSPACE_PAIR_FINISH,

@@ -1693,3 +1693,67 @@ async fn pg_silent_server_times_out() {
     std::env::remove_var(pg::TIMEOUT_MS_SEAM);
     assert_eq!(e, format!("table customers: {}", pg::NO_ANSWER));
 }
+
+// ---------------------------------------------- source fingerprints (B1) --
+
+fn sha256_of(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(b);
+    format!(
+        "sha256:{}",
+        d.iter().map(|x| format!("{x:02x}")).collect::<String>()
+    )
+}
+
+async fn stage_csv(f: &Fx, file: &Path, file_name: &str) -> Value {
+    call(
+        f,
+        OP_BLIND_DATA_STAGE,
+        json!({"dataset": "crm", "kind": "csv", "file_name": file_name}),
+        vec![fd_of(file)],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn source_fingerprint_recorded_for_csv() {
+    let t = scratch();
+    let f = fx(t.path());
+    let bytes = b"name,email\r\nAda Example,ada@example.invalid\r\nBo Test,bo@example.invalid\r\n";
+    let p = t.path().join("people.csv");
+    std::fs::write(&p, bytes).unwrap();
+    ok(&stage_csv(&f, &p, "people.csv").await);
+    assert_eq!(
+        data::source_fingerprints(&f.ctx, &crm()),
+        vec![("people.csv".to_string(), sha256_of(bytes))]
+    );
+    let src = f.ctx.blind.dataset_dir(&crm()).root.join("source.json");
+    assert_eq!(
+        std::fs::metadata(src).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[tokio::test]
+async fn no_fingerprint_before_stage() {
+    let t = scratch();
+    let f = fx(t.path());
+    assert!(data::source_fingerprints(&f.ctx, &crm()).is_empty());
+}
+
+#[tokio::test]
+async fn restage_replaces_the_fingerprint() {
+    let t = scratch();
+    let f = fx(t.path());
+    let one = b"name,email\nAda Example,ada@example.invalid\n";
+    let two = b"name,email\nBo Test,bo@example.invalid\nCy Test,cy@example.invalid\n";
+    let (p1, p2) = (t.path().join("a.csv"), t.path().join("b.csv"));
+    std::fs::write(&p1, one).unwrap();
+    std::fs::write(&p2, two).unwrap();
+    ok(&stage_csv(&f, &p1, "a.csv").await);
+    ok(&stage_csv(&f, &p2, "b.csv").await);
+    assert_eq!(
+        data::source_fingerprints(&f.ctx, &crm()),
+        vec![("b.csv".to_string(), sha256_of(two))]
+    );
+}

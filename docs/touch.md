@@ -14,8 +14,13 @@ verify counts:
 
 - a FIDO2 hardware key (a YubiKey, or a YubiKey Bio for a fingerprint), used
   through the CLI over CTAP;
-- later: a WebAuthn passkey in the Workspace, Windows Hello, and a macOS Secure
-  Enclave key gated by biometry.
+- a WebAuthn passkey made while you pair a browser with the
+  [Workspace](workspace.md#passkeys), used from that page (lands, steers,
+  spawns, and approvals with a touch mark);
+- later: Windows Hello, and a macOS Secure Enclave key gated by biometry.
+
+This page is about the FIDO2 keys the CLI uses. The Workspace passkeys are
+made and checked as described in [Workspace](workspace.md#what-needs-a-touch).
 
 A PIN-only answer is not a touch, and neither is a fingerprint read by fprintd,
 a polkit prompt or a PAM module. Those say yes or no and leave no proof. The
@@ -105,8 +110,9 @@ saiife: touch your key now
 
 - The short code is derived from the challenge. Check that it matches the one
   shown where the request was started.
-- The PIN is asked for when the class needs user verification (`land`,
-  `deploy` and `secret:sensitive`). It is typed without echo. It is not logged,
+- The PIN is asked for when the class needs user verification: every class
+  except `push_protected` and `egress:external` (so `land`, `deploy`,
+  `secret:sensitive` and the Data Shield `blind:*` classes). It is typed without echo. It is not logged,
   not sent to the daemon and not kept.
 - Each prompt waits 120 seconds. After that the CLI prints `no touch within
   120 s` and exits 5, and the request stays pending. A key may stop waiting
@@ -133,6 +139,10 @@ Which actions need a touch is set by marks in policy: for example landing a
 box's diff, a push to a protected branch, a secret marked sensitive, or a call
 to a host marked as a real system. See [Approvals](approvals.md) for how
 approvals work in general. Nothing is marked unless you mark it.
+
+Data Shield asks for its own touches (`blind:name`, `blind:approve`,
+`blind:keys`, `blind:loosen`) with the same keys. See
+[Data Shield](data-shield.md#roles-and-touches).
 
 ## 5. Recovery
 

@@ -213,3 +213,50 @@ fn ctrl_c_while_waiting_exits_2_and_pairs_nothing() {
     let list = b.run_cli(&["workspace", "devices"]);
     assert!(String::from_utf8_lossy(&list.stdout).contains("no paired browsers"));
 }
+
+/// `saiife workspace hub release`: the daemon queues a machine-signed release,
+/// the hub link (played here over `link.sock`) picks it up from the outbox and
+/// reports the hub's `released`; the command then exits 0.
+#[test]
+fn hub_release_end_to_end() {
+    use saiife_ipc::msg::{OP_WORKSPACE_HUB_OUTBOX, OP_WORKSPACE_HUB_RELEASED};
+    let b = TestBroker::start(None);
+    let child = b
+        .cli(&["workspace", "hub", "release"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut c = Client::connect_named(
+        &b.socket_dir(),
+        LINK_SOCKET_NAME,
+        common::daemon::own_uid(),
+        dl(),
+    )
+    .expect("link.sock");
+    let nonce = b64::enc(&[7u8; 32]);
+    let mut seen = None;
+    for _ in 0..200 {
+        let ans = c
+            .call(OP_WORKSPACE_HUB_OUTBOX, map(json!({"nonce": nonce})), dl())
+            .expect("hub.outbox");
+        assert_eq!(ans["claims"], json!([]));
+        if ans["release"].is_string() {
+            seen = ans["release_id"].as_str().map(str::to_string);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let id = seen.expect("no release (with its id) in the outbox");
+    // The link reports the hub's `released` with the release's id.
+    c.call(OP_WORKSPACE_HUB_RELEASED, map(json!({"release": id})), dl())
+        .expect("hub.released");
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Released"));
+}
