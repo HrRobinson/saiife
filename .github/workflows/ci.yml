@@ -311,8 +311,8 @@ jobs:
   # real plan 44 and plan 45 code, each method in its own sandboxed
   # `saiife __blind-calc` process. The gate (crates/shield-bench/gate.json)
   # fails on any WRONG answer, any LEAK of an identifier value, or a
-  # must-refuse question answered; fewer correct answers than the baseline
-  # is a warning. The build's peak RSS per phase is printed, not gated, at
+  # must-refuse question answered, or fewer correct answers than its
+  # `min_correct`. The build's peak RSS per phase is printed, not gated, at
   # this size. The name detector is the oracle (the `ner-model` feature is
   # never on here). No network beyond the cargo fetch.
   shield-bench:

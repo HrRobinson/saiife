@@ -90,7 +90,7 @@ pub struct Draft {
     pub lang: Lang,
     pub original: String,
     /// The question with `:pN` for each parameter, in draft form (review
-    /// round 4): NFC, each space separator a plain space, unit tokens
+    /// round 4): NFC, each run of whitespace one plain space, unit tokens
     /// folded (`m²` → `m2`); it always meets the firewall's text form
     /// ([`crate::lang::text_form_bad`]).
     pub text: String,
@@ -1125,8 +1125,9 @@ pub const NOT_ROW_COUNT: &str = "not a row count";
 /// Refused (owner ruling O-2, R14, tightened by owner decision 4 on
 /// 2026-12-02 and plan 49 T9a): `the first N`, `the last N`, `de første
 /// N`, `de N første` and `de N sidste` with no order (`by X`, `efter X`)
-/// after N in the same sentence, where X is a column name or alias of the
-/// dataset ([`OrderNames`]) or a period unit word ([`ORDER_UNITS`]:
+/// after N in the same sentence, where X is a column name the cloud sees
+/// ([`OrderNames`]: an aliased column by its alias only) or a period unit
+/// word ([`ORDER_UNITS`]:
 /// `month`, `kvartal`, `date`). Without one, "first" means no order a
 /// method could apply (`by Anna`, `by revenue` with no such column). A
 /// period value (`efter januar`, `by Q1`, `efter 2025`) reads as "after
@@ -1270,25 +1271,27 @@ fn word_after_ws(q: &str, at: usize) -> Option<(usize, String)> {
 }
 
 /// Owner decision 4 (2026-12-02): the names an O-2 order may name, each
-/// as its lower-case words: every column name and alias of the dataset
-/// (split on `_`, so `credit_limit` is `credit limit`).
+/// as its lower-case words (split on `_`, so `credit_limit` is `credit
+/// limit`). Owner decision 2026-12-03 (review M5): only the column names
+/// the cloud sees, taken from the one builder of the envelope's schema
+/// ([`crate::envelope::cloud_schema`]): an aliased column is its alias
+/// only, its own name stays hidden.
 pub(crate) struct OrderNames(Vec<Vec<String>>);
 
 impl OrderNames {
     pub(crate) fn of(schema: &Schema) -> OrderNames {
         let mut v: Vec<Vec<String>> = Vec::new();
-        for t in &schema.tables {
+        for t in &crate::envelope::cloud_schema(schema, &[]).tables {
             for c in &t.columns {
-                for n in std::iter::once(&c.name).chain(c.alias.as_ref()) {
-                    let w: Vec<String> = n
-                        .to_lowercase()
-                        .split(|c: char| c == '_' || c.is_whitespace())
-                        .filter(|x| !x.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                    if !w.is_empty() && !v.contains(&w) {
-                        v.push(w);
-                    }
+                let w: Vec<String> = c
+                    .name
+                    .to_lowercase()
+                    .split(|c: char| c == '_' || c.is_whitespace())
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if !w.is_empty() && !v.contains(&w) {
+                    v.push(w);
                 }
             }
         }
@@ -1296,7 +1299,7 @@ impl OrderNames {
     }
 
     /// `words` (lower case, as written after the order word) start with
-    /// a column name or alias, written with spaces (`credit limit`) or as
+    /// a column name the cloud sees, written with spaces (`credit limit`) or as
     /// one token (`credit_limit`).
     fn names(&self, words: &[String]) -> bool {
         let one = words.first().map(|w| w.split('_').collect::<Vec<_>>());
@@ -1335,7 +1338,7 @@ fn sentence_end(q: &str, from: usize) -> Option<usize> {
 /// O-2 (R14, owner decision 4, plan 49 T9a): the whole word `word` followed
 /// by an order, after `from` and before the end of the sentence
 /// ([`sentence_end`]): `the first 10 customers by city`, `de 5 sidste
-/// kunder efter måned`. The order is a column name or alias of the dataset
+/// kunder efter måned`. The order is a column name the cloud sees
 /// ([`OrderNames`]) or a period unit word ([`ORDER_UNITS`]); `by Anna`, `by
 /// revenue` (no such column) and a period value (`efter januar`, `by Q1`)
 /// are no order.
@@ -2140,19 +2143,13 @@ fn build(
 /// One piece of the draft form: its span in the question, its text.
 type Piece = ((usize, usize), String);
 
-/// A space separator (general category Zs): folded to a plain space.
-fn space_sep(c: char) -> bool {
-    matches!(
-        c,
-        ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-    )
-}
-
 /// Review round 4: the draft form of `original[from..to]`, as pieces
 /// (span in `original`, folded text). A piece is one character with the
-/// combining marks after it, in NFC; a space separator is `' '` and a `²`
-/// or `³` in a unit token (`units`, of the whole question) is its digit.
+/// combining marks after it, in NFC; a run of whitespace (space
+/// separators, tabs, line breaks) is one piece, `' '` (owner decision
+/// 2026-12-03: the plain space is the only whitespace of the signable
+/// charset, and the app's showable text has no double space); a `²` or
+/// `³` in a unit token (`units`, of the whole question) is its digit.
 fn draft_pieces(
     original: &str,
     units: &[(usize, usize)],
@@ -2173,7 +2170,7 @@ fn draft_pieces(
         }
         let (a, b) = (from + i, from + e);
         let single = e == i + c.len_utf8();
-        let folded = if single && space_sep(c) {
+        let folded = if single && c.is_whitespace() {
             " ".to_string()
         } else if single && matches!(c, '²' | '³') && units.iter().any(|&(x, y)| x <= a && a < y)
         {
@@ -2181,6 +2178,14 @@ fn draft_pieces(
         } else {
             part.get(i..e).ok_or_else(bad_span)?.nfc().collect()
         };
+        if folded == " " {
+            if let Some(((_, pb), pf)) = out.last_mut() {
+                if pf == " " && *pb == a {
+                    *pb = b;
+                    continue;
+                }
+            }
+        }
         out.push(((a, b), folded));
     }
     Ok(out)

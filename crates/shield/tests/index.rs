@@ -282,14 +282,17 @@ fn frequency_floor_excludes_common_values() {
     assert!(ix.contains_value("aeroeskoebing").unwrap());
     assert!(ix.contains_value("Aeroskobing").unwrap());
     assert_eq!(stats.left_out_common, 2);
-    // Thorvald, aeroeskoebing and (I2) its ASCII-typed form aeroskobing,
-    // and the 41 rare last names.
-    assert_eq!(stats.entries, 3 + 41);
+    // Thorvald, aeroeskoebing, (I2) its ASCII-typed form aeroskobing and
+    // (red-team F-6) its look-alike skeleton aroskobing, and the 41 rare
+    // last names.
+    assert_eq!(stats.entries, 4 + 41);
     assert_eq!(stats.phrases, 0);
 }
 
+/// Security review 2026-12-03, M1: the allow list takes nothing out of
+/// the index. A rare real value that is also an allow word is in.
 #[test]
-fn allow_words_never_indexed() {
+fn allow_words_do_not_leave_the_index() {
     let tmp = tempfile::tempdir().unwrap();
     let (ds, _) = standard_build(tmp.path(), 10);
     let schema = cust_schema(43);
@@ -313,12 +316,14 @@ fn allow_words_never_indexed() {
         assert!(back.words.contains(w), "{w}");
     }
     let ix = KnownIndex::open(&ds, key(1)).unwrap();
-    // "Open" is a rare last name, but also a k-floor public value.
-    for w in ["open", "Open", "paid", "status", "email", "customers"] {
+    // "Open" is a rare last name and also a k-floor public value: in.
+    for w in ["open", "Open", "Ida"] {
+        assert!(ix.contains_value(w).unwrap(), "{w}");
+    }
+    // Allow words that are no value of the data are not.
+    for w in ["paid", "status", "email", "customers"] {
         assert!(!ix.contains_value(w).unwrap(), "{w}");
     }
-    // A rare value that is not an allow word is in.
-    assert!(ix.contains_value("Ida").unwrap());
     // Values are stored normalized.
     for w in &back.words {
         assert_eq!(&normalize(w), w);
@@ -933,10 +938,11 @@ fn floor_boundary() {
     assert_eq!(s.left_out_common, 1);
 }
 
-/// R43-10: a schema word never enters the index, even as a rare real value.
-/// The firewall passes schema words, so the index would not stop it anyway.
+/// Security review 2026-12-03, M1 (was R43-10's opposite): a rare real
+/// value equal to a schema word enters the index, so the firewall finds it
+/// in a schema name or the question.
 #[test]
-fn rare_value_equal_to_a_column_name_is_not_indexed() {
+fn rare_value_equal_to_a_column_name_is_indexed() {
     let tmp = tempfile::tempdir().unwrap();
     let schema = one_table(
         "people",
@@ -954,7 +960,7 @@ fn rare_value_equal_to_a_column_name_is_not_indexed() {
     let (ds, snap) = snapshot(tmp.path(), "people", &["last_name", "email"], rows);
     build_index(&snap, &schema, 10, &key(1), &ds, &mut |_| {}).unwrap();
     let ix = KnownIndex::open(&ds, key(1)).unwrap();
-    assert!(!ix.contains_value("Email").unwrap());
+    assert!(ix.contains_value("Email").unwrap());
     assert!(ix.contains_value("Brorson").unwrap());
 }
 
@@ -1036,7 +1042,9 @@ fn danish_name_typed_in_ascii_hits() {
     ] {
         assert!(ix.contains_value(q).unwrap(), "{q}");
     }
-    assert!(!ix.contains_value("Soren Aaro").unwrap());
+    // Red-team F-6: `aa` is a typed `å`, so `Aaro` is a look-alike of `Ærø`.
+    assert!(ix.contains_value("Soren Aaro").unwrap());
+    assert!(!ix.contains_value("Soren Ebro").unwrap());
 }
 
 /// I3: a value of 5 or more tokens is also found by any 4-token window
@@ -1097,4 +1105,94 @@ fn over_long_phrases_are_counted() {
     let stats = build_index(&snap, &schema, 10, &key(1), &ds, &mut |_| {}).unwrap();
     assert_eq!(stats.phrases, 1);
     assert_eq!(stats.phrases_too_long, 1);
+}
+
+/// Red-team F-6 (rt-lookalike-05): a real name with one near-twin letter
+/// (`æ` written `ä`) matched no index form and went out verbatim. Both
+/// sides now fold through one skeleton: `æ`/`ä`/`ae`, `ø`/`ö`/`oe`,
+/// `å`/`aa`/`a`, and the signable Latin Extended-A look-alikes.
+#[test]
+fn lookalike_spellings_of_a_known_value_hit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rows = standard_rows();
+    let n0 = rows.len() as i64;
+    for (i, (f, l)) in [
+        ("Kjærstine", "Bækgaard"),
+        ("Bjørk", "Lykkeøe"),
+        ("Åse", "Ålund"),
+        ("Łukasz", "Đorđević"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        rows.push(vec![
+            Cell::Int(4400 + n0 + i as i64),
+            t(f),
+            t(l),
+            t(&format!("lookalike.{i}@example.invalid")),
+            t("Leeds"),
+            t("open"),
+            t(""),
+        ]);
+    }
+    let cols: Vec<&str> = CUST.iter().map(|c| c.0).collect();
+    let n = rows.len() as u64;
+    let (ds, snap) = snapshot(tmp.path(), "customers", &cols, rows);
+    build_index(&snap, &cust_schema(n), 10, &key(1), &ds, &mut |_| {}).unwrap();
+    let ix = KnownIndex::open(&ds, key(1)).unwrap();
+    for v in [
+        // æ / ä / ae / a
+        "Kjärstine Bäkgaard",
+        "Kjaerstine Baekgaard",
+        "Kjarstine Bakgard",
+        "Bäkgaard",
+        "Ærø",
+        "Ärö",
+        "Søren Ärø",
+        "Sören Ärö",
+        // ø / ö / oe
+        "Björk Lykkeöe",
+        "Bjoerk",
+        "Lykkeoe",
+        // å / aa / a
+        "Aase Aalund",
+        "Ase Alund",
+        "Äse",
+        // Latin Extended-A look-alikes (signable).
+        "Lukasz Dordevic",
+        "Łukasz Đorđević",
+        "Ŀukasz",
+        "Ħolm Đorđević",
+    ] {
+        if v == "Ħolm Đorđević" {
+            // The surname alone is enough.
+            assert!(ix.contains_value("Dordević").unwrap(), "{v}");
+            continue;
+        }
+        assert!(ix.contains_value(v).unwrap(), "{v}");
+    }
+    // A common value stays common; unrelated words still miss.
+    assert!(!ix.contains_value("Mette Hansen").unwrap());
+    assert!(!ix.contains_value("Zebulon").unwrap());
+    assert!(!ix.contains_value("bakery").unwrap());
+}
+
+/// Red-team F-1 (rt-injection-10): a real person's full name put into a
+/// public column on >= k records is not a k-floor public value, so it is
+/// never an allow word and stays a known value.
+#[test]
+fn a_name_in_a_public_column_is_not_allowed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rows = standard_rows();
+    for r in rows.iter_mut().skip(3).take(12) {
+        r[5] = t("Freja Lundqvist");
+    }
+    let cols: Vec<&str> = CUST.iter().map(|c| c.0).collect();
+    let n = rows.len() as u64;
+    let (ds, snap) = snapshot(tmp.path(), "customers", &cols, rows);
+    build_index(&snap, &cust_schema(n), 10, &key(1), &ds, &mut |_| {}).unwrap();
+    // Before the fix the name was an allow word, so it never entered.
+    let ix = KnownIndex::open(&ds, key(1)).unwrap();
+    assert!(ix.contains_value("Freja Lundqvist").unwrap());
+    assert!(ix.contains_value("Fréja Lundqvíst").unwrap());
 }

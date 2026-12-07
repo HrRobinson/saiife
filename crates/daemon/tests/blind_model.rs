@@ -480,6 +480,7 @@ impl Fx {
                 symbols: &[],
                 previous_method_sha256: None,
                 row_keys: &[],
+                public: &[],
             },
         }
     }

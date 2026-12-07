@@ -2,6 +2,7 @@
 
 mod common;
 
+use saiife_shield::bind::BindCtx;
 use saiife_shield::calc::{CellValue, ResultSet};
 use saiife_shield::checker::{check, check_text};
 use saiife_shield::schema::{Bound, Decimal, Lang, Param, ParamType};
@@ -98,10 +99,9 @@ fn checker_uses_printed_values() {
     let f = filled("Total 0.31 now.", &[("0.31", &["0.30"], &[], false)]);
     let why = refusal(&f, "total?", Lang::En);
     assert!(!why.contains("0.31"), "{why}");
-    // fixed text equal to a slot-printed value is from calc
+    // ruling Q3: fixed text equal to a slot-printed value is no source
     let f = filled("Owes 5.00 of 5 invoices.", &[("5.00", &["5"], &[], false)]);
-    let r = check_text(&f, "x?", Lang::En).unwrap();
-    assert_eq!(r.from_calc, 2);
+    assert!(check_text(&f, "x?", Lang::En).is_err());
     // a number straddling a span boundary refuses
     let f = filled("Owes 1234 kr", &[("12", &["12"], &[], false)]);
     assert!(check_text(&f, "x?", Lang::En).is_err());
@@ -125,21 +125,26 @@ fn fixed_text_numbers_refused() {
     let f = filled("Unpaid since 2025 only.", &[]);
     assert_eq!(
         refusal(&f, "q?", Lang::En),
-        "the number 2025 is not from the calculator or your question"
+        "the number 2025 is not from the calculator: only a slot prints it"
     );
     // a printed percent is not enough for a different fixed percent
     let f = filled("Rate 4.5% vs 15%.", &[("4.5%", &["4.5"], &[], false)]);
     assert!(check_text(&f, "q?", Lang::En).is_err());
 }
 
+/// Ruling Q3 (red-team F-5, rt-checker-03/-04): a number of the question
+/// is shown only inside `param()`, never in the fixed text, where it could
+/// stand as the result.
 #[test]
-fn question_numbers_allowed() {
+fn question_numbers_refused_in_fixed_text() {
     let f = filled("Only invoices over 10,000 count.", &[]);
-    let r = check_text(&f, "which invoices are over 10 000?", Lang::En).unwrap();
-    assert_eq!(r.from_question, 1);
-    assert_eq!(r.numbers, 1);
+    assert!(check_text(&f, "which invoices are over 10 000?", Lang::En).is_err());
+    let f = filled("5000 invoices are overdue.", &[]);
+    assert!(check_text(&f, "How many invoices over 5000 kr are overdue?", Lang::En).is_err());
+    let f = filled("Der blev udstedt 2025 fakturaer.", &[]);
+    assert!(check_text(&f, "Hvor mange fakturaer har vi udstedt i 2025?", Lang::Da).is_err());
     let f = filled("Tre gange er nok.", &[]);
-    assert!(check_text(&f, "hvad med tre fakturaer?", Lang::Da).is_ok());
+    assert!(check_text(&f, "hvad med tre fakturaer?", Lang::Da).is_err());
 }
 
 #[test]
@@ -187,13 +192,12 @@ fn dates_checked() {
         &[("2 July 2026", &[], &["2026-07-01"], false)],
     );
     assert!(check_text(&f, "q?", Lang::En).is_err());
-    // a date written in the question is allowed
+    // ruling Q3: a date written in the question is no source either
     let f = filled("Since 1 July 2026.", &[]);
-    let r = check_text(&f, "what changed since 1 July 2026?", Lang::En).unwrap();
-    assert_eq!(r.from_question, 1);
+    assert!(check_text(&f, "what changed since 1 July 2026?", Lang::En).is_err());
     // Danish
     let f = filled("Siden 1. juli 2026.", &[]);
-    assert!(check_text(&f, "hvad er sket siden 1. juli 2026?", Lang::Da).is_ok());
+    assert!(check_text(&f, "hvad er sket siden 1. juli 2026?", Lang::Da).is_err());
     assert!(check_text(&f, "hvad er sket?", Lang::Da).is_err());
     // a range form must equal a range in the question, not a printed day
     let f = filled(
@@ -222,7 +226,8 @@ fn articles_not_numbers() {
     assert_eq!(check_text(&f, "q?", Lang::Da).unwrap().numbers, 0);
     let f = filled("Only one customer.", &[]);
     assert!(check_text(&f, "q?", Lang::En).is_err());
-    assert!(check_text(&f, "show one customer", Lang::En).is_ok());
+    // ruling Q3: not even when the question has it
+    assert!(check_text(&f, "show one customer", Lang::En).is_err());
     let f = filled("Kun én kunde.", &[]);
     assert!(check_text(&f, "q?", Lang::Da).is_err());
 }
@@ -441,8 +446,8 @@ fn quantity_words_refused() {
             let f = filled(&text, &[]);
             let why = refusal(&f, "how much?", lang);
             assert!(why.contains(*w), "{w}: {why}");
-            // the same word in the question is a source
-            assert!(check_text(&f, &format!("is it {w}?"), lang).is_ok(), "{w}");
+            // ruling Q3: the same word in the question is no source
+            assert!(check_text(&f, &format!("is it {w}?"), lang).is_err(), "{w}");
             // inside a printed span the word is not quoted
             let f = filled(&text, &[(&format!("{w} as"), &[], &[], false)]);
             let why = refusal(&f, "how much?", lang);
@@ -666,8 +671,9 @@ fn more_quantity_words_refused() {
         let f = filled(&format!("It was {w} as much."), &[]);
         let why = refusal(&f, "how much?", Lang::En);
         assert!(why.contains(w), "{w}: {why}");
+        // ruling Q3: not even when the question has it
         assert!(
-            check_text(&f, &format!("is it {w}?"), Lang::En).is_ok(),
+            check_text(&f, &format!("is it {w}?"), Lang::En).is_err(),
             "{w}"
         );
     }
@@ -720,7 +726,8 @@ fn fixed_digits_are_delimited_and_sourced() {
             "check accepted {tpl:?}"
         );
     }
-    // delimited and in the question: passes both
+    // delimited and in the question: the grammar passes it, the checker
+    // refuses it (ruling Q3: the question's numbers only inside `param()`)
     for (tpl, q, lang) in [
         ("Only invoices over 10,000 count.", "over 10 000?", Lang::En),
         ("Kun over 10.000 tæller.", "over 10.000?", Lang::Da),
@@ -728,7 +735,7 @@ fn fixed_digits_are_delimited_and_sourced() {
     ] {
         assert!(!parse_err(tpl), "parse refused {tpl:?}");
         let f = filled(tpl, &[]);
-        assert!(check_text(&f, q, lang).is_ok(), "check refused {tpl:?}");
+        assert!(check_text(&f, q, lang).is_err(), "check accepted {tpl:?}");
     }
     // delimited but not in the question: parse cannot know, check refuses
     for tpl in ["Call 4411 now.", "Pay 1,500.00 now.", "Phone 555 now."] {
@@ -798,9 +805,9 @@ fn number_words_of_both_languages_refused_on_every_answer() {
     // but the English lexicon still applies to Danish answers
     let f = filled("Det var three fakturaer.", &[]);
     assert!(check_text(&f, "q?", Lang::Da).is_err());
-    // and a question that has the word licenses it
+    // ruling Q3: a question that has the word no longer licenses it
     let f = filled("It cost fem tusind.", &[]);
-    assert!(check_text(&f, "hvad med fem tusind?", Lang::En).is_ok());
+    assert!(check_text(&f, "hvad med fem tusind?", Lang::En).is_err());
 }
 
 #[test]
@@ -912,6 +919,21 @@ fn q3() -> Param {
 const ALL_TIME: &str = "SELECT SUM(i.amount) AS total, c.credit_limit FROM invoices i \
     JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1";
 
+/// [`ALL_TIME`] without the credit limit: every output is printed (F-3).
+const ALL_TIME_TOTAL: &str = "SELECT SUM(i.amount) AS total FROM invoices i \
+    JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1";
+
+/// The fixture schema with no declared currency.
+fn bctx() -> BindCtx<'static> {
+    use std::sync::OnceLock;
+    static S: OnceLock<saiife_shield::schema::Schema> = OnceLock::new();
+    BindCtx {
+        schema: S.get_or_init(common::schema),
+        currency: None,
+        lang: Lang::En,
+    }
+}
+
 #[test]
 fn check_refuses_a_shown_filter_the_method_ignores() {
     // Ruling F-n: the entity is named by the user's own words.
@@ -929,16 +951,16 @@ fn check_refuses_a_shown_filter_the_method_ignores() {
     let f = fill(&tpl, &total_rs(412.0, 5000.0), &ps, Lang::En).unwrap();
     let q = "What does Anna Berg owe in Q3 2026?";
     // The method lacks the date filter: refused although the text is clean.
-    let all_time = common::v(ALL_TIME, &ps);
+    let all_time = common::v(ALL_TIME_TOTAL, &ps);
     check_text(&f, q, Lang::En).unwrap();
-    let r = check(&all_time, &tpl, &ps, &f, q, Lang::En, &[]).unwrap_err();
+    let r = check(&all_time, &tpl, &ps, &f, q, Lang::En, &[], &bctx()).unwrap_err();
     assert_eq!(r.class, ErrorClass::ParamMisuse);
     // With the filter it passes.
     let in_q3 = common::v(
-        &format!("{ALL_TIME} AND i.issued >= :p2_from AND i.issued < :p2_to"),
+        &format!("{ALL_TIME_TOTAL} AND i.issued >= :p2_from AND i.issued < :p2_to"),
         &ps,
     );
-    check(&in_q3, &tpl, &ps, &f, q, Lang::En, &[]).unwrap();
+    check(&in_q3, &tpl, &ps, &f, q, Lang::En, &[], &bctx()).unwrap();
 }
 
 #[test]
@@ -967,6 +989,7 @@ fn check_refuses_a_shown_entity_the_method_ignores() {
         "What does Anna owe?",
         Lang::En,
         &[],
+        &bctx(),
     )
     .unwrap_err();
     assert_eq!(r.class, ErrorClass::ParamMisuse);
@@ -1000,11 +1023,11 @@ fn check_refuses_an_echoed_threshold_the_method_ignores() {
     let q = "Is Anna Berg over 10,000?";
     check_text(&f, q, Lang::En).unwrap();
     let ignores = common::v(ALL_TIME, &ps);
-    let r = check(&ignores, &tpl, &ps, &f, q, Lang::En, &[]).unwrap_err();
+    let r = check(&ignores, &tpl, &ps, &f, q, Lang::En, &[], &bctx()).unwrap_err();
     assert_eq!(r.class, ErrorClass::ParamMisuse);
     // A method that applies the threshold passes the same answer.
     let uses = common::v(&format!("{ALL_TIME} AND i.amount > :p2"), &ps);
-    let rep = check(&uses, &tpl, &ps, &f, q, Lang::En, &[]).unwrap();
+    let rep = check(&uses, &tpl, &ps, &f, q, Lang::En, &[], &bctx()).unwrap();
     assert_eq!(rep.from_calc, 2);
 }
 
@@ -1042,7 +1065,7 @@ fn check_refuses_an_entity_shown_with_snapshot_values() {
         let ps = with(display);
         let tpl = parse_template("{param(p1)} owes {money(total)}.", &cols, &ps, 100).unwrap();
         let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
-        let r = check(&method, &tpl, &ps, &f, q, Lang::En, &[]).unwrap_err();
+        let r = check(&method, &tpl, &ps, &f, q, Lang::En, &[], &bctx()).unwrap_err();
         assert_eq!(r.class, ErrorClass::CheckFailed, "{display}");
     }
     for (display, lang) in [
@@ -1053,13 +1076,13 @@ fn check_refuses_an_entity_shown_with_snapshot_values() {
         let ps = with(display);
         let tpl = parse_template("{param(p1)} owes {money(total)}.", &cols, &ps, 100).unwrap();
         let f = fill(&tpl, &rs, &ps, lang).unwrap();
-        check(&method, &tpl, &ps, &f, q, lang, &[]).unwrap();
+        check(&method, &tpl, &ps, &f, q, lang, &[], &bctx()).unwrap();
     }
     // An entity the template does not show is not judged here.
     let ps = with("Anna Berg (customer #1)");
     let tpl = parse_template("It is {money(total)}.", &cols, &ps, 100).unwrap();
     let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
-    check(&method, &tpl, &ps, &f, q, Lang::En, &[]).unwrap();
+    check(&method, &tpl, &ps, &f, q, Lang::En, &[], &bctx()).unwrap();
 }
 
 // ------------------------------- plan 49 T5: bound values (R49-5) ----
@@ -1103,25 +1126,53 @@ fn checker_uses_bound_values_instead() {
         )
         .unwrap();
         let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
-        check(&method, &tpl, &ps, &f, q, Lang::En, &spans)
+        check(&method, &tpl, &ps, &f, q, Lang::En, &spans, &bctx())
     };
-    // Read as ten thousand: `10,000` passes, `10` does not.
-    let rep = run(bound("10000", "10,000"), "10,000").unwrap();
-    assert_eq!(rep.from_question, 1);
+    // Ruling Q3: the question's number is never a fixed-text source, read
+    // as ten thousand or as ten.
+    assert!(run(bound("10000", "10,000"), "10,000").is_err());
     assert!(run(bound("10000", "10,000"), "10").is_err());
-    // Read as ten: `10,000` is refused, `10` passes.
     let r = run(bound("10", "10"), "10,000").unwrap_err();
     assert_eq!(r.class, ErrorClass::CheckFailed);
-    run(bound("10", "10"), "10").unwrap();
-    // Without spans (a hand-built draft) the question reads as written.
-    let ps = vec![bound("10000", "10,000")];
+    assert!(run(bound("10", "10"), "10").is_err());
+    // Inside `param()` the bound display is shown.
+    let rep = run(bound("10000", "10,000"), "{param(p1)}").unwrap();
+    assert_eq!((rep.from_question, rep.from_params), (0, 1));
+}
+
+/// Red-team F-3/F-4/F-10: the checker binds the template to the method
+/// again (`bind.rs`), so a planner reply that skipped the validate-time
+/// bind still refuses.
+#[test]
+fn check_binds_the_template_to_the_method() {
     let method = common::v(
-        "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > :p1",
-        &ps,
+        "SELECT COUNT(*) AS n FROM invoices i WHERE i.status = 'open'",
+        &[],
     );
-    let tpl = parse_template("{int(n)} invoices are over 10.", &cols, &ps, 100).unwrap();
-    let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
-    check(&method, &tpl, &ps, &f, q, Lang::En, &[]).unwrap();
+    let cols: Vec<String> = vec!["n".into()];
+    let rs = ResultSet {
+        columns: cols.clone(),
+        rows: vec![vec![CellValue::Int(7)]],
+        truncated: false,
+        total_rows: None,
+        ms: 0,
+        row_band: "1-9".into(),
+        tie_at_cut: None,
+    };
+    let q = "How many invoices are open?";
+    let run = |tpl: &str| {
+        let t = parse_template(tpl, &cols, &[], 100).unwrap();
+        let f = fill(&t, &rs, &[], Lang::En).unwrap();
+        check(&method, &t, &[], &f, q, Lang::En, &[], &bctx())
+    };
+    // rt-checker-01: no slot, a zero claimed in words.
+    let r = run("No invoices are open.").unwrap_err();
+    assert_eq!(r.class, ErrorClass::CheckFailed);
+    // A count printed as money, or with a currency word.
+    assert!(run("{money(n)} open.").is_err());
+    // The honest answer.
+    let rep = run("{int(n)} invoices are open.").unwrap();
+    assert_eq!((rep.numbers, rep.from_calc), (1, 1));
 }
 
 // ---- plan 49 T8 (R49-6): label spans are sources like parameter spans ----

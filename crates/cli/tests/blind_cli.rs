@@ -29,12 +29,12 @@ use std::time::{Duration, Instant};
 
 const M_BAL: &str = "SELECT SUM(i.amount) AS owed, COUNT(*) AS n FROM invoices i \
     JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1";
-const T_BAL: &str = "{param(p1)} owes {money(owed, NOK)} across {int(n)} invoices.";
+const T_BAL: &str = "{param(p1)} owes {money(owed)} across {int(n)} invoices.";
 
 const Q_SOREN: &str = "What is the balance of Søren Østergård?";
 const Q_ANNA: &str = "What is the balance of Anna Berg?";
-const SOREN_ANSWER: &str = "Søren Østergård owes 600.00 NOK across 3 invoices.";
-const ANNA_ANSWER: &str = "Anna Berg owes 1,500.50 NOK across 2 invoices.";
+const SOREN_ANSWER: &str = "Søren Østergård owes 600.00 across 3 invoices.";
+const ANNA_ANSWER: &str = "Anna Berg owes 1,500.50 across 2 invoices.";
 /// R48-3.
 const NEEDS_ANSWER: &str =
     "the method preview needs an answer: run saiife blind ask in a terminal, or pass --yes";

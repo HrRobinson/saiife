@@ -2056,32 +2056,6 @@ pub fn is_format_char(c: char) -> bool {
     )
 }
 
-/// Review round 4: a Default_Ignorable_Code_Point (or the braille blank,
-/// which renders as nothing too). Each can split a word invisibly.
-fn is_ignorable(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{34f}'
-            | '\u{61c}'
-            | '\u{115f}'..='\u{1160}'
-            | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{2800}'
-            | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{feff}'
-            | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fff8}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}'
-    )
-}
-
 /// The app/daemon signable charset (owner decision 5, 2026-12-02): the
 /// exact ranges of `shown` in `crates/touch/src/showable.rs` (branch
 /// `daemon-app-approvals`, saiife PR #53): Basic Latin printable, the
@@ -2107,30 +2081,24 @@ pub fn signable_char(c: char) -> bool {
     SIGNABLE_RANGES.iter().any(|&(a, b)| (a..=b).contains(&c))
 }
 
-/// The letters outgoing free text may hold (owner ruling O-1, widened by
-/// owner decision 5 on 2026-12-02): the letters of the app/daemon signable
-/// charset ([`SIGNABLE_RANGES`]: `a`-`z`, `A`-`Z`, the Latin-1 letters
-/// without `×` `÷`, Latin Extended-A, so `Œ` `œ` `Ÿ` `Ł` `ł` `İ` leave)
-/// less the [`LOOK_ALIKES`]. Nothing else: not `ª` `µ` `º`, no Latin
-/// Extended-B (`ǀ` `Ƽ` `Ʒ` `Ȣ`), no Latin Extended Additional (`ẞ`), no
-/// Greek or Cyrillic.
-fn is_latin_letter(c: char) -> bool {
-    c.is_alphabetic() && signable_char(c) && !LOOK_ALIKES.contains(&c)
-}
-
-/// Review round 4: one character of outgoing free text is in form: not a
-/// format, control (whitespace aside), default-ignorable or combining
-/// character, a letter only from the set of [`is_latin_letter`] (the
-/// letters of the signable charset less the look-alikes), and NFKC on its
-/// own.
+/// Review round 4, made an allowlist by owner decision 2026-12-03: one
+/// character of outgoing free text is in form only when it is in the
+/// app/daemon signable text charset (`showable_text` in
+/// `crates/touch/src/showable.rs`: the plain space and
+/// [`SIGNABLE_RANGES`]: printable ASCII, the Latin-1 letters without `×`
+/// `÷`, Latin Extended-A), is not one of the [`LOOK_ALIKES`] (`ı`, `ĸ`),
+/// and is NFKC on its own (so `ſ` `Ĳ` `ŉ` `Ŀ` refuse). Nothing else
+/// leaves: no other whitespace (tab, line break, NBSP, U+1680: the
+/// parameterizer folds whitespace to `' '`), no symbol or punctuation
+/// outside ASCII (`€`, `–`, `°`, `«`, `ª`, `µ`), no format, control or
+/// combining character, no Latin Extended-B or Additional, Greek or
+/// Cyrillic.
 pub fn char_form_ok(c: char) -> bool {
-    !is_format_char(c)
-        && !(c.is_control() && !c.is_whitespace())
-        && !is_ignorable(c)
-        && !unicode_normalization::char::is_combining_mark(c)
-        && (!c.is_alphabetic() || is_latin_letter(c))
-        && unicode_normalization::UnicodeNormalization::nfkc(std::iter::once(c))
-            .eq(std::iter::once(c))
+    c == ' '
+        || (signable_char(c)
+            && !LOOK_ALIKES.contains(&c)
+            && unicode_normalization::UnicodeNormalization::nfkc(std::iter::once(c))
+                .eq(std::iter::once(c)))
 }
 
 /// Words the question parser and the firewall read by spelling, besides

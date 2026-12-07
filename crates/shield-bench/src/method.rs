@@ -23,10 +23,14 @@
 //!    [`Filled::hidden`], local to the bench;
 //! 4. `check`: [`checker::check`].
 //!
+//! The template is bound to the method ([`bind::bind`]) in `validate`, and
+//! the checker binds it again; the bench dataset declares DKK.
+//!
 //! The output column names the template is parsed against come from
 //! preparing the rendered SQL on the read-only snapshot (nothing runs).
 
 use rusqlite::Connection;
+use saiife_shield::bind::{self, BindCtx};
 use saiife_shield::calc::{Caps, ResultSet};
 use saiife_shield::calc_proto::{
     self, read_frame, write_frame, CalcAnswer, CalcJob, CALC_JOB_VERSION, MAX_ANSWER_BYTES,
@@ -109,6 +113,18 @@ pub struct RealEngine {
     pub mask_identifiers: bool,
     /// [`JOB_TIMEOUT`] in the bench.
     pub job_timeout: Duration,
+}
+
+/// The bench dataset's declared currency: its amounts are Danish kroner.
+pub const BENCH_CURRENCY: &str = "DKK";
+
+/// What a template is bound against (red-team F-3/F-4/F-10).
+fn bind_ctx<'a>(ctx: &Ctx<'a>) -> BindCtx<'a> {
+    BindCtx {
+        schema: ctx.schema,
+        currency: Some(BENCH_CURRENCY),
+        lang: ctx.draft.lang,
+    }
 }
 
 /// The output column names of a validated method, in order.
@@ -244,6 +260,7 @@ impl MethodEngine for RealEngine {
         )
         .map_err(Fail::method)?;
         template::check_params_covered(&v, &t, &d.params).map_err(Fail::method)?;
+        bind::bind(&t, &v, &bind_ctx(ctx)).map_err(Fail::method)?;
         let p = preview::preview(&v, &d.params, ctx.schema, d.lang);
         Ok(Checked {
             validated: v,
@@ -313,6 +330,7 @@ impl MethodEngine for RealEngine {
             &d.original,
             d.lang,
             &d.param_spans,
+            &bind_ctx(ctx),
         )
         .map(|_| ())
         .map_err(|r| Fail::new(r.class.as_str(), Some(r.reason)))

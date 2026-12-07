@@ -155,6 +155,16 @@
 //!   rank, never a value (owner residual, plan 49 T8 final review N1). Such outputs are listed in [`Validated::masked`]; the template
 //!   filler prints a label for each value, never the value. Everything else
 //!   R45-13 refuses stays `identifier_output`.
+//! - Red-team F-2 (CPR bisection, 2026-12-03): an Identifier value is never
+//!   order-compared. `MIN`/`MAX`/`SUM`/`AVG` over one are
+//!   `identifier_output` in every position (SELECT, HAVING, a CTE, a scalar
+//!   sub-query), and `< <= > >=` with an Identifier subject are
+//!   `identifier_output` in WHERE and HAVING (BETWEEN and LIKE have no
+//!   route). Equality (`= :pN`, `<>`, `IN`) stays. An ISO-date literal is
+//!   accepted only against a DATE value that is not an Identifier
+//!   (`literal_not_allowed` otherwise). `ORDER BY` an Identifier value or
+//!   a person's name column ([`crate::public::person_name_part`]) is
+//!   `identifier_output`, with or without a `LIMIT`.
 //! - `GROUP BY` plain columns or date expressions; `HAVING` an AND of
 //!   `aggregate op (:pN | literal)`; `ORDER BY` any item above, ASC/DESC;
 //!   `LIMIT n` with an integer literal `n >= 1`, or (plan 49 R49-4, the
@@ -214,6 +224,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
+use std::cell::RefCell;
 
 mod balance;
 mod subquery;
@@ -559,6 +570,46 @@ pub struct Validated {
     pub masked_origins: Vec<String>,
     /// R51-2: the method's balance item, if it has one.
     pub balance: Option<Balance>,
+    /// Red-team F-3/F-4/F-10: what each outermost output column computes,
+    /// in output order. The answer template's slots are bound to these
+    /// (`bind.rs`): never to the planner's alias.
+    pub outputs: Vec<Output>,
+    /// Red-team F-10 (security review): every snapshot `(table, column)`
+    /// the validator resolved a column reference to, in any block (outputs,
+    /// WHERE, HAVING, joins, CTEs, sub-queries), first-seen order, no
+    /// duplicates. Never an alias, a CTE name or a literal: the template's
+    /// qualifier and schema words are derived from these only.
+    /// An empty column is a table read with no column named (the table of
+    /// a `COUNT(*)` scalar sub-query).
+    pub columns_read: Vec<(String, String)>,
+    /// Security review (bench scalar_cmp-05/06): every GROUP BY key, in any
+    /// block, that the validator itself resolved to a plain snapshot column
+    /// read straight from a base table, as that `(table, column)`; first-seen
+    /// order, no duplicates. Fail closed: a key that names a SELECT alias
+    /// (unqualified), a CTE column, or anything but a plain column is not
+    /// listed. `bind.rs` derives an entity's grain from this set only.
+    pub group_keys_resolved: Vec<(String, String)>,
+    /// The outermost block returns exactly one row: it aggregates without
+    /// GROUP BY, or it has no FROM (red-team F-10).
+    pub one_row: bool,
+}
+
+/// One outermost output column as the validator walked it (snapshot
+/// names, never the planner's words).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    /// The output name (the planner's `AS` alias or the cloud column name).
+    pub name: Option<String>,
+    pub ty: Option<ColType>,
+    /// The structural fingerprint: `table.col`, `sum(table.col)`,
+    /// `count(*)`, `(a / b)`, ... built from snapshot names through CTEs.
+    pub fp: String,
+    /// A share: `(SELECT COUNT|SUM(x) FROM t WHERE c..) / (SELECT
+    /// COUNT|SUM(x) FROM t WHERE ..)`, the same aggregate over the same
+    /// table, the numerator's conditions a strict superset of the
+    /// denominator's (a filtered subset): a value in 0..1 when the summed
+    /// column is not negative. Any other division is not a ratio.
+    pub ratio: bool,
 }
 
 /// Validation options (plan 49 R49-6).
@@ -780,6 +831,9 @@ fn validate_cols(
         cur_block: 0,
         block_seq: 0,
         block_halves: Vec::new(),
+        read: RefCell::new(Vec::new()),
+        group_keys: Vec::new(),
+        one_row: false,
     };
     let out = w.query(&mut q, true)?;
     // Plan 45 final review part 3 (ruling F-h): a date range applied by one
@@ -918,6 +972,34 @@ fn validate_cols(
             masked: w.masked,
             masked_origins: w.masked_origins,
             balance,
+            outputs: out
+                .iter()
+                .map(|c| Output {
+                    name: c.name.clone(),
+                    ty: c.ty,
+                    fp: c.fp.clone(),
+                    ratio: c.ratio,
+                })
+                .collect(),
+            columns_read: {
+                let mut read: Vec<(String, String)> = Vec::new();
+                for c in w.read.into_inner() {
+                    if !read.contains(&c) {
+                        read.push(c);
+                    }
+                }
+                read
+            },
+            group_keys_resolved: {
+                let mut keys: Vec<(String, String)> = Vec::new();
+                for k in w.group_keys {
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+                keys
+            },
+            one_row: w.one_row,
         },
         out.len(),
     ))
@@ -981,6 +1063,15 @@ struct Item {
     keyed: bool,
     /// R49-6: an outermost output accepted as masked.
     masked: bool,
+    /// `Scalar` only: (its table, its aggregate's fingerprint, its sorted
+    /// conjunct fingerprints), to tell a share (red-team F-4).
+    share: Option<(String, String, Vec<String>)>,
+    /// A share `S(subset) / S(all)` ([`Output::ratio`]).
+    ratio: bool,
+    /// Red-team F-2 follow-up: it reads a person's name column
+    /// ([`crate::public::person_name_part`], by origin through CTEs, date
+    /// functions, aggregates and arithmetic). ORDER BY refuses it.
+    name_like: bool,
 }
 
 impl Item {
@@ -1000,6 +1091,9 @@ impl Item {
             ident: false,
             keyed: false,
             masked: false,
+            share: None,
+            ratio: false,
+            name_like: false,
         }
     }
 
@@ -1044,6 +1138,10 @@ struct OutCol {
     /// R49-6: a plain Identifier column with one record per row in this
     /// block and every block before it.
     keyed: bool,
+    /// A share ([`Output::ratio`]).
+    ratio: bool,
+    /// It reads a person's name column (red-team F-2 follow-up).
+    name_like: bool,
 }
 
 #[derive(Debug)]
@@ -1136,6 +1234,17 @@ impl Cmp {
             x => x,
         }
     }
+}
+
+/// Red-team F-2 (CPR bisection): no order compare on a value of an
+/// Identifier column (`<`, `<=`, `>`, `>=`; BETWEEN and LIKE have no route
+/// in the grammar at all). Each 0/1 answer would be one bit of the value.
+/// `=`, `<>` and `IN` with a parameter stay (the owner's "compare OK").
+fn ident_range(it: &Item, cmp: Cmp) -> R<()> {
+    if it.ident && matches!(cmp, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge) {
+        return fail(ErrorClass::IdentifierOutput);
+    }
+    Ok(())
 }
 
 /// Which clause a condition sits in.
@@ -1421,6 +1530,12 @@ struct Walk<'a> {
     /// R51-2: the `DateRange` halves outside sub-queries, as (`pN`, half,
     /// block, partner fingerprint).
     block_halves: Vec<(String, Suffix, usize, String)>,
+    /// Every snapshot column a reference resolved to ([`Validated::columns_read`]).
+    read: RefCell<Vec<(String, String)>>,
+    /// [`Validated::group_keys_resolved`].
+    group_keys: Vec<(String, String)>,
+    /// [`Validated::one_row`].
+    one_row: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -1731,12 +1846,21 @@ impl<'a> Walk<'a> {
         match group_by {
             GroupByExpr::Expressions(es, mods) if mods.is_empty() => {
                 for e in es {
+                    // An unqualified key that names a SELECT alias is the
+                    // alias's expression, not a column: never a grain key.
+                    let via_alias = matches!(e, Expr::Identifier(id)
+                        if sc.aliases.iter().any(|(a, _, _)| a.eq_ignore_ascii_case(&id.value)));
                     let it = self.term(e, &sc, true)?;
                     if !it.is_col() {
                         return construct();
                     }
                     if let (Kind::Col, Some(s), Some(o)) = (it.kind, it.src, it.origin.clone()) {
                         group_cols.push((s, o));
+                    }
+                    if !via_alias && it.kind == Kind::Col && it.base {
+                        if let Some(o) = &it.origin {
+                            self.group_keys.push(o.clone());
+                        }
                     }
                     groups.push((it.src, it.fp));
                 }
@@ -1784,6 +1908,16 @@ impl<'a> Walk<'a> {
                 if self.structural(&it) {
                     return construct();
                 }
+                // Red-team F-2 follow-up (fail closed): an order on an
+                // Identifier or a person's name column ranks people, with
+                // or without a LIMIT.
+                let name_like = it
+                    .origin
+                    .as_ref()
+                    .is_some_and(|(_, c)| crate::public::person_name_part(c));
+                if it.ident || it.name_like || name_like {
+                    return fail(ErrorClass::IdentifierOutput);
+                }
                 // R49-4: under a LIMIT, every key is an output column (the
                 // executor compares the cut rows on them).
                 if self.limited && outer {
@@ -1827,6 +1961,11 @@ impl<'a> Walk<'a> {
         let aggregating = self.agg_seen || !groups.is_empty() || having.is_some();
         // R49-6: a block that merges rows (aggregating or DISTINCT).
         let merging = aggregating || distinct.is_some();
+        if outer {
+            // Red-team F-10: an aggregating outermost block without GROUP
+            // BY, or one with no FROM, returns exactly one row.
+            self.one_row = (aggregating && groups.is_empty()) || sc.sources.is_empty();
+        }
         let mut out = Vec::with_capacity(items.len());
         for (index, (name, it)) in items.into_iter().enumerate() {
             // M2: COUNT(DISTINCT key) is not a value a CTE passes on.
@@ -1870,6 +2009,8 @@ impl<'a> Walk<'a> {
                 fp: it.fp,
                 ident: it.ident,
                 keyed,
+                ratio: it.ratio,
+                name_like: it.name_like,
             });
         }
         Ok(out)
@@ -2241,6 +2382,7 @@ impl<'a> Walk<'a> {
                         it.base = true;
                         it.ident = c.class == ColumnClass::Identifier;
                         it.keyed = true;
+                        it.name_like = crate::public::person_name_part(&c.name);
                         let cloud = c.alias.clone().unwrap_or_else(|| c.name.clone());
                         (cloud, c.name.clone(), it)
                     })
@@ -2257,6 +2399,7 @@ impl<'a> Walk<'a> {
                     it.unique = c.unique;
                     it.ident = c.ident;
                     it.keyed = c.keyed;
+                    it.name_like = c.name_like;
                     Some((n.clone(), n, it))
                 })
                 .collect(),
@@ -2295,12 +2438,20 @@ impl<'a> Walk<'a> {
         match self.column_in(src, &c.value) {
             Some(Ok((rendered, mut it))) => {
                 it.src = Some(at);
+                self.note_read(&it);
                 Ok((
                     Expr::CompoundIdentifier(vec![quoted(&src.render), quoted(&rendered)]),
                     it,
                 ))
             }
             _ => Err(MethodError::named(ErrorClass::UnknownColumn, &c.value)),
+        }
+    }
+
+    /// Record the snapshot column a resolved reference reads (red-team F-10).
+    fn note_read(&self, it: &Item) {
+        if let Some(o) = &it.origin {
+            self.read.borrow_mut().push(o.clone());
         }
     }
 
@@ -2328,10 +2479,13 @@ impl<'a> Walk<'a> {
             .filter(|(a, _, _)| a.eq_ignore_ascii_case(name))
             .collect();
         match (col, alias_ci.as_slice()) {
-            (Some((src, rendered, it)), []) => Ok((
-                Expr::CompoundIdentifier(vec![quoted(&src), quoted(&rendered)]),
-                it,
-            )),
+            (Some((src, rendered, it)), []) => {
+                self.note_read(&it);
+                Ok((
+                    Expr::CompoundIdentifier(vec![quoted(&src), quoted(&rendered)]),
+                    it,
+                ))
+            }
             // The alias renders as its expression: no bare name is left for
             // SQLite to bind to a source column the cloud never saw.
             (None, [(a, expr, it)]) if a == name => Ok((expr.clone(), it.clone())),
@@ -2565,9 +2719,26 @@ impl<'a> Walk<'a> {
                     ty
                 };
                 let fp = format!("({fa} {sym} {fb})");
+                // Red-team F-4: a share is `S(subset) / S(all)`: two scalar
+                // sub-queries with the same COUNT or SUM over the same
+                // table, the numerator's conditions a strict superset of
+                // the denominator's.
+                let ratio = divide
+                    && match (&a.share, &b.share) {
+                        (Some((ta, fa, ca)), Some((tb, fb, cb))) => {
+                            ta == tb
+                                && fa == fb
+                                && (fa.starts_with("count") || fa.starts_with("sum("))
+                                && ca.len() > cb.len()
+                                && cb.iter().all(|c| ca.contains(c))
+                        }
+                        _ => false,
+                    };
                 let mut it = Item::new(Kind::Arith, Some(ty), fp);
                 it.nullable = a.nullable || b.nullable || divide;
                 it.ident = a.ident || b.ident;
+                it.ratio = ratio;
+                it.name_like = a.name_like || b.name_like;
                 Ok(it)
             }
             Expr::Value(v) => match v.value {
@@ -2657,9 +2828,9 @@ impl<'a> Walk<'a> {
             return construct();
         };
         let mut key_count = false;
-        let (arg_ty, arg_fp, base, arg_ident) = match arg {
+        let (arg_ty, arg_fp, base, arg_ident, arg_name) = match arg {
             FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if count && !distinct => {
-                (None, "*".to_string(), true, false)
+                (None, "*".to_string(), true, false, false)
             }
             FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => {
                 // An output alias is not a column here.
@@ -2690,10 +2861,22 @@ impl<'a> Walk<'a> {
                 if matches!(l, "sum" | "avg") && !is_num(it.ty) {
                     return construct();
                 }
-                (it.ty, it.fp, it.base, it.ident)
+                (it.ty, it.fp, it.base, it.ident, it.name_like)
             }
             _ => return construct(),
         };
+        // Red-team F-2 (CPR bisection): MIN / MAX (and SUM / AVG) over an
+        // Identifier return one of its values, wherever they stand (SELECT,
+        // HAVING, a CTE, a scalar sub-query): compared with a threshold,
+        // each answer is one bit of it. Only the COUNTs may take one.
+        if arg_ident && !count {
+            return fail(ErrorClass::IdentifierOutput);
+        }
+        // F-2 follow-up (fail closed): MIN / MAX over a person's name column
+        // whatever its class return one person's name and rank people.
+        if arg_name && !count {
+            return fail(ErrorClass::IdentifierOutput);
+        }
         self.agg_seen = true;
         let ty = match l {
             "count" => Some(ColType::Integer),
@@ -2720,6 +2903,7 @@ impl<'a> Walk<'a> {
         // Ruling F-j: only the COUNTs hide an Identifier; MIN / MAX (and
         // SUM / AVG) return one of its values.
         it.ident = arg_ident && !count;
+        it.name_like = arg_name && !count;
         Ok(it)
     }
 
@@ -2736,6 +2920,7 @@ impl<'a> Walk<'a> {
         }
         let mut src = None;
         let mut ident = false;
+        let mut name_like = false;
         let mut parts = Vec::with_capacity(n);
         for (i, a) in list.args.iter_mut().enumerate() {
             let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a else {
@@ -2748,6 +2933,7 @@ impl<'a> Walk<'a> {
                 }
                 src = it.src;
                 ident = it.ident;
+                name_like = it.name_like;
                 parts.push(it.fp);
                 continue;
             }
@@ -2774,6 +2960,7 @@ impl<'a> Walk<'a> {
         let mut it = Item::new(Kind::DateOf, Some(ty), fp);
         it.src = src;
         it.ident = ident;
+        it.name_like = name_like;
         Ok(it)
     }
 
@@ -2815,6 +3002,7 @@ impl<'a> Walk<'a> {
                     _ => return construct(),
                 };
                 let it = self.subject(subject, sc, having)?;
+                ident_range(&it, cmp)?;
                 self.operand(operand, &it, cmp, entity_ok, pinned)
             }
             Expr::InList {
@@ -2962,6 +3150,7 @@ impl<'a> Walk<'a> {
             return construct();
         }
         let it = self.subject(subject, sc, having)?;
+        ident_range(&it, cmp)?;
         if self.structural(&it) {
             return construct();
         }
@@ -3036,10 +3225,14 @@ impl<'a> Walk<'a> {
     }
 
     /// R45-4: a k-floor public value of the compared plain column, or an ISO
-    /// date.
+    /// date compared with a DATE value (red-team F-2: against a text column
+    /// such as `cpr` an ISO-shaped string is a bisection threshold).
     fn literal(&self, s: &str, partner: &Item) -> R<()> {
         if is_iso_date(s) {
-            return Ok(());
+            if partner.ty == Some(ColType::Date) && !partner.ident {
+                return Ok(());
+            }
+            return fail(ErrorClass::LiteralNotAllowed);
         }
         if let (Kind::Col, Some((t, c))) = (partner.kind, &partner.origin) {
             let key = format!("{t}.{c}");

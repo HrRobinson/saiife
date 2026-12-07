@@ -153,7 +153,7 @@ pub const LAST: &[&str] = &[
     "Nørgaard",
     "Abildgaard",
     "Ravn",
-    "Due",
+    "Dyhr",
     "Bach",
     "Clausen",
     "Bisgaard",

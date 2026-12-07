@@ -484,6 +484,7 @@ impl Runner<'_> {
                 symbols: &issued,
                 previous_method_sha256: None,
                 row_keys: &row_keys,
+                public: &m.public,
             },
         };
         let v = fw

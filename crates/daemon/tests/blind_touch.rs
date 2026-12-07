@@ -47,8 +47,8 @@ const PASSWD: &str = "me:x:1000:1000::/home/me:/bin/sh\nyou:x:1001:1001::/home/y
 
 const M_BAL: &str = "SELECT SUM(i.amount) AS owed, COUNT(*) AS n FROM invoices i \
     JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1";
-const T_BAL: &str = "{param(p1)} owes {money(owed, NOK)} across {int(n)} invoices.";
-const ANSWER_ANNA: &str = "Anna Berg owes 19,419.00 NOK across 4 invoices.";
+const T_BAL: &str = "{param(p1)} owes {money(owed)} across {int(n)} invoices.";
+const ANSWER_ANNA: &str = "Anna Berg owes 19,419.00 across 4 invoices.";
 /// A method with no parameter, for a question whose name was kept.
 const M_COUNT: &str = "SELECT COUNT(*) AS n FROM customers c";
 const T_COUNT: &str = "There are {int(n)} customers.";
@@ -950,6 +950,42 @@ async fn loosen_grant_then_refresh_applies() {
         w,
         ["invoices.amount was made quasi in policy without a blind:loosen touch; still sensitive"]
     );
+}
+
+/// Owner fix-now rule (2026-12-04): a loosen to Public of a column
+/// guessed Sensitive (`invoices.issued`, the unknown fallback) is refused
+/// before any touch begins; a guessed-Public column (`customers.segment`,
+/// quasi in policy) may still begin one.
+#[tokio::test]
+async fn loosen_to_public_refused_for_a_guessed_sensitive_column() {
+    let t = scratch();
+    let f = fx(t.path(), &[]).await;
+    let _s = enrol(&f, OWN);
+    let v = begin_as(
+        &f,
+        OWN,
+        json!({"purpose": "loosen", "dataset": "crm", "column": "invoices.issued", "to": "public"}),
+    )
+    .await;
+    let (code, msg) = err(&v);
+    assert_eq!(code, "bad_request", "{v}");
+    assert!(
+        msg.starts_with("invoices.issued cannot be public: it was guessed sensitive"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("a confirmed override to allow this is planned"),
+        "{msg}"
+    );
+    assert_eq!(pending(&f), 0);
+    let b = begin_as(
+        &f,
+        OWN,
+        json!({"purpose": "loosen", "dataset": "crm", "column": "customers.segment", "to": "public"}),
+    )
+    .await;
+    ok(&b);
+    assert_eq!(b["class"], "blind:loosen");
 }
 
 /// Touch challenges are bound to the uid: another uid's commit is

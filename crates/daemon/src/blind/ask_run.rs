@@ -24,6 +24,7 @@
 use super::*;
 use crate::blind::calc::{self, Outcome};
 use saiife_shield::answer::{cap_note, footer, method_line};
+use saiife_shield::bind::BindCtx;
 use saiife_shield::calc::{tie_note, Caps, ResultSet};
 use saiife_shield::calc_proto::{CalcJob, CALC_JOB_VERSION};
 use saiife_shield::checker;
@@ -337,7 +338,13 @@ fn check_answer(
     let failed = |_| (code::CHECK_FAILED, FILL_FAILED.to_string());
     let t = reply_template(reply, v, &ap, st.opts.list_cap).map_err(failed)?;
     let mut f = fill(&t, result, &ap, d.lang).map_err(failed)?;
-    let rep = match checker::check(v, &t, &ap, &f, &d.original, d.lang, &d.param_spans) {
+    // No dataset declares a currency yet: no currency code or word passes.
+    let bctx = BindCtx {
+        schema,
+        currency: None,
+        lang: d.lang,
+    };
+    let rep = match checker::check(v, &t, &ap, &f, &d.original, d.lang, &d.param_spans, &bctx) {
         Ok(rep) => rep,
         Err(e) if e.class == ErrorClass::ParamMisuse => return Err((code::PARAM_MISUSE, e.reason)),
         Err(e) => return Err((code::CHECK_FAILED, e.reason)),

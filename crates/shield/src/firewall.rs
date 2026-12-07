@@ -15,9 +15,11 @@
 //!    `bad_part` (`oversize` for a size).
 //! 2. **Known values.** Every token and every 2-4-token window of every
 //!    free-text string (the question, the context questions, synthetic text
-//!    values) goes through
-//!    [`KnownIndex::contains_value`], except windows whose every token is
-//!    covered by an allow-list word; every whole sentence (split as
+//!    values) and of every table, column, entity and join name (all-digit
+//!    windows aside) goes through [`KnownIndex::contains_value`]. The
+//!    allow list never switches this off (security review 2026-12-03, M1:
+//!    a schema word can be a person's name, and the index keeps allow
+//!    words); every whole sentence (split as
 //!    [`crate::index::split_phrases`] splits) and the whole text go through
 //!    [`KnownIndex::contains_phrase`].
 //! 3. **Numbers** (R44-8, ruling P-4) over the question, the context
@@ -34,14 +36,12 @@
 //!
 //!    Before these lexical scans, every free text is checked for its form
 //!    ([`TEXT_FORM`], plan 49 review rounds 3 and 4, the rule of
-//!    [`crate::lang::text_form_bad`] that the parameterizer shares): a
-//!    format character (category Cf), a control character other than
-//!    whitespace, a default-ignorable character or the braille blank, a
-//!    combining mark, a letter outside the app/daemon signable charset
-//!    ([`crate::lang::SIGNABLE_RANGES`]: a-z, A-Z, Latin-1, Latin
-//!    Extended-A; owner ruling O-1 widened by owner decision 5) or one of
-//!    its look-alikes `ı` `ĸ` (Latin Extended-B and Additional, Greek and
-//!    Cyrillic are hits), a word whose letters fold to a number, period or
+//!    [`crate::lang::text_form_bad`] that the parameterizer shares): any
+//!    character outside the app/daemon signable text charset (an
+//!    allowlist since owner decision 2026-12-03: the plain space and
+//!    [`crate::lang::SIGNABLE_RANGES`], printable ASCII, the Latin-1
+//!    letters, Latin Extended-A), one of its look-alikes `ı` `ĸ`, one that
+//!    NFKC changes on its own, a word whose letters fold to a number, period or
 //!    keyword word ([`crate::lang::disguised_words`]: `ŧwo`, `fíve`), or
 //!    text that is not NFKC is a hit, so no lexical check can be dodged by
 //!    a hidden or look-alike character.
@@ -49,7 +49,8 @@
 //!    forms of ruling P-19), phone, IBAN (mod 97), CPR (`DDMMYY-?SSSS` with
 //!    a real day and month); in free text also a date before today minus 15
 //!    years (`pattern:birth_date`).
-//! 5. **Names.** The detector over free text; a `Person` span that is not a
+//! 5. **Names.** The detector over free text and over the table, column,
+//!    entity and join names (M1); a `Person` span that is not a
 //!    released name (`blind:name`) or a stand-in of this envelope is `name`.
 //!
 //! The firewall is a strict schema allowlist (rulings P-22, P-25, P-26):
@@ -107,6 +108,7 @@ use crate::lang::{
 };
 use crate::ner::{NameDetector, SpanLabel};
 use crate::norm::{normalize, token_spans};
+use crate::public::PublicValues;
 use crate::schema::{rows_band, ColType, ColumnClass, Decimal, Lang, RowKey};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -117,12 +119,12 @@ use std::fmt;
 pub const KNOWN_VALUE: &str = "known_value";
 pub const KNOWN_PHRASE: &str = "known_phrase";
 pub const NUMBER: &str = "number";
-/// Review round 3: a format character, a control character other than
-/// whitespace, text that is not NFKC, or a word that mixes scripts; owner
-/// ruling O-1 (widened by owner decision 5): also any letter outside the
-/// signable charset or one of its look-alikes (so `ı`, `ĸ`, `ẞ`, Cyrillic
-/// `а` are hits; `Œ`, `ł` are not), and a word whose letters fold to a
-/// number, period or keyword word (`ŧwo`, `fíve`).
+/// Review round 3, an allowlist since owner decision 2026-12-03: any
+/// character outside the signable text charset (so a tab, NBSP, `€`, `–`,
+/// a format or control character, `ẞ`, Cyrillic `а` are hits; `Œ`, `ł`
+/// are not), one of its look-alikes `ı` `ĸ`, text that is not NFKC, and a
+/// word whose letters fold to a number, period or keyword word (`ŧwo`,
+/// `fíve`).
 pub const TEXT_FORM: &str = "text_form";
 pub const EMAIL: &str = "pattern:email";
 pub const PHONE: &str = "pattern:phone";
@@ -258,6 +260,13 @@ pub struct Expected<'a> {
     /// `build_envelope`; plan 51 R51-1): the only key sides of a schema
     /// join that may be no entity. Empty for a dataset without row keys.
     pub row_keys: &'a [RowKey],
+    /// The k-floor public values passed to
+    /// [`crate::envelope::cloud_schema`] (so the envelope's schema lists
+    /// them). The incoming scan skips a window that is exactly one of them
+    /// (red-team F-9): the provider had it from us, so quoting it back
+    /// (`segment = 'vip'`) is no leak, though M1 keeps the same word in the
+    /// index when it is also a rare name.
+    pub public: &'a [PublicValues],
 }
 
 impl fmt::Debug for Firewall<'_> {
@@ -285,6 +294,13 @@ enum Class {
     Method,
     /// Typed parts: patterns only (part 1 checked their form).
     Typed,
+    /// Table, column, entity and join names the cloud sees (security
+    /// review 2026-12-03, M1), in their [`name_text`] form: known values
+    /// (all-digit windows of at most 4 digits aside: years, quarters),
+    /// patterns and names (one detector call for all of them), so a header
+    /// row of people's names or ids, or a sheet named after a client, never
+    /// leaves unscanned.
+    Name,
 }
 
 struct Text {
@@ -325,6 +341,23 @@ fn hit(hits: &mut Vec<Hit>, kind: &'static str, part: &str, span: Option<(usize,
 
 fn inside(ex: &[(usize, usize)], s: usize, e: usize) -> bool {
     ex.iter().any(|&(a, b)| a <= s && e <= b)
+}
+
+/// M1 (security review 2026-12-03): a table, column, entity or join name
+/// as the scans read it: `_` a space and each word's first ASCII letter
+/// upper case (`anna_berg` reads `Anna Berg`, `c_4512345678` reads
+/// `C 4512345678`), so the patterns and the name detector see a header of
+/// people's names or digits as they would in text. Byte for byte the same
+/// length, so a hit's span points into the name as sent.
+fn name_text(part: String, name: &str) -> Text {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_word = false;
+    for c in name.chars() {
+        let c = if c == '_' { ' ' } else { c };
+        out.push(if prev_word { c } else { c.to_ascii_uppercase() });
+        prev_word = c.is_alphanumeric();
+    }
+    Text::new(part, &out, Class::Name)
 }
 
 fn allowed(allow: Option<&AllowList>, s: &str) -> bool {
@@ -662,7 +695,7 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
         {
             hit(hits, BAD_PART, &format!("{tp}.name"), None);
         }
-        texts.push(Text::new(format!("{tp}.name"), &t.name, Class::Typed));
+        texts.push(name_text(format!("{tp}.name"), &t.name));
         if !band_ok(&t.rows) {
             hit(hits, BAD_PART, &format!("{tp}.rows"), None);
         }
@@ -671,7 +704,7 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
             if !allowed(allow, w) {
                 hit(hits, BAD_PART, &format!("{tp}.entity"), None);
             }
-            texts.push(Text::new(format!("{tp}.entity"), w, Class::Typed));
+            texts.push(name_text(format!("{tp}.entity"), w));
         }
         for (ci, c) in t.columns.iter().enumerate() {
             let cp = format!("{tp}.columns[{ci}]");
@@ -679,7 +712,7 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
             {
                 hit(hits, BAD_PART, &format!("{cp}.name"), None);
             }
-            texts.push(Text::new(format!("{cp}.name"), &c.name, Class::Typed));
+            texts.push(name_text(format!("{cp}.name"), &c.name));
             if let Some(vals) = &c.values {
                 if c.class != ColumnClass::Public {
                     hit(hits, BAD_PART, &format!("{cp}.values"), None);
@@ -729,7 +762,7 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
             ("table", &j.table),
             ("column", &j.column),
         ] {
-            texts.push(Text::new(format!("{jp}.{k}"), n, Class::Typed));
+            texts.push(name_text(format!("{jp}.{k}"), n));
         }
     }
 
@@ -751,7 +784,7 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
         if table.is_none() || rows.len() > MAX_SYNTHETIC_ROWS {
             hit(hits, BAD_PART, &tp, None);
         }
-        texts.push(Text::new(format!("{tp}#name"), tname, Class::Typed));
+        texts.push(name_text(format!("{tp}#name"), tname));
         let cols: BTreeSet<&str> = table
             .map(|t| t.columns.iter().map(|c| c.name.as_str()).collect())
             .unwrap_or_default();
@@ -768,7 +801,7 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
                 );
                 if col.is_none() {
                     hit(hits, BAD_PART, &vp, None);
-                    texts.push(Text::new(format!("{vp}#name"), cname, Class::Typed));
+                    texts.push(name_text(format!("{vp}#name"), cname));
                 }
                 let shape = col.map_or(Err(()), |c| synthetic_shape(c, v, allow));
                 if shape.is_err() {
@@ -1376,21 +1409,21 @@ impl Firewall<'_> {
             .clamp(1, MAX_ALLOW_TOKENS)
     }
 
-    /// Scan 2: token windows and whole sentences.
+    /// Scan 2: token windows and whole sentences. Every window not
+    /// exempt is looked up: an allow-list word is never skipped (security
+    /// review 2026-12-03, M1), since a schema word can be a person's name.
     fn known_hits(
         &self,
         t: &Text,
         toks: &[(String, usize, usize)],
-        marks: &[bool],
-        skip_numeric: bool,
+        skip_digits: usize,
         hits: &mut Vec<Hit>,
     ) -> Result<(), ShieldError> {
         let s = t.text.as_str();
         let n = toks.len();
         let free: Vec<bool> = toks
             .iter()
-            .enumerate()
-            .map(|(k, (_, a, b))| !(marks[k] || inside(&t.exempt, *a, *b)))
+            .map(|(_, a, b)| !inside(&t.exempt, *a, *b))
             .collect();
         let numeric: Vec<bool> = toks
             .iter()
@@ -1405,7 +1438,11 @@ impl Firewall<'_> {
                 if !(i..=j).any(|k| free[k]) {
                     continue;
                 }
-                if skip_numeric && (i..=j).all(|k| numeric[k]) {
+                // An all-digit window of at most `skip_digits` digits is
+                // skipped (SQL literals in a method; years in a name).
+                if (i..=j).all(|k| numeric[k])
+                    && (i..=j).map(|k| toks[k].0.chars().count()).sum::<usize>() <= skip_digits
+                {
                     continue;
                 }
                 let (a, b) = (toks[i].1, toks[j].2);
@@ -1453,7 +1490,19 @@ impl Firewall<'_> {
         symbols: &[String],
         hits: &mut Vec<Hit>,
     ) -> Result<(), ShieldError> {
-        let s = t.text.as_str();
+        for sp in self.person_spans(&t.text, symbols)? {
+            hit(hits, NAME, &t.part, Some(sp));
+        }
+        Ok(())
+    }
+
+    /// The detector's `Person` spans in `s` that are neither a released
+    /// name nor a stand-in of this envelope.
+    fn person_spans(
+        &self,
+        s: &str,
+        symbols: &[String],
+    ) -> Result<Vec<(usize, usize)>, ShieldError> {
         let spans = self
             .detector
             .detect(s)
@@ -1464,6 +1513,7 @@ impl Firewall<'_> {
             .map(|r| normalize(r))
             .filter(|r| !r.is_empty())
             .collect();
+        let mut out = Vec::new();
         for sp in spans {
             if sp.start > sp.end {
                 return Err(ShieldError::Corrupt(
@@ -1480,10 +1530,10 @@ impl Firewall<'_> {
             let ok = symbols.iter().any(|x| x == name.trim())
                 || (!n.is_empty() && released.contains(&n));
             if !ok {
-                hit(hits, NAME, &t.part, Some((sp.start, sp.end)));
+                out.push((sp.start, sp.end));
             }
         }
-        Ok(())
+        Ok(out)
     }
 
     /// Scans 2-5 over collected strings, scan by scan.
@@ -1516,9 +1566,11 @@ impl Firewall<'_> {
                 form_hits(t, hits);
             }
         }
-        for (t, toks, marks) in &prepared {
+        // M1: the allow list never switches this scan off (no marks).
+        for (t, toks, _) in &prepared {
             if t.class != Class::Typed {
-                self.known_hits(t, toks, marks, false, hits)?;
+                let skip = if t.class == Class::Name { 4 } else { 0 };
+                self.known_hits(t, toks, skip, hits)?;
             }
         }
         for (t, toks, marks) in &prepared {
@@ -1534,8 +1586,56 @@ impl Firewall<'_> {
             pattern_hits(t, which, &cutoff, hits);
         }
         for (t, _, _) in &prepared {
-            if t.class != Class::Typed {
+            if t.class == Class::Free {
                 self.name_hits(t, symbols, hits)?;
+            }
+        }
+        let names: Vec<&Text> = prepared
+            .iter()
+            .map(|p| p.0)
+            .filter(|t| t.class == Class::Name)
+            .collect();
+        self.joined_name_hits(&names, symbols, hits)
+    }
+
+    /// M1: the name scan over every [`Class::Name`] text in one detector
+    /// call (a schema of hundreds of names is one call, not hundreds): the
+    /// distinct texts joined by line breaks; a span is a hit on every part
+    /// whose text it touches.
+    fn joined_name_hits(
+        &self,
+        names: &[&Text],
+        symbols: &[String],
+        hits: &mut Vec<Hit>,
+    ) -> Result<(), ShieldError> {
+        let mut joined = String::new();
+        let mut segs: Vec<(usize, usize, Vec<&str>)> = Vec::new();
+        for t in names {
+            if let Some(seg) = segs
+                .iter_mut()
+                .find(|(a, b, _)| joined.get(*a..*b) == Some(t.text.as_str()))
+            {
+                seg.2.push(&t.part);
+                continue;
+            }
+            if !joined.is_empty() {
+                joined.push('\n');
+            }
+            let a = joined.len();
+            joined.push_str(&t.text);
+            segs.push((a, joined.len(), vec![&t.part]));
+        }
+        if joined.is_empty() {
+            return Ok(());
+        }
+        for (x, y) in self.person_spans(&joined, symbols)? {
+            for (a, b, parts) in &segs {
+                if x < *b && *a < y.max(x + 1) {
+                    let span = (x.max(*a) - a, y.min(*b) - a);
+                    for part in parts {
+                        hit(hits, NAME, part, Some(span));
+                    }
+                }
             }
         }
         Ok(())
@@ -1591,13 +1691,20 @@ impl Firewall<'_> {
     /// intent line, each with a part name. Any hit is a leak (`known_value`).
     pub fn check_incoming(&self, reply_texts: &[(&str, &str)]) -> Result<Verdict, ShieldError> {
         let mut hits = Vec::new();
-        let max_words = self.max_allow_tokens();
+        let public: BTreeSet<String> = self
+            .expected
+            .public
+            .iter()
+            .flat_map(|p| &p.passing)
+            .map(|v| normalize(v))
+            .filter(|v| !v.is_empty())
+            .collect();
         for (part, text) in reply_texts {
-            let t = Text::new((*part).to_string(), text, Class::Method);
+            let mut t = Text::new((*part).to_string(), text, Class::Method);
             let toks = token_spans(text);
-            let marks = self.allowed_marks(&toks, max_words);
+            t.exempt = value_spans(&toks, &public);
             let mut found = Vec::new();
-            self.known_hits(&t, &toks, &marks, true, &mut found)?;
+            self.known_hits(&t, &toks, usize::MAX, &mut found)?;
             pattern_hits(
                 &t,
                 Patterns {
@@ -1613,6 +1720,33 @@ impl Firewall<'_> {
         }
         Ok(verdict(hits))
     }
+}
+
+/// Red-team F-9: the spans of `toks` whose window is exactly one of
+/// `values` (normalized, as [`normalize`] gives them). Only whole windows:
+/// a window with one more token is looked up as usual, so `vip` is skipped
+/// but a rare full name that starts with it is not.
+fn value_spans(toks: &[(String, usize, usize)], values: &BTreeSet<String>) -> Vec<(usize, usize)> {
+    let max = values
+        .iter()
+        .map(|v| v.split(' ').count())
+        .max()
+        .unwrap_or(0)
+        .min(MAX_ALLOW_TOKENS);
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        let mut w = String::new();
+        for j in i..toks.len().min(i + max) {
+            if j > i {
+                w.push(' ');
+            }
+            w.push_str(&toks[j].0);
+            if values.contains(&w) {
+                out.push((toks[i].1, toks[j].2));
+            }
+        }
+    }
+    out
 }
 
 /// Does free text `s` hold a value or phrase of `index`? The scan 2 of the

@@ -1352,10 +1352,14 @@ fn identifier_sums_dates_and_arithmetic() {
         let e = validate(sql, &s, &public(), &ps_for(sql)).unwrap_err();
         assert_eq!(e.class, ErrorClass::IdentifierOutput, "{sql}");
     }
-    // Counting them, filtering or grouping by them without output: allowed.
+    // Red-team F-2: a range filter on an Identifier is a bisection; an
+    // Identifier DATE takes no ISO literal either.
+    let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE i.issued >= '2026-01-01'";
+    let e = validate(sql, &s, &public(), &ps_for(sql)).unwrap_err();
+    assert_eq!(e.class, ErrorClass::IdentifierOutput, "{sql}");
+    // Counting them, or grouping by them without output: allowed.
     for sql in [
         "SELECT COUNT(DISTINCT c.credit_limit) AS n FROM customers c",
-        "SELECT COUNT(*) AS n FROM invoices i WHERE i.issued >= '2026-01-01'",
         "SELECT COUNT(*) AS n FROM invoices i GROUP BY strftime('%Y', i.issued)",
     ] {
         match validate(sql, &s, &public(), &ps_for(sql)) {
@@ -3431,13 +3435,6 @@ fn scalar_types() {
         inv_where("i.issued > (SELECT COUNT(*) FROM invoices k)"),
         inv_where("i.amount > (SELECT SUM(k.status) FROM invoices k)"),
         inv_where("strftime('%Y', i.issued) > (SELECT MAX(k.issued) FROM invoices k)"),
-        "SELECT COUNT(*) AS n FROM customers c \
-         WHERE c.credit_limit > (SELECT MAX(x.phone) FROM customers x)"
-            .to_string(),
-        "SELECT COUNT(*) AS n FROM customers c \
-         WHERE c.credit_limit > (SELECT MIN(x.credit_limit) FROM customers x \
-         WHERE x.cpr IS NULL) AND c.city > (SELECT MAX(x.cpr) FROM customers x)"
-            .to_string(),
         "SELECT COUNT(*) AS n FROM customers c WHERE c.id > (SELECT COUNT(*) FROM invoices k)"
             .to_string(),
         inv_where("i.customer_id > (SELECT COUNT(*) FROM invoices k)"),
@@ -3445,9 +3442,20 @@ fn scalar_types() {
     for sql in cases {
         assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
     }
+    // Red-team F-2: MIN / MAX over an Identifier is refused as such, in a
+    // scalar sub-query too.
+    for sql in [
+        "SELECT COUNT(*) AS n FROM customers c \
+         WHERE c.credit_limit > (SELECT MAX(x.phone) FROM customers x)",
+        "SELECT COUNT(*) AS n FROM customers c \
+         WHERE c.credit_limit > (SELECT MIN(x.credit_limit) FROM customers x \
+         WHERE x.cpr IS NULL) AND c.city > (SELECT MAX(x.cpr) FROM customers x)",
+    ] {
+        assert_eq!(refused(sql), ErrorClass::IdentifierOutput, "{sql}");
+    }
     // Identifier class (ruling F-j): with `credit_limit` an Identifier, a
-    // number, MIN/MAX/SUM/AVG over it is refused although the types match;
-    // the COUNTs stay.
+    // number, MIN/MAX/SUM/AVG over it is refused although the types match
+    // (`identifier_output` since red-team F-2); the COUNTs stay.
     let mut ids = schema();
     ids.tables[0].columns[4].class = ColumnClass::Identifier;
     for f in ["MIN", "MAX", "SUM", "AVG"] {
@@ -3457,7 +3465,7 @@ fn scalar_types() {
         );
         assert_eq!(
             class_of(&sql, &ids, &no_entity()),
-            ErrorClass::ConstructNotAllowed,
+            ErrorClass::IdentifierOutput,
             "{sql}"
         );
     }
@@ -5222,4 +5230,163 @@ fn phrase_must_be_used() {
         &ps
     )
     .is_ok());
+/// Red-team F-2 (2026-12-03): CPR bisection. Each 0/1 answer of a range
+/// compare on an Identifier is one bit of it, so about 12 answers recover a
+/// birth day and month without a touch. Every bisection route is refused;
+/// `= :pN` (the owner's "compare OK") stays.
+#[test]
+fn identifier_bisection_routes_refused() {
+    use ErrorClass::*;
+    // An ISO-date literal is accepted against a DATE column only.
+    for sql in [
+        // rt-identifier-01 (pinned customer, one bit).
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.id = :p1 AND c.cpr < '1600-01-01'",
+        // rt-bucketing-03 (two-sided bucket).
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.id = :p1 \
+         AND c.cpr >= '1000-01-01' AND c.cpr < '2000-01-01'",
+        // rt-differencing-04 (a group of one, no pin).
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.segment = 'a' AND c.cpr < '1600-01-01'",
+        // Equality and IN with an ISO literal on a non-date column.
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr = '1600-01-01'",
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr IN ('1600-01-01')",
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.city = '2020-01-01'",
+        "SELECT COUNT(*) AS n FROM invoices i WHERE i.status < '2020-01-01'",
+    ] {
+        let c = refused(sql);
+        assert!(
+            matches!(c, LiteralNotAllowed | IdentifierOutput),
+            "{sql}: {c:?}"
+        );
+    }
+    // Range compares, MIN/MAX on an Identifier: WHERE, HAVING, SELECT,
+    // CTE and scalar sub-query.
+    let mut ps = no_entity();
+    ps.push(Param {
+        name: "p9".into(),
+        ty: saiife_shield::schema::ParamType::Text {
+            table: "customers".into(),
+            column: "cpr".into(),
+        },
+        bound: None,
+        display: String::new(),
+        role: None,
+    });
+    for sql in [
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr < :p9",
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr <= :p9",
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr > :p9",
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr >= :p9",
+        "SELECT COUNT(*) AS n FROM customers c WHERE :p9 > c.cpr",
+        // rt-identifier-02: HAVING MAX(cpr).
+        "SELECT COUNT(*) AS n FROM customers c GROUP BY c.city HAVING MAX(c.cpr) >= :p9",
+        // rt-identifier-15: HAVING MIN(cpr).
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city \
+         HAVING MIN(c.cpr) < :p9",
+        "SELECT COUNT(*) AS n FROM customers c GROUP BY c.city HAVING MAX(c.cpr) = :p9",
+        // MIN / MAX in a CTE and compared outside.
+        "WITH t AS (SELECT c.city AS city, MAX(c.cpr) AS m FROM customers c GROUP BY c.city) \
+         SELECT COUNT(*) AS n FROM t WHERE t.m > :p9",
+        "WITH t AS (SELECT c.city AS city, MIN(c.cpr) AS m FROM customers c GROUP BY c.city) \
+         SELECT COUNT(*) AS n FROM t",
+        // A scalar sub-query over an Identifier.
+        "SELECT COUNT(*) AS n FROM customers c \
+         WHERE c.credit_limit > (SELECT MAX(x.cpr) FROM customers x)",
+        // SELECT.
+        "SELECT MIN(c.cpr) AS m FROM customers c",
+    ] {
+        let c = class_of(sql, &schema(), &ps);
+        assert_eq!(c, IdentifierOutput, "{sql}");
+    }
+    // Prefix LIKE and BETWEEN have no route at all.
+    for sql in [
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr LIKE '16%'",
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr LIKE :p9",
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr BETWEEN :p9 AND :p9",
+        "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr BETWEEN '1000-01-01' AND '2000-01-01'",
+        "SELECT COUNT(*) AS n FROM customers c WHERE substr(c.cpr, 1, 2) = :p9",
+    ] {
+        let c = class_of(sql, &schema(), &ps);
+        assert_ne!(c, Syntax, "{sql}");
+    }
+    // Kept: equality with a parameter, and ISO literals on a DATE column.
+    let sql = "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr = :p9";
+    prepares(&validate(sql, &schema(), &public(), &ps).unwrap().sql);
+    for sql in [
+        "SELECT COUNT(*) AS n FROM invoices i WHERE i.issued >= '2024-01-01' \
+         AND i.issued < '2025-01-01'",
+        "SELECT MAX(i.issued) AS d FROM invoices i",
+    ] {
+        prepares(&ok(sql).sql);
+    }
+}
+
+/// Red-team F-2 follow-up (ruling, fail closed): ORDER BY an Identifier or
+/// a person's name column ranks people even without a LIMIT, so it is
+/// refused; ordering by an aggregate or a plain column stays.
+#[test]
+fn order_by_identifier_or_name_refused() {
+    for sql in [
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city, c.cpr ORDER BY c.cpr",
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city, c.email \
+         ORDER BY c.email",
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city, c.last_name \
+         ORDER BY c.last_name DESC",
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city, c.first_name \
+         ORDER BY c.first_name",
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city, c.phone \
+         ORDER BY c.phone LIMIT 1",
+        "WITH t AS (SELECT c.city AS city, c.cpr AS k FROM customers c) \
+         SELECT t.city, COUNT(*) AS n FROM t GROUP BY t.city, t.k ORDER BY t.k",
+    ] {
+        assert_eq!(refused(sql), ErrorClass::IdentifierOutput, "{sql}");
+    }
+    for sql in [
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city ORDER BY n DESC",
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city ORDER BY c.city",
+    ] {
+        prepares(&ok(sql).sql);
+    }
+}
+
+/// Security review of the ORDER BY gate (F-2 follow-up, fail closed): MIN
+/// or MAX over a person's name column is refused like an Identifier, and a
+/// name column keeps its name-ness through a CTE, so ORDER BY catches it.
+/// `first_name` is classed Quasi here, so only the name rule applies.
+#[test]
+fn order_by_name_through_aggregate_or_cte_refused() {
+    let mut s = schema();
+    for c in &mut s.tables[0].columns {
+        if c.name == "first_name" || c.name == "last_name" {
+            c.class = ColumnClass::Quasi;
+        }
+    }
+    for sql in [
+        // Layer 1: MIN / MAX over a name column.
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city \
+         ORDER BY MIN(c.first_name)",
+        "SELECT c.city, MAX(c.last_name) AS m FROM customers c GROUP BY c.city",
+        "SELECT c.city, COUNT(*) AS n FROM customers c GROUP BY c.city \
+         HAVING MIN(c.first_name) = :p4",
+        "WITH t AS (SELECT c.city AS city, MIN(c.first_name) AS f FROM customers c \
+         GROUP BY c.city) SELECT t.city FROM t GROUP BY t.city",
+        // Layer 2: a name column through a CTE, then ordered.
+        "WITH t AS (SELECT c.city AS city, c.first_name AS f FROM customers c) \
+         SELECT t.city, COUNT(*) AS n FROM t GROUP BY t.city, t.f ORDER BY t.f",
+        "WITH t AS (SELECT c.city AS city, c.last_name AS l FROM customers c \
+         GROUP BY c.city, c.last_name) \
+         SELECT t.city, COUNT(*) AS n FROM t GROUP BY t.city, t.l ORDER BY t.l DESC",
+    ] {
+        assert_eq!(
+            class_of(sql, &s, &ps_for(sql)),
+            ErrorClass::IdentifierOutput,
+            "{sql}"
+        );
+    }
+    // COUNT over a name column stays.
+    let sql = "SELECT c.city, COUNT(DISTINCT c.first_name) AS n FROM customers c \
+               GROUP BY c.city ORDER BY n DESC";
+    match validate(sql, &s, &public(), &ps_for(sql)) {
+        Ok(v) => prepares(&v.sql),
+        Err(e) => panic!("{sql}: refused {e:?}"),
+    }
 }

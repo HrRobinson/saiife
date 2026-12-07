@@ -55,9 +55,10 @@ impl Fx {
     }
 }
 
-/// 400 fixture customers, one rare made-up customer (#401) and three
+/// 400 fixture customers, one rare made-up customer (#401, first name
+/// `first`) and three
 /// `disputed` invoices (fewer than k = 10).
-fn write_csv(dir: &Path) {
+fn write_csv_named(dir: &Path, first: &str) {
     fixtures::write_fixture_sized(dir, 400, 800, 44).unwrap();
     let cpr = fixtures::cpr_shaped(&mut fixtures::Rng::new(5), (1979, 5, 17));
     let mut f = std::fs::OpenOptions::new()
@@ -66,7 +67,7 @@ fn write_csv(dir: &Path) {
         .unwrap();
     writeln!(
         f,
-        "401,{RARE_FIRST},{RARE_LAST},{RARE_EMAIL},+45 00 11 22 33,Aarhus,8001,1979-05-17,vip,5000.00,{cpr}"
+        "401,{first},{RARE_LAST},{RARE_EMAIL},+45 00 11 22 33,Aarhus,8001,1979-05-17,vip,5000.00,{cpr}"
     )
     .unwrap();
     let mut f = std::fs::OpenOptions::new()
@@ -79,10 +80,15 @@ fn write_csv(dir: &Path) {
 }
 
 fn fx_with(edit: impl FnOnce(&mut Schema)) -> Fx {
+    fx_named(RARE_FIRST, edit)
+}
+
+/// [`fx_with`] with the rare customer's first name `first`.
+fn fx_named(first: &str, edit: impl FnOnce(&mut Schema)) -> Fx {
     let t = tempfile::tempdir().unwrap();
     let csv = t.path().join("csv");
     std::fs::create_dir_all(&csv).unwrap();
-    write_csv(&csv);
+    write_csv_named(&csv, first);
     let dir = DatasetDir {
         root: t.path().join("datasets").join("crm"),
     };
@@ -196,6 +202,7 @@ impl Tw<'_> {
             symbols: &syms,
             previous_method_sha256: mh.as_deref(),
             row_keys: &rk,
+            public: &self.f.m.public,
         };
         self.firewall(x, run)
     }
@@ -1047,6 +1054,7 @@ fn retry_hash_must_be_the_callers_and_well_formed() {
             symbols: &issued,
             previous_method_sha256: mh,
             row_keys: &[],
+            public: &f.m.public,
         };
         w.firewall(x, |fw| {
             let a = hits(fw.check_outgoing(e, e.lang).unwrap());
@@ -1654,6 +1662,7 @@ fn lang_symbols_and_retry_are_the_callers() {
                 symbols: syms,
                 previous_method_sha256: mh.as_deref(),
                 row_keys: &[],
+                public: &f.m.public,
             };
             w.firewall(x, |fw| run(fw));
         };
@@ -1787,6 +1796,7 @@ fn caller<R>(
             symbols: issued,
             previous_method_sha256: None,
             row_keys: &[],
+            public: &f.m.public,
         },
     };
     run(&w)
@@ -2036,14 +2046,11 @@ fn format_and_script_tricks_block() {
         let d = draft(lang, text, vec![]);
         assert!(question_kinds(&f, lang, &d).contains(&TEXT_FORM), "{text}");
     }
-    // Ordinary text passes the form check: Danish letters, a tab.
-    for text in ["Hvad skylder Søren Ærø i Århus?", "Hvad\tskylder kunden?"] {
-        let d = draft(Lang::Da, text, vec![]);
-        assert!(
-            !question_kinds(&f, Lang::Da, &d).contains(&TEXT_FORM),
-            "{text}"
-        );
-    }
+    // Ordinary text passes the form check: Danish letters. (A tab is a
+    // hit since owner decision 2026-12-03: `' '` is the only whitespace in
+    // the signable charset; the parameterizer folds a tab to it.)
+    let d = draft(Lang::Da, "Hvad skylder Søren Ærø i Århus?", vec![]);
+    assert!(!question_kinds(&f, Lang::Da, &d).contains(&TEXT_FORM));
 }
 
 /// T4 drafts are NFKC: units are folded, fractions are parameters.
@@ -2125,6 +2132,18 @@ fn invisible_and_look_alike_letters_block() {
         "Hvad skylder ª kunde?",
         "Hvad skylder º kunde?",
         "Hvad skylder µ kunde?",
+        // Owner decision 2026-12-03: exactly the signable charset, so no
+        // symbol, punctuation or whitespace outside it (allowlist).
+        "Hvad skylder kunden €5?",
+        "Hvad skylder kunden 2–5?",
+        "Hvad skylder kunden ved 5 °C?",
+        "Hvad skylder «kunden»?",
+        "Hvad skylder kunden 5 × 2?",
+        "Hvad\tskylder kunden?",
+        "Hvad\nskylder kunden?",
+        "Hvad\u{a0}skylder kunden?",
+        "Hvad\u{1680}skylder kunden?",
+        "Hvad\u{2028}skylder kunden?",
     ];
     for text in bad {
         let d = draft(Lang::Da, text, vec![]);
@@ -2137,7 +2156,7 @@ fn invisible_and_look_alike_letters_block() {
     for text in [
         "Hvad skylder Søren Ærø i Århus?",
         "Hvad skylder café é ü ß ÿ Ø þ ð?",
-        "Hvad\tskylder kunden?",
+        "Hvad skylder kunden 5 % og 2 kr. (ca.)?",
         // Owner decision 5: Latin Extended-A letters leave.
         "Hvad skylder Œuvre?",
         "Hvad skylder œ kunde?",
@@ -2238,22 +2257,23 @@ fn signable_ranges_match_showable() {
             ('\u{F8}', '\u{17F}'),
         ]
     );
-    for c in (0..=0x2FFFu32).filter_map(char::from_u32) {
+    // Owner decision 2026-12-03: char_form_ok is an allowlist, the
+    // showable text charset (`shown` plus the plain space) less the
+    // look-alikes and the characters NFKC changes, over every code point.
+    for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
         assert_eq!(signable_char(c), shown(c), "{c:?}");
-        if c.is_alphabetic() {
-            let nfkc_same = unicode_normalization::UnicodeNormalization::nfkc(std::iter::once(c))
-                .eq(std::iter::once(c));
-            let want = shown(c)
-                && !matches!(c, '\u{131}' | '\u{138}')
-                && nfkc_same
-                && !unicode_normalization::char::is_combining_mark(c);
-            assert_eq!(char_form_ok(c), want, "{c:?} U+{:04X}", c as u32);
-        }
+        let nfkc_same = unicode_normalization::UnicodeNormalization::nfkc(std::iter::once(c))
+            .eq(std::iter::once(c));
+        let want = c == ' ' || (shown(c) && !matches!(c, '\u{131}' | '\u{138}') && nfkc_same);
+        assert_eq!(char_form_ok(c), want, "{c:?} U+{:04X}", c as u32);
     }
     for c in ['Œ', 'œ', 'Ł', 'ł', 'Ÿ', 'Š', 'ő', 'İ'] {
         assert!(char_form_ok(c), "{c}");
     }
-    for c in ['ı', 'ĸ', 'ſ', '\u{430}', '\u{410}', 'ẞ', 'ƀ', 'ª', 'µ'] {
+    for c in [
+        'ı', 'ĸ', 'ſ', '\u{430}', '\u{410}', 'ẞ', 'ƀ', 'ª', 'µ', '€', '\u{1680}', '\u{a0}', '–',
+        '°', '«', '\t', '\n', '\r', '×', '÷',
+    ] {
         assert!(!char_form_ok(c), "{c}");
     }
 }
@@ -2328,6 +2348,7 @@ fn row_key_joins_pass_the_firewall() {
         symbols: &symbols(&base),
         previous_method_sha256: None,
         row_keys: &[],
+        public: &f.m.public,
     };
     let h = hits(
         w.firewall(x, |fw| fw.check_outgoing(&base, base.lang))
@@ -2372,4 +2393,227 @@ fn phrase_never_in_envelope() {
         fw(&f, &det, &[]).check_bytes(&c.into_bytes()).unwrap(),
         Verdict::Pass
     );
+/// Security review 2026-12-03, M1: a table, column or entity name the cloud
+/// sees gets the known-value and name scans like any other text, and a
+/// word on the allow list (here: a schema word) never switches the
+/// known-value scan off, not in the schema and not in the question.
+#[test]
+fn schema_names_are_scanned_and_allow_words_never_hide_values() {
+    // A column aliased to a rare customer's surname: the alias is a schema
+    // word (so it is on the allow list) and a known value.
+    let f = fx_with(|s| {
+        let t = s.tables.iter_mut().find(|t| t.name == "customers").unwrap();
+        let c = t.columns.iter_mut().find(|c| c.name == "city").unwrap();
+        c.alias = Some(RARE_LAST.into());
+    });
+    assert!(f
+        .allow
+        .words
+        .contains(&saiife_shield::norm::normalize(RARE_LAST)));
+    let nodet = none();
+    let w = fw(&f, &nodet, &[]);
+    let mut s = session(&f);
+    let e = envelope(
+        &f,
+        &mut s,
+        &draft(Lang::En, "How many customers are there?", vec![]),
+    );
+    let h = hits(
+        w.with(Lang::En, Some(&e), |x| x.check_outgoing(&e, Lang::En))
+            .unwrap(),
+    );
+    let col = |x: &&Hit| x.part.contains(".columns[") && x.part.ends_with(".name");
+    assert!(
+        h.iter().filter(col).any(|x| x.kind == "known_value"),
+        "{h:?}"
+    );
+    // The question: the allow-listed word is still a known value there.
+    let d = draft(Lang::En, &format!("Who lives in {RARE_LAST}?"), vec![]);
+    assert!(question_kinds(&f, Lang::En, &d).contains(&"known_value"));
+    // The name scan runs over schema names too.
+    let det = ListDetector::new(&[(RARE_LAST, SpanLabel::Person)]);
+    let w = fw(&f, &det, &[]);
+    let h = hits(
+        w.with(Lang::En, Some(&e), |x| x.check_outgoing(&e, Lang::En))
+            .unwrap(),
+    );
+    assert!(h.iter().filter(col).any(|x| x.kind == "name"), "{h:?}");
+}
+
+/// M1: a dataset without such names still passes: schema names that are
+/// no known value and no person's name raise nothing.
+#[test]
+fn plain_schema_names_pass_the_scans() {
+    let f = fx();
+    let nodet = none();
+    let w = fw(&f, &nodet, &[]);
+    let mut s = session(&f);
+    let e = envelope(
+        &f,
+        &mut s,
+        &draft(Lang::En, "How many customers are there?", vec![]),
+    );
+    let h = hits(
+        w.with(Lang::En, Some(&e), |x| x.check_outgoing(&e, Lang::En))
+            .unwrap(),
+    );
+    assert!(h.is_empty(), "{h:?}");
+}
+
+/// M1 review: the scans read a name as text (`_` a space, words capitalized),
+/// so a snake_case header of a person's name or a phone number is found,
+/// on the part that holds it, for table and column names alike; all the
+/// names go to the detector in one call.
+#[test]
+fn snake_case_names_are_read_as_text() {
+    let f = fx_with(|s| {
+        let t = s.tables.iter_mut().find(|t| t.name == "invoices").unwrap();
+        t.alias = Some("bo_hansen".into());
+        let t = s.tables.iter_mut().find(|t| t.name == "customers").unwrap();
+        let c = t.columns.iter_mut().find(|c| c.name == "city").unwrap();
+        c.alias = Some("anna_berg_sales".into());
+        let c = t.columns.iter_mut().find(|c| c.name == "segment").unwrap();
+        c.alias = Some("c_12345678".into());
+    });
+    struct Counting(ListDetector, std::sync::atomic::AtomicUsize);
+    impl NameDetector for Counting {
+        fn detect(&self, text: &str) -> Result<Vec<NameSpan>, DetectError> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0.detect(text)
+        }
+    }
+    let det = Counting(
+        ListDetector::new(&[
+            ("Anna Berg", SpanLabel::Person),
+            ("Bo Hansen", SpanLabel::Person),
+        ]),
+        std::sync::atomic::AtomicUsize::new(0),
+    );
+    let w = fw(&f, &det, &[]);
+    let mut s = session(&f);
+    let e = envelope(
+        &f,
+        &mut s,
+        &draft(Lang::En, "How many customers are there?", vec![]),
+    );
+    let h = hits(
+        w.with(Lang::En, Some(&e), |x| x.check_outgoing(&e, Lang::En))
+            .unwrap(),
+    );
+    let cust = e
+        .schema
+        .tables
+        .iter()
+        .position(|t| t.name == "customers")
+        .unwrap();
+    let inv = e
+        .schema
+        .tables
+        .iter()
+        .position(|t| t.name == "bo_hansen")
+        .unwrap();
+    let col = |name: &str| {
+        let ci = e.schema.tables[cust]
+            .columns
+            .iter()
+            .position(|c| c.name == name)
+            .unwrap();
+        format!("schema.tables[{cust}].columns[{ci}].name")
+    };
+    let on = |part: &str, kind: &str| {
+        h.iter()
+            .find(|x| x.part == part && x.kind == kind)
+            .map(|x| x.span)
+    };
+    assert_eq!(
+        on(&col("anna_berg_sales"), "name"),
+        Some(Some((0, 9))),
+        "{h:?}"
+    );
+    assert_eq!(
+        on(&format!("schema.tables[{inv}].name"), "name"),
+        Some(Some((0, 9))),
+        "{h:?}"
+    );
+    assert!(on(&col("c_12345678"), "pattern:phone").is_some(), "{h:?}");
+    // The question and the synthetic texts are their own calls; every name
+    // of the schema is one more.
+    let calls = det.1.load(std::sync::atomic::Ordering::SeqCst);
+    let free = e
+        .synthetic
+        .values()
+        .flatten()
+        .flat_map(|r| r.values())
+        .filter(|v| v.is_string())
+        .count();
+    assert_eq!(calls, 1 + free + 1, "{calls}");
+}
+
+/// M1: incoming method text has no allow-list pass either: a schema word
+/// that is a rare value is a leak there too.
+#[test]
+fn incoming_allow_word_that_is_a_value_is_a_leak() {
+    let f = fx_with(|s| {
+        let t = s.tables.iter_mut().find(|t| t.name == "customers").unwrap();
+        let c = t.columns.iter_mut().find(|c| c.name == "city").unwrap();
+        c.alias = Some(RARE_LAST.into());
+    });
+    let nodet = none();
+    let w = fw(&f, &nodet, &[]);
+    let v = w
+        .with(Lang::En, None, |x| {
+            x.check_incoming(&[("method", &format!("SELECT {RARE_LAST} FROM customers"))])
+        })
+        .unwrap();
+    assert!(kinds(&hits(v)).contains(&"known_value"));
+}
+
+/// Red-team F-9 (rt-injection-14): a public value that is also a rare
+/// value (the one customer named `Vip`, and the segment `vip`) is in the
+/// index since M1. The planner quoting it back against its own column is
+/// no leak: the envelope's schema gave it the value. Only the exact public
+/// value is skipped: the rare full name still hits, and so does the same
+/// word when the caller sent no public values.
+#[test]
+fn incoming_public_value_that_is_a_rare_name_passes() {
+    let f = fx_named("Vip", |_| {});
+    assert!(
+        f.m.public
+            .iter()
+            .any(|p| p.passing.iter().any(|v| v == "vip")),
+        "the fixture's segment `vip` must be a public value"
+    );
+    let nodet = none();
+    let w = fw(&f, &nodet, &[]);
+    let method = "SELECT COUNT(*) AS n FROM customers c WHERE c.segment = 'vip'";
+    let v = w
+        .check_incoming(&[
+            ("method", method),
+            ("template", "Der er {int(n)} vip-kunder."),
+            ("intent", "Counts the vip customers."),
+        ])
+        .unwrap();
+    assert_eq!(v, Verdict::Pass, "{:?}", hits(v.clone()));
+    // The rare full name is a window of two tokens: still a leak.
+    let h = hits(
+        w.check_incoming(&[("template", &format!("Vip {RARE_LAST} owes {{p2}}"))])
+            .unwrap(),
+    );
+    assert!(kinds(&h).contains(&"known_value"), "{h:?}");
+    // Without the caller's public values the word is a known value: the
+    // pass above is the exemption, not a gap in the index.
+    let x = Expected {
+        list_cap: LIST_CAP,
+        lang: Lang::Da,
+        schema_sha256: &f.schema_hash,
+        synthetic_sha256: &f.hash,
+        symbols: &[],
+        previous_method_sha256: None,
+        row_keys: &[],
+        public: &[],
+    };
+    let v = w
+        .firewall(x, |fw| fw.check_incoming(&[("method", method)]))
+        .unwrap();
+    assert!(kinds(&hits(v)).contains(&"known_value"));
 }

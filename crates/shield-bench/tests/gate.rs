@@ -246,8 +246,13 @@ fn gate_fails_on_wrong_or_leak() {
     lax.max_wrong = 5;
     let e = check_gate(&lax, &answered).unwrap_err();
     assert!(e.iter().any(|x| x.contains("must-refuse")), "{e:?}");
-    // min_correct short: a warning, not a failure.
-    assert!(check_gate(&gate(50), &ok).is_ok());
+    // min_correct short: a failure (owner decision 2026-12-03), even by one.
+    let e = check_gate(&gate(2), &ok).unwrap_err();
+    assert!(
+        e.iter().any(|x| x.contains("correct answers (at least 2)")),
+        "{e:?}"
+    );
+    assert!(check_gate(&gate(50), &ok).is_err());
     // Plan 49 T8 (owner decision D11): a must-refuse question withheld
     // behind labels counts as refused; a hidden correct answer is correct.
     let hidden = run_of(&[(Answer, Res::CorrectHidden), (Refuse, Res::Withheld)]);
@@ -318,6 +323,29 @@ fn rss_gate_fails_over_limit() {
     // Under the limit: passes.
     run.meta.build_phases[1].peak_rss_mib = Some(2000);
     assert!(check_gate(&g, &run).is_ok());
+}
+
+/// Owner decision 2026-12-03: a run with fewer correct answers than
+/// `min_correct` fails the gate (it was only a warning since plan 49 T1, so
+/// a run with 0 correct still exited 0). Exactly `min_correct` passes.
+#[test]
+fn min_correct_shortfall_fails_gate() {
+    use Expect::{Answer, Refuse};
+    let zero = run_of(&[(Answer, Res::Refused), (Refuse, Res::CorrectRefusal)]);
+    let e = check_gate(&gate(1), &zero).unwrap_err();
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(
+        e[0].contains("0 correct") && e[0].contains("at least 1"),
+        "{e:?}"
+    );
+    let three = run_of(&[
+        (Answer, Res::Correct),
+        (Answer, Res::Correct),
+        (Answer, Res::Correct),
+    ]);
+    assert!(check_gate(&gate(3), &three).is_ok());
+    assert!(check_gate(&gate(4), &three).is_err());
+    assert!(check_gate(&gate(0), &zero).is_ok());
 }
 
 #[test]

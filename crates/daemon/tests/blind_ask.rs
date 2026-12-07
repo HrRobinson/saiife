@@ -63,7 +63,7 @@ fn passwd() -> String {
 /// The balance method and its template (cloud names: no aliases here).
 const M_BAL: &str = "SELECT SUM(i.amount) AS owed, COUNT(*) AS n FROM invoices i \
     JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1";
-const T_BAL: &str = "{param(p1)} owes {money(owed, NOK)} across {int(n)} invoices.";
+const T_BAL: &str = "{param(p1)} owes {money(owed)} across {int(n)} invoices.";
 /// A count over an amount threshold.
 const M_OVER: &str = "SELECT COUNT(*) AS n FROM invoices i \
     JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1 AND i.amount > :p2";
@@ -1923,10 +1923,10 @@ async fn ask_args_are_checked() {
 const M_SPEC: &str = "SELECT SUM(i.amount) AS owed, COUNT(*) AS n, \
     c.credit_limit AS credit_limit FROM invoices i \
     JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1 AND i.status = 'open'";
-const T_SPEC: &str = "{param(p1)} owes {money(owed, NOK)} across {int(n)} open invoices. \
-    That is {cmp(owed, credit_limit)} her limit of {money(credit_limit, NOK)}.";
-const ANSWER_SPEC: &str = "Anna Berg owes 18,420.00 NOK across 3 open invoices. \
-    That is above her limit of 15,000.00 NOK.";
+const T_SPEC: &str = "{param(p1)} owes {money(owed)} across {int(n)} open invoices. \
+    That is {cmp(owed, credit_limit)} her limit of {money(credit_limit)}.";
+const ANSWER_SPEC: &str = "Anna Berg owes 18,420.00 across 3 open invoices. \
+    That is above her limit of 15,000.00.";
 
 /// The calculator seam, the same for every test (set once).
 fn calc_seam() {
@@ -2054,9 +2054,11 @@ async fn answer_spec_example() {
 #[tokio::test]
 async fn key_in_template_refused_by_checker() {
     let t = scratch();
-    let tpl = "{param(p1)} is customer 2 and owes {money(owed, NOK)} across {int(n)} \
+    let tpl = "{param(p1)} is customer 2 and owes {money(owed)} across {int(n)} \
                open invoices.";
-    let f = fx(t.path(), &[reply(M_SPEC, tpl, "x")]).await;
+    // M_BAL: every output is printed (red-team F-3), so the template
+    // reaches the run and the checker.
+    let f = fx(t.path(), &[reply(M_BAL, tpl, "x")]).await;
     if no_calc("key_in_template_refused_by_checker") {
         return;
     }
@@ -2066,7 +2068,7 @@ async fn key_in_template_refused_by_checker() {
         &f,
         &step,
         "check_failed",
-        "the number 2 is not from the calculator or your question",
+        "the number 2 is not from the calculator: only a slot prints it",
         &preview,
     );
     assert!(step.get("text").is_none(), "{step}");
@@ -2077,7 +2079,7 @@ async fn danish_answer() {
     let t = scratch();
     let m = "SELECT SUM(i.amount) AS owed, COUNT(*) AS n FROM invoices i \
              JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1 AND i.status = 'open'";
-    let tpl = "{param(p1)} skylder {money(owed, NOK)} fordelt på {int(n)} åbne fakturaer.";
+    let tpl = "{param(p1)} skylder {money(owed)} fordelt på {int(n)} åbne fakturaer.";
     let f = fx(
         t.path(),
         &[reply(m, tpl, "lægger de åbne fakturaer sammen")],
@@ -2098,7 +2100,7 @@ async fn danish_answer() {
     assert_eq!(step["kind"], "answer", "{step}");
     assert_eq!(
         step["text"],
-        "Anna Berg skylder 18.420,00 NOK fordelt på 3 åbne fakturaer."
+        "Anna Berg skylder 18.420,00 fordelt på 3 åbne fakturaer."
     );
     let line = step["method_line"].as_str().unwrap();
     assert_eq!(line, run_line(&preview, Lang::Da));
@@ -2165,7 +2167,7 @@ async fn checker_refusal_end_to_end() {
     // "in Q3" is outside the template grammar (`Q3`: a number not set off
     // by a space), so the planner would be asked again before the preview;
     // the same claim in words passes the parse and the checker refuses it.
-    let tpl = "{param(p1)} owes {money(owed, NOK)} across {int(n)} invoices in the third \
+    let tpl = "{param(p1)} owes {money(owed)} across {int(n)} invoices in the third \
                quarter.";
     let f = fx(t.path(), &[reply(M_BAL, tpl, "x")]).await;
     if no_calc("checker_refusal_end_to_end") {
@@ -2177,7 +2179,7 @@ async fn checker_refusal_end_to_end() {
         &f,
         &step,
         "check_failed",
-        "the number third is not from the calculator or your question",
+        "the number third is not from the calculator: only a slot prints it",
         &preview,
     );
     // The method ran; no answer was shown.
@@ -2187,7 +2189,7 @@ async fn checker_refusal_end_to_end() {
     // The brief's `in Q3` itself never reaches the run: the template parse
     // refuses it before the preview (`template_slot`, retried, R48-2).
     let t = scratch();
-    let q3 = "{param(p1)} owes {money(owed, NOK)} across {int(n)} invoices in Q3.";
+    let q3 = "{param(p1)} owes {money(owed)} across {int(n)} invoices in Q3.";
     let f = fx(t.path(), &vec![reply(M_BAL, q3, "x"); 4]).await;
     let (id, _) = ask_q(&f, Q_ANNA).await;
     let step = answer(&f, &id, json!({"pick": 1})).await;
@@ -2259,7 +2261,7 @@ async fn yes_runs_but_shows_method() {
     // 250 invoices of 100.00 to 349.00.
     assert_eq!(
         step["text"],
-        "Søren Østergård owes 56,125.00 NOK across 250 invoices."
+        "Søren Østergård owes 56,125.00 across 250 invoices."
     );
     let preview = plan45_preview(&f, M_BAL, 1, "Søren Østergård, København");
     assert_eq!(
@@ -2632,10 +2634,7 @@ async fn approved_method_footer() {
     let (id, preview) = picked(&f, Q_ANNA, 1).await;
     assert_eq!(preview["approved"], mid.as_str());
     let step = answer(&f, &id, json!({"run": true})).await;
-    assert_eq!(
-        step["text"],
-        "Anna Berg owes 19,419.00 NOK across 4 invoices."
-    );
+    assert_eq!(step["text"], "Anna Berg owes 19,419.00 across 4 invoices.");
     assert_eq!(
         step["footer"],
         format!(

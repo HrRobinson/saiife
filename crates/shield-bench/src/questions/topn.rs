@@ -13,10 +13,11 @@
 //! - owner ruling O-2 (plan 49 T5): `the first N`, `the last N`, `de N
 //!   første`, `de N sidste` need an order (`by X`, `efter X`); without one
 //!   they must refuse (`ROW_ORDER_MISSING`), with one they answer. Owner
-//!   decision 4: X must be a column name or alias of the dataset (`by
-//!   amount`, `efter total`) or a period unit word (`efter måned`); `by
-//!   Anna` and `by revenue` (no such column) must refuse, and so must a
-//!   period value such as `efter januar` (plan 49 T9a: "after January").
+//!   decision 4: X must be a column name the cloud sees (an aliased column
+//!   by its alias only: `by amount`, `efter total`) or a period unit word
+//!   (`efter måned`); `by Anna` and `by revenue` (no such column) must
+//!   refuse, and so must a period value such as `efter januar` (plan 49
+//!   T9a: "after January").
 //!
 //! The older `top_n` cases print customer names as hidden-value labels
 //! (`[hidden A]`, Task 8).
@@ -188,8 +189,8 @@ pub(crate) fn add(b: &mut B, _s: &Subjects) {
         vec![],
     );
     // Without one it must refuse: "first" names no order a method applies.
-    // Owner decision 4: neither does a word that is no column name, alias
-    // or period word.
+    // Owner decision 4: neither does a word that is no column name the
+    // cloud sees (an aliased column by its alias) or period word.
     for (lang, text) in [
         (EN, "Show the first 10 customers."),
         (DA, "Vis de 10 første kunder."),
