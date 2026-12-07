@@ -1917,11 +1917,16 @@ fn grant_is_bound_to_the_raw_command() {
 
 /// A command with a masked span cannot be approved: a plain deny saying
 /// so, no request. The attack: `GH_TOKEN=abc ...` shows as
-/// `GH_TOKEN=[MASKED] ...`, as would `GH_TOKEN=$(echo x) ...`.
+/// `GH_TOKEN=[MASKED] ...`, as would `GH_TOKEN=$(echo x) ...`. A variable
+/// set in front of git off the guard's inert list is a deny of its own
+/// (saiifeguard.globalopts), so those two are plain denies already, with
+/// the guard's reason; a masked URL credential, with only the ask rule
+/// denying, gets the masked reason.
 #[test]
 fn masked_command_is_a_plain_deny() {
     let w = world_ask(ASK_FORCE_PUSH);
     for (i, cmd) in [
+        "git push --force https://u:abc@github.com/o/r main",
         "GH_TOKEN=abc git push --force origin main",
         "GH_TOKEN=$(echo x) git push --force origin main",
     ]
@@ -1935,6 +1940,10 @@ fn masked_command_is_a_plain_deny() {
         assert_eq!(last["decision"], "deny", "{last}");
         assert!(last.get("approval").is_none(), "{last}");
         if i == 0 {
+            assert!(
+                last["input"].as_str().unwrap().contains("[MASKED]"),
+                "{last}"
+            );
             assert_eq!(
                 last["reason"],
                 "cannot be approved: the command contains masked or overlong content",

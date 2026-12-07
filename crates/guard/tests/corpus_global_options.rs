@@ -311,11 +311,17 @@ fn git_environment_set_earlier_on_the_line_fails_closed() {
         "export GIT_PAGER=x; ls",
         "echo GIT_PAGER=x; git status",
         // A shell variable git cannot read: not exported, and lower case.
-        "branch=feature; git checkout \"$branch\"",
         "while read f; do git add \"$f\"; done < list.txt",
         "msg=$(date); git commit -m \"$msg\"",
     ] {
         assert_allow(&e, cmd);
+    }
+    // The same, with the variable as a path operand: not this rule, but under
+    // Windows style a path with no known value denies (W5).
+    let cmd = "branch=feature; git checkout \"$branch\"";
+    match e.evaluate(cmd) {
+        Decision::Deny { pack, .. } if cfg!(windows) => assert_eq!(pack, "guard.winpath", "{cmd}"),
+        d => assert!(!d.is_deny() && !cfg!(windows), "{cmd}: {d:?}"),
     }
     // `eval` may set any variable git reads: an opaque construct on a line
     // that runs git blocks it (ruling 2026-12-04, point 4).
