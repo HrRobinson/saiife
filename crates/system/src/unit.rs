@@ -67,7 +67,7 @@ pub fn unit_text(systemd: u32) -> String {
 /// `saiife-box` group (the box dirs are group `saiife-box`) and write access
 /// to the box state below `ProtectSystem=strict`.
 pub const BOXES_LINES: &str =
-    "SupplementaryGroups=saiife-box\nReadWritePaths=/var/lib/saiife-box\n";
+    "SupplementaryGroups=saiife-box saiife-calc saiife-images\nReadWritePaths=/var/lib/saiife-box\n";
 
 /// [`unit_text`], with [`BOXES_LINES`] after `LimitCORE=0` when `boxes`.
 /// Without `boxes` it is byte-identical to [`unit_text`].
@@ -169,7 +169,7 @@ WantedBy=multi-user.target
             assert_eq!(unit_text_for(v, false), unit_text(v));
             let with = unit_text_for(v, true);
             assert!(with.contains(
-                "LimitCORE=0\nSupplementaryGroups=saiife-box\nReadWritePaths=/var/lib/saiife-box\n\n[Install]"
+                "LimitCORE=0\nSupplementaryGroups=saiife-box saiife-calc saiife-images\nReadWritePaths=/var/lib/saiife-box\n\n[Install]"
             ));
             // Exactly the two added lines.
             let base = unit_text(v);
@@ -180,7 +180,7 @@ WantedBy=multi-user.target
             assert_eq!(
                 added,
                 [
-                    "SupplementaryGroups=saiife-box",
+                    "SupplementaryGroups=saiife-box saiife-calc saiife-images",
                     "ReadWritePaths=/var/lib/saiife-box"
                 ]
             );

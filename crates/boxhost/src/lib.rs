@@ -6,6 +6,7 @@
 
 pub mod bake;
 pub mod ch;
+pub mod data_image;
 pub mod disk;
 pub mod guest;
 pub mod image;

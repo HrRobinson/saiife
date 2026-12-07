@@ -111,6 +111,26 @@ impl Layout {
         }
     }
 
+    /// The locked calculator layout (plan 52 R52-8): `boxes` is the calc
+    /// dir `/var/lib/saiife-box/calc`, a dir of its own apart from the agent
+    /// boxes; the images, VMM and vault are the locked layout's.
+    pub fn calc_locked() -> Layout {
+        Layout {
+            boxes: PathBuf::from("/var/lib/saiife-box/calc"),
+            ..Layout::locked()
+        }
+    }
+
+    /// The personal calculator layout: `boxes` is `<state>/calc-run`, apart
+    /// from the agent boxes' `box-run`; everything else is as
+    /// [`Layout::personal`] (the VMM dir lives under `data_home`).
+    pub fn calc_personal(state_dir: &Path, data_home: &Path) -> Layout {
+        Layout {
+            boxes: state_dir.join("calc-run"),
+            ..Layout::personal(state_dir, data_home)
+        }
+    }
+
     /// The VMM-side files of box `id` ([`BoxPaths::of`] under this layout's
     /// runtime root).
     pub fn box_paths(&self, id: &BoxId) -> BoxPaths {
@@ -149,6 +169,30 @@ mod tests {
         assert_eq!(l.vmm, PathBuf::from("/s/data/saiife/vmm"));
         assert_eq!(l.vault, PathBuf::from("/s/state/box-vault"));
         assert!(!l.locked);
+    }
+
+    #[test]
+    fn calc_layouts_swap_only_the_boxes_dir() {
+        let c = Layout::calc_locked();
+        assert_eq!(c.boxes, PathBuf::from("/var/lib/saiife-box/calc"));
+        assert_eq!(
+            Layout {
+                boxes: Layout::locked().boxes,
+                ..c
+            },
+            Layout::locked()
+        );
+        let (s, d) = (Path::new("/s/state"), Path::new("/s/data"));
+        let p = Layout::calc_personal(s, d);
+        assert_eq!(p.boxes, PathBuf::from("/s/state/calc-run"));
+        assert_ne!(p.boxes, Layout::personal(s, d).boxes);
+        assert_eq!(
+            Layout {
+                boxes: Layout::personal(s, d).boxes,
+                ..p
+            },
+            Layout::personal(s, d)
+        );
     }
 
     #[test]
