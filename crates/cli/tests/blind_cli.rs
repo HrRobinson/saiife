@@ -333,8 +333,10 @@ fn ask_pick_preview_answer() {
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines[0], ANNA_ANSWER, "{out}");
     assert!(lines[1].starts_with("── method: "), "{out}");
+    // R53-8: the footer names the calculator (the labelled process here).
     assert_eq!(
-        lines[2], "── exact · new method · 0 personal values sent · 2/2 numbers checked",
+        lines[2],
+        format!("── exact · new method · 0 personal values sent · 2/2 numbers checked · {WEAKER}"),
         "{out}"
     );
     // Personal mode: the own user approves, so the hint is shown.
