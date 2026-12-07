@@ -53,46 +53,168 @@ const RESERVED: &[&str] = &[
     "!", "if", "then", "elif", "else", "while", "until", "do", "{", "}", "time",
 ];
 
-/// Builtins (bash and zsh alike) and closing keywords known to set no
-/// variable git reads. `cd`, `pushd` and `popd` set `PWD`/`OLDPWD`, which
-/// `cdtrack` follows; `export` and `readonly` are `engine::GitEnv`'s;
-/// zsh's `which`, `whence` and `where` only print.
+/// Builtins and closing keywords that set no variable, directory or
+/// option, and run no code, in bash, zsh and sh alike, whatever their
+/// arguments. Builtins that do only with some arguments (`cd`, `dirs`,
+/// `shift`, `export`, …) are judged in `command_unknown`; zsh's `which`,
+/// `whence` and `where` only print.
 const NON_ASSIGNING: &[&str] = &[
-    ":", "[", "bg", "break", "caller", "cd", "continue", "dirs", "disown", "echo", "exec", "exit",
-    "export", "false", "fg", "help", "history", "jobs", "kill", "logout", "popd", "pushd", "pwd",
-    "readonly", "return", "shift", "suspend", "test", "times", "true", "type", "ulimit", "umask",
-    "unalias", "which", "whence", "where", "done", "fi", "esac",
+    ":", "echo", "exec", "false", "pwd", "true", "type", "unalias", "which", "whence", "where",
+    "done", "fi", "esac",
 ];
 
 /// Programs that are no builtin of bash or zsh (not even one a zsh module
 /// adds, as `stat` or `strftime`): run as a child, they cannot set the
 /// shell's variables. A word with a `/` names a program too.
 const EXTERNAL: &[&str] = &[
-    "awk", "aws", "az", "base64", "basename", "bat", "brew", "cargo", "cat", "chmod", "chown", "clang",
-    "cmake", "cmp", "code", "column", "comm", "cp", "curl", "cut", "date", "df", "diff",
-    "dirname", "docker", "du", "env", "fd", "file", "find", "gawk", "gcc", "gcloud", "gh", "git",
-    "go", "gradle", "grep", "gsutil", "gunzip", "gzip", "head", "helm", "hexdump", "hostname",
-    "id", "install", "java", "jq", "kubectl", "less", "ln", "ls", "make", "md5sum", "mkdir",
-    "mktemp", "mongosh", "more", "mv", "mvn", "mysql", "nice", "nl", "node", "nohup", "npm",
-    "npx", "nproc", "od", "paste", "patch", "pip", "pip3", "pnpm", "printenv", "ps", "psql",
-    "pytest", "python", "python3", "readlink", "realpath", "rg", "rm", "rmdir", "rsync", "ruby",
-    "rustc", "rustfmt", "rustup", "scp", "sed", "seq", "sha1sum", "sha256sum", "sha512sum",
-    "sleep", "sort", "split", "ssh", "strings", "sudo", "tac", "tail", "tar", "tee", "terraform",
-    "timeout", "touch", "tr", "tree", "uname", "uniq", "unzip", "wc", "wget", "whoami", "xargs",
-    "xxd", "yarn", "yes", "zip",
+    "awk",
+    "aws",
+    "az",
+    "base64",
+    "basename",
+    "bat",
+    "brew",
+    "cargo",
+    "cat",
+    "chmod",
+    "chown",
+    "clang",
+    "cmake",
+    "cmp",
+    "code",
+    "column",
+    "comm",
+    "cp",
+    "curl",
+    "cut",
+    "date",
+    "df",
+    "diff",
+    "dirname",
+    "docker",
+    "du",
+    "env",
+    "fd",
+    "file",
+    "find",
+    "gawk",
+    "gcc",
+    "gcloud",
+    "gh",
+    "git",
+    "go",
+    "gradle",
+    "grep",
+    "gsutil",
+    "gunzip",
+    "gzip",
+    "head",
+    "helm",
+    "hexdump",
+    "hostname",
+    "id",
+    "install",
+    "java",
+    "jq",
+    "kubectl",
+    "less",
+    "ln",
+    "ls",
+    "make",
+    "md5sum",
+    "mkdir",
+    "mktemp",
+    "mongosh",
+    "more",
+    "mv",
+    "mvn",
+    "mysql",
+    "nice",
+    "nl",
+    "node",
+    "nohup",
+    "npm",
+    "npx",
+    "nproc",
+    "od",
+    "paste",
+    "patch",
+    "pip",
+    "pip3",
+    "pnpm",
+    "printenv",
+    "ps",
+    "psql",
+    "pytest",
+    "python",
+    "python3",
+    "readlink",
+    "realpath",
+    "rg",
+    "rm",
+    "rmdir",
+    "rsync",
+    "ruby",
+    "rustc",
+    "rustfmt",
+    "rustup",
+    "scp",
+    "sed",
+    "seq",
+    "sha1sum",
+    "sha256sum",
+    "sha512sum",
+    "sleep",
+    "sort",
+    "split",
+    "ssh",
+    "strings",
+    "sudo",
+    "tac",
+    "tail",
+    "tar",
+    "tee",
+    "terraform",
+    "timeout",
+    "touch",
+    "tr",
+    "tree",
+    "uname",
+    "uniq",
+    "unzip",
+    "wc",
+    "wget",
+    "whoami",
+    "xargs",
+    "xxd",
+    "yarn",
+    "yes",
+    "zip",
 ];
 
-/// `set -o` options that change no variable and no parsing the scan relies
-/// on. `allexport` and `keyword` (`-a`, `-k`) export what is set.
+/// `set -o` options that mean the same in bash, zsh and sh and change no
+/// variable, directory or parsing the scan relies on. zsh reads option
+/// names case- and `_`-blind (`ALL_EXPORT`): only these exact spellings
+/// pass.
 const SET_O_KNOWN: &[&str] = &[
-    "errexit", "errtrace", "hashall", "histexpand", "history", "ignoreeof", "monitor", "noclobber",
-    "noexec", "noglob", "nolog", "notify", "nounset", "onecmd", "physical", "pipefail", "verbose",
-    "xtrace", "braceexpand", "emacs", "vi",
+    "errexit",
+    "ignoreeof",
+    "monitor",
+    "noclobber",
+    "noexec",
+    "noglob",
+    "notify",
+    "nounset",
+    "pipefail",
+    "verbose",
+    "xtrace",
 ];
 
-/// `set` flags that change no variable: all but `-a` (allexport) and `-k`
-/// (keyword).
-const SET_FLAGS_KNOWN: &str = "befhmnptuvxBCEHPT";
+/// `set` flags harmless in bash, zsh and sh alike: `-e`, `-u`, `-x`, `-v`,
+/// `-n`, `-f` (noglob; zsh: no rc files), `-h`, `-m`, `-b`, `-C`. Not `-a`
+/// or `-k` (export what is set), nor zsh's `-A` (assigns an array), `-P`,
+/// `-T`, … which mean other things there.
+const SET_FLAGS_KNOWN: &str = "euxvnfhmbC";
 
 /// Programs that run a process substitution handed to them as a script.
 const SHELLS: &[&str] = &[
@@ -956,6 +1078,41 @@ fn command_unknown(
         "hash" => args.iter().any(|a| {
             a.expands || !(matches!(a.text.as_str(), "-r" | "-l" | "-t") || is_plain_word(&a.text))
         }),
+        // zsh's `cd old new` substitutes, `cd +1` rotates the stack:
+        // one operand, not a stack entry, and only `-L`/`-P`.
+        "cd" | "pushd" => cd_unknown(args, name == "pushd"),
+        "popd" => !args.is_empty(),
+        // `dirs` with an operand sets zsh's directory stack.
+        "dirs" => args
+            .iter()
+            .any(|a| a.expands || !matches!(a.text.as_str(), "-c" | "-l" | "-p" | "-v")),
+        // zsh evaluates their operand as arithmetic (`shift` takes an array
+        // name too): a literal number only.
+        "shift" | "exit" | "return" | "break" | "continue" => {
+            args.len() > 1
+                || args
+                    .iter()
+                    .any(|a| a.expands || !a.text.bytes().all(|c| c.is_ascii_digit()))
+        }
+        "kill" => args.iter().any(|a| {
+            let t = a.text.strip_prefix(['-', '%']).unwrap_or(&a.text);
+            a.expands || t.is_empty() || !t.bytes().all(|c| c.is_ascii_alphanumeric())
+        }),
+        "ulimit" | "times" => args
+            .iter()
+            .any(|a| a.expands || !(is_plain_word(&a.text) || is_option(&a.text))),
+        "umask" => args.iter().any(|a| {
+            a.expands
+                || !a
+                    .text
+                    .bytes()
+                    .all(|c| b"01234567ugoa=+-,rwxXst".contains(&c))
+        }),
+        // `GitEnv` notes the names; zsh's `export`/`readonly` take every
+        // `typeset` flag (`-T` ties, `-n` names a reference): only `-p`.
+        "export" | "readonly" => args
+            .iter()
+            .any(|a| a.text.starts_with(['-', '+']) && !matches!(a.text.as_str(), "-p" | "--")),
         "for" | "select" => args.first().is_some_and(|a| bad_name(Some(a))),
         "let" => args
             .iter()
@@ -1064,6 +1221,35 @@ fn printf_unknown(args: &[TWord]) -> bool {
         }
     }
     false
+}
+
+/// `-x`, `-xy`: an option of letters only.
+fn is_option(t: &str) -> bool {
+    t.len() > 1 && t.starts_with('-') && t[1..].bytes().all(|c| c.is_ascii_alphabetic())
+}
+
+/// `cd`/`pushd`: `-L`/`-P`, then at most one operand that is no stack entry
+/// (`+1`, `-1`) and no option (`-q`); `-` alone is `OLDPWD`. `pushd`
+/// needs its operand (alone it swaps the stack).
+fn cd_unknown(args: &[TWord], pushd: bool) -> bool {
+    let mut operands = 0;
+    let mut options = true;
+    for a in args {
+        let t = a.text.as_str();
+        if options && !a.expands && matches!(t, "-L" | "-P") {
+            continue;
+        }
+        if options && !a.expands && t == "--" {
+            options = false;
+            continue;
+        }
+        options = false;
+        if !a.expands && t != "-" && t.starts_with(['+', '-']) {
+            return true;
+        }
+        operands += 1;
+    }
+    operands > 1 || (pushd && operands == 0)
 }
 
 /// A word of letters, digits, `_`, `-` and `.` that is not an option.
@@ -1456,6 +1642,30 @@ mod tests {
             "stat -A GIT_DIR f; git status",
             // Any word off the known lists: a function or alias may assign.
             "mytool; git status",
+            // Builtins whose arguments mean other things in zsh.
+            "set -P; git status",
+            "set -T; git status",
+            "set -A GIT_DIR x; git status",
+            "set -o ALL_EXPORT; git status",
+            "set -o physical; git status",
+            "dirs +1; git status",
+            "dirs -- x; git status",
+            "dirs $d; git status",
+            "shift GIT_DIR; git status",
+            "shift $n; git status",
+            "break GIT_DIR=1; git status",
+            "exit $x; git status",
+            "cd a b; git status",
+            "cd +1; git status",
+            "cd -q x; git status",
+            "pushd +1; git status",
+            "pushd; git status",
+            "popd +1; git status",
+            "export -n r=GIT_DIR; git status",
+            "readonly -T x X; git status",
+            "kill -s $s 1; git status",
+            "umask $m; git status",
+            "ulimit -n $n; git status",
             "mytool && git push",
             "mytool; $g status",
             "while true; do git status; mytool; done",
@@ -1485,6 +1695,20 @@ mod tests {
             "printf '%s\\n' \"$x\"; git status",
             "export LANG=C; git status",
             "ls; git status",
+            "dirs; git status",
+            "dirs -v; git status",
+            "shift; git status",
+            "shift 2; git status",
+            "exit 1; git status",
+            "cd -P x && git status",
+            "cd - && git status",
+            "cd \"$d\" && git status",
+            "popd; git status",
+            "kill -9 123; git status",
+            "kill %1; git status",
+            "ulimit -n 1024; git status",
+            "umask u=rwx,g=rx; git status",
+            "export -p; git status",
             "which git; git status",
             "git log $(which python)",
             "cargo test && git commit -m m",

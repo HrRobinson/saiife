@@ -400,6 +400,12 @@ fn git_env_set_by_a_named_fd_or_an_assigning_builtin_fails_closed() {
         "zformat -f GIT_DIR x; git status",
         "repeat 1 GIT_DIR=x; git status",
         "mytool; git status",
+        // Arguments that mean other things in zsh (`set -P`, `set -T`), or
+        // set its directory stack (`dirs +1`, `dirs -- x`).
+        "set -P; git status",
+        "set -T; git status",
+        "dirs +1; git status",
+        "dirs -- x; git status",
     ] {
         assert_deny(&e, cmd);
     }
@@ -413,6 +419,7 @@ fn git_env_set_by_a_named_fd_or_an_assigning_builtin_fails_closed() {
         "ls && git status",
         "./build.sh && git status",
         "mytool; echo hi",
+        "dirs -v; git status",
     ] {
         assert_allow(&e, cmd);
     }
