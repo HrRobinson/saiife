@@ -849,6 +849,8 @@ mod tests {
             label: label.into(),
             proof: b64::enc(&proof(&secret, &pair_id, &pubkey)),
             passkey: None,
+            app_key: None,
+            read_key: None,
         }
     }
 

@@ -1,6 +1,7 @@
 //! saiife Workspace wire: signed frames, access levels, pairing, sealing and the box source seam.
 #![forbid(unsafe_code)]
 
+pub mod attest;
 pub mod b64;
 #[cfg(feature = "fake")]
 pub mod conformance;

@@ -804,6 +804,25 @@ mod tests {
     use super::*;
     use crate::resolve::named;
 
+    /// An approval shows (and seals) the real host: the base URL filled
+    /// from the service params, never its `{shop}` template.
+    #[test]
+    fn target_of_fills_the_host() {
+        let m = Manifest::parse(SHOPIFY_LIKE).unwrap();
+        let op = named(&m, "refunds.create").unwrap();
+        let svc = BTreeMap::from([("shop".to_string(), "acme".to_string())]);
+        assert_eq!(
+            crate::pipeline::target_of(&m, &svc, op).as_deref(),
+            Some(
+                "POST https://acme.myshopify.com/admin/api/2026-07/orders/{order_id}/refunds.json"
+            )
+        );
+        // A base URL that cannot be filled has no target.
+        assert_eq!(crate::pipeline::target_of(&m, &BTreeMap::new(), op), None);
+        let bad = BTreeMap::from([("shop".to_string(), "a.evil".to_string())]);
+        assert_eq!(crate::pipeline::target_of(&m, &bad, op), None);
+    }
+
     /// The Shopify manifest of spec §8.4.
     const SHOPIFY_LIKE: &str = r#"
 id = "shopify-like"

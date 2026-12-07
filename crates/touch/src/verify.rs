@@ -56,7 +56,8 @@ pub struct TouchEvidence {
     pub sign_count: u32,
     pub challenge_hex: String,
     pub label: String,
-    /// `"local"` (fido2) or `"web"` (webauthn).
+    /// `"local"` (fido2), `"web"` (a browser's webauthn) or `"app"` (the
+    /// phone app's touch key: a credential of rp id [`crate::APP_RP_ID`]).
     pub via: &'static str,
     pub flags: u8,
     pub auth_data: Vec<u8>,
@@ -233,6 +234,10 @@ fn check_kind(cred: &Credential, asr: &Assertion) -> Result<(), TouchError> {
 /// `need_uv` is honoured as passed: the caller decides. (`verify` passes true
 /// for every WebAuthn assertion or `webauthn` credential, D4; a published
 /// vector without UV passes false.) Returns the authData flags and the new sign counter.
+///
+/// The counter does not protect an app key: its assertions carry counter 0
+/// every time (StrongBox and TEE keys do not count), so the same proof verifies
+/// again. Replay protection is the caller's single-use nonce, its expiry and epoch.
 pub fn verify_parts(
     cred: &Credential,
     asr: &Assertion,
@@ -295,8 +300,14 @@ pub fn verify(
     }
     let c = challenge(a);
     let web = matches!(asr, Assertion::WebAuthn { .. });
-    let need_uv = a.class.needs_uv() || web || cred.kind == "webauthn";
-    let (flags, sign_count) = verify_parts(cred, asr, rp_id, &c, need_uv)?;
+    let credible = crate::app::uv_credible(cred);
+    let need_uv = a.class.needs_uv() || ((web || cred.kind == "webauthn") && credible);
+    let (flags, sign_count) = verify_parts(cred, asr, rp_id, &c, need_uv && credible)?;
+    // M3: a class that needs UV, from a key whose UV bit is the app's own
+    // claim: not verified, whatever the bit says.
+    if need_uv && !credible {
+        return Err(TouchError::NotVerified);
+    }
     let (client_data, client_data_hash) = match asr {
         Assertion::Ctap2 { .. } => (None, sha256(&c)),
         Assertion::WebAuthn {
@@ -306,11 +317,17 @@ pub fn verify(
     Ok(TouchEvidence {
         credential_id: b64(&cred.id),
         kind: asr.kind(),
-        user_verified: flags & UV != 0,
+        user_verified: credible && flags & UV != 0,
         sign_count,
         challenge_hex: hex(&c),
         label: cred.label.clone(),
-        via: if web { "web" } else { "local" },
+        via: if cred.rp_id == crate::app::APP_RP_ID {
+            "app"
+        } else if web {
+            "web"
+        } else {
+            "local"
+        },
         flags,
         auth_data: asr.auth_data().to_vec(),
         client_data,

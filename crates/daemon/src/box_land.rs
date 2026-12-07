@@ -261,41 +261,106 @@ fn guest_text(s: &str) -> String {
     review::escape(&s[..k])
 }
 
-/// `land <id>: <k> files (+a −r)[; flagged: <path> (<why>), …]`, every
-/// guest string escaped, cut at [`MAX_SUMMARY`] chars.
+/// `land <id>: <k> files (+a -r)[; flagged: <path> (<why>), …]`, every
+/// guest string escaped, cut at [`MAX_SUMMARY`] chars (ending in ASCII
+/// `...`). ASCII `-` and `...`: the phone app signs only text in its
+/// showable set (CLI-T7), which has no U+2212 or U+2026.
 pub fn summary(id: &BoxId, r: &Review) -> String {
+    summary_with(id, r, &[]).0
+}
+
+/// [`summary`] and the land record's `shown` (M4, an allowlist):
+/// [`SHOWN_ALL`](saiife_touch::SHOWN_ALL) only when every flag (and every
+/// git-config path) is in the summary, else
+/// [`SHOWN_PART`](saiife_touch::SHOWN_PART), which the app never signs.
+/// Each path and reason is cut to [`MAX_ITEM`] chars first (the middle
+/// becomes `...`, so both ends stay), so one long path cannot push the
+/// other flags out; flags that still do not fit are counted as `+N more`
+/// and make the land shown in part.
+pub fn summary_shown(id: &BoxId, r: &Review) -> (String, &'static str) {
     summary_with(id, r, &[])
 }
 
-/// [`summary`], naming the git-config paths (escaped) that land (R-T6e)
-/// before the flags, so the cut never drops them first.
-fn summary_with(id: &BoxId, r: &Review, git: &[String]) -> String {
+/// [`summary_shown`], naming the git-config paths (escaped) that land
+/// (R-T6e) before the flags, so the cut never drops them first.
+fn summary_with(id: &BoxId, r: &Review, git: &[String]) -> (String, &'static str) {
     let files = &r.summary.files;
     let added: u64 = files.iter().map(|f| u64::from(f.added)).sum();
     let removed: u64 = files.iter().map(|f| u64::from(f.removed)).sum();
     let mut s = format!(
-        "land {}: {} files (+{added} \u{2212}{removed})",
+        "land {}: {} files (+{added} -{removed})",
         id.as_str(),
         files.len()
     );
-    if !git.is_empty() {
-        s.push_str("; git config: ");
-        s.push_str(&git.join(", "));
-    }
-    if !r.flags.is_empty() {
-        let flagged: Vec<String> = r
-            .flags
-            .iter()
-            .map(|f| format!("{} ({})", review::escape(&f.path), review::escape(&f.why)))
-            .collect();
-        s.push_str("; flagged: ");
-        s.push_str(&flagged.join(", "));
+    let mut whole = true;
+    let git: Vec<String> = git.iter().map(|g| cap_middle(g, MAX_ITEM)).collect();
+    let flagged: Vec<String> = r
+        .flags
+        .iter()
+        .map(|f| {
+            format!(
+                "{} ({})",
+                cap_middle(&review::escape(&f.path), MAX_ITEM),
+                cap_middle(&review::escape(&f.why), MAX_ITEM)
+            )
+        })
+        .collect();
+    for (head, items) in [("; git config: ", &git), ("; flagged: ", &flagged)] {
+        if items.is_empty() {
+            continue;
+        }
+        s.push_str(head);
+        for (k, item) in items.iter().enumerate() {
+            let sep = if k == 0 { "" } else { ", " };
+            let left = items.len() - k;
+            // Room for this item, and for a "+N more" after it if any follow.
+            let tail = if left > 1 {
+                format!(" +{} more", left - 1).len()
+            } else {
+                0
+            };
+            if s.chars().count() + sep.len() + item.chars().count() + tail > MAX_SUMMARY {
+                s.push_str(&format!("{sep}+{left} more"));
+                whole = false;
+                break;
+            }
+            s.push_str(sep);
+            s.push_str(item);
+        }
     }
     if s.chars().count() > MAX_SUMMARY {
-        s = s.chars().take(MAX_SUMMARY - 1).collect();
-        s.push('\u{2026}');
+        // ASCII "...", not U+2026, for the screens that show it; but a cut
+        // summary hides part of the land, so it is shown in part (M4) and
+        // only the machine or the web Workspace approves it.
+        s = s.chars().take(MAX_SUMMARY - 3).collect();
+        s.push_str("...");
+        return (s, saiife_touch::SHOWN_PART);
     }
-    s
+    if whole {
+        (s, saiife_touch::SHOWN_ALL)
+    } else {
+        (s, saiife_touch::SHOWN_PART)
+    }
+}
+
+/// The most chars one flagged path, reason or git-config path takes in a
+/// land summary.
+pub const MAX_ITEM: usize = 80;
+
+/// `s` in at most `max` chars (`max` >= 5): a longer one keeps its start
+/// and its end around an ASCII `...`.
+fn cap_middle(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let keep = max - 3;
+    let head = keep / 2;
+    let tail = keep - head;
+    let mut out: String = s.chars().take(head).collect();
+    out.push_str("...");
+    out.extend(s.chars().skip(n - tail));
+    out
 }
 
 /// The fields a `land` touch binds (plan 26's reserved names).
@@ -807,8 +872,9 @@ impl Lands {
                 i = id.as_str()
             )));
         }
-        let summary = summary_with(id, &land, &git);
+        let (summary, shown) = summary_with(id, &land, &git);
         let mut fields = fields(id, &cached.base, &land);
+        fields.insert(saiife_touch::SHOWN.into(), shown.into());
         if !git.is_empty() {
             fields.insert("git_config".into(), "allowed".into());
         }
@@ -1196,8 +1262,9 @@ impl Lands {
             review::escape(remote)
         );
         if summary.chars().count() > MAX_SUMMARY {
-            summary = summary.chars().take(MAX_SUMMARY - 1).collect();
-            summary.push('\u{2026}');
+            // ASCII "...": every signed summary stays in the showable set.
+            summary = summary.chars().take(MAX_SUMMARY - 3).collect();
+            summary.push_str("...");
         }
         let fields = BTreeMap::from([
             ("repo".to_string(), rec.repo.clone()),
@@ -1298,8 +1365,8 @@ impl Lands {
         };
         let mut d = review::escape(detail);
         if d.chars().count() > MAX_SUMMARY {
-            d = d.chars().take(MAX_SUMMARY - 1).collect();
-            d.push('\u{2026}');
+            d = d.chars().take(MAX_SUMMARY - 3).collect();
+            d.push_str("...");
         }
         let mut r = self.record(&ctx, "push", &req.id, Some(req.owner));
         if !ok {

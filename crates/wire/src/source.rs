@@ -1,6 +1,6 @@
 //! The box source seam: what the Workspace can see and do with boxes.
 
-use saiife_touch::{ActionRecord, TouchClass, TouchEvidence};
+use saiife_touch::{ActionRecord, SignedAction, TouchClass, TouchEvidence};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -198,6 +198,15 @@ pub struct PendingView {
     pub short_code: String,
     pub created_at: u64,
     pub expires_at: u64,
+    /// CLI-T7: the challenge's preimage, for the app to rebuild the
+    /// challenge and show the action it signs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<SignedAction>,
+    /// Whether the app may show and sign this action: a land whose record
+    /// is `ActionRecord::signable`; the daemon refuses an app-key touch when
+    /// false.
+    #[serde(default)]
+    pub app_signable: bool,
 }
 
 impl PendingAction {
@@ -216,6 +225,10 @@ impl PendingAction {
             short_code: saiife_touch::short_code(&ch),
             created_at: self.created_at,
             expires_at: self.record.expires_at,
+            action: Some(self.record.signed_action()),
+            // The app key touches a land only (a push needs the machine
+            // or the browser).
+            app_signable: self.class == TouchClass::Land && self.record.signable(),
         }
     }
 }
@@ -625,5 +638,23 @@ mod tests {
             "9759e53f34fc0f4308fe8e0d10a32b4bd0e0d85365c969948afca55866496db6"
         );
         assert_eq!(v.short_code, "918949");
+        // Without `shown = all` nothing is app-signable (M4, an allowlist).
+        assert!(!p.record.signable());
+        let mut p = p;
+        p.record
+            .fields
+            .insert(saiife_touch::SHOWN.into(), saiife_touch::SHOWN_ALL.into());
+        let v = p.view();
+        // Signable text, but not a land: the app key cannot touch it.
+        assert!(p.record.signable());
+        assert!(!v.app_signable);
+        // The same record as a land: the app may sign it.
+        let mut land = p.clone();
+        land.class = TouchClass::Land;
+        land.record.class = TouchClass::Land;
+        assert!(land.view().app_signable);
+        // A land whose text the app cannot show: not app-signable.
+        land.record.summary = "main \u{2190} feature".into();
+        assert!(!land.view().app_signable);
     }
 }

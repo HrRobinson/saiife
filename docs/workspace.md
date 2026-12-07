@@ -262,7 +262,8 @@ Every change from the page is recorded by the daemon: reorder, stop, pause,
 discard, spawn, lockdown on and so on. Each record has the device id and
 `via`: `"local"` for the localhost page, `"hub"` for a frame that came over
 the hub. A frame that needed a touch also carries a `touch` object: the
-credential, `uv`, the challenge and the signature, with `via: "web"`, so
+credential, `uv`, the challenge and the signature, with `via: "web"` (or
+`via: "app"` for a touch signed by the phone app's touch key), so
 `saiife audit verify` and an auditor can check it. A frame covered by a
 steer window has `window: true` instead. A frame refused after its
 signature checked out is recorded with the rule that refused it. A frame from

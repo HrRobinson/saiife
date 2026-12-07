@@ -558,12 +558,14 @@ async fn cold_call_refreshes_then_sends() {
 
 #[tokio::test]
 async fn cached_token_reused_until_ttl() {
-    // 61 s lifetime, refreshed 60 s early: fresh for one second.
-    let w = world(|s| s.expires_in = Some(61)).await;
+    // 91 s lifetime, refreshed 60 s early: fresh for 31 s, so the reuse
+    // check holds on a loaded machine. The cache reads the real clock
+    // (std Instant), so the expiry check waits past the threshold.
+    let w = world(|s| s.expires_in = Some(91)).await;
     assert_eq!(status(&w.call().await), 200);
     assert_eq!(status(&w.call().await), 200);
     assert_eq!(w.posts().len(), 1);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(Duration::from_millis(31_100)).await;
     assert_eq!(status(&w.call().await), 200);
     assert_eq!(w.posts().len(), 2);
     let api = w.api();

@@ -502,6 +502,40 @@ async fn refused_passkey_keeps_its_rule_over_the_hub() {
     assert_eq!(a["ok"], true, "{a}");
 }
 
+/// `app_key` and `read_key` pass the hub whitelist; the daemon refuses junk
+/// ones and the offer stays open. An unknown key still closes the session.
+#[tokio::test]
+async fn app_and_read_keys_pass_the_hub_whitelist() {
+    let (w, _hub, mut c) = up().await;
+    let (pair_id, secret) = offer(&w).await;
+    let d = TestDevice::generate();
+    for (i, key) in ["app_key", "read_key"].into_iter().enumerate() {
+        let mut req = pair_request(&pair_id, &secret, &d);
+        req.as_object_mut().unwrap().insert(
+            key.into(),
+            json!({"public_key": "AA", "credential_id": "AA",
+                   "pop_sig": "AA", "device_sig": "AA"}),
+        );
+        let s = format!("k{i}");
+        let mut bc = c.pair_session(&w, &s, &pair_id).await;
+        let a = c.ask(&s, &mut bc, req).await;
+        assert_eq!(a["ok"], false, "{a}");
+        assert!(a["message"].is_string(), "{a}");
+    }
+    let mut req = pair_request(&pair_id, &secret, &d);
+    req.as_object_mut()
+        .unwrap()
+        .insert("write_key".into(), json!({}));
+    let mut bc = c.pair_session(&w, "k9", &pair_id).await;
+    c.refused("k9", &mut bc, req).await;
+    // The offer is still open.
+    let mut bc = c.pair_session(&w, "k10", &pair_id).await;
+    let a = c
+        .ask("k10", &mut bc, pair_request(&pair_id, &secret, &d))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+}
+
 #[tokio::test]
 async fn bad_seal_drops_the_session_not_the_link() {
     let (w, hub, mut c) = up().await;
