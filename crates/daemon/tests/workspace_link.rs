@@ -1346,6 +1346,8 @@ async fn no_seal_for_an_offer_that_holds_a_request() {
         label: "phone".into(),
         proof: b64::enc(&pair::proof(&o.secret, &o.pair_id, &pubkey)),
         passkey: None,
+        app_key: None,
+        read_key: None,
     };
     ws.finish_pair(&req, now).unwrap();
     let a = sign(&mut link, seal).await;
