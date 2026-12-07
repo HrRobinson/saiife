@@ -68,7 +68,7 @@ mod imp {
         .enumerate()
         .map(|(i, d)| {
             json!({
-                "path": opt(d, "path"), "readonly": false, "direct": false, "iommu": false,
+                "path": opt(d, "path"), "readonly": opt(d, "readonly") == Some("on"), "direct": false, "iommu": false,
                 "num_queues": 1, "queue_size": 128, "vhost_user": false, "vhost_socket": null,
                 "rate_limit_group": null, "rate_limiter_config": null, "id": format!("_disk{i}"),
                 "disable_io_uring": false, "disable_aio": false, "pci_segment": 0,

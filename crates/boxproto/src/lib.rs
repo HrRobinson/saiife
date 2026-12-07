@@ -1,6 +1,7 @@
 //! The box guest protocol shared by the host and the guest agent. Tokio-free by design.
 #![forbid(unsafe_code)]
 
+pub mod calc;
 pub mod delta;
 pub mod frame;
 pub mod launch;

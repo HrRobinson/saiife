@@ -33,6 +33,10 @@ pub enum ImageAction {
         /// recipe section on for this build; it must be pinned. Repeatable.
         #[arg(long = "with", value_name = "AGENT")]
         with: Vec<String>,
+        /// Build the Data Shield calculator image instead: no coding agent,
+        /// no network; signed and published by the owner. Not with --with.
+        #[arg(long)]
+        shield: bool,
     },
     /// Put a built image into the daemon's store (`<path>` is the
     /// `base-<sha256>.raw`; its `.json` manifest and any `.vmlinuz` are
@@ -54,6 +58,15 @@ pub enum ImageAction {
         /// The image id (`base-<sha256>`).
         #[arg(value_name = "ID")]
         image: String,
+    },
+    /// Sign an image's manifest with the owner's ed25519 key (plan 52, D52-1).
+    #[command(hide = true)]
+    Sign {
+        /// The `base-<sha256>.raw`; its `.json` manifest beside it is rewritten.
+        path: PathBuf,
+        /// The raw 32-byte ed25519 seed, a regular file with mode 0600.
+        #[arg(long)]
+        key: PathBuf,
     },
     /// Remove an image no box uses and that is not the default.
     Rm {
@@ -85,7 +98,122 @@ pub fn run(_config: Option<&std::path::Path>, _action: ImageAction) -> Result<()
 pub fn run(config: Option<&std::path::Path>, action: ImageAction) -> Result<(), Fail> {
     match action {
         ImageAction::Build { .. } => imp::run(config, action),
+        ImageAction::Sign { path, key } => sign_cmd::run(&path, &key),
         other => store::run(config, other),
+    }
+}
+
+/// `sign`: the owner's signing command (plan 52 Task 5). Local files only.
+#[cfg(target_os = "linux")]
+mod sign_cmd {
+    use super::Fail;
+    use crate::text::sanitize;
+    use saiife_boxhost::image::{sign, Manifest};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+    use zeroize::Zeroize;
+
+    const MANIFEST_MAX_BYTES: u64 = 1 << 20;
+
+    fn open_plain(p: &Path, what: &str) -> Result<std::fs::File, Fail> {
+        let shown = sanitize(&p.display().to_string());
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(p)
+            .map_err(|e| match e.raw_os_error() {
+                Some(libc::ELOOP) => Fail::Refused(format!(
+                    "the {what} {shown} is a symlink; give the file itself"
+                )),
+                _ => Fail::Refused(format!("cannot open the {what} {shown}: {e}")),
+            })?;
+        let m = f
+            .metadata()
+            .map_err(|e| Fail::Refused(format!("{shown}: {e}")))?;
+        if !m.file_type().is_file() {
+            return Err(Fail::Refused(format!(
+                "the {what} {shown} is not a regular file"
+            )));
+        }
+        Ok(f)
+    }
+
+    /// The 32-byte seed: a regular file, no group or other permission bit.
+    fn read_seed(p: &Path) -> Result<[u8; 32], Fail> {
+        let shown = sanitize(&p.display().to_string());
+        let f = open_plain(p, "key file")?;
+        let m = f
+            .metadata()
+            .map_err(|e| Fail::Refused(format!("{shown}: {e}")))?;
+        if m.mode() & 0o077 != 0 {
+            return Err(Fail::Refused(format!(
+                "the key file {shown} is accessible to others (mode {:04o}); chmod 600 it",
+                m.mode() & 0o7777
+            )));
+        }
+        let mut buf = Vec::with_capacity(33);
+        let r = f.take(33).read_to_end(&mut buf);
+        let out = match r {
+            Ok(_) if buf.len() == 32 => {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&buf);
+                Ok(seed)
+            }
+            Ok(_) => Err(Fail::Refused(format!(
+                "the key file {shown} must be exactly 32 bytes (a raw ed25519 seed)"
+            ))),
+            Err(e) => Err(Fail::Refused(format!("the key file {shown}: {e}"))),
+        };
+        buf.zeroize();
+        out
+    }
+
+    pub(super) fn run(path: &Path, key: &Path) -> Result<(), Fail> {
+        let shown = sanitize(&path.display().to_string());
+        if path.extension().and_then(|e| e.to_str()) != Some("raw") {
+            return Err(Fail::Refused(format!("{shown} is not a .raw image")));
+        }
+        let json_path = path.with_extension("json");
+        let mut seed = read_seed(key)?;
+        let result = (|| {
+            let mut text = String::new();
+            open_plain(&json_path, "manifest")?
+                .take(MANIFEST_MAX_BYTES + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| Fail::Refused(format!("the manifest: {e}")))?;
+            if text.len() as u64 > MANIFEST_MAX_BYTES {
+                return Err(Fail::Refused("the manifest is too large".into()));
+            }
+            let mut m = Manifest::parse(&text).map_err(Fail::Refused)?;
+            sign::sign(&mut m, &seed);
+            let id = sign::key_id(&sign::public_key(&seed));
+            let json = m.to_json();
+            Manifest::parse(&json).map_err(Fail::Refused)?;
+            let dir = json_path.parent().filter(|d| !d.as_os_str().is_empty());
+            let name = json_path.file_name().unwrap_or_default().to_string_lossy();
+            let tmp = dir
+                .unwrap_or(Path::new("."))
+                .join(format!(".{name}.sign.tmp"));
+            let wrote = (|| -> std::io::Result<()> {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o644)
+                    .open(&tmp)?;
+                f.write_all(json.as_bytes())?;
+                f.sync_all()?;
+                std::fs::rename(&tmp, &json_path)
+            })();
+            if let Err(e) = wrote {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Fail::Failed(format!("writing the manifest: {e}")));
+            }
+            Ok(id)
+        })();
+        seed.zeroize();
+        outln!("signed {shown} with key {}", result?);
+        Ok(())
     }
 }
 
@@ -208,7 +336,9 @@ mod store {
                 outln!("removed {}", sanitize(&image));
                 Ok(())
             }
-            ImageAction::Build { .. } => Err(Fail::Failed("not a store command".into())),
+            ImageAction::Build { .. } | ImageAction::Sign { .. } => {
+                Err(Fail::Failed("not a store command".into()))
+            }
         }
     }
 
@@ -337,7 +467,7 @@ mod imp {
     use saiife_boxhost::bake::{self, BakeInputs};
     use saiife_boxhost::image::{
         self, ubuntu, AgentKind, Manifest, ManifestBoot, ManifestPackage, ManifestPin,
-        ManifestUbuntu, ManifestVmm, Recipe,
+        ManifestUbuntu, ManifestVmm, Recipe, RecipeKind,
     };
     use saiife_boxhost::layout::Layout;
     use saiife_boxhost::pins;
@@ -359,7 +489,6 @@ mod imp {
     const MAX_ACTUAL_BYTES: u64 = 5 << 30;
     const BASE_VIRTUAL_GIB: u64 = 10;
     const SOCK_MAX: usize = 100;
-    const KERNEL_CMDLINE: &str = "console=ttyS0 root=/dev/vda1 rw quiet";
     const KEYRING: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../assets/box/ubuntu-cloudimage-keyring.gpg"
@@ -400,6 +529,8 @@ mod imp {
         pub cache: PathBuf,
         pub saiife_bin: PathBuf,
         pub direct_kernel: bool,
+        /// The agent image, or the Data Shield calculator image (`--shield`).
+        pub kind: RecipeKind,
         /// `--with`: the optional agents turned on for this build (D9).
         pub with: Vec<AgentKind>,
         pub vmm: PathBuf,
@@ -434,6 +565,7 @@ mod imp {
             saiife_bin,
             direct_kernel,
             with,
+            shield,
         } = action
         else {
             return Err(Fail::Failed("not a build".into()));
@@ -444,6 +576,17 @@ mod imp {
             .map(|a| parse_with(a))
             .collect::<Result<Vec<_>, _>>()
             .map_err(failed)?;
+        let kind = if shield {
+            RecipeKind::Shield
+        } else {
+            RecipeKind::Agent
+        };
+        if shield && !with.is_empty() {
+            return Err(Fail::Refused(
+                "--shield builds the calculator image, which has no agent; it cannot be combined with --with"
+                    .into(),
+            ));
+        }
         let home = abs_env("HOME");
         let cache_home = abs_env("XDG_CACHE_HOME")
             .or_else(|| home.as_ref().map(|h| h.join(".cache")))
@@ -464,6 +607,7 @@ mod imp {
         let recipe_text = match &recipe {
             Some(p) => fs::read_to_string(p)
                 .map_err(|e| failed(format!("cannot read the recipe {}: {e}", p.display())))?,
+            None if shield => image::SHIELD_RECIPE.to_string(),
             None => image::DEFAULT_RECIPE.to_string(),
         };
         let saiife_bin = match saiife_bin {
@@ -507,6 +651,7 @@ mod imp {
             cache,
             saiife_bin,
             direct_kernel,
+            kind,
             with,
             vmm,
             keyring,
@@ -528,6 +673,9 @@ mod imp {
         let done = build(&tools, &b, actual_size).map_err(failed)?;
         let raw = sanitize(&done.raw.display().to_string());
         outln!("image {}", sanitize(&done.id));
+        if shield {
+            outln!("  a Data Shield calculator image (shield image): no agent, no network");
+        }
         outln!("  {raw}");
         outln!("  {}", sanitize(&done.manifest.display().to_string()));
         outln!("next: saiife box image import {raw}");
@@ -587,14 +735,15 @@ mod imp {
         check_saiife_bin(&b.saiife_bin)?;
         check_vmm(b)?;
         let ubuntu_img = ubuntu::fetch_verified(tools, &b.cache, &recipe, &b.keyring)?;
-        let claude_bin = b.cache.join(format!("claude-{}", recipe.claude.sha256));
-        pins::fetch(
-            tools,
-            &recipe.claude.url,
-            &recipe.claude.sha256,
-            &claude_bin,
-            0o755,
-        )?;
+        // the calculator image has no Claude Code to download
+        let claude_bin = match b.kind {
+            RecipeKind::Agent => {
+                let p = b.cache.join(format!("claude-{}", recipe.claude.sha256));
+                pins::fetch(tools, &recipe.claude.url, &recipe.claude.sha256, &p, 0o755)?;
+                p
+            }
+            RecipeKind::Shield => PathBuf::new(),
+        };
         let agents = fetch_agents(tools, b, &recipe)?;
         let work = work_dir(b, &out);
         fs::DirBuilder::new()
@@ -789,7 +938,10 @@ mod imp {
     }
 
     fn load_recipe(b: &Build) -> Result<Recipe, String> {
-        let mut r = image::parse_recipe_with(&b.recipe_text, &b.with)?;
+        let mut r = match b.kind {
+            RecipeKind::Agent => image::parse_recipe_with(&b.recipe_text, &b.with)?,
+            RecipeKind::Shield => Recipe::parse_kind(RecipeKind::Shield, &b.recipe_text)?,
+        };
         r.direct_kernel |= b.direct_kernel;
         Ok(r)
     }
@@ -869,9 +1021,10 @@ mod imp {
         )?;
         let seed = work.join("seed.img");
         let payload = work.join("payload.img");
-        let user_data = bake::render_user_data(bake::USER_DATA_TMPL, bake::BAKE_SCRIPT);
+        let user_data = bake::render_user_data(bake::USER_DATA_TMPL, bake::bake_script(b.kind));
         bake::make_seed(tools, &seed, &user_data)?;
         let inputs = BakeInputs {
+            kind: b.kind,
             saiife_bin: b.saiife_bin.clone(),
             claude_bin: claude_bin.to_path_buf(),
             guest_assets: b.guest_assets.clone(),
@@ -917,7 +1070,7 @@ mod imp {
             ManifestBoot::Kernel {
                 kernel: format!("{id}.vmlinuz"),
                 sha256: kernel_sha,
-                cmdline: KERNEL_CMDLINE.into(),
+                cmdline: bake::kernel_cmdline(b.kind),
             }
         } else {
             ManifestBoot::Firmware
@@ -953,8 +1106,7 @@ mod imp {
                 sha256: recipe.claude.sha256.clone(),
             },
             agents: manifest_agents(recipe),
-            // the bake always installs Claude Code's managed settings (FU2)
-            capabilities: vec![saiife_boxhost::image::CLAUDE_MANAGED_SETTINGS.into()],
+            capabilities: bake::capabilities(b.kind),
             packages,
             images: recipe.images.clone(),
             boot,

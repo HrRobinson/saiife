@@ -156,9 +156,34 @@ test("diff render keeps hostile text inert", () => {
   // The OSC 52 sequence becomes visible escapes.
   assert.ok(t.some((x) => x.includes("⟨ESC⟩]52;c;ZXZpbA==⟨U+0007⟩ a clipboard attempt")), t.join("|"));
   assert.ok(!t.some((x) => /[\x00-\x08\x0b-\x1f\x7f]/.test(x)), "no raw control reaches the page");
-  // No element but the renderer's own, no link, no attribute but class.
-  for (const tag of tags(r.nodes)) assert.ok(["section", "h3", "div", "pre", "span", "p"].includes(tag), tag);
-  for (const n of r.nodes) walk(n, (x) => { if (x.attrs) for (const k of Object.keys(x.attrs)) assert.equal(k, "class"); });
+  // No element but the renderer's own, no link, no attribute but the
+  // renderer's own: class, and the hunk scroller's a11y attributes.
+  for (const tag of tags(r.nodes)) assert.ok(["section", "h2", "div", "pre", "span", "p"].includes(tag), tag);
+  const ATTRS = ["class", "id", "tabindex", "role", "aria-label", "aria-labelledby", "aria-hidden"];
+  for (const n of r.nodes) walk(n, (x) => { if (x.attrs) for (const k of Object.keys(x.attrs)) assert.ok(ATTRS.includes(k), k); });
+  // A file is one region labelled by its heading.
+  for (const sec of r.nodes) {
+    if (sec.tag !== "section") continue;
+    assert.equal(sec.attrs.role, "region");
+    const head = sec.children[0];
+    assert.equal(head.tag, "h2");
+    assert.equal(sec.attrs["aria-labelledby"], head.attrs.id);
+  }
+  // A hunk is a labelled group the keyboard can scroll; its label is the
+  // escaped path, as text.
+  const hunks = [];
+  for (const n of r.nodes) walk(n, (x) => { if (x.attrs && x.attrs.class === "hunk") hunks.push(x); });
+  assert.ok(hunks.length > 0);
+  for (const hk of hunks) {
+    assert.equal(hk.attrs.tabindex, "0");
+    assert.equal(hk.attrs.role, "group");
+    assert.ok(hk.attrs["aria-label"].startsWith("Changes in "), hk.attrs["aria-label"]);
+  }
+  assert.ok(hunks.some((x) => x.attrs["aria-label"] === "Changes in <img src=x onerror=alert(1)>.md (new)"));
+  // Line numbers are hidden from screen readers; the change text is not.
+  let hidden = 0;
+  for (const n of r.nodes) walk(n, (x) => { if (x.attrs && x.attrs["aria-hidden"] === "true") { hidden++; assert.ok(/^[ 0-9]+$/.test(texts([x]).join("")), texts([x]).join("")); } });
+  assert.ok(hidden > 0);
   // The headerless lines of big.rs are still shown.
   assert.ok(t.some((x) => x.includes("generated_line_1")));
   assert.equal(r.shownLines, 4);

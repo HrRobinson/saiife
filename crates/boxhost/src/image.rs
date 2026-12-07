@@ -5,6 +5,7 @@ pub use saiife_boxes::template::AgentKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod sign;
 pub mod store;
 pub mod ubuntu;
 
@@ -58,6 +59,72 @@ pub const DEFAULT_IMAGE_HINT: &str =
     "make one with \"saiife box image build\", then \"saiife box image import --default <path>\"";
 
 pub const DEFAULT_RECIPE: &str = include_str!("../../../assets/box/recipe.toml");
+
+/// The Data Shield calculator image's recipe (plan 52): no agent sections.
+pub const SHIELD_RECIPE: &str = include_str!("../../../assets/shield/recipe.toml");
+
+/// Which image a recipe builds: the coding-agent box image, or the Data
+/// Shield calculator image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipeKind {
+    Agent,
+    Shield,
+}
+
+/// A shield recipe: the Ubuntu pin, the packages and the boot mode only. A
+/// `[claude]`, `[codex]`, `[gemini]` or `[images]` section is an unknown
+/// field and refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawShieldRecipe {
+    ubuntu: RawUbuntu,
+    packages: RawPackages,
+    boot: RawBoot,
+}
+
+impl Recipe {
+    /// Parses a recipe of the given kind. A shield recipe has no agent
+    /// sections, pulls no images, must boot a direct kernel (its command
+    /// line is the manifest's), and its `claude` is fixed at `none`.
+    pub fn parse_kind(kind: RecipeKind, text: &str) -> Result<Recipe, String> {
+        match kind {
+            RecipeKind::Agent => parse_recipe(text),
+            RecipeKind::Shield => parse_shield_recipe(text),
+        }
+    }
+}
+
+fn parse_shield_recipe(text: &str) -> Result<Recipe, String> {
+    let raw: RawShieldRecipe = toml::from_str(text).map_err(|e| format!("recipe: {e}"))?;
+    if !is_sha256(&raw.ubuntu.sha256) {
+        return Err("ubuntu.sha256 must be 64 lowercase hex".into());
+    }
+    if raw.ubuntu.release.is_empty() {
+        return Err("ubuntu.release must not be empty".into());
+    }
+    for p in &raw.packages.apt {
+        if !valid_apt_name(p) {
+            return Err(format!("packages.apt: bad package name {p:?}"));
+        }
+    }
+    if !raw.boot.direct_kernel {
+        return Err("boot.direct_kernel must be true in a shield recipe".into());
+    }
+    Ok(Recipe {
+        ubuntu_release: raw.ubuntu.release,
+        ubuntu_sha256: raw.ubuntu.sha256,
+        packages: raw.packages.apt,
+        images: Vec::new(),
+        claude: ClaudePin {
+            version: "none".into(),
+            url: "none".into(),
+            sha256: "none".into(),
+        },
+        direct_kernel: true,
+        codex: None,
+        gemini: None,
+    })
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -414,9 +481,19 @@ pub const MANIFEST_AGENTS: [&str; 3] = ["codex", "gemini", "node"];
 pub const CLAUDE_MANAGED_SETTINGS: &str = "claude_managed_settings";
 
 /// The values of `Manifest::capabilities` this saiife knows.
-pub const MANIFEST_CAPABILITIES: [&str; 1] = [CLAUDE_MANAGED_SETTINGS];
+pub const MANIFEST_CAPABILITIES: [&str; 2] = [CLAUDE_MANAGED_SETTINGS, SHIELD_CALC];
+
+/// The capability of a Data Shield calculator image (plan 52, R52-1): it
+/// boots only a calculator VM (`VmSpec.data`), never a coding agent. Its
+/// manifest has no Claude Code (`claude` is `none`/`none`) and no agents.
+pub const SHIELD_CALC: &str = "shield-calc";
 
 impl Manifest {
+    /// Whether this is a calculator image (carries [`SHIELD_CALC`]).
+    pub fn is_shield_calc(&self) -> bool {
+        self.capabilities.iter().any(|c| c == SHIELD_CALC)
+    }
+
     /// The agents a box on this image can run (D10, FU2): Claude Code when
     /// its managed settings are baked in, Codex when baked in, Gemini only
     /// with its Node runtime.
@@ -464,14 +541,43 @@ impl Manifest {
         if m.id != image_id(&m.sha256) {
             return Err("manifest id does not match its sha256".into());
         }
-        let digests = [
+        let shield = m.is_shield_calc();
+        if shield {
+            if m.capabilities.iter().any(|c| c == CLAUDE_MANAGED_SETTINGS) {
+                return Err(format!(
+                    "manifest capabilities: {SHIELD_CALC} cannot be combined with {CLAUDE_MANAGED_SETTINGS}"
+                ));
+            }
+            if !m.agents.is_empty() {
+                return Err(format!(
+                    "manifest agents: a {SHIELD_CALC} image carries no agent"
+                ));
+            }
+        }
+        // A calculator image has no Claude Code: `none`/`none`, and only
+        // with the capability (R52-6: a shield manifest with a real pin is
+        // refused).
+        let claude_none = m.claude.version == "none" && m.claude.sha256 == "none";
+        if shield && !claude_none {
+            return Err(format!(
+                "manifest claude: a {SHIELD_CALC} image carries no Claude Code (none/none)"
+            ));
+        }
+        if claude_none && !shield {
+            return Err(format!(
+                "manifest claude: none is only for a {SHIELD_CALC} image"
+            ));
+        }
+        let mut digests = vec![
             ("recipe_sha256", &m.recipe_sha256),
             ("ubuntu.image_sha256", &m.ubuntu.image_sha256),
             ("vmm.ch_sha256", &m.vmm.ch_sha256),
             ("vmm.fw_sha256", &m.vmm.fw_sha256),
             ("saiife.sha256", &m.saiife.sha256),
-            ("claude.sha256", &m.claude.sha256),
         ];
+        if !(shield && claude_none) {
+            digests.push(("claude.sha256", &m.claude.sha256));
+        }
         for (field, v) in digests {
             if !is_sha256(v) {
                 return Err(format!("manifest {field} must be 64 lowercase hex"));
@@ -492,7 +598,7 @@ impl Manifest {
         for c in &m.capabilities {
             if !MANIFEST_CAPABILITIES.contains(&c.as_str()) {
                 return Err(format!(
-                    "manifest capabilities: unknown capability {c:?} (want {CLAUDE_MANAGED_SETTINGS})"
+                    "manifest capabilities: unknown capability {c:?} (want {CLAUDE_MANAGED_SETTINGS} or {SHIELD_CALC})"
                 ));
             }
         }
@@ -538,6 +644,45 @@ pub(crate) mod tests {
         assert!(!DEFAULT_IMAGE_HINT.contains("not in this build"));
         assert!(DEFAULT_IMAGE_HINT.contains("saiife box image build"));
         assert!(DEFAULT_IMAGE_HINT.contains("saiife box image import --default <path>"));
+    }
+
+    #[test]
+    fn shield_recipe_parses() {
+        let r = Recipe::parse_kind(RecipeKind::Shield, SHIELD_RECIPE).unwrap();
+        assert_eq!(r.packages, vec!["socat", "ca-certificates"]);
+        assert!(r.direct_kernel);
+        assert!(r.images.is_empty() && r.codex.is_none() && r.gemini.is_none());
+        assert_eq!(
+            r.claude,
+            ClaudePin {
+                version: "none".into(),
+                url: "none".into(),
+                sha256: "none".into()
+            }
+        );
+        let agent = Recipe::parse_kind(RecipeKind::Agent, DEFAULT_RECIPE);
+        assert_eq!(agent, parse_recipe(DEFAULT_RECIPE));
+        // the same ubuntu pin as the agent image
+        let a: toml::Value = toml::from_str(DEFAULT_RECIPE).unwrap();
+        let s: toml::Value = toml::from_str(SHIELD_RECIPE).unwrap();
+        assert_eq!(a["ubuntu"], s["ubuntu"]);
+        // an agent section, an image pull, or firmware boot is refused
+        for extra in [
+            "\n[claude]\nversion = \"1\"\nurl = \"u\"\nsha256 = \"s\"\n",
+            "\n[codex]\nenabled = false\n",
+            "\n[gemini]\nenabled = false\n",
+            "\n[images]\npull = []\n",
+        ] {
+            let t = format!("{SHIELD_RECIPE}{extra}");
+            assert!(
+                Recipe::parse_kind(RecipeKind::Shield, &t).is_err(),
+                "{extra}"
+            );
+        }
+        let fw = SHIELD_RECIPE.replace("direct_kernel = true", "direct_kernel = false");
+        assert!(Recipe::parse_kind(RecipeKind::Shield, &fw).is_err());
+        // and the agent parser still refuses the shield recipe (no [claude])
+        assert!(parse_recipe(SHIELD_RECIPE).is_err());
     }
 
     fn hex(c: char) -> String {
@@ -964,6 +1109,50 @@ pub(crate) mod tests {
         bad.capabilities.push("root_shell".into());
         let e = Manifest::parse(&bad.to_json()).unwrap_err();
         assert!(e.contains("unknown capability \"root_shell\""), "{e}");
+    }
+
+    /// Plan 52: the calculator image's manifest.
+    #[test]
+    fn shield_manifest_parses() {
+        let mut m = manifest();
+        m.capabilities = vec![SHIELD_CALC.into()];
+        m.claude = ManifestPin {
+            version: "none".into(),
+            sha256: "none".into(),
+        };
+        let back = Manifest::parse(&m.to_json()).unwrap();
+        assert_eq!(back, m);
+        assert!(back.is_shield_calc());
+        assert!(back.agent_names().is_empty());
+        // `none` without the capability is refused
+        let mut bad = manifest();
+        bad.claude = m.claude.clone();
+        assert!(Manifest::parse(&bad.to_json()).is_err());
+        // the capability with managed settings is refused
+        let mut bad = m.clone();
+        bad.capabilities.push(CLAUDE_MANAGED_SETTINGS.into());
+        assert!(Manifest::parse(&bad.to_json()).is_err());
+        // so is the capability with an agent
+        let mut bad = m.clone();
+        bad.agents.insert(
+            "codex".into(),
+            ManifestPin {
+                version: "1".into(),
+                sha256: hex('7'),
+            },
+        );
+        assert!(Manifest::parse(&bad.to_json()).is_err());
+        // a shield image with a real claude pin (R52-6) or a bad digest is
+        // refused
+        let mut bad = m.clone();
+        bad.claude = manifest().claude;
+        let e = Manifest::parse(&bad.to_json()).unwrap_err();
+        assert!(e.contains("none/none"), "{e}");
+        let mut bad = m;
+        bad.claude.sha256 = "xyz".into();
+        assert!(Manifest::parse(&bad.to_json()).is_err());
+        // an agent manifest is not a shield image
+        assert!(!manifest().is_shield_calc());
     }
 
     #[test]
