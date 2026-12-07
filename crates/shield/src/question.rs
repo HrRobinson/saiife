@@ -1180,7 +1180,8 @@ pub const MAX_ROW_ORDER_CHOICES: usize = 9;
 /// Identifier-class column; each as its alias if it has one, else its
 /// name, with `_` as a space. Implementer ruling: a name holding anything
 /// but letters and spaces is left out (a digit would read as a number when
-/// the order is added to the question). No duplicates (case ignored), at
+/// the order is added to the question), and so is one holding a number
+/// word, an ordinal or a month name (T9a review M1). No duplicates (case ignored), at
 /// most [`MAX_ROW_ORDER_CHOICES`].
 pub fn row_order_choices(schema: &Schema) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -1207,7 +1208,14 @@ pub fn row_order_choices(schema: &Schema) -> Vec<String> {
             if words.is_empty() || !words.chars().all(|x| x.is_alphabetic() || x == ' ') {
                 continue;
             }
-            if out.iter().any(|o| o.to_lowercase() == words.to_lowercase()) {
+            // T9a review M1: a word the literal pass reads as a value (a
+            // number word, an ordinal, a month name) would bind as a
+            // parameter, not name the column: left out.
+            let lower = words.to_lowercase();
+            let reads_as_value = lower.split(' ').any(|w| {
+                number_word(w) || ORDINAL_WORDS.contains(&w) || crate::lang::is_month_word(w)
+            });
+            if reads_as_value || out.iter().any(|o| o.to_lowercase() == lower) {
                 continue;
             }
             out.push(words);

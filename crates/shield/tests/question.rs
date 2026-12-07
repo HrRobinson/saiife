@@ -3680,3 +3680,55 @@ fn efter_januar_with_prompt_asks() {
     assert_eq!(written, "de 5 sidste");
     assert_eq!(choices[0], "issued");
 }
+
+/// T9a review M1: a column named like a value (a number word, an ordinal,
+/// a month) is no choice; M2: a multi-word choice binds through the
+/// answer as its words.
+#[test]
+fn row_order_choices_skip_value_words_and_bind_multi_word() {
+    let f = fx();
+    let mut s = order_schema(&f);
+    for (name, alias) in [
+        ("ten", None),
+        ("tre", None),
+        ("first_score", None),
+        ("januar", None),
+        ("may_total", None),
+        ("dec", None),
+        ("x_score", Some("andet")),
+    ] {
+        s.tables[1].columns.push(ColumnInfo {
+            name: name.into(),
+            ty: ColType::Real,
+            class: ColumnClass::Public,
+            alias: alias.map(str::to_string),
+        });
+    }
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Show the first 10 invoices",
+        Lang::En,
+        true,
+    ));
+    let choices = row_order(&d).1;
+    assert_eq!(choices, vec!["issued", "total", "betalt", "credit limit"]);
+    // "credit limit" (choice 4) reads back as `by credit limit`.
+    let o = ParamOptions {
+        lang: Some(Lang::En),
+        today: "2026-12-03".into(),
+        number_locale: None,
+        row_order_prompt: true,
+    };
+    let want = ready(run_rows(
+        &f,
+        &s,
+        "Show the first 10 invoices by credit limit",
+        Lang::En,
+        false,
+    ));
+    let got = ready(answer_row_order(d, 4, &o, &s, &f.lex, &none()).unwrap());
+    assert_eq!(got.text, want.text);
+    assert!(got.text.ends_with("by credit limit"), "{}", got.text);
+    assert_eq!(got.params, want.params);
+}

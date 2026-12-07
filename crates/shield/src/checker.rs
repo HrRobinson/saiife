@@ -133,7 +133,9 @@ pub fn check(
 
 /// The numbers of `question` the answer may repeat (R10): those outside
 /// every numeric parameter's span, read as written, and each numeric
-/// parameter's bound value.
+/// parameter's bound value. A quoted phrase's span (plan 49 T6 review M2)
+/// gives no number at all: its digits are text the method matched, not a
+/// value the answer may repeat.
 fn question_numbers(
     question: &str,
     lang: Lang,
@@ -155,6 +157,10 @@ fn question_numbers(
                 units: i128::from(*n),
                 scale: 0,
             },
+            Some(Bound::Phrase(_)) => {
+                numeric.push((*a, *b));
+                continue;
+            }
             _ => continue,
         };
         numeric.push((*a, *b));

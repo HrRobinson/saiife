@@ -1195,3 +1195,27 @@ fn none_mark_not_revealable() {
     assert!(!saiife_shield::template::is_none_mark("[none A]"));
     assert!(!saiife_shield::template::is_label("[none]"));
 }
+
+/// T9a review M3: a real value that reads `[none]` or `[ingen]` is a value
+/// like any other: it gets a label, is never printed, and stays apart
+/// from an empty cell's marker.
+#[test]
+fn literal_none_value_is_labelled() {
+    let m = [mcol("email", "customers.email")];
+    let t = parse_masked("{list(email)}", &["email"], &m).unwrap();
+    let r = rs(
+        &["email"],
+        vec![
+            vec![text("[none]")],
+            vec![CellValue::Null],
+            vec![text("[ingen]")],
+        ],
+    );
+    let f = fill(&t, &r, &[], Lang::En).unwrap();
+    assert_eq!(f.text, "- [hidden A]\n- [none]\n- [hidden B]");
+    assert_eq!(f.hidden.len(), 2);
+    assert_eq!(f.hidden[0].value.as_str(), "[none]");
+    assert_eq!(f.hidden[1].value.as_str(), "[ingen]");
+    let f = fill(&t, &r, &[], Lang::Da).unwrap();
+    assert_eq!(f.text, "- [skjult A]\n- [ingen]\n- [skjult B]");
+}

@@ -1388,3 +1388,57 @@ fn checker_passes_none_mark() {
     };
     assert!(check_text(&forged, "Total?", Lang::En).is_err());
 }
+
+/// Plan 49 T6 review M2: the digits inside a quoted phrase are no source
+/// the answer may repeat (the phrase is matched text, not a value).
+#[test]
+fn checker_ignores_numbers_inside_a_phrase() {
+    let q = "How many invoices have notes with '100 betalt 2025'?";
+    let at = q.find("100 betalt 2025").unwrap();
+    let spans = vec![("p1".to_string(), at, at + "100 betalt 2025".len())];
+    let ps = vec![Param {
+        name: "p1".into(),
+        ty: ParamType::Phrase,
+        bound: Some(Bound::Phrase("100 betalt 2025".into())),
+        display: "\"100 betalt 2025\"".into(),
+        role: None,
+    }];
+    let rs = ResultSet {
+        columns: vec!["n".into()],
+        rows: vec![vec![CellValue::Int(7)]],
+        truncated: false,
+        total_rows: None,
+        ms: 0,
+        row_band: "1-9".into(),
+        tie_at_cut: None,
+    };
+    let cols: Vec<String> = vec!["n".into()];
+    let mut schema = common::schema();
+    schema.tables[1]
+        .columns
+        .push(saiife_shield::schema::ColumnInfo {
+            name: "notes".into(),
+            ty: saiife_shield::schema::ColType::Text,
+            class: saiife_shield::schema::ColumnClass::FreeText,
+            alias: None,
+        });
+    let method = saiife_shield::sql::validate(
+        "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE :p1",
+        &schema,
+        &common::public(),
+        &ps,
+    )
+    .unwrap();
+    let run = |fixed: &str, spans: &[(String, usize, usize)]| {
+        let tpl = parse_template(&format!("{{int(n)}} invoices{fixed}."), &cols, &ps, 100).unwrap();
+        let f = fill(&tpl, &rs, &ps, Lang::En).unwrap();
+        check(&method, &tpl, &ps, &f, q, Lang::En, spans)
+    };
+    run("", &spans).unwrap();
+    for fixed in [" in 2025", " over 100"] {
+        let r = run(fixed, &spans).unwrap_err();
+        assert_eq!(r.class, ErrorClass::CheckFailed, "{fixed}");
+    }
+    // Without spans (a hand-built draft) the question reads as written.
+    run(" in 2025", &[]).unwrap();
+}
