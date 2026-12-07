@@ -207,6 +207,50 @@ Timings: calculate (every question that reached it, 233): p50 15.54 ms, p95 25.6
 
 (The 8 must-refuse `balance` cases stop at validation in 3 to 4 ms, except the `empty_for_key` one at 18.5 ms, which pulls the category's p50 down.) The two prompt columns count the typo and nickname "did you mean" answers, which were already there before plan 51.
 
+## Stage 1.5: plan 49 final measurement (plan 49 T11, 2026-12-07)
+
+Plan 49 (shield usability) is complete on `shield-p49-rest`: quoted phrases for free-text columns (T6, R49-2), up to three "did you mean" suggestions with a `more` cue, number and scale readings with a per-user remembered locale, year-less periods, the row-order prompt (T9, R49-1/3/5, O-2), hidden identifiers as `[hidden A]` labels with `[none]` for an empty cell (T8/T9a, R49-6) and the touch-gated reveal (T10; daemon only, it does not change bench numbers).
+
+**SMALL, three seeds (5 000 customers, release, oracle detector, careful fake planner):**
+
+| seed | questions | correct of answerable | hidden | must-refuse refused | withheld | refused | WRONG | LEAK |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 7 (gate) | 325 | 231 of 263 (88 %) | 9 | 62 of 62 (100 %) | 6 | 32 | 0 | 0 |
+| 11 | 325 | 231 of 263 (88 %) | 9 | 62 of 62 (100 %) | 6 | 32 | 0 | 0 |
+| 23 | 325 | 231 of 263 (88 %) | 9 | 62 of 62 (100 %) | 6 | 32 | 0 | 0 |
+
+The seeds change the data and the subjects (other names, cities and amounts), not the question shapes, so equal totals mean no shape depends on a lucky subject. Against the baselines: the original stub 73 %, the Task 1 move to the real plan 45 code 41 % (71 of 175), now 88 % (231 of 263).
+
+`gate.json` `min_correct` stays **231** (seed 7). It was 232 after T6 and went to 231 by the owner's ruling of 2026-12-04, caused only by moving the "efter januar" question from should-answer to must-refuse (T9a), not by weaker answers. The gate test and the CI command (`run --size small --seed 7 --gate crates/shield-bench/gate.json`) exit 0.
+
+Bench expectation changes in plan 49's last tasks (D5):
+
+- **T6 (`free_text`, `questions/phrases.rs`):** the four quoted free-text questions now expect an answer and are correct (`LIKE :pN` on `invoices.notes`, the reference a plain `LIKE` with the phrase escaped); the four unquoted forms carry no phrase and stay refused (D8). New `phrases` category: 6 answerable, all correct (`'…'`, `"…"` and `„…“` quotes; a `%` matched literally; a status word outside the quotes binds as the public status value), and 2 must-refuse, both `validate: param_misuse` (a phrase against the CPR column and against the email column: a phrase matches only a free-text column).
+- **T9a (`topn.rs`):** "Vis de 3 første byer efter januar" (topn_bound-20) moved from should-answer to must-refuse: a month after `by`/`efter` is a period value, not an order, so it is `ROW_ORDER_MISSING` (owner ruling: ask or refuse, never guess).
+- **T9a/T8:** 9 answers now print hidden identifiers as labels (`correct (hidden)`), 6 must-refuse CPR questions are `withheld` (the identifier never printed).
+
+Per category (seed 7), where anything is still refused:
+
+| category | n | correct | correct (hidden) | refused (correctly) | withheld | refused | top refusal reason |
+|---|---:|---:|---:|---:|---:|---:|---|
+| growth | 10 | 0 | 0 | 0 | 0 | 10 | planner: grammar: scalar subquery (10) |
+| rounding | 8 | 2 | 0 | 0 | 0 | 6 | planner: grammar: arithmetic with a literal (3) |
+| free_text | 8 | 4 | 0 | 0 | 0 | 4 | planner: cannot write a method (no text:notes parameter) (3) |
+| top_n | 12 | 2 | 7 | 0 | 0 | 3 | validate: param_misuse (3) |
+| units | 14 | 11 | 0 | 0 | 0 | 3 | validate: construct_not_allowed (3) |
+| averages | 10 | 8 | 0 | 0 | 0 | 2 | planner: grammar: date arithmetic (julianday) (2) |
+| shares | 10 | 8 | 0 | 0 | 0 | 2 | planner: grammar: join in scalar subquery (2) |
+| quarters | 20 | 14 | 0 | 5 | 0 | 1 | parameterize: bad literal (a period, ordinal or scale word next to a number it does not cover) (1) |
+| topn_bound | 20 | 9 | 0 | 10 | 0 | 1 | checker: check_failed (a number in the answer is not from the calculator) (1) |
+
+Every other category is fully correct (counts, date ranges, ambiguous numbers, number locale, names, typos, nicknames, single totals, balances, anti- and semi-joins, scalar comparisons, phrases).
+
+The top 5 remaining refusal reasons (share of 263 answerable): `planner: grammar: scalar subquery` 10 (4 %, all of growth); `planner: cannot write a method (no text:notes parameter)` 3 (1 %, the unquoted free-text forms, D8); `planner: grammar: arithmetic with a literal` 3 (1 %, rounding); `validate: construct_not_allowed` 3 (1 %, units); `validate: param_misuse` 3 (1 %, top_n). The grammar is now the main cost (growth and rounding); the name, number and period prompts cost nothing in this set.
+
+Local prompts the simulated coworker answered (seed 7): `did_you_mean` 44, `keep_name` 14, `pick` 6, `number_reading` 10, `period_year` 5, `scale_reading` 1.
+
+Timings (seed 7, ms per question): parameterize p50 0.59 / max 1.74; firewall out p50 1.59; validate p50 0.13; calculate (242 reached) p50 15.55, p95 25.66, max 31.14; fill and check p50 0.03; the whole Data Shield path p50 18.49, p95 28.32, max 33.91. Build at SMALL: snapshot 0.16 s, propose 0.18 s, lexicon 0.23 s, index 0.52 s, peak RSS 16 to 19 MiB per phase.
+
 ## The 5 restrictions that cost the most usability (SMALL)
 
 1. **Unknown-name handling (12 answerable questions, 7 %).** "Did you mean" misses letter transpositions (`Kirstensen`, `Lnidqvist`, `Crhistiansen`) and every nickname but one (`Lasse` → `Lars`). After that, the only way on is a `blind:name` touch, which cannot help a name that is in the data under another spelling. Cheapest fix: Damerau (transposition) distance in `did_you_mean`, a Danish and English nickname table in the lexicon, and offering the 3 closest names instead of one.

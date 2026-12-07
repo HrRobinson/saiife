@@ -66,7 +66,10 @@ The planner gets, and nothing else:
 - stand-in symbols;
 - the question with every name, ID and literal replaced by a typed parameter
   ("what does customer `:p1` (a customer key) owe, and is it over `:p2` (an
-  amount)?");
+  amount)?"). When the dataset has a free-text column, a phrase in quotes
+  (`'rykker sendt'`, `"…"`, `“…”`, `„…“`, `«…»`) becomes one `:pN` (a
+  phrase): it is bound locally and only filters that column as a
+  contains-match, a–z in any case;
 - category values from columns you marked `public`, only those that occur in at
   least k records;
 - a few synthetic sample rows built from the schema and the column classes,
@@ -147,9 +150,27 @@ offers to keep it as plain text, which takes a `blind:name` touch (see G1);
 the name then stays released for the session. Answer no and the question is
 refused, nothing sent.
 
-The rest of the ask: Pick lists,
-"did you mean" and the preview need a terminal; without one `ask` refuses (or,
-for the preview, takes `--yes`). `--yes` is refused for a dataset that requires
+A name that is not in the dataset but close to up to three names that are is
+offered as "did you mean": one name is a `(y/N)` question, two or three are a
+numbered list (Enter for none). A suggestion is used only when you pick it.
+
+Some questions can be read more than one way, and `ask` asks rather than
+guesses:
+
+- `10.000` or `10,000` with no language given: ten thousand or ten? After you
+  choose, `ask` offers to read numbers like this in the dataset from now on.
+  `saiife blind prefs number-locale <dataset> da|en|unset` sets or clears that
+  choice (`da`: `10.000` is ten thousand; `en`: it is ten). An explicit
+  `--lang` comes first, then your choice, then the dataset's `number_locale`.
+- One scale word for two numbers (`between 1 and 2 million`): both in
+  millions, or only the second?
+- A quarter or half-year with no year (`Q3`): the last one that has ended is
+  offered; type another year, or no.
+- `the first 10` with no order: pick the column to order by.
+
+The rest of the ask: Pick lists, these questions and the preview need a
+terminal; without one `ask` refuses with a count only (or, for the preview,
+takes `--yes`). `--yes` is refused for a dataset that requires
 the preview. A list answer is capped at 100 rows and says so ("showing 100 of
 2,314") above the method line. A question about a customer with no matching
 records is a refusal, never 0.
@@ -159,10 +180,95 @@ answered, 2 refused (a refusal, stop, firewall block or checker), 5 unavailable
 (daemon, vault, detector, Landlock, dataset refreshing or still opening, or not
 Linux).
 
-Exact mode never prints Identifier values. A method that would print one (an ID
-number, say) is refused with the code `identifier_output` and the reason "Data
-Shield doesn't show ID numbers. Revealing one needs a touch on your key." The
-touch-gated reveal comes in a later release.
+Exact mode never prints Identifier values. When a list would show a plain
+Identifier column (a name, an email), each distinct value is shown as a label
+instead: `[hidden A]` (Danish `[skjult A]`). A hidden cell that is empty or
+NULL shows `[none]` (`[ingen]`): that tells you the cell is empty, never a
+value. Anything else that would print an identifier (an ID number, a part of
+one) is refused with the code `identifier_output` and the reason "Data Shield
+doesn't show ID numbers. Revealing one needs a touch on your key." See
+[Hidden values](#hidden-values) for how to show one.
+
+When the method's order cuts a top-N list between two tied rows, the answer
+says so: "(the next row ties with row 3; the method's order cut the list
+here)".
+
+## Hidden values
+
+An answer that would print a plain Identifier column shows labels instead:
+
+- Each distinct value of a column gets a letter: `[hidden A]`, `[hidden B]`,
+  and so on (Danish `[skjult A]`). The same value shows the same letter.
+- An empty or NULL cell shows `[none]` (`[ingen]`). It has no letter, so
+  there is nothing to reveal.
+- The answer then prints a hint once:
+  `show a hidden value: saiife blind reveal <ask-id> <letter> (one touch per value)`.
+
+To see one value:
+
+```
+saiife blind reveal <ask-id> A     # one touch on your key (blind:show)
+```
+
+- Only the user who asked can reveal, and only on this machine. The value is
+  printed to your terminal and goes nowhere else: not to the planner, the
+  outbox, a log or a record.
+- Each value takes its own touch. Revealing `A` never reveals `B`.
+- An answer keeps its hidden values for 10 minutes after its last step (the
+  ask's lifetime). Then they are wiped from memory and `reveal` says "nothing
+  to reveal". Approving the method also ends the ask.
+- Each reveal is recorded as `blind_reveal {ask, dataset, column, label,
+  value_ref, touch}`. `value_ref` is a keyed hash of the value (16 bytes of
+  HMAC-SHA256 under the dataset's index key). Two reveals of the same value
+  link to each other locally; the record never holds the value.
+
+## Ask steps (wire)
+
+`blind.ask` and `blind.ask.answer` answer `{ask, step}`; `step` is JSON with a
+`kind`. Workspace screens build against this list. The kinds and shapes below
+are **stable**: a new field may be added, none is renamed or removed. Every
+string is for this machine's user only and is never logged. An answer that
+does not fit the step (wrong kind, a number past the list) is `bad_request`
+and leaves the ask at its step.
+
+| `kind` | Fields | Answer |
+|---|---|---|
+| `pick` | `word`, `written`, `candidates: [{n, label}]`, `too_many` | `{"pick": n}`; 0 is none of these |
+| `did_you_mean` | `word`, `written`, `suggestions: [{n, label}]` (1 to 3), `more` | `{"did_you_mean": n}`; 0 is none (then `keep_name`) |
+| `keep_name` | `name` | `{"keep_name": false}`; keeping it is a `blind:name` touch (`blind.touch.begin {purpose: "name"}`) |
+| `number_reading` | `written`, `readings: [a, b]` (grouping first) | `{"number_reading": n, "remember": bool}`; n 1 or 2, 0 refuses |
+| `scale_reading` | `written`, `readings: [[a1, b1], [a2, b2]]` (the scale on both first) | `{"scale_reading": n}`; n 1 or 2, 0 refuses; never remembered |
+| `period_year` | `written`, `period` (`Q3`, `H2`), `default_year` | `{"period_year": y}` (the default or another year, 1000 to 9998) or `{"period_year": null}` (refuses: no year given) |
+| `row_order` | `written`, `choices: [{n, label}]` | `{"row_order": n}`; 0 refuses |
+| `preview` | `text`, `planner_says?`, `approved?`, `sent: {tables, synthetic_rows, params, personal_values}`, `envelope?` | `{"run": true}` or `{"run": false}` |
+| `answer` | `text`, `method_line`, `cap_note?`, `footer`, `checked: {numbers, from_calc}`, `envelope?`, `approvable`, `tie_note?`, `hidden?: [{label, column}]` | none: the ask is answered |
+| `refused` | `code`, `head`, `reason`, `method_line?`, `envelope?` | none: the ask has ended |
+| `refreshing` | `text` | none: ask again in a moment |
+
+- `label` is a display name and the `show` values that are not identifiers
+  (`Anna Berg, Aarhus`); a `row_order` label is a column name.
+- `readings` are display strings in the question's language (`10,000`,
+  `10 000`). `remember: true` stores the locale the chosen reading implies for
+  this user and dataset; a second ambiguous number in the same question is
+  then read with it, not asked.
+- `hidden` lists the labels (`A`) and the `table.column` they come from, never
+  a value. `[none]`/`[ingen]` in `text` means the hidden cell is NULL or empty:
+  it reveals that the cell is empty, never a value, and has no label.
+- `refused.code` is one of `no_match`, `too_many`, `name_refused`,
+  `bad_literal`, `detector`, `invalid_method`, `identifier_output`,
+  `needs_judgment`, `planner`, `blocked`, `leak`, `unrecorded`,
+  `preview_required`, `stopped`, `empty_for_key`, `empty_result`,
+  `check_failed`, `param_misuse`, `snapshot_mismatch`, `time_cap`,
+  `calc_refused`.
+
+`blind.prefs.set {dataset, number_locale: "da" | "en" | null}` changes only the
+caller's own remembered locale, for a dataset in policy the caller may ask.
+
+A hidden value is revealed with a touch: `blind.touch.begin {purpose:
+"reveal", ask, label}` (class `blind:show`, the asker only), then
+`blind.touch.commit {request_id, assertion}`, which answers `{ask, label,
+value}` on that connection only. A label the answered ask does not hold, or
+an ask that ended or expired, is `bad_request` with "nothing to reveal".
 
 ## Approved methods
 
@@ -191,6 +297,8 @@ saiife blind data add
 saiife blind data rm --dataset d             # crypto-shredding, touch (blind:keys), you type the name
 saiife blind data refresh [--dataset d] [--file f]
 saiife blind data class <dataset> <table.column> <class>
+saiife blind prefs number-locale <dataset> da|en|unset   # your own reading of 10.000
+saiife blind reveal <ask-id> <letter>        # one hidden value of your answer, one touch (blind:show)
 ```
 
 - `data refresh` rebuilds the dataset from its source, shows progress until it
@@ -213,6 +321,8 @@ saiife blind data class <dataset> <table.column> <class>
   - `blind:approve`: approve or remove a method.
   - `blind:keys`: rotate or delete keys, and `data rm`.
   - `blind:loosen`: make a column's class looser.
+  - `blind:show`: show one hidden value of your own answer on this machine
+    (the asker; one touch per value).
 
   `blind:reveal` and `blind:release` are never issued in stage 1.
 
@@ -222,6 +332,8 @@ Everything is under `<state>/blind/`, mode 0700 (files 0600). Each dataset has a
 read-only snapshot, its index and its keys. `outbox/YYYY-MM.jsonl` holds the
 exact bytes of every request to the planner, readable by root or the auditor
 group (on a personal install, by the user the daemon runs as).
+`prefs/<uid>.json` holds each user's remembered number locale per dataset
+(`{"crm": "da"}`); a damaged or foreign file counts as no choice.
 
 The audit log holds the parameterized question: names, IDs and literals are
 replaced by stand-ins, and a name kept with `blind:name` is shown as

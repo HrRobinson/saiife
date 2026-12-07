@@ -39,6 +39,9 @@ pub enum TouchClass {
     /// Data Shield: send a proper name the dataset does not know in the
     /// stripped question (§2.1.7).
     BlindName,
+    /// Data Shield (plan 49 R49-6, D2): show one hidden identifier value
+    /// of the asker's own answer, locally; nothing leaves.
+    BlindShow,
 }
 
 impl TouchClass {
@@ -59,6 +62,7 @@ impl TouchClass {
             Self::BlindLoosen => "blind:loosen",
             Self::BlindApprove => "blind:approve",
             Self::BlindName => "blind:name",
+            Self::BlindShow => "blind:show",
         }
     }
 
@@ -79,6 +83,7 @@ impl TouchClass {
             "blind:loosen" => Self::BlindLoosen,
             "blind:approve" => Self::BlindApprove,
             "blind:name" => Self::BlindName,
+            "blind:show" => Self::BlindShow,
             _ => return None,
         })
     }
@@ -213,7 +218,7 @@ mod tests {
         }
     }
 
-    const ALL: [TouchClass; 14] = [
+    const ALL: [TouchClass; 15] = [
         TouchClass::Land,
         TouchClass::PushProtected,
         TouchClass::Deploy,
@@ -228,7 +233,19 @@ mod tests {
         TouchClass::BlindLoosen,
         TouchClass::BlindApprove,
         TouchClass::BlindName,
+        TouchClass::BlindShow,
     ];
+
+    #[test]
+    fn blind_show_needs_uv() {
+        // D2: a reveal is user-verified, like every blind touch.
+        assert!(TouchClass::BlindShow.needs_uv());
+        assert_eq!(TouchClass::BlindShow.name(), "blind:show");
+        assert_eq!(
+            TouchClass::from_name("blind:show"),
+            Some(TouchClass::BlindShow)
+        );
+    }
 
     #[test]
     fn canonical_action_is_pinned() {

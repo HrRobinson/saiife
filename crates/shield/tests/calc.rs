@@ -1265,3 +1265,96 @@ fn balance_runs_under_caps() {
     let f = fail(run(&mut db, &val, &[], &ps, &tight));
     assert_eq!((f.class, f.empty_for), (ErrorClass::StepCap, None));
 }
+
+// ------------------------------------------- plan 49 T6 (R49-2) ----
+
+use saiife_shield::calc::like_contains;
+
+/// tickets(id, notes FREE TEXT): synthetic notes with wildcards, a
+/// backslash, and Danish letters in two cases.
+fn notes_db() -> (rusqlite::Connection, saiife_shield::schema::Schema) {
+    use saiife_shield::schema::{ColType, ColumnClass, ColumnInfo, Schema, TableInfo};
+    let col = |name: &str, ty: ColType, class: ColumnClass| ColumnInfo {
+        name: name.into(),
+        ty,
+        class,
+        alias: None,
+    };
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE tickets(id INTEGER, notes TEXT);\
+         INSERT INTO tickets VALUES (1, '100% paid'), (2, '100 paid'), (3, 'a_b'), \
+         (4, 'axb'), (5, 'rykker sendt'), (6, 'Rykker sendt igen'), (7, 'a\\b'), \
+         (8, 'Ærø levering'), (9, 'ærø afhentning'), (10, NULL), (11, 'ab');",
+    )
+    .unwrap();
+    let schema = Schema {
+        dataset: "crm".parse().unwrap(),
+        tables: vec![TableInfo {
+            name: "tickets".into(),
+            alias: None,
+            rows: 11,
+            columns: vec![
+                col("id", ColType::Integer, ColumnClass::Sensitive),
+                col("notes", ColType::Text, ColumnClass::FreeText),
+            ],
+        }],
+        entities: vec![],
+        joins: vec![],
+        row_keys: vec![],
+    };
+    (db, schema)
+}
+
+fn phrase_count(phrase: &str) -> i64 {
+    let (mut db, schema) = notes_db();
+    let ps = vec![Param {
+        name: "p1".into(),
+        ty: ParamType::Phrase,
+        bound: Some(Bound::Phrase(phrase.into())),
+        display: String::new(),
+        role: None,
+    }];
+    let val = validate(
+        "SELECT COUNT(*) AS n FROM tickets t WHERE t.notes LIKE :p1",
+        &schema,
+        &[],
+        &ps,
+    )
+    .unwrap();
+    let rs = run(&mut db, &val, &[], &ps, &caps()).unwrap();
+    match rs.rows[0][0] {
+        CellValue::Int(n) => n,
+        ref other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn like_contains_escapes() {
+    assert_eq!(like_contains("rykker sendt"), "%rykker sendt%");
+    assert_eq!(like_contains("100%"), "%100\\%%");
+    assert_eq!(like_contains("a_b"), "%a\\_b%");
+    assert_eq!(like_contains("a\\b"), "%a\\\\b%");
+    assert_eq!(like_contains("æøå"), "%æøå%");
+}
+
+#[test]
+fn phrase_wildcards_are_literal() {
+    // Unescaped, `%100%%` would match both 100 rows and `%a_b%` both a?b.
+    assert_eq!(phrase_count("100%"), 1);
+    assert_eq!(phrase_count("a_b"), 1);
+    assert_eq!(phrase_count("a\\b"), 1);
+    assert_eq!(phrase_count("%"), 1);
+    assert_eq!(phrase_count("_"), 1);
+    assert_eq!(phrase_count("paid"), 2);
+}
+
+#[test]
+fn phrase_case_rule() {
+    // a–z in any case (SQLite LIKE); æ ø å only as written.
+    assert_eq!(phrase_count("Rykker"), 2);
+    assert_eq!(phrase_count("RYKKER SENDT"), 2);
+    assert_eq!(phrase_count("Ærø"), 1);
+    assert_eq!(phrase_count("ærø"), 1);
+    assert_eq!(phrase_count("ingen sådan note"), 0);
+}

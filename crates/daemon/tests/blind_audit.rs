@@ -186,6 +186,7 @@ fn every_variant() -> Vec<BlindRecord> {
             ask: "a1".into(),
             params: vec![("city".into(), 2)],
             did_you_mean: 1,
+            suggestions: 1,
             kept_names: 0,
         },
         BlindRecord::Preview {

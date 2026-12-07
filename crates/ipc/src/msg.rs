@@ -333,6 +333,10 @@ pub const OP_BLIND_TOUCH_COMMIT: &str = "blind.touch.commit";
 /// left for the model). Root or a `saiife-audit` member, as `audit.query`
 /// with `all`; the personal broker's own user.
 pub const OP_BLIND_OUTBOX_SHOW: &str = "blind.outbox.show";
+/// Plan 49 T9: `{dataset, number_locale: "da" | "en" | null}` -> `{}`: the
+/// asker's own remembered number locale for a dataset they may ask
+/// (`null` forgets it).
+pub const OP_BLIND_PREFS_SET: &str = "blind.prefs.set";
 /// Every `blind.*` op.
 pub const BLIND_OPS: &[&str] = &[
     OP_BLIND_STATUS,
@@ -348,6 +352,7 @@ pub const BLIND_OPS: &[&str] = &[
     OP_BLIND_TOUCH_BEGIN,
     OP_BLIND_TOUCH_COMMIT,
     OP_BLIND_OUTBOX_SHOW,
+    OP_BLIND_PREFS_SET,
 ];
 /// The ops whose `ok` answer is followed by one fd byte (`fdpass::FD_BYTE`)
 /// carrying exactly one descriptor: read it with
@@ -562,7 +567,7 @@ mod tests {
 
     #[test]
     fn blind_ops_are_named_and_two_take_fds() {
-        assert_eq!(BLIND_OPS.len(), 13);
+        assert_eq!(BLIND_OPS.len(), 14);
         for op in BLIND_OPS {
             assert!(op.starts_with("blind."), "{op}");
             assert!(!LINK_OPS.contains(op), "{op}");

@@ -192,6 +192,7 @@ fn param_tag(schema: &Schema, ty: &ParamType) -> String {
         ParamType::Percent => "percent".into(),
         ParamType::Date => "date".into(),
         ParamType::DateRange => "date_range".into(),
+        ParamType::Phrase => "phrase".into(),
     }
 }
 

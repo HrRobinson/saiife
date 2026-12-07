@@ -16,8 +16,15 @@
 //! [`Pending::NumberReading`]; one scale word for two numbers (`1 and 2
 //! million`) asks [`Pending::ScaleReading`]; when only one reading is a
 //! range it refuses ([`SCALE_ONE_READING`], owner decision 1). Owner
-//! ruling O-2: `the first
-//! N` / `the last N` need an order word ([`ROW_ORDER_MISSING`]).
+//! ruling O-2: `the first N` / `the last N` need an order word
+//! ([`ROW_ORDER_MISSING`]); with [`ParamOptions::row_order_prompt`] the
+//! missing order asks [`Pending::RowOrder`] instead, answered with
+//! [`answer_row_order`] (plan 49 T9a).
+//!
+//! Plan 49 R49-2: when the dataset has a free-text column, quoted phrases
+//! ([`find_quotes`]) are claimed before anything else and become one
+//! [`ParamType::Phrase`] parameter each; the later steps read the question
+//! with them blanked, so nothing inside the quotes is parsed further.
 //!
 //! Spans are claimed in this order (ruling P-12): the literals
 //! ([`find_literals`]) first; then the lexicon spans, searched in each part of
@@ -49,7 +56,9 @@ use crate::lang::{
 use crate::lexicon::{Candidate, Lexicon, Resolve, SpanHit};
 use crate::ner::{DetectError, NameDetector, NameSpan, SpanLabel};
 use crate::norm::token_spans;
-use crate::schema::{Bound, Decimal, Lang, Param, ParamRole, ParamType, Schema};
+use crate::schema::{
+    Bound, ColType, ColumnClass, Decimal, Lang, Param, ParamRole, ParamType, Schema,
+};
 use std::fmt;
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::{is_nfc, is_nfkc, UnicodeNormalization};
@@ -150,6 +159,20 @@ pub enum Pending {
         written: String,
         readings: [[Decimal; 2]; 2],
     },
+    /// Owner ruling O-2 (plan 49 T9a): `the first 10` with no order. Only
+    /// with [`ParamOptions::row_order_prompt`]. `written` is the row-count
+    /// phrase as written (`the first 10`, `de 5 sidste`) and `span` its
+    /// bytes in `original`; `choices` are the order words offered
+    /// ([`row_order_choices`]: schema names only, which the cloud sees
+    /// anyway), 1 to [`MAX_ROW_ORDER_CHOICES`]. While this step waits the
+    /// draft has no parameters and an empty `text`, and this is its only
+    /// step: [`answer_row_order`] re-reads the question with the chosen
+    /// order added, from scratch.
+    RowOrder {
+        written: String,
+        span: (usize, usize),
+        choices: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,6 +193,10 @@ pub enum Answer {
     /// 1 (the scale on both) or 2 (on the second only); 0 refuses with
     /// [`ONE_SCALE_TWO_NUMBERS`].
     ScaleReading(usize),
+    /// 1-based index into the [`Pending::RowOrder`] choices; 0 refuses with
+    /// [`ROW_ORDER_MISSING`]. [`answer`] takes only 0 (re-reading the
+    /// question needs the schema): any other goes to [`answer_row_order`].
+    RowOrder(usize),
 }
 
 /// The most names a "did you mean" offers (R49-1).
@@ -190,6 +217,11 @@ pub struct ParamOptions {
     /// given: the user's remembered locale, else the dataset's. `None` (and
     /// no `lang`) asks with [`Pending::NumberReading`].
     pub number_locale: Option<NumberLocale>,
+    /// Owner ruling O-2 (plan 49 T9a): a first/last N with no order asks
+    /// [`Pending::RowOrder`] instead of refusing with
+    /// [`ROW_ORDER_MISSING`]. Off by default ([`ParamOptions::now`]): the
+    /// bench and every other caller keep the refusal; the daemon opts in.
+    pub row_order_prompt: bool,
 }
 
 pub enum Step {
@@ -326,6 +358,8 @@ enum Raw {
     Reading(Literal, [Decimal; 2]),
     /// R49-5: one end of a range with one scale word.
     Scale([[Decimal; 2]; 2], bool),
+    /// R49-2: a quoted phrase, bound as written (trimmed, collapsed).
+    Phrase(String),
 }
 
 fn literal_state(lit: Literal, written: &str) -> State {
@@ -406,6 +440,7 @@ impl ParamOptions {
             lang,
             today: today_utc()?,
             number_locale,
+            row_order_prompt: false,
         })
     }
 }
@@ -432,6 +467,8 @@ enum Found {
     Reading(Literal, [Decimal; 2]),
     /// R49-5: one end (`hi`) of a range with one scale word.
     Scale([[Decimal; 2]; 2], bool),
+    /// R49-2: a quoted phrase (not from the scan: [`find_quotes`]).
+    Phrase(String),
 }
 
 /// Steps 1 and 1b: the literals, the relative periods and the year-less
@@ -554,6 +591,9 @@ fn scan(
                 // after these spans are built (the R49-5 loop below), so
                 // this arm is unreachable here; the 0 is a placeholder.
                 Found::Scale(..) => Literal::Integer(0),
+                // Never here: phrases join the scan's spans afterwards
+                // (`parameterize_with`); the 0 is a placeholder.
+                Found::Phrase(_) => Literal::Integer(0),
                 Found::RowCount(n) => Literal::Integer(*n),
                 Found::Open(_) => Literal::DateRange {
                     from: String::new(),
@@ -678,14 +718,21 @@ pub fn parameterize_with(
         }));
     }
 
+    // 0b. R49-2: with a free-text column in the dataset, quoted phrases
+    // come first; every later step reads the question with them blanked.
+    let (quotes, masked) = match quoted(question, schema) {
+        Ok(v) => v,
+        Err(r) => return Ok(Step::Refuse(r)),
+    };
+
     // 1. Literals and periods. A decomposed letter (`halva` + U+030A from
     // macOS input or a PDF) hides a word from the parsers: the composed
     // text must read the same, and is checked first, so such a question
     // refuses as decomposed.
     let orders = OrderNames::of(schema);
-    let found = scan(question, lang, readings, &o.today, &orders);
-    if !is_nfc(question) {
-        let nfc: String = question.nfc().collect();
+    let found = scan(&masked, lang, readings, &o.today, &orders);
+    if !is_nfc(&masked) {
+        let nfc: String = masked.nfc().collect();
         let same = match (&found, scan(&nfc, lang, readings, &o.today, &orders)) {
             (Ok(a), Ok(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.2 == y.2),
             _ => false,
@@ -697,10 +744,46 @@ pub fn parameterize_with(
             }));
         }
     }
-    let found = match found {
+    let mut found = match found {
         Ok(v) => v,
+        // O-2 (plan 49 T9a): the missing order asks, when the caller
+        // opted in and the dataset has an order to offer.
+        Err((a, b, why)) if why == ROW_ORDER_MISSING && o.row_order_prompt => {
+            let choices = row_order_choices(schema);
+            if choices.is_empty() {
+                return Ok(Step::Refuse(Refusal::BadLiteral { span: (a, b), why }));
+            }
+            let d = Draft {
+                lang,
+                original: question.to_string(),
+                text: String::new(),
+                params: Vec::new(),
+                pending: vec![Pending::RowOrder {
+                    written: slice(question, a, b)?.to_string(),
+                    span: (a, b),
+                    choices,
+                }],
+                param_spans: Vec::new(),
+            };
+            check(&d)?;
+            return Ok(step(d));
+        }
         Err((a, b, why)) => return Ok(Step::Refuse(Refusal::BadLiteral { span: (a, b), why })),
     };
+    // A literal never reaches into a blanked phrase; one that would is a
+    // span that does not fit.
+    if found
+        .iter()
+        .any(|(a, b, _)| quotes.iter().any(|q| *a < q.end && q.start < *b))
+    {
+        return Err(bad_span());
+    }
+    found.extend(
+        quotes
+            .into_iter()
+            .map(|q| (q.start, q.end, Found::Phrase(q.phrase))),
+    );
+    found.sort_by_key(|f| f.0);
     let mut raw: Vec<(usize, usize, Raw)> = Vec::new();
     let mut segments: Vec<(usize, usize)> = Vec::new();
     let mut at = 0;
@@ -718,6 +801,7 @@ pub fn parameterize_with(
             Found::Open(k) => Raw::Open(k),
             Found::Reading(l, r) => Raw::Reading(l, r),
             Found::Scale(r, hi) => Raw::Scale(r, hi),
+            Found::Phrase(p) => Raw::Phrase(p),
         };
         raw.push((start, end, r));
     }
@@ -853,6 +937,11 @@ pub fn parameterize_with(
                 kind,
                 default_year: default_year(kind, &o.today),
             },
+            Raw::Phrase(p) => State::Bound {
+                ty: ParamType::Phrase,
+                display: p.clone(),
+                bound: Bound::Phrase(p),
+            },
             Raw::Text(table, column, value) => State::Bound {
                 ty: ParamType::Text { table, column },
                 bound: Bound::Text(value),
@@ -893,17 +982,156 @@ pub fn parameterize_with(
     Ok(step(d))
 }
 
+// ------------------------------------------- quoted phrases (R49-2) ----
+
+/// Refused (R49-2): a quoted phrase over [`MAX_PHRASE_CHARS`] characters
+/// or [`MAX_PHRASE_WORDS`] words.
+pub const PHRASE_TOO_LONG: &str = "phrase too long";
+/// Refused (implementer ruling, plan 49 T6): an opening `"`, `“`, `„`, `«`
+/// or `‘` with no closing quote. The user marked the rest as a phrase, so
+/// it is not sent as text. A lone `'` is also an apostrophe (`'90s`) and
+/// stays text, as before.
+pub const QUOTE_NOT_CLOSED: &str = "a quote that is not closed";
+/// The longest phrase, in characters after trimming and collapsing.
+pub const MAX_PHRASE_CHARS: usize = 200;
+/// The most words in a phrase.
+pub const MAX_PHRASE_WORDS: usize = 12;
+
+/// The quote pairs (R49-2): opening, closing.
+const QUOTE_PAIRS: [(char, char); 6] = [
+    ('\'', '\''),
+    ('"', '"'),
+    ('‘', '’'),
+    ('“', '”'),
+    ('„', '“'),
+    ('«', '»'),
+];
+
+/// A quoted phrase in the question (R49-2): byte offsets into the
+/// question, the quotes included, and the phrase trimmed, its inner
+/// whitespace collapsed to one space, NFC. Local only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct QuoteSpan {
+    pub start: usize,
+    /// Byte offset after the closing quote.
+    pub end: usize,
+    pub phrase: String,
+}
+
+impl fmt::Debug for QuoteSpan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuoteSpan")
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("phrase", &"..")
+            .finish()
+    }
+}
+
+/// R49-2: the quoted phrases of `text`, in order. An opening quote follows
+/// the start or a character that is no letter or digit; its closing quote
+/// is the first matching one that precedes the end or such a character
+/// (so `Søren's` and `2025's` hold no quote, and `'Søren's bil'` is one
+/// phrase). Nothing inside the quotes is parsed further. Empty quotes are
+/// no phrase (they stay text). A phrase over [`MAX_PHRASE_CHARS`]
+/// characters or [`MAX_PHRASE_WORDS`] words refuses with
+/// [`PHRASE_TOO_LONG`]; an opening quote other than `'` with no closing
+/// one refuses with [`QUOTE_NOT_CLOSED`]; a lone `'` is skipped.
+pub fn find_quotes(text: &str) -> Result<Vec<QuoteSpan>, Refusal> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let boundary = |i: Option<usize>| {
+        i.and_then(|i| chars.get(i))
+            .is_none_or(|&(_, c)| !c.is_alphanumeric())
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let (a, c) = chars[i];
+        let close = QUOTE_PAIRS.iter().find(|p| p.0 == c).map(|p| p.1);
+        let Some(close) = close.filter(|_| boundary(i.checked_sub(1))) else {
+            i += 1;
+            continue;
+        };
+        let found = (i + 1..chars.len()).find(|&j| chars[j].1 == close && boundary(Some(j + 1)));
+        let Some(j) = found else {
+            if c == '\'' {
+                i += 1;
+                continue;
+            }
+            return Err(Refusal::BadLiteral {
+                span: (a, text.len()),
+                why: QUOTE_NOT_CLOSED,
+            });
+        };
+        let (inner_a, inner_b) = (a + c.len_utf8(), chars[j].0);
+        let end = inner_b + close.len_utf8();
+        let inner = text.get(inner_a..inner_b).unwrap_or_default();
+        let words: Vec<&str> = inner.split_whitespace().collect();
+        let phrase: String = words.join(" ").nfc().collect();
+        i = j + 1;
+        if phrase.is_empty() {
+            continue;
+        }
+        if phrase.chars().count() > MAX_PHRASE_CHARS || words.len() > MAX_PHRASE_WORDS {
+            return Err(Refusal::BadLiteral {
+                span: (a, end),
+                why: PHRASE_TOO_LONG,
+            });
+        }
+        out.push(QuoteSpan {
+            start: a,
+            end,
+            phrase,
+        });
+    }
+    Ok(out)
+}
+
+/// R49-2: the quoted phrases of `question` (none when the dataset has no
+/// free-text column) and the question with them blanked.
+fn quoted(question: &str, schema: &Schema) -> Result<(Vec<QuoteSpan>, String), Refusal> {
+    let has_free_text = schema
+        .tables
+        .iter()
+        .any(|t| t.columns.iter().any(|c| c.class == ColumnClass::FreeText));
+    let quotes = if has_free_text {
+        find_quotes(question)?
+    } else {
+        Vec::new()
+    };
+    let masked = mask_quotes(question, &quotes);
+    Ok((quotes, masked))
+}
+
+/// `q` with each quote span's bytes as spaces (offsets kept, valid UTF-8):
+/// what the literal scan reads, so nothing inside quotes is parsed.
+fn mask_quotes(q: &str, quotes: &[QuoteSpan]) -> String {
+    let mut out = String::with_capacity(q.len());
+    for (at, c) in q.char_indices() {
+        if quotes.iter().any(|s| s.start <= at && at < s.end) {
+            out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 // ------------------------------------------------ row counts (R49-4) ----
 
 /// Refused (R49-4): the N of a row-count phrase is outside
 /// 1..=[`MAX_ROW_COUNT`] (`top 0`).
 pub const NOT_ROW_COUNT: &str = "not a row count";
 /// Refused (owner ruling O-2, R14, tightened by owner decision 4 on
-/// 2026-12-02): `the first N`, `the last N`, `de første N`, `de N første`
-/// and `de N sidste` with no order (`by X`, `efter X`) after N in the same
-/// sentence, where X is a column name or alias of the dataset or a period
-/// word ([`OrderNames`]). Without one, "first" means no order a method
-/// could apply (`by Anna`, `by revenue` with no such column).
+/// 2026-12-02 and plan 49 T9a): `the first N`, `the last N`, `de første
+/// N`, `de N første` and `de N sidste` with no order (`by X`, `efter X`)
+/// after N in the same sentence, where X is a column name or alias of the
+/// dataset ([`OrderNames`]) or a period unit word ([`ORDER_UNITS`]:
+/// `month`, `kvartal`, `date`). Without one, "first" means no order a
+/// method could apply (`by Anna`, `by revenue` with no such column). A
+/// period value (`efter januar`, `by Q1`, `efter 2025`) reads as "after
+/// January", a filter: ambiguous, so no order (never guessed). The span is
+/// the whole phrase (`the first 10`).
 /// `top`/`bottom`/`the N largest` name their order and need none.
 pub const ROW_ORDER_MISSING: &str = "first or last N needs an order: by what?";
 /// The largest N a row-count phrase binds.
@@ -926,6 +1154,77 @@ pub(crate) const ROW_COUNT_TIME: &[&str] = &[
 
 fn time_word(w: &str) -> bool {
     ORDINAL_UNITS.contains(&w) || ROW_COUNT_TIME.contains(&w) || SPLIT_WORDS.contains(&w)
+}
+
+/// Plan 49 T9a (owner ruling 2026-12-03, "efter januar"): the period UNIT
+/// words that count as an O-2 order after `by`/`efter` (English and
+/// Danish, singular, plural and definite forms). A period VALUE (a month
+/// or weekday name, a year, `Q1`, an ordinal) is not one.
+#[rustfmt::skip]
+pub(crate) const ORDER_UNITS: &[&str] = &[
+    "day", "days", "dag", "dage", "dagen", "dagene",
+    "week", "weeks", "uge", "uger", "ugen", "ugerne",
+    "month", "months", "måned", "måneder", "måneden", "månederne",
+    "quarter", "quarters", "kvartal", "kvartaler", "kvartalet", "kvartalerne",
+    "half", "halves", "halvår", "halvåret", "halvårene",
+    "year", "years", "år", "året", "årene",
+    "date", "dates", "dato", "datoer", "datoen", "datoerne",
+];
+
+/// The most choices a [`Pending::RowOrder`] offers.
+pub const MAX_ROW_ORDER_CHOICES: usize = 9;
+
+/// O-2 (plan 49 T9a): the order words a [`Pending::RowOrder`] offers, in
+/// schema order: every DATE column and every INTEGER or REAL column that
+/// is not an entity key, a row key or a foreign key, and never an
+/// Identifier-class column; each as its alias if it has one, else its
+/// name, with `_` as a space. Implementer ruling: a name holding anything
+/// but letters and spaces is left out (a digit would read as a number when
+/// the order is added to the question), and so is one holding a number
+/// word, an ordinal or a month name (T9a review M1). No duplicates (case ignored), at
+/// most [`MAX_ROW_ORDER_CHOICES`].
+pub fn row_order_choices(schema: &Schema) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in &schema.tables {
+        for c in &t.columns {
+            let date = c.ty == ColType::Date;
+            let num = matches!(c.ty, ColType::Integer | ColType::Real);
+            let key = schema.is_key_side(&t.name, &c.name)
+                || schema
+                    .joins
+                    .iter()
+                    .any(|j| j.table == t.name && j.column == c.name);
+            if !(date || num) || key || c.class == ColumnClass::Identifier {
+                continue;
+            }
+            let words = c
+                .alias
+                .as_deref()
+                .unwrap_or(&c.name)
+                .split(|x: char| x == '_' || x.is_whitespace())
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if words.is_empty() || !words.chars().all(|x| x.is_alphabetic() || x == ' ') {
+                continue;
+            }
+            // T9a review M1: a word the literal pass reads as a value (a
+            // number word, an ordinal, a month name) would bind as a
+            // parameter, not name the column: left out.
+            let lower = words.to_lowercase();
+            let reads_as_value = lower.split(' ').any(|w| {
+                number_word(w) || ORDINAL_WORDS.contains(&w) || crate::lang::is_month_word(w)
+            });
+            if reads_as_value || out.iter().any(|o| o.to_lowercase() == lower) {
+                continue;
+            }
+            out.push(words);
+            if out.len() == MAX_ROW_ORDER_CHOICES {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 /// A whole word ending right before `at`, with only whitespace (at least
@@ -1008,19 +1307,12 @@ impl OrderNames {
     }
 }
 
-/// O-2 (R14, owner decision 4): the whole word `word` followed by an order,
-/// after `from` and before the end of the sentence (`?`, `!`, `;`, a line
-/// break, or a `.` followed by whitespace and an upper-case letter or by
-/// nothing): `the first 10 customers by city`, `de 5 sidste kunder efter
-/// januar`. The order is a column name or alias of the dataset
-/// ([`OrderNames`]) or a period word (`month`, `januar`, `kvartal`: the
-/// period lexicon of [`time_word`]); `by Anna` or `by revenue` (no such
-/// column) is no order.
-fn order_word_after(q: &str, from: usize, word: &str, orders: &OrderNames) -> bool {
-    let Some(tail) = q.get(from..) else {
-        return false;
-    };
-    let mut end = tail.len();
+/// The end of the sentence that holds `from` (a byte offset into `q`):
+/// the offset of the first `?`, `!`, `;`, line break, or `.` followed by
+/// whitespace and an upper-case letter or by nothing, at or after `from`;
+/// else `q.len()`. None when `from` is not a char boundary of `q`.
+fn sentence_end(q: &str, from: usize) -> Option<usize> {
+    let tail = q.get(from..)?;
     for (i, c) in tail.char_indices() {
         let after = &tail[i + c.len_utf8()..];
         let stop = match c {
@@ -1034,10 +1326,25 @@ fn order_word_after(q: &str, from: usize, word: &str, orders: &OrderNames) -> bo
             _ => false,
         };
         if stop {
-            end = i;
-            break;
+            return Some(from + i);
         }
     }
+    Some(q.len())
+}
+
+/// O-2 (R14, owner decision 4, plan 49 T9a): the whole word `word` followed
+/// by an order, after `from` and before the end of the sentence
+/// ([`sentence_end`]): `the first 10 customers by city`, `de 5 sidste
+/// kunder efter måned`. The order is a column name or alias of the dataset
+/// ([`OrderNames`]) or a period unit word ([`ORDER_UNITS`]); `by Anna`, `by
+/// revenue` (no such column) and a period value (`efter januar`, `by Q1`)
+/// are no order.
+fn order_word_after(q: &str, from: usize, word: &str, orders: &OrderNames) -> bool {
+    let Some(end) = sentence_end(q, from) else {
+        return false;
+    };
+    let tail = &q[from..end];
+    let end = tail.len();
     // Each token, lower case, cut at the first `,` `:` `)` `"` `.`; None
     // when what is left is not one word (letters, digits, `_`).
     let words: Vec<Option<String>> = tail[..end]
@@ -1057,7 +1364,10 @@ fn order_word_after(q: &str, from: usize, word: &str, orders: &OrderNames) -> bo
             return false;
         }
         let after: Vec<String> = words[i + 1..].iter().map_while(Clone::clone).collect();
-        after.first().is_some_and(|w| time_word(w)) || orders.names(&after)
+        after
+            .first()
+            .is_some_and(|w| ORDER_UNITS.contains(&w.as_str()))
+            || orders.names(&after)
     })
 }
 
@@ -1120,34 +1430,36 @@ fn row_counts(
         let after_is_time = after.as_ref().is_some_and(|(_, w)| time_word(w));
         // (span start, span end, literals consumed after `l`), or None.
         let mut hit: Option<(usize, usize, usize)> = None;
-        // O-2 (R14): the order word a first/last shape needs after N.
+        // O-2 (R14): the order word a first/last shape needs after N, and
+        // the whole phrase as written (`the first 10`), for the refusal or
+        // the row-order prompt.
         let mut order: Option<&'static str> = None;
+        let mut phrase: Option<(usize, usize)> = None;
         // `the first N` / `de første N`: the ordinal is the literal before.
         let prev_first = out
             .last()
             .filter(|(p, rc)| !*rc && is_first(q, p) && ws_between(q, p.end, l.start));
         if let Some((p, _)) = prev_first {
-            let det = word_before_ws(q, p.start).map(|x| x.1);
-            if matches!(det.as_deref(), Some("the" | "de")) && !after_is_time {
+            let det = word_before_ws(q, p.start);
+            if matches!(det.as_ref().map(|x| x.1.as_str()), Some("the" | "de")) && !after_is_time {
                 hit = Some((p.start, l.end, 0));
-                order = Some(if det.as_deref() == Some("the") {
+                order = Some(if det.as_ref().map(|x| x.1.as_str()) == Some("the") {
                     "by"
                 } else {
                     "efter"
                 });
+                phrase = det.map(|(s, _)| (s, l.end));
             }
         }
         if hit.is_none() && !after_is_time {
             match before.as_ref().map(|x| x.1.as_str()) {
                 Some("top" | "bottom") => hit = Some((l.start, l.end, 0)),
                 Some("last") => {
-                    let det = before
-                        .as_ref()
-                        .and_then(|(s, _)| word_before_ws(q, *s))
-                        .map(|x| x.1);
-                    if det.as_deref() == Some("the") {
+                    let det = before.as_ref().and_then(|(s, _)| word_before_ws(q, *s));
+                    if let Some((s, "the")) = det.as_ref().map(|(s, w)| (*s, w.as_str())) {
                         hit = Some((l.start, l.end, 0));
                         order = Some("by");
+                        phrase = Some((s, l.end));
                     }
                 }
                 _ => {}
@@ -1164,6 +1476,7 @@ fn row_counts(
                 if det == Some("de") && !then.is_some_and(|(_, w)| time_word(&w)) {
                     hit = Some((l.start, x.end, 1));
                     order = Some("efter");
+                    phrase = before.as_ref().map(|(s, _)| (*s, x.end));
                 }
             } else if let Some((e, w)) = &after {
                 let listed = match det {
@@ -1176,6 +1489,7 @@ fn row_counts(
                     hit = Some((l.start, l.end, 0));
                     if w == "sidste" {
                         order = Some("efter");
+                        phrase = before.as_ref().map(|(s, _)| (*s, *e));
                     }
                 }
             }
@@ -1187,7 +1501,8 @@ fn row_counts(
                 }
                 if let Some(w) = order {
                     if !order_word_after(q, b, w, orders) {
-                        return Err((a, b, ROW_ORDER_MISSING));
+                        let (pa, pb) = phrase.unwrap_or((a, b));
+                        return Err((pa, pb, ROW_ORDER_MISSING));
                     }
                 }
                 if a < l.start {
@@ -2066,6 +2381,22 @@ fn check(d: &Draft) -> Result<(), ShieldError> {
                 asked.push(i);
                 asked.push(j);
             }
+            Pending::RowOrder {
+                written,
+                span,
+                choices,
+            } => {
+                // The only step of a draft with nothing bound yet.
+                if !d.params.is_empty()
+                    || !d.text.is_empty()
+                    || d.pending.len() != 1
+                    || !(1..=MAX_ROW_ORDER_CHOICES).contains(&choices.len())
+                    || span.0 >= span.1
+                    || d.original.get(span.0..span.1) != Some(written.as_str())
+                {
+                    return Err(bad_draft());
+                }
+            }
         }
     }
     // Every unbound param waits for an answer.
@@ -2232,7 +2563,7 @@ fn unbind(d: &mut Draft, i: usize, written: String) -> Result<Option<Refusal>, S
                     rename(param)?;
                 }
             }
-            Pending::KeepName { .. } => {}
+            Pending::KeepName { .. } | Pending::RowOrder { .. } => {}
         }
     }
     if !d.param_spans.is_empty() {
@@ -2428,6 +2759,12 @@ pub fn answer(draft: Draft, a: Answer, lex: &Lexicon) -> Result<Step, ShieldErro
                 p.display = canonical_number(v, d.lang);
             }
         }
+        (Pending::RowOrder { span, .. }, Answer::RowOrder(0)) => {
+            return Ok(Step::Refuse(Refusal::BadLiteral {
+                span,
+                why: ROW_ORDER_MISSING,
+            }));
+        }
         (Pending::KeepName { .. }, Answer::KeepName(true)) => {}
         (Pending::KeepName { name, .. }, Answer::KeepName(false)) => {
             return Ok(Step::Refuse(Refusal::NameRefused { name }))
@@ -2436,6 +2773,68 @@ pub fn answer(draft: Draft, a: Answer, lex: &Lexicon) -> Result<Step, ShieldErro
     }
     check(&d)?;
     Ok(step(d))
+}
+
+/// O-2 (plan 49 T9a): answers a [`Pending::RowOrder`] draft. 0 refuses
+/// with [`ROW_ORDER_MISSING`] (as [`answer`] does); `n` re-reads the
+/// question from scratch as if the user had written ` by <choice n>`
+/// (`the …` shapes) or ` efter <choice n>` (`de …` shapes) at the end of
+/// the sentence holding the phrase, with `o` but without the prompt (a
+/// second missing order refuses). Every other prompt of the question is
+/// asked then. The rebuilt question (`Draft::original` of the result)
+/// adds only schema words, which the cloud sees anyway.
+///
+/// An `n` past the list, a draft whose pending step is no `RowOrder`, or
+/// choices that are not [`row_order_choices`] of `schema` are an `Err`.
+pub fn answer_row_order(
+    draft: Draft,
+    n: usize,
+    o: &ParamOptions,
+    schema: &Schema,
+    lex: &Lexicon,
+    det: &dyn NameDetector,
+) -> Result<Step, ShieldError> {
+    check(&draft)?;
+    let Some(Pending::RowOrder {
+        written,
+        span,
+        choices,
+    }) = draft.pending.first()
+    else {
+        return Err(misfit());
+    };
+    if n == 0 {
+        return answer(draft, Answer::RowOrder(0), lex);
+    }
+    let choice = choices.get(n - 1).ok_or_else(misfit)?;
+    if *choices != row_order_choices(schema) {
+        return Err(misfit());
+    }
+    let q = draft.original.as_str();
+    let by = match written
+        .split_whitespace()
+        .next()
+        .map(str::to_lowercase)
+        .as_deref()
+    {
+        Some("the") => "by",
+        Some("de") => "efter",
+        _ => return Err(bad_draft()),
+    };
+    // The sentence end as the parameterizer saw it (quoted phrases
+    // blanked); the order goes after its last non-space character.
+    let masked = match quoted(q, schema) {
+        Ok((_, m)) => m,
+        Err(r) => return Ok(Step::Refuse(r)),
+    };
+    let end = sentence_end(&masked, span.1).ok_or_else(bad_draft)?;
+    let at = span.1 + q.get(span.1..end).ok_or_else(bad_draft)?.trim_end().len();
+    let rebuilt = format!("{} {by} {choice}{}", &q[..at], &q[at..]);
+    let o = ParamOptions {
+        row_order_prompt: false,
+        ..o.clone()
+    };
+    parameterize_with(&rebuilt, &o, schema, lex, det)
 }
 
 /// R49-5: binds the [`Pending::NumberReading`] param `param` to its
@@ -2544,6 +2943,12 @@ impl fmt::Debug for Pending {
                 .field("written", &"<hidden>")
                 .field("readings", &"<hidden>")
                 .finish(),
+            Pending::RowOrder { span, choices, .. } => f
+                .debug_struct("RowOrder")
+                .field("written", &"<hidden>")
+                .field("span", span)
+                .field("choices", &choices.len())
+                .finish(),
         }
     }
 }
@@ -2557,6 +2962,7 @@ impl fmt::Debug for Answer {
             Answer::PeriodYear(y) => write!(f, "PeriodYear({y:?})"),
             Answer::NumberReading(n) => write!(f, "NumberReading({n})"),
             Answer::ScaleReading(n) => write!(f, "ScaleReading({n})"),
+            Answer::RowOrder(n) => write!(f, "RowOrder({n})"),
         }
     }
 }

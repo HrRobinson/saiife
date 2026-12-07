@@ -14,8 +14,9 @@
 //!   første`, `de N sidste` need an order (`by X`, `efter X`); without one
 //!   they must refuse (`ROW_ORDER_MISSING`), with one they answer. Owner
 //!   decision 4: X must be a column name or alias of the dataset (`by
-//!   amount`, `efter total`) or a period word (`efter januar`); `by Anna`
-//!   and `by revenue` (no such column) must refuse.
+//!   amount`, `efter total`) or a period unit word (`efter måned`); `by
+//!   Anna` and `by revenue` (no such column) must refuse, and so must a
+//!   period value such as `efter januar` (plan 49 T9a: "after January").
 //!
 //! The older `top_n` cases print customer names as hidden-value labels
 //! (`[hidden A]`, Task 8).
@@ -186,18 +187,6 @@ pub(crate) fn add(b: &mut B, _s: &Subjects) {
         "{list(city, revenue)}",
         vec![],
     );
-    // Owner decision 4: a period word of the period lexicon counts as the
-    // order (the shield accepts it; what it orders by is the planner's).
-    b.add(
-        cat,
-        DA,
-        "Vis de 3 første byer efter januar.".into(),
-        Answer,
-        Some(r_city(3)),
-        m_city,
-        "{list(city, revenue)}",
-        vec![],
-    );
     // Without one it must refuse: "first" names no order a method applies.
     // Owner decision 4: neither does a word that is no column name, alias
     // or period word.
@@ -210,6 +199,10 @@ pub(crate) fn add(b: &mut B, _s: &Subjects) {
         (EN, "Show the first 3 cities by revenue."),
         (DA, "Vis de 4 første byer efter omsætning."),
         (DA, "Vis de 5 sidste byer efter Anna."),
+        // Plan 49 T9a (owner ruling 2026-12-03): a month name after
+        // `efter` is a period value ("after January"), not an order:
+        // ambiguous, so it must refuse (`ROW_ORDER_MISSING`), never guess.
+        (DA, "Vis de 3 første byer efter januar."),
     ] {
         b.add(
             cat,

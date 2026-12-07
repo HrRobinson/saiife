@@ -352,6 +352,12 @@ async fn ops_registered() {
             assert_eq!(a["message"], "sha256 is required", "{op}: {a}");
             continue;
         }
+        // Plan 49 T9: the number-locale preference names its dataset.
+        if *op == saiife_ipc::msg::OP_BLIND_PREFS_SET {
+            assert_eq!(a["error"], "bad_request", "{op}: {a}");
+            assert_eq!(a["message"], "dataset is required", "{op}: {a}");
+            continue;
+        }
         panic!("{op} has no expectation here: {a}");
     }
     assert!(FD_OPS.contains(&OP_BLIND_DATA_STAGE));

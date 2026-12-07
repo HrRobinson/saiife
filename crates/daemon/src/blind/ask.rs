@@ -28,7 +28,7 @@
 use super::audit::{self, BlindRecord};
 use super::data::{self, LiveSnapshot};
 use super::model::{self, PlanError};
-use super::{keys, lock, Blind, Refusal};
+use super::{keys, lock, prefs, Blind, Refusal};
 use crate::ops::Ctx;
 use saiife_ipc::msg::ErrorCode;
 use saiife_ipc::peer::PeerCred;
@@ -37,6 +37,7 @@ use saiife_shield::envelope::{
     schema_sha256, synthetic_sha256, Retry, SentSummary,
 };
 use saiife_shield::firewall::{self, retry_error_class, Expected, Firewall, Hit};
+use saiife_shield::lang::{canonical_number, find_ambiguous, NumberLocale};
 use saiife_shield::lexicon::{Candidate, Resolve, MAX_CANDIDATES};
 use saiife_shield::methods::{ApprovedMethod, MethodStore};
 use saiife_shield::plan::{intent_line, PlanReply};
@@ -44,10 +45,15 @@ use saiife_shield::preview::{preview, Preview};
 use saiife_shield::public::PublicValues;
 use saiife_shield::question::{self, Draft, Pending};
 use saiife_shield::schema::{DatasetName, Lang, Param, Schema};
-use saiife_shield::sql::{validate, validate_check, ErrorClass, MethodError, Validated};
+use saiife_shield::sql::{
+    validate, validate_check, validate_opts, ErrorClass, MethodError, ValidateOpts, Validated,
+};
 use saiife_shield::standin::KeySet;
 use saiife_shield::synth::{os_rng, synthetic_rows};
-use saiife_shield::template::{check_params_covered, entity_label, parse_template, preview_params};
+use saiife_shield::template::{
+    check_params_covered, entity_label, masked_cols, parse_template_masked, preview_params, Hidden,
+    Template,
+};
 use saiife_shield::ShieldError;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -198,11 +204,41 @@ pub enum Step {
         candidates: Vec<PickItem>,
         too_many: bool,
     },
-    /// An unknown name close to one known one (see [`did_you_mean_step`]).
+    /// An unknown name close to 1 to 3 known ones (plan 49 R49-1; see
+    /// [`did_you_mean_step`]): the user answers with a suggestion's `n`,
+    /// or 0 for none. `more`: more names were as close as the last one.
     DidYouMean {
         word: String,
         written: String,
-        suggestion: String,
+        suggestions: Vec<PickItem>,
+        more: bool,
+    },
+    /// Plan 49 R49-5: an ambiguous grouping (`10.000`): `readings` are its
+    /// two values as display strings, the grouping one first. Answer 1 or
+    /// 2 (0 refuses), and whether to remember the locale it implies.
+    NumberReading {
+        written: String,
+        readings: [String; 2],
+    },
+    /// Plan 49 R49-5: one scale word for two numbers: the two ranges, the
+    /// scale on both ends first. Answer 1 or 2 (0 refuses).
+    ScaleReading {
+        written: String,
+        readings: [[String; 2]; 2],
+    },
+    /// Plan 49 R49-3: a period with no year. `period` is its code (`Q3`,
+    /// `H2`), `default_year` the latest year it has fully ended in. Answer
+    /// a year (1000 to 9998) or null (refuses: no year given).
+    PeriodYear {
+        written: String,
+        period: String,
+        default_year: u32,
+    },
+    /// Owner ruling O-2: a first/last N with no order; the user picks the
+    /// order word (`n`, 0 refuses).
+    RowOrder {
+        written: String,
+        choices: Vec<PickItem>,
     },
     /// An unknown name: keep it as plain text (a touch, Task 3) or stop.
     KeepName { name: String },
@@ -238,6 +274,14 @@ pub enum Step {
         /// (`KEPT_NAME`). The role is not part of it: the CLI shows the
         /// approve hint to approvers only.
         approvable: bool,
+        /// Plan 49 R49-4: the method's order cut the list between two tied
+        /// rows (the fixed note, printed after the answer).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tie_note: Option<String>,
+        /// Plan 49 R49-6: the hidden values' labels and `table.column`
+        /// names, in label order; never a value.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        hidden: Vec<HiddenItem>,
     },
     /// The ask ended without an answer. `code` is fixed (see [`code`]).
     Refused {
@@ -260,6 +304,14 @@ pub enum Step {
 pub struct PickItem {
     pub n: usize,
     pub label: String,
+}
+
+/// One hidden value of an answer (R49-6): its label (`A`) and the column
+/// it came from; the value itself never leaves the daemon's fill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HiddenItem {
+    pub label: String,
+    pub column: String,
 }
 
 /// What the envelope held (counts only; zeros when nothing was sent).
@@ -294,6 +346,10 @@ impl Step {
         match self {
             Step::Pick { .. } => "pick",
             Step::DidYouMean { .. } => "did_you_mean",
+            Step::NumberReading { .. } => "number_reading",
+            Step::ScaleReading { .. } => "scale_reading",
+            Step::PeriodYear { .. } => "period_year",
+            Step::RowOrder { .. } => "row_order",
             Step::KeepName { .. } => "keep_name",
             Step::Preview { .. } => "preview",
             Step::Answer { .. } => "answer",
@@ -336,18 +392,28 @@ impl std::fmt::Debug for Step {
     }
 }
 
-/// The step of a "did you mean" (R-C4: built here only, so plan 49 can
-/// change its shape in one place).
+/// The step of a "did you mean" (R-C4: built here only). Each label is
+/// built like a pick list's ([`entity_label`]: the display name and the
+/// non-Identifier `show` values).
 pub fn did_you_mean_step(
     word: &str,
     written: &str,
-    suggestion: &Candidate,
+    suggestions: &[Candidate],
+    more: bool,
     schema: &Schema,
 ) -> Step {
     Step::DidYouMean {
         word: word.to_string(),
         written: written.to_string(),
-        suggestion: entity_label(suggestion, schema),
+        suggestions: suggestions
+            .iter()
+            .enumerate()
+            .map(|(i, c)| PickItem {
+                n: i + 1,
+                label: entity_label(c, schema),
+            })
+            .collect(),
+        more,
     }
 }
 
@@ -450,7 +516,20 @@ impl AskArgs {
 pub enum AskAnswer {
     /// 1-based; 0 is "none of these".
     Pick(usize),
-    DidYouMean(bool),
+    /// 1-based into the suggestions; 0 is "none of these" (plan 49 R49-1).
+    DidYouMean(usize),
+    /// 1 (grouping) or 2 (decimal), 0 refuses; `remember` stores the
+    /// locale the reading implies (R49-5).
+    NumberReading {
+        n: usize,
+        remember: bool,
+    },
+    /// 1 or 2; 0 refuses (R49-5).
+    ScaleReading(usize),
+    /// A year 1000 to 9998, or `None` (refuses: no year given; R49-3).
+    PeriodYear(Option<u32>),
+    /// 1-based into the order choices; 0 refuses (O-2).
+    RowOrder(usize),
     KeepNameNo,
     Run(bool),
     /// Only from `blind.touch.commit` once the `blind:name` touch verified
@@ -458,33 +537,60 @@ pub enum AskAnswer {
     KeepNameTouched,
 }
 
-/// The answer of a "did you mean" (R-C4: parsed here only).
-fn did_you_mean_answer(v: &Value) -> Result<AskAnswer, Refusal> {
-    match v {
-        Value::Bool(b) => Ok(AskAnswer::DidYouMean(*b)),
-        _ => Err(bad("did_you_mean must be true or false")),
-    }
+/// A whole number `n >= 0` (`what` names it in the refusal).
+fn whole(v: &Value, what: &str) -> Result<usize, Refusal> {
+    v.as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| bad(format!("{what} must be a whole number")))
 }
 
-/// `{"pick": n}`, `{"did_you_mean": bool}`, `{"keep_name": false}` or
-/// `{"run": bool}`; `keep_name: true` goes through the touch.
+/// The years a period may be bound in (R49-3).
+const YEARS: std::ops::RangeInclusive<u64> = 1000..=9998;
+
+/// `{"pick": n}`, `{"did_you_mean": n}`, `{"number_reading": n,
+/// "remember": bool}`, `{"scale_reading": n}`, `{"period_year": y | null}`,
+/// `{"row_order": n}`, `{"keep_name": false}` or `{"run": bool}`;
+/// `keep_name: true` goes through the touch. The kinds and shapes are the
+/// wire's (docs/data-shield.md, "Ask steps (wire)").
 pub fn parse_answer(v: Option<&Value>) -> Result<AskAnswer, Refusal> {
-    let shape = "answer must be one of {\"pick\": n}, {\"did_you_mean\": bool}, \
+    let shape = "answer must be one of {\"pick\": n}, {\"did_you_mean\": n}, \
+                 {\"number_reading\": n, \"remember\": bool}, {\"scale_reading\": n}, \
+                 {\"period_year\": year or null}, {\"row_order\": n}, \
                  {\"keep_name\": false}, {\"run\": bool}";
     let Some(Value::Object(m)) = v else {
         return Err(bad(shape));
     };
+    // The one answer with a second key.
+    if let Some(n) = m.get("number_reading") {
+        let remember = match m.get("remember") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(bad("remember must be true or false")),
+        };
+        if m.keys().any(|k| k != "number_reading" && k != "remember") {
+            return Err(bad(shape));
+        }
+        return Ok(AskAnswer::NumberReading {
+            n: whole(n, "number_reading")?,
+            remember,
+        });
+    }
     let mut it = m.iter();
     let (Some((k, v)), None) = (it.next(), it.next()) else {
         return Err(bad(shape));
     };
     match (k.as_str(), v) {
-        ("pick", v) => v
+        ("pick", v) => whole(v, "pick").map(AskAnswer::Pick),
+        ("did_you_mean", v) => whole(v, "did_you_mean").map(AskAnswer::DidYouMean),
+        ("scale_reading", v) => whole(v, "scale_reading").map(AskAnswer::ScaleReading),
+        ("row_order", v) => whole(v, "row_order").map(AskAnswer::RowOrder),
+        ("period_year", Value::Null) => Ok(AskAnswer::PeriodYear(None)),
+        ("period_year", v) => v
             .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .map(AskAnswer::Pick)
-            .ok_or_else(|| bad("pick must be a whole number")),
-        ("did_you_mean", v) => did_you_mean_answer(v),
+            .filter(|y| YEARS.contains(y))
+            .and_then(|y| u32::try_from(y).ok())
+            .map(|y| AskAnswer::PeriodYear(Some(y)))
+            .ok_or_else(|| bad("period_year must be a year from 1000 to 9998, or null")),
         ("keep_name", Value::Bool(false)) => Ok(AskAnswer::KeepNameNo),
         ("keep_name", Value::Bool(true)) => Err(bad(KEEP_NEEDS_TOUCH)),
         ("run", Value::Bool(b)) => Ok(AskAnswer::Run(*b)),
@@ -509,11 +615,15 @@ pub enum AskPhase {
         /// The approved method's id when one was reused.
         approved: Option<String>,
     },
-    /// A checked answer was shown (Task 2); kept for `methods approve`.
+    /// A checked answer was shown (Task 2); kept for `methods approve`
+    /// and, plan 49 T10, for the reveal: the answer's hidden values
+    /// (zeroized when the ask ends: expiry, sweep, approve or room for a
+    /// newer answer). Nothing else of the result is kept.
     Answered {
         draft: Draft,
         reply: PlanReply,
         preview: Preview,
+        hidden: Vec<Hidden>,
     },
     /// Ended: the ask is dropped.
     Done,
@@ -560,6 +670,8 @@ struct Counts {
     /// Param -> the candidates its pick list had.
     picks: BTreeMap<String, u32>,
     did_you_mean: u32,
+    /// The suggestions those steps offered (R49-1: a count only).
+    suggestions: u32,
     kept_names: u32,
     /// The latest draft's params: (name, tag, bound).
     seen: Vec<(String, String, bool)>,
@@ -603,6 +715,12 @@ pub struct AskState {
     /// The calculator the ask's first run chose, kept for its later runs
     /// (plan 53 R53-1).
     calculator: Option<super::calc::Calculator>,
+    /// How the question was read (plan 49 T9): the row-order answer reads
+    /// it again with these.
+    param_opts: question::ParamOptions,
+    /// R49-5: the locale a remembered reading of this ask implies; a later
+    /// ambiguous number of the same ask is read with it, not asked.
+    reading_locale: Option<NumberLocale>,
 }
 
 /// What `methods approve` takes from an answered ask (plan 48 T3).
@@ -653,6 +771,7 @@ impl AskState {
             draft,
             reply,
             preview,
+            ..
         } = &self.phase
         else {
             return None;
@@ -670,6 +789,32 @@ impl AskState {
             kept_name: !self.released.is_empty() || self.counts.kept_names > 0,
             released: self.planned_released.clone(),
         })
+    }
+}
+
+impl AskState {
+    /// Plan 49 T10: the column of hidden value `label` of this answered
+    /// ask, if it has one (a `[none]` cell has no label).
+    pub fn hidden_column(&self, label: &str) -> Option<String> {
+        self.hidden(label).map(|h| h.column.clone())
+    }
+
+    /// Plan 49 T10: hidden value `label` (its column and a zeroizing copy
+    /// of the value), for the `blind:show` commit only.
+    pub fn hidden_value(&self, label: &str) -> Option<(String, zeroize::Zeroizing<String>)> {
+        self.hidden(label).map(|h| {
+            (
+                h.column.clone(),
+                zeroize::Zeroizing::new(h.value.to_string()),
+            )
+        })
+    }
+
+    fn hidden(&self, label: &str) -> Option<&Hidden> {
+        match &self.phase {
+            AskPhase::Answered { hidden, .. } => hidden.iter().find(|h| h.label == label),
+            _ => None,
+        }
     }
 }
 
@@ -1109,9 +1254,25 @@ pub async fn begin(
         )
         .map_err(|e| shield_err(&e))?;
     drop(keys);
-    // R49-5: the dataset's number locale reads `10.000` (the user's
-    // remembered one is plan 49 T9).
-    let locale = data::number_locale(ctx, &name);
+    // R49-5: the user's remembered number locale for the dataset, else
+    // the dataset's, reads `10.000` (an explicit `lang` still wins, in
+    // the parameterizer).
+    let remembered = {
+        let (c, uid) = (Arc::clone(ctx), peer.uid);
+        tokio::task::spawn_blocking(move || prefs::load(&c, uid))
+            .await
+            .map_err(|_| join_err())?
+            .number_locale(&name)
+    };
+    let locale = remembered.or_else(|| data::number_locale(ctx, &name));
+    // O-2: the daemon asks for a missing row order instead of refusing.
+    let o = match question::ParamOptions::now(args.lang, locale) {
+        Ok(o) => question::ParamOptions {
+            row_order_prompt: true,
+            ..o
+        },
+        Err(e) => return Err(shield_err(&e)),
+    };
     let st = AskState {
         uid: peer.uid,
         dataset: name,
@@ -1129,12 +1290,12 @@ pub async fn begin(
         reused: None,
         planned_released: Vec::new(),
         calculator: None,
+        param_opts: o.clone(),
+        reading_locale: None,
     };
     let q = args.question;
-    let lang = args.lang;
     let got = tokio::task::spawn_blocking(move || {
         let lex = lock(&snap.open.lexicon);
-        let o = question::ParamOptions::now(lang, locale)?;
         question::parameterize_with(&q, &o, snap.schema(), &lex, &*det)
     })
     .await
@@ -1300,6 +1461,46 @@ fn misfit() -> Refusal {
     bad("that answer does not fit this step of the ask")
 }
 
+/// What a fitting answer does to the draft.
+enum Work {
+    Answer(question::Answer),
+    /// O-2: the order choice, which re-reads the question.
+    RowOrder(usize),
+}
+
+/// R49-5: the locale a reading of `written` implies: reading it as a
+/// grouping (`grouping`) means its separator groups thousands, else that
+/// it is the decimal point. `None` when nothing in it is ambiguous.
+fn implied_locale(written: &str, grouping: bool) -> Option<NumberLocale> {
+    let a = *find_ambiguous(written).first()?;
+    let sep = written
+        .get(a.start..a.end)?
+        .bytes()
+        .find(|b| matches!(b, b'.' | b','))?;
+    let g = NumberLocale::grouping_with(sep);
+    Some(match (grouping, g) {
+        (true, g) => g,
+        (false, NumberLocale::Da) => NumberLocale::En,
+        (false, NumberLocale::En) => NumberLocale::Da,
+    })
+}
+
+/// "Remember" on a number reading (R49-5): the locale it implies is kept
+/// for the rest of this ask and stored in the user's prefs. A failed store
+/// is logged (no value in it); the user's explicit choice still binds.
+async fn remember_reading(ctx: &Arc<Ctx>, st: &mut AskState, written: &str, grouping: bool) {
+    let Some(l) = implied_locale(written, grouping) else {
+        return;
+    };
+    st.reading_locale = Some(l);
+    let (c, uid, ds) = (Arc::clone(ctx), st.uid, st.dataset.clone());
+    let done =
+        tokio::task::spawn_blocking(move || prefs::set_number_locale(&c, uid, &ds, Some(l))).await;
+    if !matches!(done, Ok(Ok(()))) {
+        eprintln!("saiifed: blind: a remembered number locale could not be saved");
+    }
+}
+
 /// One answer applied.
 async fn advance(
     ctx: &Arc<Ctx>,
@@ -1310,6 +1511,7 @@ async fn advance(
     match std::mem::replace(&mut st.phase, AskPhase::Done) {
         AskPhase::Resolving(d) => {
             let lang = d.lang;
+            let mut to_remember: Option<(String, bool)> = None;
             let fit = match (d.pending.first(), a) {
                 (
                     Some(Pending::Pick {
@@ -1321,60 +1523,86 @@ async fn advance(
                     if let Some(c) = c {
                         st.chosen.push((param.clone(), c.clone()));
                     }
-                    Some(question::Answer::Pick(n))
+                    Some(Work::Answer(question::Answer::Pick(n)))
                 }
-                // Final review I2: the wire step offers exactly one
-                // suggestion; several, or `more`, never bind from here: the
-                // ask ends with the local refusal, nothing sent.
-                (
-                    Some(Pending::DidYouMean {
-                        word,
-                        written,
-                        suggestions,
-                        more,
-                        ..
-                    }),
-                    AskAnswer::DidYouMean(_),
-                ) if suggestions.len() != 1 || *more => {
-                    let step = several_suggestions(lang, word, written);
-                    return (st, Ok(step));
-                }
+                // Final review I2 (kept by plan 49 R49-1): a suggestion
+                // binds only when the user answered with its number; one
+                // past the list does not fit (never "the first one").
                 (
                     Some(Pending::DidYouMean {
                         param, suggestions, ..
                     }),
-                    AskAnswer::DidYouMean(yes),
-                ) => {
-                    // The wire offers exactly one suggestion: several, or
-                    // `more`, refuse in `pending_step` (final review I2);
-                    // the several-suggestion step is plan 49 T6.
-                    if let (true, Some(s)) = (yes, suggestions.first()) {
-                        st.chosen.push((param.clone(), s.clone()));
+                    AskAnswer::DidYouMean(n),
+                ) if n <= suggestions.len() => {
+                    if let Some(c) = n.checked_sub(1).and_then(|i| suggestions.get(i)) {
+                        st.chosen.push((param.clone(), c.clone()));
                     }
-                    Some(question::Answer::DidYouMean(usize::from(yes)))
+                    Some(Work::Answer(question::Answer::DidYouMean(n)))
+                }
+                (
+                    Some(Pending::NumberReading { written, .. }),
+                    AskAnswer::NumberReading { n, remember },
+                ) if n <= 2 => {
+                    // M4 (T9b review): stored only once the reading applied.
+                    if remember && n > 0 {
+                        to_remember = Some((written.clone(), n == 1));
+                    }
+                    Some(Work::Answer(question::Answer::NumberReading(n)))
+                }
+                (Some(Pending::ScaleReading { .. }), AskAnswer::ScaleReading(n)) if n <= 2 => {
+                    Some(Work::Answer(question::Answer::ScaleReading(n)))
+                }
+                (Some(Pending::PeriodYear { .. }), AskAnswer::PeriodYear(y)) => {
+                    Some(Work::Answer(question::Answer::PeriodYear(y)))
+                }
+                (Some(Pending::RowOrder { choices, .. }), AskAnswer::RowOrder(n))
+                    if n <= choices.len() =>
+                {
+                    Some(Work::RowOrder(n))
                 }
                 (Some(Pending::KeepName { .. }), AskAnswer::KeepNameNo) => {
-                    Some(question::Answer::KeepName(false))
+                    Some(Work::Answer(question::Answer::KeepName(false)))
                 }
                 (Some(Pending::KeepName { name, .. }), AskAnswer::KeepNameTouched) => {
                     st.released.push(name.clone());
                     st.counts.kept_names += 1;
-                    Some(question::Answer::KeepName(true))
+                    Some(Work::Answer(question::Answer::KeepName(true)))
                 }
                 _ => None,
             };
-            let Some(qa) = fit else {
+            let Some(work) = fit else {
                 st.phase = AskPhase::Resolving(d);
                 return (st, Err(misfit()));
             };
+            // O-2: the chosen order re-reads the question, which needs the
+            // name detector.
+            let det = match work {
+                Work::RowOrder(_) => match detector(ctx) {
+                    Ok(det) => Some(det),
+                    Err(e) => return (st, Err(e)),
+                },
+                Work::Answer(_) => None,
+            };
             let snap = Arc::clone(&st.snapshot);
+            let o = st.param_opts.clone();
             let got = tokio::task::spawn_blocking(move || {
                 let lex = lock(&snap.open.lexicon);
-                question::answer(d, qa, &lex)
+                match (work, det) {
+                    (Work::RowOrder(n), Some(det)) => {
+                        question::answer_row_order(d, n, &o, snap.schema(), &lex, &*det)
+                    }
+                    (Work::Answer(qa), _) => question::answer(d, qa, &lex),
+                    (Work::RowOrder(_), None) => Err(ShieldError::Corrupt("no name detector")),
+                }
             })
             .await;
             match got {
-                Ok(Ok(s)) => resolved(ctx, id, st, s, lang).await,
+                Ok(Ok(s)) => {
+                    if let Some((written, grouping)) = to_remember {
+                        remember_reading(ctx, &mut st, &written, grouping).await;
+                    }
+                    resolved(ctx, id, st, s, lang).await
+                }
                 Ok(Err(e)) => (st, Err(shield_err(&e))),
                 Err(_) => (st, Err(join_err())),
             }
@@ -1402,6 +1630,28 @@ async fn resolved(
     s: question::Step,
     lang0: Lang,
 ) -> (AskState, Result<Step, Refusal>) {
+    // R49-5: a reading this ask remembered decides each later ambiguous
+    // number of the same ask; it is not asked again.
+    let mut s = s;
+    while let question::Step::Ask(d) = &s {
+        let Some(n) = auto_reading(&st, d) else {
+            break;
+        };
+        let question::Step::Ask(d) = s else {
+            break;
+        };
+        let snap = Arc::clone(&st.snapshot);
+        let got = tokio::task::spawn_blocking(move || {
+            let lex = lock(&snap.open.lexicon);
+            question::answer(d, question::Answer::NumberReading(n), &lex)
+        })
+        .await;
+        s = match got {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return (st, Err(shield_err(&e))),
+            Err(_) => return (st, Err(join_err())),
+        };
+    }
     match s {
         question::Step::Ask(d) => {
             note_params(&mut st, &d);
@@ -1439,6 +1689,17 @@ async fn resolved(
             (st, Ok(step))
         }
     }
+}
+
+/// The reading (1 grouping, 2 decimal) the ask's remembered locale gives
+/// `d`'s pending number reading, if that is the pending step.
+fn auto_reading(st: &AskState, d: &Draft) -> Option<usize> {
+    let l = st.reading_locale?;
+    let Some(Pending::NumberReading { written, .. }) = d.pending.first() else {
+        return None;
+    };
+    let grouping = implied_locale(written, true)? == l;
+    Some(if grouping { 1 } else { 2 })
 }
 
 fn note_params(st: &mut AskState, d: &Draft) {
@@ -1489,58 +1750,47 @@ fn pending_step(counts: &mut Counts, d: &Draft, schema: &Schema) -> Option<Step>
             more,
             ..
         } => {
-            // Final review I2: the wire offers one suggestion with (y/N).
-            // Several, or `more` equally close names, need plan 49 T6's
-            // multi-choice step: until then it stops locally, nothing sent,
-            // rather than offer only the first (maybe someone else).
-            let [one] = suggestions.as_slice() else {
-                return Some(several_suggestions(d.lang, word, written));
-            };
-            if *more {
-                return Some(several_suggestions(d.lang, word, written));
-            }
             counts.did_you_mean += 1;
-            Some(did_you_mean_step(word, written, one, schema))
+            counts.suggestions += u32::try_from(suggestions.len()).unwrap_or(u32::MAX);
+            Some(did_you_mean_step(word, written, suggestions, *more, schema))
         }
         Pending::KeepName { name, .. } => Some(Step::KeepName { name: name.clone() }),
-        // The wire has no step for a year-less period yet (plan 49 T6): it
-        // stops with the same refusal as "no year given".
-        Pending::PeriodYear { .. } => Some(Step::refused(
-            code::BAD_LITERAL,
-            head_nothing_sent(d.lang),
-            question::NO_YEAR.to_string(),
-        )),
-        // Plan 49 T5 (R1): no wire step for the reading prompts yet (plan
-        // 49 T9): they stop locally, nothing sent, with the refusal a
-        // "neither" answer gives.
-        Pending::NumberReading { .. } => Some(Step::refused(
-            code::BAD_LITERAL,
-            head_nothing_sent(d.lang),
-            saiife_shield::lang::AMBIGUOUS_NUMBER.to_string(),
-        )),
-        Pending::ScaleReading { .. } => Some(Step::refused(
-            code::BAD_LITERAL,
-            head_nothing_sent(d.lang),
-            question::ONE_SCALE_TWO_NUMBERS.to_string(),
-        )),
+        Pending::PeriodYear {
+            written,
+            kind,
+            default_year,
+            ..
+        } => Some(Step::PeriodYear {
+            written: written.clone(),
+            period: kind.code(),
+            default_year: *default_year,
+        }),
+        Pending::NumberReading {
+            written, readings, ..
+        } => Some(Step::NumberReading {
+            written: written.clone(),
+            readings: readings.map(|v| canonical_number(v, d.lang)),
+        }),
+        Pending::ScaleReading {
+            written, readings, ..
+        } => Some(Step::ScaleReading {
+            written: written.clone(),
+            readings: readings.map(|pair| pair.map(|v| canonical_number(v, d.lang))),
+        }),
+        Pending::RowOrder {
+            written, choices, ..
+        } => Some(Step::RowOrder {
+            written: written.clone(),
+            choices: choices
+                .iter()
+                .enumerate()
+                .map(|(i, c)| PickItem {
+                    n: i + 1,
+                    label: c.clone(),
+                })
+                .collect(),
+        }),
     }
-}
-
-/// Final review I2: a did-you-mean with several equally close names, which
-/// the wire cannot offer yet, as a local `no_match` refusal.
-fn several_suggestions(lang: Lang, word: &str, written: &str) -> Step {
-    Step::refused(
-        code::NO_MATCH,
-        head_nothing_sent(lang),
-        match lang {
-            Lang::En => format!(
-                "no {word} named \"{written}\" (more names are as close; type the name in full)"
-            ),
-            Lang::Da => format!(
-                "ingen {word} ved navn \"{written}\" (flere navne er lige tæt på; skriv hele navnet)"
-            ),
-        },
-    )
 }
 
 /// A resolution refusal as the user sees it (nothing was sent).
@@ -1609,6 +1859,7 @@ async fn record_resolve(ctx: &Ctx, id: &str, st: &AskState) -> Result<(), Refusa
         ask: id.to_string(),
         params,
         did_you_mean: c.did_you_mean,
+        suggestions: c.suggestions,
         kept_names: c.kept_names,
     };
     record(ctx, st, r, UNRECORDED_NOTHING_SENT).await
@@ -1683,6 +1934,11 @@ async fn approved_for(
 /// any error here goes back to the planner). The template is parsed
 /// against the method's output names, then every bound parameter must be
 /// used (ruling F-f).
+///
+/// Plan 49 R49-6 (owner decision D1): the method is validated strictly
+/// first; only an `identifier_output` refusal leads to the masked
+/// validation of the same reply (no new planner call), whose masked
+/// outputs print as labels, never as values.
 fn check_reply(
     r: &PlanReply,
     schema: &Schema,
@@ -1690,13 +1946,39 @@ fn check_reply(
     params: &[Param],
     list_cap: u32,
 ) -> Result<Validated, MethodError> {
-    let v = validate(&r.method, schema, public, params)?;
+    let v = match validate(&r.method, schema, public, params) {
+        Ok(v) => v,
+        Err(e) if e.class == ErrorClass::IdentifierOutput => {
+            let o = ValidateOpts {
+                mask_identifiers: true,
+            };
+            validate_opts(&r.method, schema, public, params, o)?
+        }
+        Err(e) => return Err(e),
+    };
     for c in &r.checks {
         validate_check(c, schema, public, params)?;
     }
-    let t = parse_template(&r.template, &v.output_columns(), params, list_cap)?;
+    let t = reply_template(r, &v, params, list_cap)?;
     check_params_covered(&v, &t, params)?;
     Ok(v)
+}
+
+/// The reply's template parsed against `v`'s output columns, its masked
+/// ones printing as labels (R49-6).
+fn reply_template(
+    r: &PlanReply,
+    v: &Validated,
+    params: &[Param],
+    list_cap: u32,
+) -> Result<Template, MethodError> {
+    parse_template_masked(
+        &r.template,
+        &v.output_columns(),
+        &masked_cols(v)?,
+        params,
+        list_cap,
+    )
 }
 
 /// R48-9: what a firewall hit would have sent, in words.
@@ -2068,9 +2350,36 @@ mod tests {
         assert_eq!(p(json!({"pick": 2})).unwrap(), AskAnswer::Pick(2));
         assert_eq!(p(json!({"pick": 0})).unwrap(), AskAnswer::Pick(0));
         assert_eq!(
-            p(json!({"did_you_mean": false})).unwrap(),
-            AskAnswer::DidYouMean(false)
+            p(json!({"did_you_mean": 2})).unwrap(),
+            AskAnswer::DidYouMean(2)
         );
+        assert_eq!(
+            p(json!({"number_reading": 1, "remember": true})).unwrap(),
+            AskAnswer::NumberReading {
+                n: 1,
+                remember: true
+            }
+        );
+        assert_eq!(
+            p(json!({"number_reading": 2})).unwrap(),
+            AskAnswer::NumberReading {
+                n: 2,
+                remember: false
+            }
+        );
+        assert_eq!(
+            p(json!({"scale_reading": 0})).unwrap(),
+            AskAnswer::ScaleReading(0)
+        );
+        assert_eq!(
+            p(json!({"period_year": 2025})).unwrap(),
+            AskAnswer::PeriodYear(Some(2025))
+        );
+        assert_eq!(
+            p(json!({"period_year": null})).unwrap(),
+            AskAnswer::PeriodYear(None)
+        );
+        assert_eq!(p(json!({"row_order": 3})).unwrap(), AskAnswer::RowOrder(3));
         assert_eq!(
             p(json!({"keep_name": false})).unwrap(),
             AskAnswer::KeepNameNo
@@ -2086,7 +2395,14 @@ mod tests {
             json!({"pick": -1}),
             json!({"pick": "1"}),
             json!({"pick": 1, "run": true}),
-            json!({"did_you_mean": 1}),
+            json!({"did_you_mean": true}),
+            json!({"did_you_mean": -1}),
+            json!({"number_reading": 1, "remember": "yes"}),
+            json!({"number_reading": 1, "run": true}),
+            json!({"period_year": 999}),
+            json!({"period_year": 9999}),
+            json!({"period_year": "2025"}),
+            json!({"row_order": "1"}),
             json!({"reveal": true}),
             json!([1]),
         ] {

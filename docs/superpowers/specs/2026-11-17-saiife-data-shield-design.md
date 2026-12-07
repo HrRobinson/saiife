@@ -86,7 +86,7 @@ Every column gets one class:
 | `identifier` | name, email, phone, national ID, customer number | never; only stand-ins |
 | `quasi` | postcode, birth date, city, job title, gender | only generalized, through k-guard |
 | `sensitive` | balance, salary, diagnosis, amount | exact mode: never. Judgment mode: only as fiction, through k-guard and touch |
-| `free_text` | notes, comments, emails | never in exact mode; judgment mode only after the firewall, with touch |
+| `free_text` | notes, comments, emails | the cloud never sees values; exact mode may filter a free-text column by a locally bound quoted phrase (R49-2); judgment mode only after the firewall, with touch |
 | `public` | product code, invoice status, currency | values that pass the k-floor only (below) |
 
 - A local, offline classifier guesses from the column name, value patterns (email, IBAN, phone, check digits) and value statistics (distinct ratio, length).
@@ -112,6 +112,7 @@ Data Shield rules are normal saiife policy, in `policy.d/` (locked mode) or the 
 | `blind:loosen` | a column class made less strict |
 | `blind:approve` | a method approved for reuse (§2.3.5); also needs the approver role **[owner]** |
 | `blind:name` | a proper name the dataset doesn't know would be sent in the stripped question (§2.1.7) **[owner]** |
+| `blind:show` | a hidden identifier value is shown locally to the asker; nothing leaves (plan 49 R49-6, D2: one touch per value, user-verified) |
 
 Data inside the dataset can never change policy: what leaves is decided by policy and deterministic code, not by any model (§6.4).
 

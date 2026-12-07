@@ -1,6 +1,7 @@
 //! The Data Shield touches (plan 48 Task 3; R48-6, R48-8, R-C5, R-C12):
 //! `blind.touch.begin` and `blind.touch.commit` for `blind:name`,
-//! `blind:approve`, `blind:keys` and `blind:loosen`, with a soft key. A
+//! `blind:approve`, `blind:keys`, `blind:loosen` and (plan 49 T10)
+//! `blind:show`, with a soft key. A
 //! context in `$SAIIFE_TEST_TMP` over plan 43's synthetic fixture (made-up
 //! people only), as in `blind_ask.rs`; the planner is a scripted fake and
 //! the name detector a fixed list.
@@ -105,6 +106,8 @@ fn fixture_sqlite(root: &Path) -> PathBuf {
         rows[i][2] = last.into();
         rows[i][5] = city.into();
     }
+    // Plan 49 T10: Søren has no phone (an empty hidden cell, `[none]`).
+    rows[0][4] = String::new();
     let mut w = csv::Writer::from_path(&path).unwrap();
     w.write_record(&head).unwrap();
     for r in &rows {
@@ -1405,4 +1408,332 @@ async fn loosen_revoke_is_the_authors_or_an_admins() {
     assert_eq!(v["revoked"], true, "{v}");
     assert_eq!(grant_count(&f), 0);
     assert_eq!(records(&f, "blind_loosen_revoke").len(), 2);
+}
+
+// ------------------------------------------------- plan 49 T10: reveal ----
+
+const Q_SOREN: &str = "What is the balance of Søren Østergård?";
+/// Two hidden columns of one customer: `A` the email, `B` the phone.
+const M_CONTACT: &str =
+    "SELECT c.email AS email, c.phone AS phone FROM customers c WHERE c.id = :p1";
+
+fn contact() -> String {
+    reply(M_CONTACT, "{list(email, phone)}")
+}
+
+/// Customer `id`'s email and phone, from the fixture.
+fn contact_of(f: &Fx, id: u32) -> (String, String) {
+    let c = rusqlite::Connection::open(&f.sqlite).unwrap();
+    c.query_row(
+        "SELECT email, phone FROM customers WHERE id = ?1",
+        [id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )
+    .unwrap()
+}
+
+/// Anna of Aarhus' contact, asked, picked and run by `uid`: the ask id
+/// and the answer step.
+async fn answered_contact(f: &Fx, uid: u32) -> (String, Value) {
+    let (id, step) = ask_as(f, uid, Q_ANNA).await;
+    assert_eq!(step["kind"], "pick", "{step}");
+    let p = answer_as(f, uid, &id, json!({"pick": 1})).await;
+    assert_eq!(p["kind"], "preview", "{p}");
+    let step = answer_as(f, uid, &id, json!({"run": true})).await;
+    assert_eq!(step["kind"], "answer", "{step}");
+    (id, step)
+}
+
+fn reveal_args(id: &str, label: &str) -> Value {
+    json!({"purpose": "reveal", "ask": id, "label": label})
+}
+
+/// Every place a value must never be: the audit files, the outbox.
+fn assert_nowhere(f: &Fx, value: &str) {
+    assert!(!value.is_empty());
+    assert!(!raw_dir(&f.audit).contains(value), "{value} in the audit");
+    assert!(
+        !raw_dir(&f.ctx.blind.root.join("outbox")).contains(value),
+        "{value} in the outbox"
+    );
+}
+
+/// R49-6: one `blind:show` touch shows one value, here only; the record
+/// holds a keyed `value_ref`, never the value.
+#[tokio::test]
+async fn reveal_one_value() {
+    let t = scratch();
+    let f = fx(t.path(), &[contact()]).await;
+    if no_calc("reveal_one_value") {
+        return;
+    }
+    let s = enrol(&f, OWN);
+    let (email, phone) = contact_of(&f, 2);
+    let (id, step) = answered_contact(&f, OWN).await;
+    assert_eq!(
+        step["hidden"],
+        json!([{"label": "A", "column": "customers.email"},
+               {"label": "B", "column": "customers.phone"}]),
+        "{step}"
+    );
+    assert!(!step.to_string().contains(&email), "{step}");
+    let b = begin_as(&f, OWN, reveal_args(&id, "A")).await;
+    ok(&b);
+    assert_eq!(b["class"], "blind:show");
+    assert_eq!(b["touch"]["uv"], true, "{b}");
+    assert_eq!(
+        summary(&b),
+        "show hidden value A (customers.email) from your answer in crm"
+    );
+    let asr = assertion(&s, &b);
+    let v = commit_as(&f, OWN, &b, &asr).await;
+    ok(&v);
+    assert_eq!(v["value"], email.as_str(), "{v}");
+    assert_eq!(v["label"], "A");
+    let r = records(&f, "blind_reveal");
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["ask"], id.as_str());
+    assert_eq!(r[0]["dataset"], "crm");
+    assert_eq!(r[0]["column"], "customers.email");
+    assert_eq!(r[0]["label"], "A");
+    let want = saiife_daemon::blind::audit::value_ref(&index_key(&f), "customers.email", &email);
+    assert_eq!(want.len(), 32, "{want}");
+    assert_eq!(r[0]["value_ref"], want.as_str());
+    touched(&r[0], 1);
+    let sc: Vec<Value> = records(&f, "blind_log_scrubbed")
+        .into_iter()
+        .filter(|r| r["scrubbed_kind"] == "blind_reveal")
+        .collect();
+    assert!(sc.is_empty(), "{sc:?}");
+    // The value is in no record, file or outbox; neither is the other one.
+    assert_nowhere(&f, &email);
+    let (local, _) = email.split_once('@').unwrap();
+    assert_nowhere(&f, local);
+    assert_nowhere(&f, &phone);
+}
+
+/// R49-6: each value its own touch: a touch for `A` never shows `B`.
+#[tokio::test]
+async fn reveal_is_per_value() {
+    let t = scratch();
+    let f = fx(t.path(), &[contact()]).await;
+    if no_calc("reveal_is_per_value") {
+        return;
+    }
+    let s = enrol(&f, OWN);
+    let (email, phone) = contact_of(&f, 2);
+    let (id, _) = answered_contact(&f, OWN).await;
+    let v = touch_as(&f, OWN, &s, reveal_args(&id, "A")).await;
+    ok(&v);
+    assert_eq!(v["value"], email.as_str());
+    assert!(!v.to_string().contains(&phone), "{v}");
+    // `B` takes its own touch.
+    let b = begin_as(&f, OWN, reveal_args(&id, "B")).await;
+    ok(&b);
+    assert_eq!(
+        summary(&b),
+        "show hidden value B (customers.phone) from your answer in crm"
+    );
+    let asr = assertion(&s, &b);
+    let v = commit_as(&f, OWN, &b, &asr).await;
+    ok(&v);
+    assert_eq!(v["value"], phone.as_str());
+    let r = records(&f, "blind_reveal");
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[1]["label"], "B");
+    assert_eq!(r[1]["column"], "customers.phone");
+    assert_ne!(r[0]["value_ref"], r[1]["value_ref"]);
+    touched(&r[1], 2);
+    // Revealing again is another touch and another record.
+    let v = touch_as(&f, OWN, &s, reveal_args(&id, "A")).await;
+    ok(&v);
+    let r = records(&f, "blind_reveal");
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(r[0]["value_ref"], r[2]["value_ref"]);
+    assert_nowhere(&f, &email);
+    assert_nowhere(&f, &phone);
+}
+
+/// Plan 48 touch rules: another uid neither begins nor commits a reveal
+/// of someone's answer.
+#[tokio::test]
+async fn reveal_other_uid_forbidden() {
+    let t = scratch();
+    let f = fx_mode(t.path(), &[contact()], Mode::Locked, BOTH).await;
+    if no_calc("reveal_other_uid_forbidden") {
+        return;
+    }
+    let s = enrol(&f, OWN);
+    let yours = enrol(&f, OTHER);
+    let (id, _) = answered_contact(&f, OWN).await;
+    let v = begin_as(&f, OTHER, reveal_args(&id, "A")).await;
+    assert_eq!(
+        err(&v),
+        ("forbidden".to_string(), ask::NOT_YOURS.to_string()),
+        "{v}"
+    );
+    assert!(v.get("touch").is_none());
+    assert_eq!(pending(&f), 0);
+    // The owner's touch, committed by the other uid with its own key:
+    // refused, and the owner's touch is left.
+    let b = begin_as(&f, OWN, reveal_args(&id, "A")).await;
+    ok(&b);
+    let asr = assertion(&yours, &b);
+    let v = commit_as(&f, OTHER, &b, &asr).await;
+    assert_eq!(err(&v).0, "forbidden", "{v}");
+    assert_eq!(v["rule"], "touch_mismatch", "{v}");
+    assert!(v.get("value").is_none(), "{v}");
+    assert!(records(&f, "blind_reveal").is_empty());
+    let asr = assertion(&s, &b);
+    let v = commit_as(&f, OWN, &b, &asr).await;
+    ok(&v);
+    assert_eq!(records(&f, "blind_reveal").len(), 1);
+}
+
+/// A touch is single-use: the same assertion again is `touch_expired`.
+#[tokio::test]
+async fn reveal_replay_refused() {
+    let t = scratch();
+    let f = fx(t.path(), &[contact()]).await;
+    if no_calc("reveal_replay_refused") {
+        return;
+    }
+    let s = enrol(&f, OWN);
+    let (id, _) = answered_contact(&f, OWN).await;
+    let b = begin_as(&f, OWN, reveal_args(&id, "A")).await;
+    ok(&b);
+    let asr = assertion(&s, &b);
+    ok(&commit_as(&f, OWN, &b, &asr).await);
+    let v = commit_as(&f, OWN, &b, &asr).await;
+    assert_eq!(err(&v).0, "forbidden", "{v}");
+    assert_eq!(v["rule"], "touch_expired", "{v}");
+    assert!(v.get("value").is_none(), "{v}");
+    assert_eq!(records(&f, "blind_reveal").len(), 1);
+}
+
+/// The values go with the ask (10 minutes): after that, nothing to
+/// reveal, at begin and at a commit begun before.
+#[tokio::test]
+async fn reveal_after_expiry_refused() {
+    let t = scratch();
+    let f = fx(t.path(), &[contact()]).await;
+    if no_calc("reveal_after_expiry_refused") {
+        return;
+    }
+    let s = enrol(&f, OWN);
+    let (id, _) = answered_contact(&f, OWN).await;
+    let b = begin_as(&f, OWN, reveal_args(&id, "A")).await;
+    ok(&b);
+    f.ctx.blind.asks.lock().unwrap().test_backdate(ask::ASK_TTL);
+    let asr = assertion(&s, &b);
+    let v = commit_as(&f, OWN, &b, &asr).await;
+    assert_eq!(
+        err(&v),
+        (
+            "bad_request".to_string(),
+            touch::NOTHING_TO_REVEAL.to_string()
+        ),
+        "{v}"
+    );
+    assert!(v.get("value").is_none(), "{v}");
+    let v = begin_as(&f, OWN, reveal_args(&id, "A")).await;
+    assert_eq!(
+        err(&v),
+        (
+            "bad_request".to_string(),
+            touch::NOTHING_TO_REVEAL.to_string()
+        ),
+        "{v}"
+    );
+    // Swept: the ask and its values are gone.
+    f.ctx
+        .blind
+        .asks
+        .lock()
+        .unwrap()
+        .sweep(std::time::Instant::now());
+    assert!(f.ctx.blind.asks.lock().unwrap().is_empty());
+    assert!(records(&f, "blind_reveal").is_empty());
+}
+
+/// A `[none]` cell has no label; an unknown label, a label of another
+/// shape or an ask that is not answered: nothing to reveal, no challenge.
+#[tokio::test]
+async fn reveal_none_cell_refused() {
+    let t = scratch();
+    let f = fx(t.path(), &[contact(), balance()]).await;
+    if no_calc("reveal_none_cell_refused") {
+        return;
+    }
+    let _s = enrol(&f, OWN);
+    let (id, step) = ask_as(&f, OWN, Q_SOREN).await;
+    assert_eq!(step["kind"], "preview", "{step}");
+    // Previewing: nothing to reveal yet.
+    let v = begin_as(&f, OWN, reveal_args(&id, "A")).await;
+    assert_eq!(err(&v).1, touch::NOTHING_TO_REVEAL, "{v}");
+    let step = answer_as(&f, OWN, &id, json!({"run": true})).await;
+    assert_eq!(step["kind"], "answer", "{step}");
+    assert!(step["text"].as_str().unwrap().contains("[none]"), "{step}");
+    assert_eq!(
+        step["hidden"],
+        json!([{"label": "A", "column": "customers.email"}]),
+        "{step}"
+    );
+    for label in ["B", "Z"] {
+        let v = begin_as(&f, OWN, reveal_args(&id, label)).await;
+        assert_eq!(
+            err(&v),
+            (
+                "bad_request".to_string(),
+                touch::NOTHING_TO_REVEAL.to_string()
+            ),
+            "{label}: {v}"
+        );
+    }
+    for label in ["a", "[hidden A]", "A1", ""] {
+        let v = begin_as(&f, OWN, reveal_args(&id, label)).await;
+        assert_eq!(err(&v).0, "bad_request", "{label}: {v}");
+    }
+    // An answer with nothing hidden (Anna's balance).
+    let (id2, _) = answered(&f, OWN).await;
+    let v = begin_as(&f, OWN, reveal_args(&id2, "A")).await;
+    assert_eq!(err(&v).1, touch::NOTHING_TO_REVEAL, "{v}");
+    assert_eq!(pending(&f), 0);
+    assert!(records(&f, "blind_reveal").is_empty());
+}
+
+/// No value in any log line either: the daemon's records, refusals and
+/// the outbox after reveals, a replay and a refused label.
+#[tokio::test]
+async fn reveal_value_not_in_logs() {
+    let t = scratch();
+    let f = fx(t.path(), &[contact()]).await;
+    if no_calc("reveal_value_not_in_logs") {
+        return;
+    }
+    let s = enrol(&f, OWN);
+    let (email, phone) = contact_of(&f, 2);
+    let (id, _) = answered_contact(&f, OWN).await;
+    for label in ["A", "B"] {
+        let b = begin_as(&f, OWN, reveal_args(&id, label)).await;
+        ok(&b);
+        assert!(!b.to_string().contains(&email) && !b.to_string().contains(&phone));
+        let asr = assertion(&s, &b);
+        ok(&commit_as(&f, OWN, &b, &asr).await);
+        let v = commit_as(&f, OWN, &b, &asr).await;
+        assert!(!v.to_string().contains(&email) && !v.to_string().contains(&phone));
+    }
+    let v = begin_as(&f, OWN, reveal_args(&id, "C")).await;
+    assert!(!v.to_string().contains(&email), "{v}");
+    // Every record, any kind.
+    let q = audit_query::parse(&serde_json::Map::new()).unwrap();
+    let all = audit_query::run(&f.audit, Scope::All, &q).unwrap().records;
+    let text = serde_json::to_string(&all).unwrap();
+    for v in [email.as_str(), phone.as_str()] {
+        assert!(!text.contains(v), "{v} in a record");
+        assert_nowhere(&f, v);
+    }
+    // The ask's own debug output holds no value.
+    let dbg = format!("{:?}", f.ctx.blind.asks.lock().unwrap());
+    assert!(!dbg.contains(&email) && !dbg.contains(&phone), "{dbg}");
 }

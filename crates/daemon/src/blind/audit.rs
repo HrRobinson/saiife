@@ -31,6 +31,9 @@ pub enum BlindRecord {
         /// (tag, candidates).
         params: Vec<(String, u32)>,
         did_you_mean: u32,
+        /// Plan 49 R49-1: the suggestions the "did you mean" steps offered
+        /// (a count; never a name).
+        suggestions: u32,
         kept_names: u32,
     },
     Preview {
@@ -148,6 +151,19 @@ pub enum BlindRecord {
         /// [`name_sha256`].
         name_sha256: String,
     },
+    /// Plan 49 R49-6: one hidden value shown to its asker after a
+    /// `blind:show` touch. Never the value: [`value_ref`] only.
+    Reveal {
+        ask: String,
+        dataset: String,
+        /// `table.column`.
+        column: String,
+        /// The label (`A`).
+        label: String,
+        /// [`value_ref`].
+        value_ref: String,
+        touch: String,
+    },
 }
 
 impl BlindRecord {
@@ -168,6 +184,7 @@ impl BlindRecord {
             BlindRecord::Loosen { .. } => "blind_loosen",
             BlindRecord::LoosenRevoke { .. } => "blind_loosen_revoke",
             BlindRecord::Name { .. } => "blind_name",
+            BlindRecord::Reveal { .. } => "blind_reveal",
         }
     }
 }
@@ -211,6 +228,7 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
             ask,
             params,
             did_you_mean,
+            suggestions,
             kept_names,
         } => (
             "blind_resolve",
@@ -218,6 +236,7 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
                 ("ask", json!(ask)),
                 ("params", json!(params)),
                 ("did_you_mean", json!(did_you_mean)),
+                ("suggestions", json!(suggestions)),
                 ("kept_names", json!(kept_names)),
             ],
         ),
@@ -423,6 +442,24 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
                 ("name_sha256", json!(name_sha256)),
             ],
         ),
+        BlindRecord::Reveal {
+            ask,
+            dataset,
+            column,
+            label,
+            value_ref,
+            touch,
+        } => (
+            "blind_reveal",
+            vec![
+                ("ask", json!(ask)),
+                ("dataset", json!(dataset)),
+                ("column", json!(column)),
+                ("label", json!(label)),
+                ("value_ref", json!(value_ref)),
+                ("touch", json!(touch)),
+            ],
+        ),
     }
 }
 
@@ -448,6 +485,21 @@ fn audit_mac(key: &IndexKey, domain: &[u8], text: &str) -> String {
     c.update(domain);
     c.update(text.as_bytes());
     crate::api_ops::hex(c.sign().as_ref())
+}
+
+/// `blind_reveal.value_ref` (plan 49 R49-6): the first 16 bytes, hex, of
+/// HMAC-SHA256 under the dataset's index key over `reveal`, the
+/// `table.column`, 0x00 and the value normalized as the known-value index
+/// folds it. Two reveals of one value link locally; without the key the
+/// value cannot be confirmed from the record.
+pub fn value_ref(key: &IndexKey, column: &str, value: &str) -> String {
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key.0[..]);
+    let mut c = ring::hmac::Context::with_key(&k);
+    c.update(b"reveal");
+    c.update(column.as_bytes());
+    c.update(&[0]);
+    c.update(normalize(value).as_bytes());
+    crate::api_ops::hex(&c.sign().as_ref()[..16])
 }
 
 /// `blind_run.answer_mac`: [`audit_mac`] of the answer text shown.
@@ -491,6 +543,7 @@ fn free_text(r: &BlindRecord) -> &'static [&'static str] {
         BlindRecord::Loosen { .. } => &["column", "touch"],
         BlindRecord::LoosenRevoke { .. } => &["column"],
         BlindRecord::Name { .. } => &["touch"],
+        BlindRecord::Reveal { .. } => &["column", "touch"],
     }
 }
 

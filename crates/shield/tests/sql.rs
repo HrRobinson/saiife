@@ -5065,3 +5065,161 @@ fn parent_zero_refuses_row_key_pin_edge() {
     // The same method over the entity-key pair stays accepted.
     prepares(&ok(&bal(BAL_CTE, BAL_ZERO_ITEM, BAL_REST)).sql);
 }
+
+// ------------------------------------------- plan 49 T6 (R49-2) ----
+
+/// The fixture plus a free-text `invoices.notes`.
+fn notes_schema() -> Schema {
+    let mut s = schema();
+    s.tables[1]
+        .columns
+        .push(col("notes", ColType::Text, ColumnClass::FreeText));
+    s
+}
+
+fn phrase(name: &str, bound: Option<&str>) -> Param {
+    Param {
+        name: name.into(),
+        ty: ParamType::Phrase,
+        bound: bound.map(|b| Bound::Phrase(b.into())),
+        display: bound.unwrap_or_default().into(),
+        role: None,
+    }
+}
+
+fn phrase_params() -> Vec<Param> {
+    let mut ps = no_entity();
+    ps.insert(0, phrase("p1", Some("rykker sendt")));
+    ps
+}
+
+#[test]
+fn like_only_on_free_text() {
+    let s = notes_schema();
+    let ps = phrase_params();
+    let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE :p1";
+    let v = validate(sql, &s, &public(), &ps).unwrap();
+    assert!(v.sql.contains("LIKE :p1 ESCAPE '\\'"), "{}", v.sql);
+    assert_eq!(v.params_used, vec!["p1".to_string()]);
+    assert_eq!(v.cloud_sql, sql);
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE invoices(id INTEGER, notes TEXT);")
+        .unwrap();
+    db.prepare(&v.sql).unwrap();
+    // With other conditions, and by origin through a CTE.
+    for ok in [
+        "SELECT COUNT(*) AS n FROM invoices i WHERE i.status = 'open' AND i.notes LIKE :p1",
+        "SELECT i.status AS s, COUNT(*) AS n FROM invoices i WHERE i.notes LIKE :p1 \
+         GROUP BY i.status",
+        "WITH x AS (SELECT i.notes AS t, i.amount AS a FROM invoices i) \
+         SELECT SUM(x.a) AS s FROM x WHERE x.t LIKE :p1",
+        "WITH x AS (SELECT i.status AS st, COUNT(*) AS n FROM invoices i \
+         WHERE i.notes LIKE :p1 GROUP BY i.status) SELECT MAX(x.n) AS m FROM x",
+    ] {
+        let v = validate(ok, &s, &public(), &ps);
+        assert!(v.is_ok(), "{ok}: {v:?}");
+    }
+    // Everywhere else a phrase is param_misuse; the planner writes no
+    // pattern and no ESCAPE.
+    for (bad, class) in [
+        (
+            "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM customers c WHERE c.email LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.status LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.customer_id LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes = :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes IN (:p1)",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE NOT i.notes LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes NOT LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT i.status AS s, COUNT(*) AS n FROM invoices i GROUP BY i.status \
+             HAVING COUNT(*) > :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE '%x%'",
+            ErrorClass::ConstructNotAllowed,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE :p1 ESCAPE '\\'",
+            ErrorClass::ConstructNotAllowed,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE i.status",
+            ErrorClass::ConstructNotAllowed,
+        ),
+        // Another parameter type in a LIKE.
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE :p4",
+            ErrorClass::ParamType,
+        ),
+        // Inside an EXISTS sub-query.
+        (
+            "SELECT COUNT(*) AS n FROM customers c WHERE EXISTS (SELECT 1 FROM invoices i \
+             WHERE i.customer_id = c.id AND i.notes LIKE :p1)",
+            ErrorClass::ParamMisuse,
+        ),
+    ] {
+        assert_eq!(class_of(bad, &s, &ps), class, "{bad}");
+    }
+    // Without a free-text column there is nowhere a phrase can stand.
+    assert_eq!(
+        class_of(
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.status LIKE :p1",
+            &schema(),
+            &ps
+        ),
+        ErrorClass::ParamMisuse
+    );
+}
+
+#[test]
+fn phrase_must_be_used() {
+    let s = notes_schema();
+    let ps = phrase_params();
+    assert_eq!(
+        class_of(
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.status = 'open'",
+            &s,
+            &ps
+        ),
+        ErrorClass::ParamMisuse
+    );
+    // Unbound (the firewall's view of a method) it is not checked here.
+    let mut ps = no_entity();
+    ps.insert(0, phrase("p1", None));
+    assert!(validate(
+        "SELECT COUNT(*) AS n FROM invoices i WHERE i.status = 'open'",
+        &s,
+        &public(),
+        &ps
+    )
+    .is_ok());
+}

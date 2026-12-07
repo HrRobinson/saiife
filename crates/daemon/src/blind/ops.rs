@@ -584,6 +584,52 @@ async fn outbox_show(
     }}))
 }
 
+/// `blind.prefs.set {dataset, number_locale: "da" | "en" | null}` -> `{}`
+/// (plan 49 T9, R49-5): the asker's own remembered number locale for a
+/// dataset in policy that they may ask; `null` forgets it. Only the
+/// caller's uid is ever changed.
+async fn prefs_set(
+    ctx: &Arc<Ctx>,
+    peer: &PeerCred,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, Refusal> {
+    let bad = |t: &str| Refusal::new(ErrorCode::BadRequest, t);
+    let name: DatasetName = args
+        .get("dataset")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("dataset is required"))?
+        .parse()
+        .map_err(|_| bad("not a dataset name"))?;
+    let l = match args.get("number_locale") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(
+            saiife_shield::lang::NumberLocale::parse(s)
+                .ok_or_else(|| bad("number_locale must be da, en or null"))?,
+        ),
+        _ => return Err(bad("number_locale must be da, en or null")),
+    };
+    let in_policy = ctx
+        .policy()
+        .system
+        .as_ref()
+        .is_some_and(|s| s.blind.dataset.iter().any(|d| d.name == name.as_str()));
+    if !in_policy {
+        return Err(bad(&format!("{name} is not in policy")));
+    }
+    if !role_of(ctx, peer, &name).await.may_ask() {
+        return Err(Refusal::new(
+            ErrorCode::Forbidden,
+            format!("you have no role on {name}"),
+        ));
+    }
+    let (c, uid) = (Arc::clone(ctx), peer.uid);
+    tokio::task::spawn_blocking(move || super::prefs::set_number_locale(&c, uid, &name, l))
+        .await
+        .map_err(|_| Refusal::new(ErrorCode::Internal, "prefs.set failed"))?
+        .map_err(|e| Refusal::new(ErrorCode::Unavailable, e))?;
+    Ok(json!({}))
+}
+
 /// Every op in [`super::OPS`].
 pub async fn handle(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     // Only `data stage` and `data refresh` take passed descriptors; any
@@ -628,6 +674,9 @@ pub async fn handle(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         }
         saiife_ipc::msg::OP_BLIND_OUTBOX_SHOW => {
             return reply(req.id, outbox_show(ctx, &conn.peer, &req.args).await)
+        }
+        saiife_ipc::msg::OP_BLIND_PREFS_SET => {
+            return reply(req.id, prefs_set(ctx, &conn.peer, &req.args).await)
         }
         saiife_ipc::msg::OP_BLIND_ASK => {
             return reply(
