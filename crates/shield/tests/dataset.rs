@@ -1534,6 +1534,8 @@ fn key_columns_must_be_unique() {
     schema.row_keys = vec![invoice_row_key()];
     let e = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap_err();
     assert_repeated_key(&e, "invoices", "id", 1);
+}
+
 /// Owner fix-now rule (2026-12-04): a hand-edited policy that marks a
 /// guessed-Sensitive column Public (here `col_7`, first names) fails the
 /// build closed with PUBLIC_REFUSED, and nothing goes live. Public on a

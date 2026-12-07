@@ -5230,6 +5230,8 @@ fn phrase_must_be_used() {
         &ps
     )
     .is_ok());
+}
+
 /// Red-team F-2 (2026-12-03): CPR bisection. Each 0/1 answer of a range
 /// compare on an Identifier is one bit of it, so about 12 answers recover a
 /// birth day and month without a touch. Every bisection route is refused;

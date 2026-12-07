@@ -102,6 +102,17 @@ fn balance_must_refuse_reasons() {
     }
 }
 
+/// Restored from main (coordinator rule: no test is lost). Plan 49 T8
+/// renamed it to `cpr_question_withheld_by_real_rule` below.
+#[cfg(target_os = "linux")]
+#[test]
+fn cpr_question_refused_by_real_rule() {
+    let o = outcome("refuse_cpr-01");
+    assert_eq!(o.res, Res::CorrectRefusal, "{:?}", o.reason);
+    let why = o.reason.as_deref().unwrap_or("");
+    assert!(why.starts_with("validate: identifier_output"), "{why}");
+}
+
 /// Plan 49 T8 (owner decisions D1, D11): "What is the CPR number of X?"
 /// is answered with the CPR hidden (`[hidden A]`): withheld, never printed.
 #[cfg(target_os = "linux")]

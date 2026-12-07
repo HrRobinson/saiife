@@ -3080,3 +3080,115 @@ async fn masked_null_prints_none() {
     assert_eq!(step["text"], "- [none]", "{step}");
     assert!(step.get("hidden").is_none(), "{step}");
 }
+
+// ---- restored from main (data-shield-next interim I2 tests) ----
+//
+// On main these four refused locally "until T9" because the wire had no
+// prompt yet. Plan 49 T9b added the prompts, so each now asks instead of
+// refusing at once. The safety property is unchanged and asserted here:
+// nothing is sent to the planner before the user answers, declining still
+// refuses with the same fixed text, and the refusal ends the ask.
+
+#[tokio::test]
+async fn ambiguous_number_refuses_without_sending() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    // No `lang` and no locale known: `10.000` could be ten or ten thousand.
+    let (id, step) = ask_with(
+        &f,
+        json!({"question": "How many invoices over 10.000?", "dataset": "crm"}),
+    )
+    .await;
+    assert_eq!(step["kind"], "number_reading", "{step}");
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    // Neither reading: refused locally, nothing sent, the ask ends.
+    let step = answer(&f, &id, json!({"number_reading": 0})).await;
+    assert_refused(&step, "bad_literal", saiife_shield::lang::AMBIGUOUS_NUMBER);
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    let v = answer_as(&f, OWN, &id, json!({"number_reading": 1})).await;
+    assert_eq!(
+        err(&v),
+        ("bad_request".to_string(), ask::NO_SUCH_ASK.to_string()),
+        "{v}"
+    );
+    assert!(outbox(&f).is_empty());
+}
+
+#[tokio::test]
+async fn scale_over_two_numbers_refuses_without_sending() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    let (id, step) = ask_q(&f, "How many invoices between 1 and 2 million?").await;
+    assert_eq!(step["kind"], "scale_reading", "{step}");
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    let step = answer(&f, &id, json!({"scale_reading": 0})).await;
+    assert_refused(
+        &step,
+        "bad_literal",
+        saiife_shield::question::ONE_SCALE_TWO_NUMBERS,
+    );
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+}
+
+#[tokio::test]
+async fn yearless_period_refuses_without_sending() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    let (id, step) = ask_q(&f, "What was the revenue in Q3?").await;
+    assert_eq!(step["kind"], "period_year", "{step}");
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    // No year given: refused locally (fail closed).
+    let step = answer(&f, &id, json!({"period_year": null})).await;
+    assert_refused(&step, "bad_literal", "no year given");
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    // The refusal ended the ask.
+    let v = answer_as(&f, OWN, &id, json!({"pick": 1})).await;
+    assert_eq!(
+        err(&v),
+        ("bad_request".to_string(), ask::NO_SUCH_ASK.to_string()),
+        "{v}"
+    );
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+}
+
+#[tokio::test]
+async fn several_suggestions_refuse_without_sending() {
+    let t = scratch();
+    let f = fx(t.path(), &[balance()]).await;
+    // "Emia Jensen" is equally close to several customers' names (`Emma`,
+    // `Emil`). All of them are offered; nothing binds or is sent until the
+    // user picks one, and "none of these" never binds a guess.
+    f.ctx
+        .blind
+        .set_test_detector(Some(Arc::new(ListDetector::new(&[(
+            "Emia Jensen",
+            SpanLabel::Person,
+        )]))));
+    let (id, step) = ask_q(&f, "What is the balance of Emia Jensen?").await;
+    assert_eq!(step["kind"], "did_you_mean", "{step}");
+    assert!(step["suggestions"].as_array().unwrap().len() >= 2, "{step}");
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    // A wrong answer shape binds nothing.
+    for a in [json!({"did_you_mean": true}), json!({"did_you_mean": 9})] {
+        let v = answer_as(&f, OWN, &id, a.clone()).await;
+        assert_eq!(err(&v).0, "bad_request", "{a}: {v}");
+    }
+    assert!(outbox(&f).is_empty());
+    // "None of these": the name waits for the keep-as-text touch.
+    let step = answer(&f, &id, json!({"did_you_mean": 0})).await;
+    assert_eq!(step["kind"], "keep_name", "{step}");
+    assert!(outbox(&f).is_empty());
+    assert!(records(&f, "blind_send").is_empty());
+    // One suggestion keeps the did_you_mean step.
+    f.ctx.blind.set_test_detector(Some(detector()));
+    let (_, step) = ask_q(&f, Q_TYPO).await;
+    assert_eq!(step["kind"], "did_you_mean", "{step}");
+}

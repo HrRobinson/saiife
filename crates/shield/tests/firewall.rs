@@ -2393,6 +2393,8 @@ fn phrase_never_in_envelope() {
         fw(&f, &det, &[]).check_bytes(&c.into_bytes()).unwrap(),
         Verdict::Pass
     );
+}
+
 /// Security review 2026-12-03, M1: a table, column or entity name the cloud
 /// sees gets the known-value and name scans like any other text, and a
 /// word on the allow list (here: a schema word) never switches the
