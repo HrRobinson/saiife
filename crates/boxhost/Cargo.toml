@@ -25,6 +25,9 @@ serde = { version = "1", features = ["derive"] }
 # (`net` is already enabled by saiife-ipc.)
 rustix = { version = "1", features = ["fs", "process", "net", "event"] }
 ring = "=0.17.14"
+# Signed image manifests (plan 52 T5): same spec as saiife-audit.
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
+base64 = "0.22"
 serde_json = "1"
 toml = "0.8"
 # Headless terminal for the box PTY (spec §9.4); pinned.

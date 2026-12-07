@@ -262,7 +262,7 @@ when it is made.
 ## Approver commands
 
 ```
-saiife approvals [--all | --pending] [--json]
+saiife approvals [list] [--all | --pending] [--json]
 saiife approvals show <id> [--full] [--json]
 saiife approve <id> [--note TEXT] [--accept-truncated]
 saiife reject  <id> [--note TEXT]
@@ -332,13 +332,16 @@ When several apply, `deploy` wins, then `secret:sensitive`, then
 ### Approving a marked request
 
 A marked request is approved only with a touch from a device enrolled for the
-approver who decides: a FIDO2 security key. The touch is
-bound to that one request on this machine and is single use. Other approvers'
-devices do not count. Setting up a key, and what a touch proves, is in
+approver who decides: a FIDO2 security key on the machine, or the passkey of
+a browser that approver paired with the [Workspace](workspace.md). The touch
+is bound to that one request on this machine and is single use. Other
+approvers' devices do not count. Setting up a key, and what a touch proves, is in
 [Touch approvals](touch.md).
 
-- **User verification (UV).** `land`, `deploy` and `secret:sensitive` need
-  the device to verify its user (a PIN or a fingerprint), not just a touch.
+- **User verification (UV).** `land`, `deploy` and `secret:sensitive` (and
+  the Data Shield `blind:*` touches) need the device to verify its user (a
+  PIN or a fingerprint), not just a touch; `egress:external` needs a touch
+  only.
   Every WebAuthn (browser) assertion needs UV, whatever the class. Enrolling a
   device needs UV too, so a key without a PIN cannot be enrolled.
 - **No password fallback.** With no device enrolled, or no touch sent, the
@@ -355,6 +358,12 @@ devices do not count. Setting up a key, and what a touch proves, is in
   key's PIN when the class needs UV, then for the touch. `saiife approvals show
   <id>` has a `touch:` line for a marked request. Rejecting or withdrawing
   needs no touch.
+- **From the Workspace.** The inbox shows the requests the browser's owner
+  may decide. A marked request has "Approve with touch", which uses the
+  browser's passkey. The same rules apply: the owner must be in `approvers`,
+  and `same_user` still holds. An unmarked request or a command request
+  cannot be approved from the browser: decide it with `saiife approve` on
+  the machine. See [Workspace](workspace.md#what-needs-a-touch).
 - **Personal mode is a workflow aid**, not a security boundary (see
   [personal-broker.md](personal-broker.md)). The first device is enrolled with
   host access as its only proof, so any process running as you can enrol it,

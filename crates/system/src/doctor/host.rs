@@ -1086,6 +1086,11 @@ fn boxes_checks(ctx: &Ctx, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> 
         found
     };
     let failed = if locked { Status::Fail } else { Status::Info };
+    let calc = if locked {
+        calc_checks(ctx, !hidden)
+    } else {
+        Vec::new()
+    };
     let head = (hidden || records_hidden).then(|| {
         Check::new(
             "boxes.access",
@@ -1103,7 +1108,158 @@ fn boxes_checks(ctx: &Ctx, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> 
                 sanitize(&c.detail),
             )
         }))
+        .chain(calc)
         .collect()
+}
+
+/// Locked boxes (plan 52 R52-8): the calculator template unit is there,
+/// and `calc/` is the daemon's, group `saiife-calc`, 3770: the dir the
+/// daemon makes calculator box dirs in. Any other owner, group or mode is
+/// a failure; `dir_readable` is false when `/var/lib/saiife-box` is not
+/// ours to read (the dir is then not checked).
+#[cfg(target_os = "linux")]
+fn calc_checks(ctx: &Ctx, dir_readable: bool) -> Vec<Check> {
+    use crate::boxes_install::{
+        BOX_GROUP, BOX_USER, CALC_DIR, CALC_GROUP, CALC_UNIT_PATH, CALC_USER, IMAGES_DIR,
+        IMAGES_GROUP, MODE_CALC, MODE_RO,
+    };
+    const TITLE: &str = "boxes: calculator";
+    let mut out = Vec::new();
+    // D52-2: the two VMM users share no group. A calculator VMM in
+    // saiife-box could read the agent boxes' dirs and memory snapshots.
+    let has = |group: &str, user: &str| {
+        ctx.host
+            .group_members(group)
+            .is_some_and(|m| m.iter().any(|u| u == user))
+    };
+    let mut cross = Vec::new();
+    for (group, user) in [
+        (BOX_GROUP, CALC_USER),
+        (CALC_GROUP, BOX_USER),
+        (IMAGES_GROUP, CALC_USER),
+        (IMAGES_GROUP, BOX_USER),
+    ] {
+        if has(group, user) {
+            cross.push(format!("{user} is in group {group}"));
+        }
+    }
+    out.push(if cross.is_empty() {
+        Check::new(
+            "boxes.calc-groups",
+            Status::Pass,
+            TITLE,
+            "saiife-calc and saiife-box share no group",
+        )
+    } else {
+        Check::new(
+            "boxes.calc-groups",
+            Status::Fail,
+            TITLE,
+            format!(
+                "{}: remove the membership (the units name saiife-images themselves)",
+                cross.join(", ")
+            ),
+        )
+    });
+    let unit = ctx.layout.at(CALC_UNIT_PATH);
+    out.push(if fs::symlink_metadata(&unit).is_ok() {
+        Check::new(
+            "boxes.calc-unit",
+            Status::Pass,
+            TITLE,
+            format!("{CALC_UNIT_PATH} is installed"),
+        )
+    } else {
+        Check::new(
+            "boxes.calc-unit",
+            Status::Fail,
+            TITLE,
+            format!(
+                "{CALC_UNIT_PATH} is missing: {}",
+                saiife_boxhost::preflight::INSTALL_HINT
+            ),
+        )
+    });
+    if !dir_readable {
+        return out;
+    }
+    let dir = ctx.layout.at(CALC_DIR);
+    let want_uid = ctx.host.user(ctx.layout.daemon_user()).map(|u| u.uid);
+    let want_gid = ctx.host.group_id(CALC_GROUP);
+    let (status, detail) = match fs::symlink_metadata(&dir) {
+        Err(e) => (Status::Fail, format!("{CALC_DIR}: {e}")),
+        Ok(m) if !m.is_dir() => (Status::Fail, format!("{CALC_DIR} is not a directory")),
+        Ok(m) => {
+            let mode = m.mode() & 0o7777;
+            let mut bad = Vec::new();
+            if Some(m.uid()) != want_uid {
+                bad.push(format!(
+                    "owner uid {} is not the daemon's ({})",
+                    m.uid(),
+                    ctx.layout.daemon_user()
+                ));
+            }
+            if Some(m.gid()) != want_gid {
+                bad.push(format!("group gid {} is not {CALC_GROUP}", m.gid()));
+            }
+            if mode != MODE_CALC {
+                bad.push(format!("mode {mode:o} is not {MODE_CALC:o}"));
+            }
+            if bad.is_empty() {
+                (
+                    Status::Pass,
+                    format!(
+                        "{CALC_DIR} is {}:{CALC_GROUP} {MODE_CALC:o}",
+                        ctx.layout.daemon_user()
+                    ),
+                )
+            } else {
+                (
+                    Status::Fail,
+                    format!(
+                        "{CALC_DIR}: {}: {}",
+                        bad.join(", "),
+                        saiife_boxhost::preflight::INSTALL_HINT
+                    ),
+                )
+            }
+        }
+    };
+    out.push(Check::new("boxes.calc-dir", status, TITLE, detail));
+    // images/ is group saiife-images 2750: both VMM units read it through
+    // that group alone.
+    let images = ctx.layout.at(IMAGES_DIR);
+    let want = ctx.host.group_id(IMAGES_GROUP);
+    let (status, detail) = match fs::symlink_metadata(&images) {
+        Err(e) => (Status::Fail, format!("{IMAGES_DIR}: {e}")),
+        Ok(m) => {
+            let mode = m.mode() & 0o7777;
+            let mut bad = Vec::new();
+            if Some(m.gid()) != want {
+                bad.push(format!("group gid {} is not {IMAGES_GROUP}", m.gid()));
+            }
+            if mode != MODE_RO {
+                bad.push(format!("mode {mode:o} is not {MODE_RO:o}"));
+            }
+            if bad.is_empty() {
+                (
+                    Status::Pass,
+                    format!("{IMAGES_DIR} is group {IMAGES_GROUP} {MODE_RO:o}"),
+                )
+            } else {
+                (
+                    Status::Fail,
+                    format!(
+                        "{IMAGES_DIR}: {}: {}",
+                        bad.join(", "),
+                        saiife_boxhost::preflight::INSTALL_HINT
+                    ),
+                )
+            }
+        }
+    };
+    out.push(Check::new("boxes.images-dir", status, TITLE, detail));
+    out
 }
 
 // The fixtures are a Linux machine's (`/etc/passwd`, `/proc`, nft).
@@ -2040,6 +2196,169 @@ mod tests {
         );
         assert_eq!(status(&r, "boxes.mke2fs"), Status::Fail, "{}", r.to_text());
         assert_eq!(r.exit_code(), 2);
+    }
+
+    /// Plan 52 R52-8: with boxes installed, the calculator unit must be
+    /// there and `calc/` must be the daemon's, group saiife-calc, 3770.
+    #[test]
+    fn doctor_flags_bad_calc_dir_mode() {
+        use crate::boxes_install::{
+            box_unit_path, BOXES_DIR, CALC_DIR, CALC_GROUP, CALC_UNIT_PATH, IMAGES_DIR, VAULT_DIR,
+            VMM_DIR,
+        };
+        let t = T::new(true);
+        fs::create_dir_all(t.at("/etc/systemd/system")).unwrap();
+        for tier in saiife_boxes::template::TIERS {
+            fs::write(t.at(&box_unit_path(tier)), "[Unit]\n").unwrap();
+        }
+        for d in [BOXES_DIR, IMAGES_DIR, VAULT_DIR, VMM_DIR, CALC_DIR] {
+            fs::create_dir_all(t.at(d)).unwrap();
+        }
+        // the group saiife-calc is the one the test dirs are made in
+        let gid = rustix::process::getgid().as_raw();
+        t.host.set(|s| {
+            s.groups.insert(CALC_GROUP.into(), gid);
+        });
+        let mode = |m: u32| fs::set_permissions(t.at(CALC_DIR), fs::Permissions::from_mode(m));
+        // no calc unit: an install from before the calculator
+        mode(0o3770).unwrap();
+        let r = t.doctor();
+        let u = get(&r, "boxes.calc-unit");
+        assert_eq!(u.status, Status::Fail, "{}", r.to_text());
+        assert!(
+            u.detail.contains("sudo saiife system install --boxes"),
+            "{}",
+            u.detail
+        );
+        fs::write(t.at(CALC_UNIT_PATH), "[Unit]\n").unwrap();
+        let r = t.doctor();
+        assert_eq!(
+            status(&r, "boxes.calc-unit"),
+            Status::Pass,
+            "{}",
+            r.to_text()
+        );
+        assert_eq!(
+            status(&r, "boxes.calc-dir"),
+            Status::Pass,
+            "{}",
+            r.to_text()
+        );
+        // any other mode
+        for m in [0o750, 0o770, 0o2770, 0o1770, 0o3777, 0o3771] {
+            mode(m).unwrap();
+            let r = t.doctor();
+            let d = get(&r, "boxes.calc-dir");
+            assert_eq!(d.status, Status::Fail, "{m:o}: {}", r.to_text());
+            assert!(d.detail.contains("3770"), "{}", d.detail);
+        }
+        // any other group
+        mode(0o3770).unwrap();
+        t.host.set(|s| {
+            s.groups.insert(CALC_GROUP.into(), 4243);
+        });
+        let r = t.doctor();
+        assert_eq!(
+            status(&r, "boxes.calc-dir"),
+            Status::Fail,
+            "{}",
+            r.to_text()
+        );
+        // a missing dir
+        t.host.set(|s| {
+            s.groups.remove(CALC_GROUP);
+        });
+        fs::remove_dir(t.at(CALC_DIR)).unwrap();
+        let r = t.doctor();
+        assert_eq!(
+            status(&r, "boxes.calc-dir"),
+            Status::Fail,
+            "{}",
+            r.to_text()
+        );
+        // boxes not installed at all: no calc lines
+        let t = T::new(true);
+        let r = t.doctor();
+        assert!(
+            r.checks.iter().all(|c| !c.id.starts_with("boxes.calc")),
+            "{}",
+            r.to_text()
+        );
+    }
+
+    /// D52-2: the VMM users share no group, and `images/` is group
+    /// saiife-images 2750.
+    #[test]
+    fn doctor_flags_shared_vmm_groups_and_a_bad_images_dir() {
+        use crate::boxes_install::{
+            box_unit_path, BOXES_DIR, BOX_GROUP, BOX_USER, CALC_DIR, CALC_GROUP, CALC_UNIT_PATH,
+            CALC_USER, IMAGES_DIR, IMAGES_GROUP, VAULT_DIR, VMM_DIR,
+        };
+        let t = T::new(true);
+        fs::create_dir_all(t.at("/etc/systemd/system")).unwrap();
+        for tier in saiife_boxes::template::TIERS {
+            fs::write(t.at(&box_unit_path(tier)), "[Unit]\n").unwrap();
+        }
+        fs::write(t.at(CALC_UNIT_PATH), "[Unit]\n").unwrap();
+        for d in [BOXES_DIR, IMAGES_DIR, VAULT_DIR, VMM_DIR, CALC_DIR] {
+            fs::create_dir_all(t.at(d)).unwrap();
+        }
+        let gid = rustix::process::getgid().as_raw();
+        t.host.set(|s| {
+            s.groups.insert(CALC_GROUP.into(), gid);
+            s.groups.insert(IMAGES_GROUP.into(), gid);
+            s.groups.insert(BOX_GROUP.into(), gid);
+        });
+        let mode = |d: &str, m: u32| fs::set_permissions(t.at(d), fs::Permissions::from_mode(m));
+        mode(IMAGES_DIR, 0o2750).unwrap();
+        let r = t.doctor();
+        for id in ["boxes.calc-groups", "boxes.images-dir"] {
+            assert_eq!(status(&r, id), Status::Pass, "{id}: {}", r.to_text());
+        }
+        // the images dir: any other mode, any other group
+        for m in [0o750, 0o2770, 0o2755, 0o755] {
+            mode(IMAGES_DIR, m).unwrap();
+            let r = t.doctor();
+            assert_eq!(
+                status(&r, "boxes.images-dir"),
+                Status::Fail,
+                "{m:o}: {}",
+                r.to_text()
+            );
+        }
+        mode(IMAGES_DIR, 0o2750).unwrap();
+        t.host.set(|s| {
+            s.groups.insert(IMAGES_GROUP.into(), 4243);
+        });
+        let r = t.doctor();
+        assert_eq!(
+            status(&r, "boxes.images-dir"),
+            Status::Fail,
+            "{}",
+            r.to_text()
+        );
+        // cross membership, either way, and a VMM user in saiife-images
+        for (group, user) in [
+            (BOX_GROUP, CALC_USER),
+            (CALC_GROUP, BOX_USER),
+            (IMAGES_GROUP, CALC_USER),
+            (IMAGES_GROUP, BOX_USER),
+        ] {
+            t.host.set(|s| {
+                s.members.insert(group.into(), vec![user.into()]);
+            });
+            let r = t.doctor();
+            let c = get(&r, "boxes.calc-groups");
+            assert_eq!(c.status, Status::Fail, "{group}/{user}: {}", r.to_text());
+            assert!(
+                c.detail.contains(user) && c.detail.contains(group),
+                "{}",
+                c.detail
+            );
+            t.host.set(|s| {
+                s.members.remove(group);
+            });
+        }
     }
 
     /// I-B: locked, as a user outside saiife-box, `/var/lib/saiife-box`

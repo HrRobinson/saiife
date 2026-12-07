@@ -1495,3 +1495,38 @@ fn blind_entity_validated() {
         assert!(e.contains(want), "{want}: {e}");
     }
 }
+
+/// Plan 49 T5 (R49-5): `number_locale` is `"da"` or `"en"`; absent, it is
+/// left out of the serialised policy, so the hash does not move.
+#[test]
+fn policy_number_locale() {
+    use saiife_policy::effective_policy;
+    for loc in ["da", "en"] {
+        let (_d, cfg) = etc(
+            &format!("version = 2\n{BLIND_CRM}number_locale = \"{loc}\"\n"),
+            &[],
+        );
+        let p = load_system(&cfg).unwrap();
+        assert_eq!(
+            p.config.blind.dataset[0].number_locale.as_deref(),
+            Some(loc)
+        );
+    }
+    for bad in ["fr", "DA", ""] {
+        let e = blind_err(
+            &format!("version = 2\n{BLIND_CRM}number_locale = \"{bad}\"\n"),
+            &[],
+        );
+        assert!(e.contains("number_locale"), "{e}");
+    }
+    let (_d, cfg) = etc(&format!("version = 2\n{BLIND_CRM}"), &[]);
+    let p = load_system(&cfg).unwrap();
+    assert_eq!(p.config.blind.dataset[0].number_locale, None);
+    let v = effective_policy(&p.config, &[], None, None);
+    let ds = serde_json::to_string(&v["system"]["blind"]).unwrap();
+    assert!(!ds.contains("number_locale"), "{ds}");
+    assert_ne!(
+        blind_hash(&format!("version = 2\n{BLIND_CRM}")),
+        blind_hash(&format!("version = 2\n{BLIND_CRM}number_locale = \"da\"\n"))
+    );
+}

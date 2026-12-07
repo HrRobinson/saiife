@@ -10,6 +10,8 @@ in your own terminal, or by adding its id to the `packs` list in
 `saiife packs` shows which packs are on in the current project, and
 `saiife packs <id>` lists one pack's rules.
 
+To add rules of your own, write a user pack: see [never-rules](../never-rules.md).
+
 | Pack | On by default? | What it stops |
 | --- | --- | --- |
 | [core.filesystem](core.filesystem.md) | yes | Wiping the disk, the home folder or system folders; overwriting or formatting a disk. |

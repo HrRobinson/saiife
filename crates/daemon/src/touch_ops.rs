@@ -1042,6 +1042,7 @@ mod tests {
             sign_count: 0,
             created: e["created"].as_str().unwrap().into(),
             aaguid: e["aaguid"].as_str().unwrap().into(),
+            app_attest: None,
         };
         assert_eq!(reverify(touch, &rebuilt), Ok(()));
     }

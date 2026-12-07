@@ -4,7 +4,20 @@
 //! A question becomes a [`Draft`]: its text with every literal and entity
 //! replaced by `:p1`, `:p2`, ... and the typed parameters bound locally.
 //! Whatever needs the user (a pick between namesakes, "did you mean", keeping
-//! an unknown name as text) is a [`Pending`] step answered with [`answer`].
+//! an unknown name as text, the year of a year-less period) is a [`Pending`]
+//! step answered with [`answer`].
+//!
+//! Plan 49 R49-3: unit tokens (`m²`) are folded and stay text, vulgar
+//! fractions are amounts, `last quarter` binds on [`ParamOptions::today`],
+//! `Q3` with no year asks for one, and a lone ordinal word stays text.
+//!
+//! Plan 49 R49-5: an ambiguous grouping (`10.000`) reads by an explicit
+//! language, else by [`ParamOptions::number_locale`], else asks
+//! [`Pending::NumberReading`]; one scale word for two numbers (`1 and 2
+//! million`) asks [`Pending::ScaleReading`]; when only one reading is a
+//! range it refuses ([`SCALE_ONE_READING`], owner decision 1). Owner
+//! ruling O-2: `the first
+//! N` / `the last N` need an order word ([`ROW_ORDER_MISSING`]).
 //!
 //! Spans are claimed in this order (ruling P-12): the literals
 //! ([`find_literals`]) first; then the lexicon spans, searched in each part of
@@ -28,14 +41,18 @@
 
 use crate::error::ShieldError;
 use crate::lang::{
-    detect_lang, find_literals, find_literals_detected, number_words, Literal, LiteralSpan,
+    canonical_number, char_form_ok, default_year, detect_lang, disguised_words, find_ambiguous,
+    find_literals_read, find_open_periods, is_format_char, number_words, parse_iso_date,
+    relative_period, relative_phrase_end, text_form_bad, unit_spans, Literal, LiteralSpan,
+    NumberLocale, PeriodKind, Readings, AMBIGUOUS_NUMBER, ORDINAL_WORDS,
 };
 use crate::lexicon::{Candidate, Lexicon, Resolve, SpanHit};
 use crate::ner::{DetectError, NameDetector, NameSpan, SpanLabel};
 use crate::norm::token_spans;
-use crate::schema::{Bound, Lang, Param, ParamType, Schema};
+use crate::schema::{Bound, Decimal, Lang, Param, ParamRole, ParamType, Schema};
 use std::fmt;
-use unicode_normalization::{is_nfc, UnicodeNormalization};
+use unicode_normalization::char::is_combining_mark;
+use unicode_normalization::{is_nfc, is_nfkc, UnicodeNormalization};
 
 /// The longest run of tokens the lexicon span finder tries at each start.
 /// The lexicon does not record its longest entity name, so this is a fixed
@@ -54,7 +71,8 @@ pub const MAX_SPAN_TOKENS: usize = 6;
 /// `text` holds `:p1`..`:pK` once each, in order, for the K `params` (named
 /// `p1`..`pK`), and nothing else shaped like a parameter; a `Pick` or
 /// `DidYouMean` names an unbound param, each unbound param has exactly one
-/// such step; a `KeepName` span is the name's bytes in `original`.
+/// such step; a `DidYouMean` has 1 to [`MAX_SUGGESTIONS`] suggestions; a
+/// `KeepName` span is the name's bytes in `original`.
 /// [`parameterize`] also copies the text between the parameters from
 /// `original` verbatim and sets each `display` to the text as written, but
 /// [`answer`] does not verify either: a hand-built draft must keep them.
@@ -62,11 +80,19 @@ pub const MAX_SPAN_TOKENS: usize = 6;
 pub struct Draft {
     pub lang: Lang,
     pub original: String,
-    /// The question with `:pN` for each parameter.
+    /// The question with `:pN` for each parameter, in draft form (review
+    /// round 4): NFC, each run of whitespace one plain space, unit tokens
+    /// folded (`m²` → `m2`); it always meets the firewall's text form
+    /// ([`crate::lang::text_form_bad`]).
     pub text: String,
     pub params: Vec<Param>,
     /// In question order; `pending[0]` is the one [`answer`] answers.
     pub pending: Vec<Pending>,
+    /// Plan 49 R49-5 (R10): where each parameter sits in `original`, as
+    /// (param name, start, end) byte offsets. Local only (never in a calc
+    /// job or the envelope): the checker reads a parameter's span by its
+    /// bound value. A hand-built draft may leave it empty.
+    pub param_spans: Vec<(String, usize, usize)>,
 }
 
 #[derive(Clone)]
@@ -80,26 +106,90 @@ pub enum Pending {
         candidates: Vec<Candidate>,
         too_many: bool,
     },
-    /// An unknown name close to one known name (R43-8).
-    /// `word` is the entity word in the question's language, as in `Pick`
-    /// (needed when a "yes" leads to a list or a refusal).
+    /// An unknown name close to known names (R49-1, was R43-8): 1 to
+    /// [`MAX_SUGGESTIONS`] suggestions, all of the param's entity table,
+    /// nickname hits first. `more`: more names were as close as the last
+    /// one listed. `word` is the entity word in the question's language, as
+    /// in `Pick` (needed when a pick leads to a list or a refusal). The
+    /// suggestions are local only: nothing binds until the user picks one.
     DidYouMean {
         param: String,
         word: String,
         written: String,
-        suggestion: Candidate,
+        suggestions: Vec<Candidate>,
+        more: bool,
     },
     /// An unknown name kept as plain text needs a `blind:name` touch (R44-9).
     KeepName { span: (usize, usize), name: String },
+    /// R49-3 (owner decision D3): a period with no year (`Q3`, `andet
+    /// halvår`). `param` is an unbound `DateRange`; `written` is the period
+    /// as written; `default_year` is the latest year in which it has fully
+    /// ended on [`ParamOptions::today`].
+    PeriodYear {
+        param: String,
+        written: String,
+        kind: PeriodKind,
+        default_year: u32,
+    },
+    /// R49-5: an ambiguous grouping (`10.000`) that no explicit language
+    /// or number locale decides. `param` is an unbound `Amount` or
+    /// `Percent`; `written` is the literal as written; `readings` are its
+    /// two values, the grouping one first (`[10000, 10]`). Answering it
+    /// also decides every later one written with the same separator.
+    NumberReading {
+        param: String,
+        written: String,
+        readings: [Decimal; 2],
+    },
+    /// R49-5: one scale word for two numbers (`between 1 and 2 million`).
+    /// `params` are the two unbound `Amount`s; `written` the range as
+    /// written; `readings` the pair with the scale on both ends first,
+    /// then with the scale on the second only.
+    ScaleReading {
+        params: [String; 2],
+        written: String,
+        readings: [[Decimal; 2]; 2],
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     /// 1-based index into the list; 0 is "none of these".
     Pick(usize),
-    DidYouMean(bool),
+    /// 1-based index into the suggestions; 0 is "none of these" (the name
+    /// then waits for the keep-as-text touch).
+    DidYouMean(usize),
     /// True only after the touch was verified (plan 48).
     KeepName(bool),
+    /// `Some(year)` binds the period in that year (1000..=9998); `None`
+    /// declines and refuses with [`NO_YEAR`].
+    PeriodYear(Option<u32>),
+    /// 1 (grouping) or 2 (decimal); 0 refuses with
+    /// [`crate::lang::AMBIGUOUS_NUMBER`].
+    NumberReading(usize),
+    /// 1 (the scale on both) or 2 (on the second only); 0 refuses with
+    /// [`ONE_SCALE_TWO_NUMBERS`].
+    ScaleReading(usize),
+}
+
+/// The most names a "did you mean" offers (R49-1).
+pub const MAX_SUGGESTIONS: usize = 3;
+
+/// Refused: the user gave no year for a year-less period (R49-3).
+pub const NO_YEAR: &str = "no year given";
+
+/// How [`parameterize_with`] reads a question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamOptions {
+    /// The question's language; `None` detects it (ruling P-27).
+    pub lang: Option<Lang>,
+    /// Today as ISO `YYYY-MM-DD`: resolves `last quarter` and the default
+    /// year of `Q3`.
+    pub today: String,
+    /// R49-5: how an ambiguous grouping (`10.000`) reads when `lang` is not
+    /// given: the user's remembered locale, else the dataset's. `None` (and
+    /// no `lang`) asks with [`Pending::NumberReading`].
+    pub number_locale: Option<NumberLocale>,
 }
 
 pub enum Step {
@@ -134,6 +224,8 @@ struct Item {
     start: usize,
     end: usize,
     state: State,
+    /// R49-4: a row count's role, carried into its `Param`.
+    role: Option<ParamRole>,
 }
 
 #[derive(Clone)]
@@ -150,10 +242,23 @@ enum State {
     },
     DidYouMean {
         ent: Ent,
-        suggestion: Candidate,
+        suggestions: Vec<Candidate>,
+        more: bool,
     },
     /// Waiting for KeepName.
     KeepAsk,
+    /// Waiting for PeriodYear.
+    PeriodAsk { kind: PeriodKind, default_year: u32 },
+    /// Waiting for NumberReading.
+    NumberAsk {
+        ty: ParamType,
+        readings: [Decimal; 2],
+    },
+    /// Waiting for ScaleReading: the low (`hi` false) or high end.
+    ScaleAsk {
+        readings: [[Decimal; 2]; 2],
+        hi: bool,
+    },
 }
 
 /// An entity table's parameter type and its word in the question's language.
@@ -208,9 +313,19 @@ fn slice(s: &str, a: usize, b: usize) -> Result<&str, ShieldError> {
 /// A span found before resolution.
 enum Raw {
     Lit(Literal),
+    /// R49-4: the N of a row-count phrase, in 1..=[`MAX_ROW_COUNT`].
+    RowCount(i64),
+    /// `last quarter`: bound, shown with the period it names.
+    Relative(Literal),
+    /// `Q3` with no year.
+    Open(PeriodKind),
     Entity(String),
     Text(String, String, String),
     Person,
+    /// R49-5: an undecided ambiguous grouping (provisional literal, readings).
+    Reading(Literal, [Decimal; 2]),
+    /// R49-5: one end of a range with one scale word.
+    Scale([[Decimal; 2]; 2], bool),
 }
 
 fn literal_state(lit: Literal, written: &str) -> State {
@@ -268,6 +383,7 @@ fn uncovered(a: usize, b: usize, claimed: &[(usize, usize)]) -> Vec<(usize, usiz
 
 /// Turns a question into a draft: the literals and entities become
 /// parameters, and each name that does not resolve becomes a pending step.
+/// [`parameterize_with`] with today's date (UTC) from the system clock.
 pub fn parameterize(
     question: &str,
     lang: Option<Lang>,
@@ -275,13 +391,284 @@ pub fn parameterize(
     lex: &Lexicon,
     det: &dyn NameDetector,
 ) -> Result<Step, ShieldError> {
-    // Ruling P-27: an explicit language reads `10,000` by its decimal mark;
-    // a detected one refuses it as ambiguous.
-    let (lang, detected) = match lang {
-        Some(l) => (l, false),
-        None => (detect_lang(question), true),
-    };
+    parameterize_with(question, &ParamOptions::now(lang, None)?, schema, lex, det)
+}
 
+impl ParamOptions {
+    /// The options for today (UTC, from the system clock), `lang` and the
+    /// number locale (R49-5: the user's remembered one, else the
+    /// dataset's `number_locale`).
+    pub fn now(
+        lang: Option<Lang>,
+        number_locale: Option<NumberLocale>,
+    ) -> Result<ParamOptions, ShieldError> {
+        Ok(ParamOptions {
+            lang,
+            today: today_utc()?,
+            number_locale,
+        })
+    }
+}
+
+/// Today (UTC) as `YYYY-MM-DD`. A clock before 1970 is an error.
+fn today_utc() -> Result<String, ShieldError> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ShieldError::Corrupt("the system clock is before 1970"))?
+        .as_secs();
+    let (y, m, d) = crate::firewall::civil_from_days((secs / 86_400) as i64);
+    Ok(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// What the literal scan found at a span.
+#[derive(Clone, PartialEq, Eq)]
+enum Found {
+    Lit(Literal),
+    RowCount(i64),
+    Relative(Literal),
+    Open(PeriodKind),
+    /// R49-5: an undecided ambiguous grouping: the provisional literal (read
+    /// as a grouping) and the two readings of the whole literal.
+    Reading(Literal, [Decimal; 2]),
+    /// R49-5: one end (`hi`) of a range with one scale word.
+    Scale([[Decimal; 2]; 2], bool),
+}
+
+/// Steps 1 and 1b: the literals, the relative periods and the year-less
+/// periods of `q`, in order and not overlapping, checked for split meanings.
+/// `Err` is a refusal: (span, why).
+///
+/// R49-3: a relative period (`last quarter of 2025`) takes the literals
+/// inside it. A year-less period (`Q3`, `3. kvartal`) is open only when no
+/// other date is in the question (`Q2 in 2025` refuses as before); a bad
+/// number (`Q5`) always refuses. A literal that crosses a period's edge
+/// refuses.
+///
+/// R49-5: `readings` decide the ambiguous groupings they can; each other
+/// one becomes a [`Found::Reading`] with the values of both readings (two
+/// passes of the literal parser that must agree on every span and kind,
+/// else it refuses). A range with one scale word (`1 and 2 million`)
+/// becomes two [`Found::Scale`] ends.
+#[allow(clippy::type_complexity)]
+fn scan(
+    q: &str,
+    lang: Lang,
+    readings: Readings,
+    today: &str,
+    orders: &OrderNames,
+) -> Result<Vec<(usize, usize, Found)>, (usize, usize, &'static str)> {
+    let mut amb = Vec::new();
+    let lits = find_literals_read(q, lang, readings, Some(&mut amb))
+        .map_err(|e| (e.start, e.end, e.why))?;
+    // The literals holding an undecided grouping: (start, both readings).
+    let mut undecided: Vec<(usize, [Decimal; 2])> = Vec::new();
+    if let Some(first) = amb.first() {
+        let refuse = (first.start, first.end, AMBIGUOUS_NUMBER);
+        let alt = find_literals_read(q, lang, readings.or_all(false), None).map_err(|_| refuse)?;
+        if alt.len() != lits.len() {
+            return Err(refuse);
+        }
+        for (g, d) in lits.iter().zip(&alt) {
+            if (g.start, g.end) != (d.start, d.end) {
+                return Err(refuse);
+            }
+            let held = amb
+                .iter()
+                .filter(|a| g.start <= a.start && a.end <= g.end)
+                .count();
+            match (held, &g.lit, &d.lit) {
+                (0, _, _) => {}
+                (1, Literal::Amount { value: a, .. }, Literal::Amount { value: b, .. })
+                | (1, Literal::Percent(a), Literal::Percent(b)) => {
+                    undecided.push((g.start, [*a, *b]))
+                }
+                _ => return Err((g.start, g.end, AMBIGUOUS_NUMBER)),
+            }
+        }
+        if undecided.len() != amb.len() {
+            return Err(refuse);
+        }
+    }
+    // R49-4: the closed list of row-count phrases, before anything reads
+    // `first 10` as two numbers.
+    let lits = row_counts(q, lits, orders)?;
+    let mut periods: Vec<(usize, usize, Found)> = Vec::new();
+    let mut i = 0;
+    while let Some(c) = q.get(i..).and_then(|t| t.chars().next()) {
+        if c.is_alphabetic() {
+            if let Some((end, lit)) = relative_period(q, i, lang, today) {
+                periods.push((i, end, Found::Relative(lit)));
+                i = end;
+                continue;
+            }
+            // Review F3: a relative period that does not bind is never
+            // left as text.
+            if let Some(end) = relative_phrase_end(q, i) {
+                return Err((i, end, UNBOUND_WORD));
+            }
+        }
+        i += c.len_utf8();
+    }
+    let overlaps = |a: usize, b: usize, set: &[(usize, usize, Found)]| {
+        set.iter().find(|p| a < p.1 && p.0 < b).map(|p| (p.0, p.1))
+    };
+    let has_date = !periods.is_empty()
+        || lits.iter().any(|(l, _)| {
+            matches!(l.lit, Literal::Date(_) | Literal::DateRange { .. })
+                && overlaps(l.start, l.end, &periods).is_none()
+        });
+    for o in find_open_periods(q, lang) {
+        if overlaps(o.start, o.end, &periods).is_some() {
+            continue;
+        }
+        if !o.kind.is_valid() {
+            return Err((o.start, o.end, o.kind.why()));
+        }
+        if !has_date {
+            periods.push((o.start, o.end, Found::Open(o.kind)));
+        }
+    }
+    let mut out = periods.clone();
+    for (l, rows) in lits {
+        match overlaps(l.start, l.end, &periods) {
+            Some((a, b)) if a <= l.start && l.end <= b => {}
+            Some(_) => return Err((l.start, l.end, UNBOUND_WORD)),
+            None => match (rows, l.lit) {
+                (true, Literal::Integer(n)) => out.push((l.start, l.end, Found::RowCount(n))),
+                (_, lit) => match undecided.iter().find(|u| u.0 == l.start) {
+                    Some((_, r)) => out.push((l.start, l.end, Found::Reading(lit, *r))),
+                    None => out.push((l.start, l.end, Found::Lit(lit))),
+                },
+            },
+        }
+    }
+    out.sort_by_key(|x| x.0);
+    let spans: Vec<LiteralSpan> = out
+        .iter()
+        .map(|(a, b, f)| LiteralSpan {
+            start: *a,
+            end: *b,
+            lit: match f {
+                Found::Lit(l) | Found::Relative(l) | Found::Reading(l, _) => l.clone(),
+                // Never read, never bound: the scale ends are set only
+                // after these spans are built (the R49-5 loop below), so
+                // this arm is unreachable here; the 0 is a placeholder.
+                Found::Scale(..) => Literal::Integer(0),
+                Found::RowCount(n) => Literal::Integer(*n),
+                Found::Open(_) => Literal::DateRange {
+                    from: String::new(),
+                    to_exclusive: String::new(),
+                },
+            },
+        })
+        .collect();
+    // Bench item 1: never a period, ordinal or scale meaning split across
+    // a parameter and plain words (fail closed).
+    let mut pairs = Vec::new();
+    if let Some(x) = split_meaning(q, &spans, &mut pairs) {
+        return Err(x);
+    }
+    // R49-5: a range with one scale word asks which reading is meant.
+    for i in pairs {
+        let (x, y) = (&spans[i], &spans[i + 1]);
+        if matches!(out[i].2, Found::Reading(..)) || matches!(out[i + 1].2, Found::Reading(..)) {
+            return Err((x.start, y.end, AMBIGUOUS_NUMBER));
+        }
+        if !matches!((&out[i].2, &out[i + 1].2), (Found::Lit(_), Found::Lit(_))) {
+            return Err((x.start, y.end, ONE_SCALE_TWO_NUMBERS));
+        }
+        let r = scale_readings(q, lang, readings, x, y).ok_or((
+            x.start,
+            y.end,
+            ONE_SCALE_TWO_NUMBERS,
+        ))?;
+        // Final review (p49 T5): a reading whose low end exceeds its high
+        // end is no range (`from 500 to 2 million` is never 500 million ..
+        // 2 million). Both left: ask. One left: owner decision 1
+        // (2026-12-02) refuses with [`SCALE_ONE_READING`]: never bound
+        // silently until the T9 confirmation prompt exists. None left:
+        // refuse.
+        let ok = r.iter().filter(|[lo, hi]| lo <= hi).count();
+        match ok {
+            2 => {
+                out[i].2 = Found::Scale(r, false);
+                out[i + 1].2 = Found::Scale(r, true);
+            }
+            1 => return Err((x.start, y.end, SCALE_ONE_READING)),
+            _ => return Err((x.start, y.end, ONE_SCALE_TWO_NUMBERS)),
+        }
+    }
+    // Review round 3: an ordinal word is a number. One left as text (a
+    // language the question was not read in) refuses: never sent as text.
+    let mut at = 0;
+    while let Some(c) = q.get(at..).and_then(|t| t.chars().next()) {
+        if !c.is_alphabetic() {
+            at += c.len_utf8();
+            continue;
+        }
+        let e = at
+            + q[at..]
+                .chars()
+                .take_while(|c| c.is_alphabetic())
+                .map(char::len_utf8)
+                .sum::<usize>();
+        let w = q[at..e].to_lowercase();
+        let covered = out.iter().any(|(a, b, _)| *a < e && at < *b);
+        if !covered && ORDINAL_WORDS.contains(&w.as_str()) {
+            return Err((at, e, UNBOUND_WORD));
+        }
+        at = e;
+    }
+    Ok(out)
+}
+
+/// `Q3 2026`, `H1 2026`: the period a quarter or half-year range names.
+fn period_label(lit: &Literal) -> Option<String> {
+    let Literal::DateRange { from, to_exclusive } = lit else {
+        return None;
+    };
+    let (y, m, _) = parse_iso_date(from)?;
+    let (y2, m2, _) = parse_iso_date(to_exclusive)?;
+    let months = (y2 * 12 + m2).checked_sub(y * 12 + m)?;
+    match months {
+        3 => Some(format!("Q{} {y}", (m - 1) / 3 + 1)),
+        6 => Some(format!("H{} {y}", (m - 1) / 6 + 1)),
+        _ => None,
+    }
+}
+
+/// [`parameterize`] with explicit options: the language and today's date.
+/// A `today` that is not a calendar date is an `Err`.
+///
+/// R49-3: unit tokens are folded (`m²` → `m2`) in `Draft::text` only;
+/// `Draft::original` and every span stay offsets into `question` (S-1).
+pub fn parameterize_with(
+    question: &str,
+    o: &ParamOptions,
+    schema: &Schema,
+    lex: &Lexicon,
+    det: &dyn NameDetector,
+) -> Result<Step, ShieldError> {
+    if parse_iso_date(&o.today).is_none() {
+        return Err(ShieldError::Corrupt("today is not a calendar date"));
+    }
+    // R49-5 (was ruling P-27): an explicit language reads `10,000` by its
+    // decimal mark; else the number locale does; else the user is asked.
+    // The detected language never decides.
+    let (lang, readings) = match o.lang {
+        Some(l) => (l, Readings::of(Some(NumberLocale::of(l)))),
+        None => (detect_lang(question), Readings::of(o.number_locale)),
+    };
+    // A locale's reading is shown as read (R49-5 display).
+    let locale_read = o.lang.is_none() && o.number_locale.is_some();
+
+    // Review round 3: a format character can hide a word from every check.
+    if let Some((a, c)) = question.char_indices().find(|&(_, c)| is_format_char(c)) {
+        return Ok(Step::Refuse(Refusal::BadLiteral {
+            span: (a, a + c.len_utf8()),
+            why: FORMAT_CHAR,
+        }));
+    }
     // 0. A typed `:p9` would read as a parameter name (and R44-8 skips
     // those in the number scan): refuse it like a bad literal.
     if let Some((a, b)) = param_token(question, 0) {
@@ -291,40 +678,18 @@ pub fn parameterize(
         }));
     }
 
-    // 1. Literals.
-    let found = if detected {
-        find_literals_detected(question, lang)
-    } else {
-        find_literals(question, lang)
-    };
-    let lits: Vec<LiteralSpan> = match found {
-        Ok(v) => v,
-        Err(e) => {
-            return Ok(Step::Refuse(Refusal::BadLiteral {
-                span: (e.start, e.end),
-                why: e.why,
-            }))
-        }
-    };
-    // Bench item 1: never a period, ordinal or scale meaning split across
-    // a parameter and plain words (fail closed).
-    if let Some((a, b, why)) = split_meaning(question, &lits) {
-        return Ok(Step::Refuse(Refusal::BadLiteral { span: (a, b), why }));
-    }
-    // A decomposed letter (`halva` + U+030A from macOS input or a PDF)
-    // hides a word from the parsers: the composed text must read the same.
+    // 1. Literals and periods. A decomposed letter (`halva` + U+030A from
+    // macOS input or a PDF) hides a word from the parsers: the composed
+    // text must read the same, and is checked first, so such a question
+    // refuses as decomposed.
+    let orders = OrderNames::of(schema);
+    let found = scan(question, lang, readings, &o.today, &orders);
     if !is_nfc(question) {
         let nfc: String = question.nfc().collect();
-        let found = if detected {
-            find_literals_detected(&nfc, lang)
-        } else {
-            find_literals(&nfc, lang)
+        let same = match (&found, scan(&nfc, lang, readings, &o.today, &orders)) {
+            (Ok(a), Ok(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.2 == y.2),
+            _ => false,
         };
-        let same = found.is_ok_and(|n| {
-            n.len() == lits.len()
-                && n.iter().zip(&lits).all(|(a, b)| a.lit == b.lit)
-                && split_meaning(&nfc, &n).is_none()
-        });
         if !same {
             return Ok(Step::Refuse(Refusal::BadLiteral {
                 span: (0, question.len()),
@@ -332,17 +697,29 @@ pub fn parameterize(
             }));
         }
     }
+    let found = match found {
+        Ok(v) => v,
+        Err((a, b, why)) => return Ok(Step::Refuse(Refusal::BadLiteral { span: (a, b), why })),
+    };
     let mut raw: Vec<(usize, usize, Raw)> = Vec::new();
     let mut segments: Vec<(usize, usize)> = Vec::new();
     let mut at = 0;
-    for l in lits {
-        if l.start < at {
+    for (start, end, f) in found {
+        if start < at {
             return Err(bad_span());
         }
-        slice(question, l.start, l.end)?;
-        segments.push((at, l.start));
-        at = l.end;
-        raw.push((l.start, l.end, Raw::Lit(l.lit)));
+        slice(question, start, end)?;
+        segments.push((at, start));
+        at = end;
+        let r = match f {
+            Found::Lit(l) => Raw::Lit(l),
+            Found::RowCount(n) => Raw::RowCount(n),
+            Found::Relative(l) => Raw::Relative(l),
+            Found::Open(k) => Raw::Open(k),
+            Found::Reading(l, r) => Raw::Reading(l, r),
+            Found::Scale(r, hi) => Raw::Scale(r, hi),
+        };
+        raw.push((start, end, r));
     }
     segments.push((at, question.len()));
 
@@ -437,8 +814,45 @@ pub fn parameterize(
     let mut items = Vec::with_capacity(raw.len());
     for (start, end, r) in raw {
         let written = slice(question, start, end)?;
+        let role = matches!(r, Raw::RowCount(_)).then_some(ParamRole::RowCount);
         let state = match r {
-            Raw::Lit(l) => literal_state(l, written),
+            Raw::Lit(l) => {
+                let mut st = literal_state(l, written);
+                if let (true, State::Bound { display, .. }) = (locale_read, &mut st) {
+                    if let Some(shown) = read_display(written, None, readings, lang) {
+                        *display = shown;
+                    }
+                }
+                st
+            }
+            Raw::Reading(l, readings) => State::NumberAsk {
+                ty: match l {
+                    Literal::Amount { .. } => ParamType::Amount,
+                    Literal::Percent(_) => ParamType::Percent,
+                    _ => return Err(bad_span()),
+                },
+                readings,
+            },
+            Raw::Scale(readings, hi) => State::ScaleAsk { readings, hi },
+            // R49-4: shown as the number alone (`the first 10` covers the
+            // ordinal too).
+            Raw::RowCount(n) => State::Bound {
+                ty: ParamType::Integer,
+                bound: Bound::Integer(n),
+                display: n.to_string(),
+            },
+            Raw::Relative(l) => {
+                let label = period_label(&l);
+                let mut st = literal_state(l, written);
+                if let (State::Bound { display, .. }, Some(label)) = (&mut st, label) {
+                    *display = format!("{written} ({label})");
+                }
+                st
+            }
+            Raw::Open(kind) => State::PeriodAsk {
+                kind,
+                default_year: default_year(kind, &o.today),
+            },
             Raw::Text(table, column, value) => State::Bound {
                 ty: ParamType::Text { table, column },
                 bound: Bound::Text(value),
@@ -462,13 +876,342 @@ pub fn parameterize(
             }
             Raw::Person => suggest(lex, schema, lang, written)?.unwrap_or(State::KeepAsk),
         };
-        items.push(Item { start, end, state });
+        items.push(Item {
+            start,
+            end,
+            state,
+            role,
+        });
     }
-    let d = build(lang, question.to_string(), items)?;
+    let d = match build(lang, question.to_string(), items)? {
+        Ok(d) => d,
+        Err(r) => return Ok(Step::Refuse(r)),
+    };
     // The built draft must meet the invariants `answer` checks (a `:pN`
     // run into a digit, say): otherwise fail closed.
     check(&d)?;
     Ok(step(d))
+}
+
+// ------------------------------------------------ row counts (R49-4) ----
+
+/// Refused (R49-4): the N of a row-count phrase is outside
+/// 1..=[`MAX_ROW_COUNT`] (`top 0`).
+pub const NOT_ROW_COUNT: &str = "not a row count";
+/// Refused (owner ruling O-2, R14, tightened by owner decision 4 on
+/// 2026-12-02): `the first N`, `the last N`, `de første N`, `de N første`
+/// and `de N sidste` with no order (`by X`, `efter X`) after N in the same
+/// sentence, where X is a column name the cloud sees or a period
+/// word ([`OrderNames`]). Without one, "first" means no order a method
+/// could apply (`by Anna`, `by revenue` with no such column).
+/// `top`/`bottom`/`the N largest` name their order and need none.
+pub const ROW_ORDER_MISSING: &str = "first or last N needs an order: by what?";
+/// The largest N a row-count phrase binds.
+pub use crate::schema::MAX_ROW_COUNT;
+
+/// `the N <word>` (English) and `de N <word>` (Danish): the closed list of
+/// words after N. Danish `første` is read by the literal parser as an
+/// ordinal, so it is matched as a literal, not here.
+pub(crate) const ROW_COUNT_AFTER_EN: &[&str] = &["largest", "biggest", "smallest", "best", "worst"];
+pub(crate) const ROW_COUNT_AFTER_DA: &[&str] = &["største", "mindste", "sidste", "bedste"];
+
+/// Words that turn a row-count shape into a period (`the last 3 months`,
+/// `top 3 months`, `de 3 sidste måneder`): never a row count then.
+#[rustfmt::skip]
+pub(crate) const ROW_COUNT_TIME: &[&str] = &[
+    "year", "years", "år", "året", "årene", "quarter", "quarters", "kvartal", "kvartaler",
+    "half", "halves", "halvår", "hour", "hours", "time", "timer", "minute", "minutes",
+    "minut", "minutter", "weekend", "weekends",
+];
+
+fn time_word(w: &str) -> bool {
+    ORDINAL_UNITS.contains(&w) || ROW_COUNT_TIME.contains(&w) || SPLIT_WORDS.contains(&w)
+}
+
+/// A whole word ending right before `at`, with only whitespace (at least
+/// one character of it) between: (start, lower case). A word glued to a
+/// `-`, `'` or an alphanumeric before it is not a whole word.
+fn word_before_ws(q: &str, at: usize) -> Option<(usize, String)> {
+    let head = q.get(..at)?;
+    let e = head.trim_end_matches(char::is_whitespace).len();
+    if e == head.len() {
+        return None;
+    }
+    let w: usize = head[..e]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphabetic())
+        .map(char::len_utf8)
+        .sum();
+    let s = e - w;
+    if s == e || q[..s].chars().next_back().is_some_and(glue) {
+        return None;
+    }
+    Some((s, q[s..e].to_lowercase()))
+}
+
+/// A whole word starting right after `at`, with only whitespace (at least
+/// one character of it) between: (end, lower case).
+fn word_after_ws(q: &str, at: usize) -> Option<(usize, String)> {
+    let tail = q.get(at..)?;
+    let s = at + (tail.len() - tail.trim_start_matches(char::is_whitespace).len());
+    if s == at {
+        return None;
+    }
+    let w: usize = q[s..]
+        .chars()
+        .take_while(|c| c.is_alphabetic())
+        .map(char::len_utf8)
+        .sum();
+    let e = s + w;
+    if s == e || q[e..].chars().next().is_some_and(glue) {
+        return None;
+    }
+    Some((e, q[s..e].to_lowercase()))
+}
+
+/// Owner decision 4 (2026-12-02): the names an O-2 order may name, each
+/// as its lower-case words (split on `_`, so `credit_limit` is `credit
+/// limit`). Owner decision 2026-12-03 (review M5): only the column names
+/// the cloud sees, taken from the one builder of the envelope's schema
+/// ([`crate::envelope::cloud_schema`]): an aliased column is its alias
+/// only, its own name stays hidden.
+pub(crate) struct OrderNames(Vec<Vec<String>>);
+
+impl OrderNames {
+    pub(crate) fn of(schema: &Schema) -> OrderNames {
+        let mut v: Vec<Vec<String>> = Vec::new();
+        for t in &crate::envelope::cloud_schema(schema, &[]).tables {
+            for c in &t.columns {
+                let w: Vec<String> = c
+                    .name
+                    .to_lowercase()
+                    .split(|c: char| c == '_' || c.is_whitespace())
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if !w.is_empty() && !v.contains(&w) {
+                    v.push(w);
+                }
+            }
+        }
+        OrderNames(v)
+    }
+
+    /// `words` (lower case, as written after the order word) start with
+    /// a column name the cloud sees, written with spaces (`credit limit`) or as
+    /// one token (`credit_limit`).
+    fn names(&self, words: &[String]) -> bool {
+        let one = words.first().map(|w| w.split('_').collect::<Vec<_>>());
+        self.0.iter().any(|n| {
+            (words.len() >= n.len() && words[..n.len()] == n[..])
+                || one.as_ref().is_some_and(|o| o.as_slice() == n.as_slice())
+        })
+    }
+}
+
+/// O-2 (R14, owner decision 4): the whole word `word` followed by an order,
+/// after `from` and before the end of the sentence (`?`, `!`, `;`, a line
+/// break, or a `.` followed by whitespace and an upper-case letter or by
+/// nothing): `the first 10 customers by city`, `de 5 sidste kunder efter
+/// januar`. The order is a column name the cloud sees
+/// ([`OrderNames`]) or a period word (`month`, `januar`, `kvartal`: the
+/// period lexicon of [`time_word`]); `by Anna` or `by revenue` (no such
+/// column) is no order.
+fn order_word_after(q: &str, from: usize, word: &str, orders: &OrderNames) -> bool {
+    let Some(tail) = q.get(from..) else {
+        return false;
+    };
+    let mut end = tail.len();
+    for (i, c) in tail.char_indices() {
+        let after = &tail[i + c.len_utf8()..];
+        let stop = match c {
+            '?' | '!' | ';' | '\n' | '\r' => true,
+            '.' => {
+                let rest = after.trim_start();
+                after.is_empty()
+                    || (rest.len() < after.len()
+                        && rest.chars().next().is_none_or(char::is_uppercase))
+            }
+            _ => false,
+        };
+        if stop {
+            end = i;
+            break;
+        }
+    }
+    // Each token, lower case, cut at the first `,` `:` `)` `"` `.`; None
+    // when what is left is not one word (letters, digits, `_`).
+    let words: Vec<Option<String>> = tail[..end]
+        .split_whitespace()
+        .map(|t| {
+            let w: String = t
+                .chars()
+                .take_while(|c| !matches!(c, ',' | ':' | ')' | '"' | '.'))
+                .collect();
+            let ok = w.chars().next().is_some_and(char::is_alphabetic)
+                && w.chars().all(|c| c.is_alphanumeric() || c == '_');
+            ok.then(|| w.to_lowercase())
+        })
+        .collect();
+    (0..words.len()).any(|i| {
+        if words[i].as_deref() != Some(word) {
+            return false;
+        }
+        let after: Vec<String> = words[i + 1..].iter().map_while(Clone::clone).collect();
+        after.first().is_some_and(|w| time_word(w)) || orders.names(&after)
+    })
+}
+
+/// A character that joins two words into one token for the shape match.
+fn glue(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '\'' | '\u{2019}' | '_')
+}
+
+/// Only whitespace (at least one character) between `a` and `b`.
+fn ws_between(q: &str, a: usize, b: usize) -> bool {
+    q.get(a..b)
+        .is_some_and(|g| !g.is_empty() && g.chars().all(char::is_whitespace))
+}
+
+/// The literal is the ordinal word `first` / `første` (Integer 1).
+fn is_first(q: &str, l: &LiteralSpan) -> bool {
+    matches!(l.lit, Literal::Integer(1))
+        && q.get(l.start..l.end)
+            .is_some_and(|w| matches!(w.to_lowercase().as_str(), "first" | "første"))
+}
+
+/// An Integer literal written as a count: digits or number words, not an
+/// ordinal (`3rd`, `3.`, `third`).
+fn count_literal(q: &str, l: &LiteralSpan) -> Option<i64> {
+    match l.lit {
+        Literal::Integer(n) if !ordinal_written(q, l) => Some(n),
+        _ => None,
+    }
+}
+
+/// R49-4: marks the row counts among the literals. The closed list of
+/// shapes, each matched on whole words with only whitespace between:
+/// `top N`, `bottom N`, `the last N`, `the first N`, `de første N`, `the N
+/// largest|biggest|smallest|best|worst`, `de N største|mindste|sidste|
+/// bedste|første`. In `the first N`, `de første N` and `de N første` the
+/// ordinal literal and N become one span, so the ordinal is never a number
+/// beside N and never text in the draft (the firewall reads a bare ordinal
+/// as a number). A time word right after N (or after `første`/`sidste`
+/// following N) means a period: no row count. Any other literal beside the
+/// phrase is left to [`split_meaning`] (`the first 10 2025` is still two
+/// numbers side by side). An N outside 1..=[`MAX_ROW_COUNT`] refuses with
+/// [`NOT_ROW_COUNT`].
+#[allow(clippy::type_complexity)]
+fn row_counts(
+    q: &str,
+    lits: Vec<LiteralSpan>,
+    orders: &OrderNames,
+) -> Result<Vec<(LiteralSpan, bool)>, (usize, usize, &'static str)> {
+    let mut out: Vec<(LiteralSpan, bool)> = Vec::with_capacity(lits.len());
+    let mut i = 0;
+    while i < lits.len() {
+        let l = &lits[i];
+        let Some(n) = count_literal(q, l) else {
+            out.push((l.clone(), false));
+            i += 1;
+            continue;
+        };
+        let before = word_before_ws(q, l.start);
+        let after = word_after_ws(q, l.end);
+        let after_is_time = after.as_ref().is_some_and(|(_, w)| time_word(w));
+        // (span start, span end, literals consumed after `l`), or None.
+        let mut hit: Option<(usize, usize, usize)> = None;
+        // O-2 (R14): the order word a first/last shape needs after N.
+        let mut order: Option<&'static str> = None;
+        // `the first N` / `de første N`: the ordinal is the literal before.
+        let prev_first = out
+            .last()
+            .filter(|(p, rc)| !*rc && is_first(q, p) && ws_between(q, p.end, l.start));
+        if let Some((p, _)) = prev_first {
+            let det = word_before_ws(q, p.start).map(|x| x.1);
+            if matches!(det.as_deref(), Some("the" | "de")) && !after_is_time {
+                hit = Some((p.start, l.end, 0));
+                order = Some(if det.as_deref() == Some("the") {
+                    "by"
+                } else {
+                    "efter"
+                });
+            }
+        }
+        if hit.is_none() && !after_is_time {
+            match before.as_ref().map(|x| x.1.as_str()) {
+                Some("top" | "bottom") => hit = Some((l.start, l.end, 0)),
+                Some("last") => {
+                    let det = before
+                        .as_ref()
+                        .and_then(|(s, _)| word_before_ws(q, *s))
+                        .map(|x| x.1);
+                    if det.as_deref() == Some("the") {
+                        hit = Some((l.start, l.end, 0));
+                        order = Some("by");
+                    }
+                }
+                _ => {}
+            }
+        }
+        let det = before.as_ref().map(|x| x.1.as_str());
+        if hit.is_none() && matches!(det, Some("the" | "de")) {
+            // `de N første`: the ordinal is the literal after.
+            let next_first = lits
+                .get(i + 1)
+                .filter(|x| is_first(q, x) && ws_between(q, l.end, x.start));
+            if let Some(x) = next_first {
+                let then = word_after_ws(q, x.end);
+                if det == Some("de") && !then.is_some_and(|(_, w)| time_word(&w)) {
+                    hit = Some((l.start, x.end, 1));
+                    order = Some("efter");
+                }
+            } else if let Some((e, w)) = &after {
+                let listed = match det {
+                    Some("the") => ROW_COUNT_AFTER_EN.contains(&w.as_str()),
+                    _ => ROW_COUNT_AFTER_DA.contains(&w.as_str()),
+                };
+                let period =
+                    w == "sidste" && word_after_ws(q, *e).is_some_and(|(_, t)| time_word(&t));
+                if listed && !period {
+                    hit = Some((l.start, l.end, 0));
+                    if w == "sidste" {
+                        order = Some("efter");
+                    }
+                }
+            }
+        }
+        match hit {
+            Some((a, b, extra)) => {
+                if !(1..=MAX_ROW_COUNT).contains(&n) {
+                    return Err((a, b, NOT_ROW_COUNT));
+                }
+                if let Some(w) = order {
+                    if !order_word_after(q, b, w, orders) {
+                        return Err((a, b, ROW_ORDER_MISSING));
+                    }
+                }
+                if a < l.start {
+                    out.pop();
+                }
+                out.push((
+                    LiteralSpan {
+                        start: a,
+                        end: b,
+                        lit: Literal::Integer(n),
+                    },
+                    true,
+                ));
+                i += 1 + extra;
+            }
+            None => {
+                out.push((l.clone(), false));
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------- split meanings ----
@@ -476,6 +1219,13 @@ pub fn parameterize(
 /// Refused: a period, ordinal or scale word beside a literal that does not
 /// cover it (`:p1 halvår :p2`, `the :p1 quarter`, `half :p1`, `Q2 in :p1`).
 pub const UNBOUND_WORD: &str = "a period, ordinal or scale word next to a number it does not cover";
+/// Refused: a hidden format character (soft hyphen, zero-width space or
+/// joiner, BOM, bidi control) in the question.
+pub const FORMAT_CHAR: &str = "a hidden format character in the question";
+/// Refused (review round 4): a character the outgoing firewall's form rule
+/// refuses ([`crate::lang::text_form_bad`]: an ellipsis, `µ`, an invisible
+/// joiner or variation selector, a letter outside the Latin blocks).
+pub const TEXT_FORM_LOCAL: &str = "character not allowed";
 /// Refused: the question read in composed Unicode (NFC) has other numbers,
 /// or splits one: a decomposed letter hid a word.
 pub const DECOMPOSED: &str = "a decomposed letter changes how a number reads; retype the question";
@@ -486,11 +1236,17 @@ pub const SIDE_BY_SIDE: &str = "two numbers side by side";
 /// ends (`between 1 and 2 million`, `10 and 20 percent`, `1st and 2nd
 /// quarter 2025`).
 pub const ONE_SCALE_TWO_NUMBERS: &str = "one scale word, unit or period for two numbers";
+/// Refused (owner decision 1, 2026-12-02): a range with one scale word
+/// where only one reading is a range (`between 2 and 1 million` can only
+/// be 2 .. 1,000,000). It is never bound without the user confirming it,
+/// and the confirmation prompt (plan 49 T9) does not exist yet.
+pub const SCALE_ONE_READING: &str =
+    "one scale word for two numbers: write both numbers in full (e.g. 2 to 1000000)";
 
 /// The closed list, English and Danish, of words that change what a number
 /// beside them means. Lower case; compared with whole tokens.
 #[rustfmt::skip]
-const SPLIT_WORDS: &[&str] = &[
+pub(crate) const SPLIT_WORDS: &[&str] = &[
     // periods named by a number
     "quarter", "quarters", "kvartal", "kvartaler", "kvartalet", "kvartals", "kvt", "qtr",
     "qtrs", "half", "halves", "halvår", "halvåret", "halvårs", "halvdel", "halvdelen",
@@ -514,32 +1270,24 @@ const SPLIT_WORDS: &[&str] = &[
 /// Units of time: split only beside an ordinal (`the 3rd month of`) or a
 /// date (`month of :p1`); `the last 3 months` binds.
 #[rustfmt::skip]
-const ORDINAL_UNITS: &[&str] = &[
+pub(crate) const ORDINAL_UNITS: &[&str] = &[
     "month", "months", "måned", "måneder", "week", "weeks", "uge", "uger", "day", "days",
     "dag", "dage",
 ];
 
-/// Ordinal number words, English and Danish.
-#[rustfmt::skip]
-const ORDINAL_WORDS: &[&str] = &[
-    "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
-    "tenth", "eleventh", "twelfth", "første", "anden", "andet", "tredje", "fjerde", "femte",
-    "sjette", "syvende", "ottende", "niende", "tiende", "ellevte", "tolvte",
-];
-
 /// Period codes: left as text anywhere in a question with a literal, they
 /// may narrow it (`Q2 in :p1`, `H1 FY :p1`).
-const PERIOD_CODES: &[&str] = &["q1", "q2", "q3", "q4", "h1", "h2"];
+pub(crate) const PERIOD_CODES: &[&str] = &["q1", "q2", "q3", "q4", "h1", "h2"];
 
 /// Scale words: a literal holding one is scaled.
 #[rustfmt::skip]
-const SCALE_WORDS: &[&str] = &[
+pub(crate) const SCALE_WORDS: &[&str] = &[
     "hundred", "thousand", "million", "billion", "hundrede", "tusind", "tusinde", "millioner",
     "milliard", "milliarder", "mio", "mia", "mill", "mln",
 ];
 
 /// The words that join the two ends of a range.
-const RANGE_JOINS: &[&str] = &["and", "og", "to", "til", "or", "eller"];
+pub(crate) const RANGE_JOINS: &[&str] = &["and", "og", "to", "til", "or", "eller"];
 
 /// Skipped when looking for the word beside a literal (`quarter of :p1`,
 /// `January to :p1`): `of`/`af`/`the` and the range joins.
@@ -673,10 +1421,18 @@ fn number_word(w: &str) -> bool {
 /// to it splits (see [`UNBOUND_WORD`], [`SIDE_BY_SIDE`],
 /// [`ONE_SCALE_TWO_NUMBERS`]): its span (both literals' for a pair) and why.
 /// Fails closed: a span that does not fit is a refusal.
-fn split_meaning(text: &str, lits: &[LiteralSpan]) -> Option<(usize, usize, &'static str)> {
+///
+/// R49-5: a pair whose one shared unit is a scale word (`1 and 2 million`,
+/// see [`scale_pair`]) is not refused here: its index (of the first end)
+/// goes to `pairs`, for a [`Pending::ScaleReading`].
+fn split_meaning(
+    text: &str,
+    lits: &[LiteralSpan],
+    pairs: &mut Vec<usize>,
+) -> Option<(usize, usize, &'static str)> {
     let first = lits.first()?;
     let refuse = Some((first.start, first.end, UNBOUND_WORD));
-    for w in lits.windows(2) {
+    for (k, w) in lits.windows(2).enumerate() {
         let (x, y) = (&w[0], &w[1]);
         let (Some(gap), Some(xs), Some(ys)) = (
             text.get(x.end..y.start),
@@ -699,6 +1455,10 @@ fn split_meaning(text: &str, lits: &[LiteralSpan]) -> Option<(usize, usize, &'st
             _ => scaled(ys) && !scaled(xs),
         };
         if joined && one_unit {
+            if scale_pair(text, x, y) {
+                pairs.push(k);
+                continue;
+            }
             return Some((x.start, y.end, ONE_SCALE_TWO_NUMBERS));
         }
     }
@@ -733,6 +1493,123 @@ fn split_meaning(text: &str, lits: &[LiteralSpan]) -> Option<(usize, usize, &'st
     None
 }
 
+/// R49-5: a range whose one shared unit is a scale word: the second end
+/// an `Amount` written with a scale (`2 million`, `2m`), the first a plain
+/// count (not an ordinal) or an `Amount` with no currency and no scale.
+/// Percents, periods and currencies shared by both ends still refuse.
+fn scale_pair(text: &str, x: &LiteralSpan, y: &LiteralSpan) -> bool {
+    let (Some(xs), Some(ys)) = (text.get(x.start..x.end), text.get(y.start..y.end)) else {
+        return false;
+    };
+    let first_ok = match &x.lit {
+        Literal::Integer(_) => !ordinal_written(text, x),
+        Literal::Amount { currency, .. } => currency.is_none(),
+        _ => false,
+    };
+    first_ok && matches!(y.lit, Literal::Amount { .. }) && scaled(ys) && !scaled(xs)
+}
+
+/// `d * 10^p`, exact; `None` on overflow.
+fn times_pow10(d: Decimal, p: u32) -> Option<Decimal> {
+    Some(Decimal {
+        units: d.units.checked_mul(10i128.checked_pow(p)?)?,
+        scale: d.scale,
+    })
+}
+
+/// R49-5: the two readings of a [`scale_pair`]: `[[x * 10^p, y], [x, y]]`
+/// where `10^p` is the scale of `y` (its value over the number written
+/// before its scale word). `None` (refused) when that number does not read
+/// on its own or the ratio is not a power of ten.
+fn scale_readings(
+    text: &str,
+    lang: Lang,
+    readings: Readings,
+    x: &LiteralSpan,
+    y: &LiteralSpan,
+) -> Option<[[Decimal; 2]; 2]> {
+    let xv = match &x.lit {
+        Literal::Integer(n) => Decimal {
+            units: i128::from(*n),
+            scale: 0,
+        },
+        Literal::Amount { value, .. } => *value,
+        _ => return None,
+    };
+    let Literal::Amount { value: yv, .. } = y.lit else {
+        return None;
+    };
+    let ys = text.get(y.start..y.end)?;
+    // Where the scale starts: a scale word, or the `k`/`m` of `2m`.
+    let mut cut = None;
+    let mut at = 0;
+    for t in ys.split(|c: char| !c.is_alphanumeric()) {
+        let lower = t.to_lowercase();
+        if SCALE_WORDS.contains(&lower.as_str()) {
+            cut = Some(at);
+            break;
+        }
+        if let Some(d) = lower.strip_suffix(['k', 'm']) {
+            if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) {
+                cut = Some(at + d.len());
+                break;
+            }
+        }
+        at += t.len() + ys[at + t.len()..].chars().next().map_or(0, char::len_utf8);
+    }
+    let lead = ys.get(..cut?)?.trim_end();
+    let l = match find_literals_read(lead, lang, readings, None)
+        .ok()?
+        .as_slice()
+    {
+        [l] if l.start == 0 && l.end == lead.len() => match &l.lit {
+            Literal::Integer(n) => Decimal {
+                units: i128::from(*n),
+                scale: 0,
+            },
+            Literal::Amount { value, .. } => *value,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let p = (1..=15).find(|&p| times_pow10(l, p) == Some(yv))?;
+    Some([[times_pow10(xv, p)?, yv], [xv, yv]])
+}
+
+/// R49-5: the ambiguous grouping in a literal as written, and its
+/// separator (`.` or `,`).
+fn ambiguous_in(written: &str) -> Option<(crate::lang::Ambiguous, u8)> {
+    let a = *find_ambiguous(written).first()?;
+    let sep = *written
+        .get(a.start..a.end)?
+        .as_bytes()
+        .iter()
+        .find(|b| matches!(b, b'.' | b','))?;
+    Some((a, sep))
+}
+
+/// R49-5 display: `written` with its ambiguous grouping replaced by the
+/// value as read (`grouping`, else as `readings` decide), in the canonical
+/// form of `lang` ([`canonical_number`]): `1.500 kr.` read as a grouping is
+/// `1 500 kr.` in Danish. `None` when nothing in it is ambiguous or
+/// decided.
+fn read_display(
+    written: &str,
+    grouping: Option<bool>,
+    readings: Readings,
+    lang: Lang,
+) -> Option<String> {
+    let (a, sep) = ambiguous_in(written)?;
+    let g = grouping.or(readings.get(sep))?;
+    let v = if g { a.grouping } else { a.decimal };
+    Some(format!(
+        "{}{}{}",
+        written.get(..a.start)?,
+        canonical_number(v, lang),
+        written.get(a.end..)?
+    ))
+}
+
 /// Resolves `phrase` in `table`: one match is bound, several are a pick,
 /// none is `None`.
 fn resolve_state(
@@ -756,39 +1633,80 @@ fn resolve_state(
     })
 }
 
-/// "Did you mean": a pending step with the closest known name, if any.
+/// "Did you mean" (R49-1): a pending step with up to [`MAX_SUGGESTIONS`]
+/// known names, if any. The param's entity table is the first
+/// suggestion's; a suggestion from another table is left out (and counts
+/// as `more`).
 fn suggest(
     lex: &Lexicon,
     schema: &Schema,
     lang: Lang,
     written: &str,
 ) -> Result<Option<State>, ShieldError> {
-    Ok(match lex.did_you_mean(written)? {
-        Some(suggestion) => Some(State::DidYouMean {
-            ent: ent(schema, &suggestion.table, lang)?,
-            suggestion,
-        }),
-        None => None,
-    })
+    let s = lex.suggest(written, MAX_SUGGESTIONS)?;
+    let mut list = s.list.into_iter().map(|x| x.candidate);
+    let Some(first) = list.next() else {
+        return Ok(None);
+    };
+    let mut more = s.more;
+    let mut suggestions = vec![first];
+    for c in list {
+        if c.table == suggestions[0].table {
+            suggestions.push(c);
+        } else {
+            more = true;
+        }
+    }
+    Ok(Some(State::DidYouMean {
+        ent: ent(schema, &suggestions[0].table, lang)?,
+        suggestions,
+        more,
+    }))
 }
 
-/// The draft from the items: `:pN` in question order.
-fn build(lang: Lang, original: String, items: Vec<Item>) -> Result<Draft, ShieldError> {
+/// The draft from the items, `:pN` in question order. Its text is the question in draft
+/// form ([`draft_pieces`]) with `:pN` for each parameter; a text the
+/// firewall's form check would refuse is refused here instead, at the
+/// first character out of form (review round 4).
+fn build(
+    lang: Lang,
+    original: String,
+    items: Vec<Item>,
+) -> Result<Result<Draft, Refusal>, ShieldError> {
+    let units = unit_spans(&original);
     let mut text = String::with_capacity(original.len());
+    // (offset in `text`, span in `original`) of each folded piece.
+    let mut map: Vec<(usize, (usize, usize))> = Vec::new();
     let mut params = Vec::new();
     let mut pending = Vec::new();
+    let mut param_spans = Vec::new();
+    // R49-5: the low end of a scale range waiting for its high end: (param
+    // name, start in `original`, readings).
+    let mut scale_low: Option<(String, usize, [[Decimal; 2]; 2])> = None;
     let mut at = 0;
     for it in items {
+        // The two ends of a scale range are adjacent items. A name or
+        // lexicon span claimed in the gap (`1 and 2 million` with a name
+        // `and`) is the user's question, not a corrupt draft: refuse it
+        // (final review, p49 T5).
+        if let Some((_, start, _)) = &scale_low {
+            if !matches!(it.state, State::ScaleAsk { hi: true, .. }) {
+                return Ok(Err(Refusal::BadLiteral {
+                    span: (*start, it.end.max(*start)),
+                    why: ONE_SCALE_TWO_NUMBERS,
+                }));
+            }
+        }
         if it.start < at {
             return Err(bad_span());
         }
-        text.push_str(original.get(at..it.start).ok_or_else(bad_span)?);
+        push_pieces(&mut text, &mut map, &original, &units, at, it.start)?;
         let written = slice(&original, it.start, it.end)?;
         at = it.end;
         let name = format!("p{}", params.len() + 1);
         let (ty, bound, display) = match it.state {
             State::KeepAsk => {
-                text.push_str(written);
+                push_pieces(&mut text, &mut map, &original, &units, it.start, it.end)?;
                 pending.push(Pending::KeepName {
                     span: (it.start, it.end),
                     name: written.to_string(),
@@ -809,33 +1727,202 @@ fn build(lang: Lang, original: String, items: Vec<Item>) -> Result<Draft, Shield
                 });
                 (ent.ty, None, written.to_string())
             }
-            State::DidYouMean { ent, suggestion } => {
+            State::DidYouMean {
+                ent,
+                suggestions,
+                more,
+            } => {
                 pending.push(Pending::DidYouMean {
                     param: name.clone(),
                     word: ent.word,
                     written: written.to_string(),
-                    suggestion,
+                    suggestions,
+                    more,
                 });
                 (ent.ty, None, written.to_string())
+            }
+            State::PeriodAsk { kind, default_year } => {
+                pending.push(Pending::PeriodYear {
+                    param: name.clone(),
+                    written: written.to_string(),
+                    kind,
+                    default_year,
+                });
+                (ParamType::DateRange, None, written.to_string())
+            }
+            State::NumberAsk { ty, readings } => {
+                pending.push(Pending::NumberReading {
+                    param: name.clone(),
+                    written: written.to_string(),
+                    readings,
+                });
+                (ty, None, written.to_string())
+            }
+            State::ScaleAsk {
+                readings,
+                hi: false,
+            } => {
+                scale_low = Some((name.clone(), it.start, readings));
+                (ParamType::Amount, None, written.to_string())
+            }
+            State::ScaleAsk { readings, hi: true } => {
+                let Some((low, start, r)) = scale_low.take() else {
+                    return Err(bad_span());
+                };
+                if r != readings {
+                    return Err(bad_span());
+                }
+                pending.push(Pending::ScaleReading {
+                    params: [low, name.clone()],
+                    written: slice(&original, start, it.end)?.to_string(),
+                    readings,
+                });
+                (ParamType::Amount, None, written.to_string())
             }
         };
         text.push(':');
         text.push_str(&name);
+        param_spans.push((name.clone(), it.start, it.end));
         params.push(Param {
             name,
             ty,
             bound,
             display,
+            role: it.role,
         });
     }
-    text.push_str(original.get(at..).ok_or_else(bad_span)?);
-    Ok(Draft {
+    if scale_low.is_some() {
+        return Err(bad_span());
+    }
+    push_pieces(&mut text, &mut map, &original, &units, at, original.len())?;
+    if let Some(span) = form_span(&original, &text, &map, (0, original.len())) {
+        return Ok(Err(Refusal::BadLiteral {
+            span,
+            why: TEXT_FORM_LOCAL,
+        }));
+    }
+    // Review of owner decision 5 (I1): a word whose letters fold to a
+    // number, period or keyword (`ŧwo`, `fíve`, `łast`) hides it from every
+    // lexical check; refused, like the firewall would.
+    if let Some(&(a, b)) = disguised_words(&text).first() {
+        let w = &text[a..b];
+        let span = original
+            .find(w)
+            .map_or((0, original.len()), |x| (x, x + w.len()));
+        return Ok(Err(Refusal::BadLiteral {
+            span,
+            why: TEXT_FORM_LOCAL,
+        }));
+    }
+    Ok(Ok(Draft {
         lang,
         original,
         text,
         params,
         pending,
-    })
+        param_spans,
+    }))
+}
+
+/// One piece of the draft form: its span in the question, its text.
+type Piece = ((usize, usize), String);
+
+/// Review round 4: the draft form of `original[from..to]`, as pieces
+/// (span in `original`, folded text). A piece is one character with the
+/// combining marks after it, in NFC; a run of whitespace (space
+/// separators, tabs, line breaks) is one piece, `' '` (owner decision
+/// 2026-12-03: the plain space is the only whitespace of the signable
+/// charset, and the app's showable text has no double space); a `²` or
+/// `³` in a unit token (`units`, of the whole question) is its digit.
+fn draft_pieces(
+    original: &str,
+    units: &[(usize, usize)],
+    from: usize,
+    to: usize,
+) -> Result<Vec<Piece>, ShieldError> {
+    let part = original.get(from..to).ok_or_else(bad_span)?;
+    let mut out = Vec::new();
+    let mut it = part.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let mut e = i + c.len_utf8();
+        while let Some(&(j, m)) = it.peek() {
+            if !is_combining_mark(m) {
+                break;
+            }
+            e = j + m.len_utf8();
+            it.next();
+        }
+        let (a, b) = (from + i, from + e);
+        let single = e == i + c.len_utf8();
+        let folded = if single && c.is_whitespace() {
+            " ".to_string()
+        } else if single && matches!(c, '²' | '³') && units.iter().any(|&(x, y)| x <= a && a < y)
+        {
+            if c == '²' { "2" } else { "3" }.to_string()
+        } else {
+            part.get(i..e).ok_or_else(bad_span)?.nfc().collect()
+        };
+        if folded == " " {
+            if let Some(((_, pb), pf)) = out.last_mut() {
+                if pf == " " && *pb == a {
+                    *pb = b;
+                    continue;
+                }
+            }
+        }
+        out.push(((a, b), folded));
+    }
+    Ok(out)
+}
+
+/// Appends the draft form of `original[from..to]` to `text`, recording
+/// each piece in `map`.
+fn push_pieces(
+    text: &mut String,
+    map: &mut Vec<(usize, (usize, usize))>,
+    original: &str,
+    units: &[(usize, usize)],
+    from: usize,
+    to: usize,
+) -> Result<(), ShieldError> {
+    for (span, folded) in draft_pieces(original, units, from, to)? {
+        map.push((text.len(), span));
+        text.push_str(&folded);
+    }
+    Ok(())
+}
+
+/// The draft form of all of `s` (for matching in [`locate`]).
+fn draft_form(s: &str) -> Result<String, ShieldError> {
+    Ok(draft_pieces(s, &unit_spans(s), 0, s.len())?
+        .into_iter()
+        .map(|p| p.1)
+        .collect())
+}
+
+/// Where `text` breaks the firewall's form rule ([`crate::lang::text_form_bad`]),
+/// as a span in `original`: the first character out of form in the piece
+/// (by `map`) that holds the first one of `text` (the whole piece when
+/// only its NFC form is out of form), or `whole` when only the text as a
+/// whole is not NFKC.
+fn form_span(
+    original: &str,
+    text: &str,
+    map: &[(usize, (usize, usize))],
+    whole: (usize, usize),
+) -> Option<(usize, usize)> {
+    let Some((x, _)) = text.char_indices().find(|&(_, c)| !char_form_ok(c)) else {
+        return (!is_nfkc(text)).then_some(whole);
+    };
+    let Some(&(_, (a, b))) = map.iter().rev().find(|(t, _)| *t <= x) else {
+        return Some(whole);
+    };
+    let first = original.get(a..b).and_then(|p| {
+        p.char_indices()
+            .find(|&(_, c)| !char_form_ok(c))
+            .map(|(i, c)| (a + i, a + i + c.len_utf8()))
+    });
+    Some(first.unwrap_or((a, b)))
 }
 
 fn step(d: Draft) -> Step {
@@ -915,9 +2002,21 @@ fn check(d: &Draft) -> Result<(), ShieldError> {
     let mut asked: Vec<usize> = Vec::new();
     for p in &d.pending {
         match p {
-            Pending::Pick { param, .. } | Pending::DidYouMean { param, .. } => {
+            Pending::Pick { param, .. } => {
                 let i = param_index(d, param)?;
                 if d.params[i].bound.is_some() || asked.contains(&i) {
+                    return Err(bad_draft());
+                }
+                asked.push(i);
+            }
+            Pending::DidYouMean {
+                param, suggestions, ..
+            } => {
+                let i = param_index(d, param)?;
+                if d.params[i].bound.is_some()
+                    || asked.contains(&i)
+                    || !(1..=MAX_SUGGESTIONS).contains(&suggestions.len())
+                {
                     return Err(bad_draft());
                 }
                 asked.push(i);
@@ -927,11 +2026,67 @@ fn check(d: &Draft) -> Result<(), ShieldError> {
                     return Err(bad_draft());
                 }
             }
+            Pending::PeriodYear { param, kind, .. } => {
+                let i = param_index(d, param)?;
+                let p = &d.params[i];
+                if p.bound.is_some()
+                    || p.ty != ParamType::DateRange
+                    || !kind.is_valid()
+                    || asked.contains(&i)
+                {
+                    return Err(bad_draft());
+                }
+                asked.push(i);
+            }
+            Pending::NumberReading {
+                param, readings, ..
+            } => {
+                let i = param_index(d, param)?;
+                let p = &d.params[i];
+                if p.bound.is_some()
+                    || !matches!(p.ty, ParamType::Amount | ParamType::Percent)
+                    || readings[0] == readings[1]
+                    || asked.contains(&i)
+                {
+                    return Err(bad_draft());
+                }
+                asked.push(i);
+            }
+            Pending::ScaleReading {
+                params, readings, ..
+            } => {
+                let i = param_index(d, &params[0])?;
+                let j = param_index(d, &params[1])?;
+                if j != i + 1
+                    || readings[0] == readings[1]
+                    || [i, j].iter().any(|&k| {
+                        d.params[k].bound.is_some()
+                            || d.params[k].ty != ParamType::Amount
+                            || asked.contains(&k)
+                    })
+                {
+                    return Err(bad_draft());
+                }
+                asked.push(i);
+                asked.push(j);
+            }
         }
     }
     // Every unbound param waits for an answer.
     if d.params.iter().filter(|p| p.bound.is_none()).count() != asked.len() {
         return Err(bad_draft());
+    }
+    // R10: the local spans, when kept, name each param once, in order, at
+    // a span of `original`.
+    if !d.param_spans.is_empty() {
+        if d.param_spans.len() != d.params.len() {
+            return Err(bad_draft());
+        }
+        for ((name, a, b), p) in d.param_spans.iter().zip(&d.params) {
+            if *name != p.name || a >= b || d.original.get(*a..*b).is_none() {
+                return Err(bad_draft());
+            }
+        }
     }
     Ok(())
 }
@@ -950,6 +2105,33 @@ fn starts(s: &str, seg: &str) -> Vec<usize> {
 /// one placement that fits, or `Err` when none or several do (fail closed).
 /// Every offset is found by matching on `original` itself (S-1).
 fn locate(original: &str, segs: &[&str], n: usize, w: &str) -> Result<(usize, usize), ShieldError> {
+    // `text` holds the question in draft form (NFC, spaces plain, units
+    // folded): match on the draft form of the question, then map the span
+    // back into `original` (S-1).
+    let pieces = draft_pieces(original, &unit_spans(original), 0, original.len())?;
+    let mut fo = String::with_capacity(original.len());
+    let mut at: Vec<(usize, usize)> = Vec::with_capacity(pieces.len() + 1);
+    for ((a, _), folded) in &pieces {
+        at.push((fo.len(), *a));
+        fo.push_str(folded);
+    }
+    at.push((fo.len(), original.len()));
+    let (p, q) = locate_folded(&fo, segs, n, &draft_form(w)?)?;
+    let back = |x: usize| {
+        at.iter()
+            .find(|(f, _)| *f == x)
+            .map(|(_, o)| *o)
+            .ok_or_else(bad_draft)
+    };
+    Ok((back(p)?, back(q)?))
+}
+
+fn locate_folded(
+    original: &str,
+    segs: &[&str],
+    n: usize,
+    w: &str,
+) -> Result<(usize, usize), ShieldError> {
     let k = segs.len().checked_sub(1).ok_or_else(bad_draft)?;
     if n == 0 || n > k || w.is_empty() || !original.starts_with(segs[0]) {
         return Err(bad_draft());
@@ -991,15 +2173,18 @@ fn locate(original: &str, segs: &[&str], n: usize, w: &str) -> Result<(usize, us
     found.ok_or_else(bad_draft)
 }
 
-/// DidYouMean "no": the written name goes back in place of `:pN`, the param
+/// DidYouMean "none of these" (0): the written name goes back in place of `:pN`, the param
 /// is dropped, the later ones are renumbered, and the name waits for the
 /// keep-as-text touch (at the front of `pending`).
-fn unbind(d: &mut Draft, i: usize, written: String) -> Result<(), ShieldError> {
+/// A written name that would fail the firewall's form check refuses
+/// locally at its first character out of form (review round 4).
+fn unbind(d: &mut Draft, i: usize, written: String) -> Result<Option<Refusal>, ShieldError> {
     let k = d.params.len();
     let n = i + 1;
     let (text, span) = {
         let segs = split_text(&d.text, k)?;
         let span = locate(&d.original, &segs, n, &written)?;
+        let units = unit_spans(&d.original);
         let mut t = String::with_capacity(d.text.len() + written.len());
         for (j, seg) in segs.iter().enumerate() {
             t.push_str(seg);
@@ -1008,7 +2193,16 @@ fn unbind(d: &mut Draft, i: usize, written: String) -> Result<(), ShieldError> {
                 break;
             }
             if m == n {
-                t.push_str(&written);
+                let mut map = Vec::new();
+                let mut w = String::new();
+                push_pieces(&mut w, &mut map, &d.original, &units, span.0, span.1)?;
+                if let Some(bad) = form_span(&d.original, &w, &map, span) {
+                    return Ok(Some(Refusal::BadLiteral {
+                        span: bad,
+                        why: TEXT_FORM_LOCAL,
+                    }));
+                }
+                t.push_str(&w);
             } else {
                 let num = if m > n { m - 1 } else { m };
                 t.push_str(&format!(":p{num}"));
@@ -1033,8 +2227,23 @@ fn unbind(d: &mut Draft, i: usize, written: String) -> Result<(), ShieldError> {
     };
     for p in d.pending.iter_mut() {
         match p {
-            Pending::Pick { param, .. } | Pending::DidYouMean { param, .. } => rename(param)?,
+            Pending::Pick { param, .. }
+            | Pending::DidYouMean { param, .. }
+            | Pending::PeriodYear { param, .. }
+            | Pending::NumberReading { param, .. } => rename(param)?,
+            Pending::ScaleReading { params, .. } => {
+                for param in params.iter_mut() {
+                    rename(param)?;
+                }
+            }
             Pending::KeepName { .. } => {}
+        }
+    }
+    if !d.param_spans.is_empty() {
+        let gone = format!("p{n}");
+        d.param_spans.retain(|(name, _, _)| *name != gone);
+        for (name, _, _) in d.param_spans.iter_mut() {
+            rename(name)?;
         }
     }
     d.pending.insert(
@@ -1044,7 +2253,13 @@ fn unbind(d: &mut Draft, i: usize, written: String) -> Result<(), ShieldError> {
             name: written,
         },
     );
-    Ok(())
+    if text_form_bad(&d.text).is_some() {
+        return Ok(Some(Refusal::BadLiteral {
+            span,
+            why: TEXT_FORM_LOCAL,
+        }));
+    }
+    Ok(None)
 }
 
 /// Answers `draft.pending[0]`, working from the draft's public fields only.
@@ -1090,15 +2305,23 @@ pub fn answer(draft: Draft, a: Answer, lex: &Lexicon) -> Result<Step, ShieldErro
             p.bound = Some(Bound::Keys(vec![c.key]));
             p.display = entity_display(c, &word);
         }
+        (Pending::DidYouMean { param, written, .. }, Answer::DidYouMean(0)) => {
+            let i = param_index(&d, &param)?;
+            if let Some(r) = unbind(&mut d, i, written)? {
+                return Ok(Step::Refuse(r));
+            }
+        }
         (
             Pending::DidYouMean {
                 param,
                 word,
                 written,
-                suggestion,
+                suggestions,
+                ..
             },
-            Answer::DidYouMean(true),
+            Answer::DidYouMean(n),
         ) => {
+            let suggestion = suggestions.get(n - 1).ok_or_else(misfit)?;
             let i = param_index(&d, &param)?;
             if !matches!(&d.params[i].ty, ParamType::Entity { table, .. } if *table == suggestion.table)
             {
@@ -1122,9 +2345,92 @@ pub fn answer(draft: Draft, a: Answer, lex: &Lexicon) -> Result<Step, ShieldErro
                 (Resolve::None, _) => return Ok(Step::Refuse(Refusal::NoMatch { word, written })),
             }
         }
-        (Pending::DidYouMean { param, written, .. }, Answer::DidYouMean(false)) => {
+        (
+            Pending::PeriodYear {
+                param,
+                written,
+                kind,
+                ..
+            },
+            Answer::PeriodYear(year),
+        ) => {
             let i = param_index(&d, &param)?;
-            unbind(&mut d, i, written)?;
+            let range = year.and_then(|y| kind.range(y).map(|r| (y, r)));
+            match range {
+                Some((y, Literal::DateRange { from, to_exclusive })) => {
+                    let p = &mut d.params[i];
+                    p.bound = Some(Bound::DateRange(from, to_exclusive));
+                    p.display = format!("{written} {y}");
+                }
+                _ => {
+                    // Declined, or a year out of range: refuse at the span.
+                    let segs = split_text(&d.text, d.params.len())?;
+                    let span = locate(&d.original, &segs, i + 1, &written)?;
+                    let why = if year.is_none() { NO_YEAR } else { kind.why() };
+                    return Ok(Step::Refuse(Refusal::BadLiteral { span, why }));
+                }
+            }
+        }
+        (Pending::NumberReading { param, written, .. }, Answer::NumberReading(0)) => {
+            let i = param_index(&d, &param)?;
+            let segs = split_text(&d.text, d.params.len())?;
+            let span = locate(&d.original, &segs, i + 1, &written)?;
+            return Ok(Step::Refuse(Refusal::BadLiteral {
+                span,
+                why: AMBIGUOUS_NUMBER,
+            }));
+        }
+        (
+            Pending::NumberReading {
+                param,
+                written,
+                readings,
+            },
+            Answer::NumberReading(n @ (1 | 2)),
+        ) => {
+            let grouping = n == 1;
+            bind_reading(&mut d, &param, &written, readings, grouping)?;
+            // R12: the answer also decides each later ambiguous number
+            // written with the same separator; another one is asked.
+            let sep = ambiguous_in(&written).map(|x| x.1).ok_or_else(bad_draft)?;
+            let mut rest = Vec::with_capacity(d.pending.len());
+            for p in std::mem::take(&mut d.pending) {
+                match p {
+                    Pending::NumberReading {
+                        param,
+                        written,
+                        readings,
+                    } if ambiguous_in(&written).map(|x| x.1) == Some(sep) => {
+                        bind_reading(&mut d, &param, &written, readings, grouping)?;
+                    }
+                    other => rest.push(other),
+                }
+            }
+            d.pending = rest;
+        }
+        (Pending::ScaleReading { params, .. }, Answer::ScaleReading(0)) => {
+            let i = param_index(&d, &params[0])?;
+            let segs = split_text(&d.text, d.params.len())?;
+            let low = locate(&d.original, &segs, i + 1, &d.params[i].display)?;
+            let high = locate(&d.original, &segs, i + 2, &d.params[i + 1].display)?;
+            return Ok(Step::Refuse(Refusal::BadLiteral {
+                span: (low.0, high.1),
+                why: ONE_SCALE_TWO_NUMBERS,
+            }));
+        }
+        (
+            Pending::ScaleReading {
+                params, readings, ..
+            },
+            Answer::ScaleReading(n @ (1 | 2)),
+        ) => {
+            let pair = readings[n - 1];
+            for (name, v) in params.iter().zip(pair) {
+                let i = param_index(&d, name)?;
+                let p = &mut d.params[i];
+                p.bound = Some(Bound::Amount(v));
+                p.display = canonical_number(v, d.lang);
+            }
         }
         (Pending::KeepName { .. }, Answer::KeepName(true)) => {}
         (Pending::KeepName { name, .. }, Answer::KeepName(false)) => {
@@ -1134,6 +2440,30 @@ pub fn answer(draft: Draft, a: Answer, lex: &Lexicon) -> Result<Step, ShieldErro
     }
     check(&d)?;
     Ok(step(d))
+}
+
+/// R49-5: binds the [`Pending::NumberReading`] param `param` to its
+/// grouping (`grouping`) or decimal reading, shown as read in the draft's
+/// language ([`read_display`]).
+fn bind_reading(
+    d: &mut Draft,
+    param: &str,
+    written: &str,
+    readings: [Decimal; 2],
+    grouping: bool,
+) -> Result<(), ShieldError> {
+    let i = param_index(d, param)?;
+    let v = readings[usize::from(!grouping)];
+    let lang = d.lang;
+    let p = &mut d.params[i];
+    p.bound = Some(match p.ty {
+        ParamType::Amount => Bound::Amount(v),
+        ParamType::Percent => Bound::Percent(v),
+        _ => return Err(bad_draft()),
+    });
+    p.display = read_display(written, Some(grouping), Readings::default(), lang)
+        .unwrap_or_else(|| canonical_number(v, lang));
+    Ok(())
 }
 
 /// The approved-method match key (plan 45 Task 6): the parameterized text
@@ -1177,16 +2507,46 @@ impl fmt::Debug for Pending {
                 .field("candidates", &candidates.len())
                 .field("too_many", too_many)
                 .finish(),
-            Pending::DidYouMean { param, .. } => f
+            Pending::DidYouMean {
+                param,
+                suggestions,
+                more,
+                ..
+            } => f
                 .debug_struct("DidYouMean")
                 .field("param", param)
                 .field("written", &"<hidden>")
-                .field("suggestion", &"<hidden>")
+                .field("suggestions", &suggestions.len())
+                .field("more", more)
                 .finish(),
             Pending::KeepName { span, .. } => f
                 .debug_struct("KeepName")
                 .field("span", span)
                 .field("name", &"<hidden>")
+                .finish(),
+            Pending::PeriodYear {
+                param,
+                kind,
+                default_year,
+                ..
+            } => f
+                .debug_struct("PeriodYear")
+                .field("param", param)
+                .field("written", &"<hidden>")
+                .field("kind", kind)
+                .field("default_year", default_year)
+                .finish(),
+            Pending::NumberReading { param, .. } => f
+                .debug_struct("NumberReading")
+                .field("param", param)
+                .field("written", &"<hidden>")
+                .field("readings", &"<hidden>")
+                .finish(),
+            Pending::ScaleReading { params, .. } => f
+                .debug_struct("ScaleReading")
+                .field("params", params)
+                .field("written", &"<hidden>")
+                .field("readings", &"<hidden>")
                 .finish(),
         }
     }
@@ -1196,8 +2556,11 @@ impl fmt::Debug for Answer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Answer::Pick(n) => write!(f, "Pick({n})"),
-            Answer::DidYouMean(b) => write!(f, "DidYouMean({b})"),
+            Answer::DidYouMean(n) => write!(f, "DidYouMean({n})"),
             Answer::KeepName(b) => write!(f, "KeepName({b})"),
+            Answer::PeriodYear(y) => write!(f, "PeriodYear({y:?})"),
+            Answer::NumberReading(n) => write!(f, "NumberReading({n})"),
+            Answer::ScaleReading(n) => write!(f, "ScaleReading({n})"),
         }
     }
 }

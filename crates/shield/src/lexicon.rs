@@ -20,6 +20,7 @@
 
 use crate::dataset::{memory_temp_store, no_dqs, open_part_db, with_private_part};
 use crate::error::ShieldError;
+use crate::nicknames::counterparts;
 use crate::norm::{token_spans, tokens};
 use crate::schema::{ColType, ColumnClass, EntitySpec, Schema};
 use crate::snapshot::{open_ro, SNAPSHOT_FILE};
@@ -41,6 +42,31 @@ const MAX_PREFIXES: usize = 32;
 const BATCH: u64 = 50_000;
 
 // ------------------------------------------------------------- types ----
+
+/// Why a name is suggested (R49-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SuggestWhy {
+    /// A built-in nickname pair: `written` is the query token, `formal` the
+    /// counterpart it was rewritten to.
+    Nickname { written: String, formal: String },
+    /// Damerau-Levenshtein distance on the normalized name.
+    Spelling { distance: u8 },
+}
+
+/// One suggested name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    pub candidate: Candidate,
+    pub why: SuggestWhy,
+}
+
+/// The names [`Lexicon::suggest`] found: distinct normalized names, and
+/// whether more were as close as the last one listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestions {
+    pub list: Vec<Suggestion>,
+    pub more: bool,
+}
 
 /// One entity row a phrase resolved to. `display` and `show` hold real
 /// values: local only, and left out of `Debug`.
@@ -573,110 +599,210 @@ impl Lexicon {
         Ok(out)
     }
 
-    /// R43-8: the one closest entity name to `phrase`, by Damerau-Levenshtein
-    /// on normalized full names (in the given order or both sorted, whichever
-    /// is closer). Qualifies at a distance ≤ 2 and ≤ 25 % of the query's
-    /// length (rounded down, at least 1); given only when exactly one
-    /// distinct name has the smallest distance. The names compared (R-17):
-    /// for a one-token query, those sharing its first two characters with
-    /// a token; for a longer query, those sharing the first two characters
-    /// of at least two of its tokens (two distinct prefixes; one if all its
-    /// tokens share one prefix). Over [`SUGGEST_CAP`] of them gives no
-    /// suggestion. The candidate is the name's first row: a
-    /// "yes" resolves its `display` again with [`Lexicon::resolve`].
+    /// R43-8 as a wrapper over [`Lexicon::suggest`]: the one closest entity
+    /// name, given only when exactly one name qualifies and no other is as
+    /// close. The candidate is the name's first row: a "yes" resolves its
+    /// `display` again with [`Lexicon::resolve`].
     pub fn did_you_mean(&self, phrase: &str) -> Result<Option<Candidate>, ShieldError> {
-        let qt = tokens(phrase);
-        if qt.is_empty() {
+        let mut s = self.suggest(phrase, 1)?;
+        if s.more || s.list.len() != 1 {
             return Ok(None);
         }
-        let q = qt.join(" ");
-        let qs = sorted_join(&q);
-        let mut prefixes: Vec<String> = Vec::new();
-        for t in &qt {
-            let p = prefix_of(t);
-            if !prefixes.contains(&p) {
-                prefixes.push(p);
+        Ok(s.list.pop().map(|x| x.candidate))
+    }
+
+    /// R49-1: up to `max` distinct normalized names for `phrase`, from two
+    /// sources merged in this order:
+    ///
+    /// 1. **Nickname** hits: each query token found in the built-in table
+    ///    ([`crate::nicknames::counterparts`], both directions) is replaced
+    ///    by each counterpart, one token at a time, and the rewritten phrase
+    ///    must be an entity name exactly (name-order-free, as
+    ///    [`Lexicon::resolve`]; any entity table). In query-token order,
+    ///    then counterpart order.
+    /// 2. **Spelling** hits: Damerau-Levenshtein on normalized full names
+    ///    (in the given order or both sorted, whichever is closer).
+    ///    Qualifies at a distance <= 2 and <= 25 % of the query's length
+    ///    (rounded down, at least 1); ranked by distance, then by
+    ///    normalized name.
+    ///
+    /// A name already listed is not listed again. A name beyond `max` as
+    /// close as the last one listed (both nickname hits, or both spelling
+    /// hits at the same distance) sets `more`.
+    ///
+    /// The names compared for spelling (R-17) are those sharing a
+    /// two-character prefix with a query token or one of its variants
+    /// ([`prefix_variants`]); for a longer query, hits from at least two
+    /// distinct query tokens. Over [`SUGGEST_CAP`] of them, or over
+    /// [`MAX_PREFIXES`] variants, gives no spelling suggestion (nickname
+    /// hits still count). Each candidate is the name's first row.
+    pub fn suggest(&self, phrase: &str, max: usize) -> Result<Suggestions, ShieldError> {
+        let qt = tokens(phrase);
+        if qt.is_empty() || max == 0 {
+            return Ok(Suggestions {
+                list: Vec::new(),
+                more: false,
+            });
+        }
+        // (rank, norm, why): rank 0 for a nickname hit, 1 + distance for a
+        // spelling hit.
+        let mut found: Vec<(usize, String, SuggestWhy)> = Vec::new();
+        for (i, t) in qt.iter().enumerate() {
+            for formal in counterparts(t) {
+                let mut r = qt.clone();
+                r[i] = (*formal).to_string();
+                r.sort_unstable();
+                let norm: Option<String> = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT norm FROM entity WHERE sorted = ?1 ORDER BY tbl, key, rid LIMIT 1",
+                    )
+                    .map_err(lx)?
+                    .query_row([r.join(" ")], |r| r.get(0))
+                    .optional()
+                    .map_err(lx)?;
+                if let Some(norm) = norm {
+                    if !found.iter().any(|f| f.1 == norm) {
+                        found.push((
+                            0,
+                            norm,
+                            SuggestWhy::Nickname {
+                                written: t.clone(),
+                                formal: (*formal).to_string(),
+                            },
+                        ));
+                    }
+                }
             }
         }
-        if prefixes.len() > MAX_PREFIXES {
-            return Ok(None);
+        for (d, norm) in self.spelling(&qt)? {
+            if !found.iter().any(|f| f.1 == norm) {
+                found.push((1 + d, norm, SuggestWhy::Spelling { distance: d as u8 }));
+            }
         }
-        // R-17: a multi-token query intersects (two shared prefixes), so a
-        // common first-name prefix alone cannot fill the cap.
-        let need = if qt.len() >= 2 {
-            prefixes.len().min(2)
-        } else {
-            1
-        };
-        let marks = vec!["?"; prefixes.len()].join(", ");
+        let more = found.len() > max && found[max].0 == found[max - 1].0;
+        found.truncate(max);
+        let mut list = Vec::with_capacity(found.len());
+        for (_, norm, why) in found {
+            let row: Option<(i64, String, String, i64)> = self
+                .conn
+                .prepare_cached(
+                    "SELECT key, tbl, display, rid FROM entity WHERE norm = ?1
+                     ORDER BY tbl, key, rid LIMIT 1",
+                )
+                .map_err(lx)?
+                .query_row([&norm], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .optional()
+                .map_err(lx)?;
+            let Some((key, tbl, display, rid)) = row else {
+                return Err(ShieldError::Corrupt("the lexicon is damaged"));
+            };
+            list.push(Suggestion {
+                candidate: self.candidate(key, tbl, display, rid)?,
+                why,
+            });
+        }
+        Ok(Suggestions { list, more })
+    }
+
+    /// The spelling part of [`Lexicon::suggest`]: (distance, norm) of every
+    /// qualifying name, sorted; empty over the caps.
+    fn spelling(&self, qt: &[String]) -> Result<Vec<(usize, String)>, ShieldError> {
+        let none = Vec::new();
+        let q = qt.join(" ");
+        let qs = sorted_join(&q);
+        // (prefix, query token index), distinct.
+        let mut hits: Vec<(String, usize)> = Vec::new();
+        let mut variants = 0usize;
+        for (i, t) in qt.iter().enumerate() {
+            let vs = prefix_variants(t);
+            variants += vs.len();
+            for v in vs {
+                let hit = (prefix_of(&v), i);
+                if !hit.0.is_empty() && !hits.contains(&hit) {
+                    hits.push(hit);
+                }
+            }
+        }
+        if variants > MAX_PREFIXES {
+            return Ok(none);
+        }
+        // R-17: a multi-token query intersects (two distinct tokens hit), so
+        // a common first-name prefix alone cannot fill the cap.
+        let need = qt.len().min(2);
+        let rows = vec!["(?, ?)"; hits.len()].join(", ");
         let sql = format!(
-            "SELECT norm FROM prefix WHERE p IN ({marks}) GROUP BY norm \
-             HAVING COUNT(DISTINCT p) >= {need} LIMIT {}",
+            "SELECT p.norm FROM prefix p JOIN (VALUES {rows}) v ON p.p = v.column1 \
+             GROUP BY p.norm HAVING COUNT(DISTINCT v.column2) >= {need} LIMIT {}",
             SUGGEST_CAP + 1
         );
         let mut norms: Vec<String> = Vec::new();
         {
+            let mut args: Vec<rusqlite::types::Value> = Vec::new();
+            for (p, i) in &hits {
+                args.push(p.clone().into());
+                args.push((*i as i64).into());
+            }
             let mut st = self.conn.prepare_cached(&sql).map_err(lx)?;
-            let mut rows = st
-                .query(rusqlite::params_from_iter(prefixes.iter()))
-                .map_err(lx)?;
+            let mut rows = st.query(rusqlite::params_from_iter(args)).map_err(lx)?;
             while let Some(r) = rows.next().map_err(lx)? {
                 norms.push(r.get(0).map_err(lx)?);
             }
         }
         if norms.len() > SUGGEST_CAP {
-            return Ok(None);
+            return Ok(none);
         }
 
         let qlen = q.chars().count();
         let limit = (qlen / 4).clamp(1, 2);
-        // (distance, sorted key, norm) of the best; `tie` when another
-        // distinct name (another sorted key) is as close.
-        let mut best: Option<(usize, String, &str)> = None;
-        let mut tie = false;
+        let mut close: Vec<(usize, &str)> = Vec::new();
         for n in &norms {
             if n.chars().count().abs_diff(qlen) > limit {
                 continue;
             }
             let ns = sorted_join(n);
             let d = strsim::damerau_levenshtein(&q, n).min(strsim::damerau_levenshtein(&qs, &ns));
-            if d > limit {
-                continue;
-            }
-            match &best {
-                Some((bd, bs, _)) if d == *bd => {
-                    if *bs != ns {
-                        tie = true;
-                    }
-                }
-                Some((bd, _, _)) if d > *bd => {}
-                _ => {
-                    best = Some((d, ns, n.as_str()));
-                    tie = false;
-                }
+            if d <= limit {
+                close.push((d, n.as_str()));
             }
         }
-        let Some((_, _, norm)) = best else {
-            return Ok(None);
-        };
-        if tie {
-            return Ok(None);
-        }
-        let row: Option<(i64, String, String, i64)> = self
-            .conn
-            .prepare_cached(
-                "SELECT key, tbl, display, rid FROM entity WHERE norm = ?1
-                 ORDER BY tbl, key, rid LIMIT 1",
-            )
-            .map_err(lx)?
-            .query_row([norm], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .optional()
-            .map_err(lx)?;
-        match row {
-            Some((key, tbl, display, rid)) => Ok(Some(self.candidate(key, tbl, display, rid)?)),
-            None => Err(ShieldError::Corrupt("the lexicon is damaged")),
-        }
+        close.sort_unstable();
+        Ok(close.into_iter().map(|(d, n)| (d, n.to_string())).collect())
     }
+}
+
+/// R49-1: the token and its variants with characters 0 and 1 swapped, 1 and
+/// 2 swapped, character 0 dropped and character 1 dropped: at most 5, no
+/// duplicates, none empty. Each is then cut to its 2-character prefix.
+fn prefix_variants(token: &str) -> Vec<String> {
+    let c: Vec<char> = token.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |v: Vec<char>| {
+        let s: String = v.into_iter().collect();
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    add(c.clone());
+    if c.len() >= 2 {
+        let mut v = c.clone();
+        v.swap(0, 1);
+        add(v);
+    }
+    if c.len() >= 3 {
+        let mut v = c.clone();
+        v.swap(1, 2);
+        add(v);
+    }
+    if c.len() >= 2 {
+        add(c[1..].to_vec());
+        let mut v = c.clone();
+        v.remove(1);
+        add(v);
+    }
+    out
 }
 
 /// The tokens of an already normalized string, sorted and joined.
@@ -684,4 +810,24 @@ fn sorted_join(norm: &str) -> String {
     let mut t: Vec<&str> = norm.split(' ').collect();
     t.sort_unstable();
     t.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefix_variants;
+
+    #[test]
+    fn variants_bounded() {
+        for t in ["ab", "a", "abc", "åse", "kristensen", ""] {
+            let v = prefix_variants(t);
+            assert!(v.len() <= 5, "{t}");
+            assert!(v.iter().all(|s| !s.is_empty()), "{t}");
+            let mut d = v.clone();
+            d.sort();
+            d.dedup();
+            assert_eq!(d.len(), v.len(), "{t}");
+        }
+        assert_eq!(prefix_variants("ab"), vec!["ab", "ba", "b", "a"]);
+        assert!(prefix_variants("kirstensen").contains(&"kristensen".to_string()));
+    }
 }

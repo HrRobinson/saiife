@@ -11,6 +11,14 @@ pub use crate::store::VmHandle;
 #[cfg(feature = "fake")]
 pub mod fake;
 
+/// A read-only data disk for a Data Shield calculator VM (plan 52, R52-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataDisk {
+    pub path: PathBuf,
+    /// 64 lowercase hex: the disk's SHA-256, checked on every boot.
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmSpec {
     pub id: BoxId,
@@ -20,6 +28,9 @@ pub struct VmSpec {
     /// (plan 42 D10).
     pub agent: AgentKind,
     pub dir: PathBuf,
+    /// `Some` makes this a calculator VM (plan 52): a `shield-calc` image,
+    /// the data disk attached read-only, no listeners. Agent boxes: `None`.
+    pub data: Option<DataDisk>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

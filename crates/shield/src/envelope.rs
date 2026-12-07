@@ -451,6 +451,7 @@ pub fn bind_context(
             },
             bound: Some(Bound::Keys(vec![e.key])),
             display: spec.word.clone(),
+            role: None,
         });
     }
     Ok(out)
@@ -681,6 +682,7 @@ mod tests {
             },
             bound: Some(Bound::Keys(keys)),
             display: "Anna Berg".into(),
+            role: None,
         };
         let d = Draft {
             lang: Lang::En,
@@ -694,8 +696,10 @@ mod tests {
                     ty: ParamType::Amount,
                     bound: None,
                     display: "500".into(),
+                    role: None,
                 },
             ],
+            param_spans: vec![],
             pending: vec![],
         };
         let keys = KeySet::generate("2026-01-01T00:00:00Z").unwrap();
@@ -733,6 +737,7 @@ mod tests {
             original: "and her open invoices?".into(),
             text: "and her open invoices?".into(),
             params: vec![],
+            param_spans: vec![],
             pending: vec![],
         };
         assert_eq!(bind_context(&q, &[], &known, &schema).unwrap().params, []);

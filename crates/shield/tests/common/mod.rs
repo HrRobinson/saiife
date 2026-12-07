@@ -111,6 +111,7 @@ pub fn entity_named(name: &str, key: i64) -> Param {
         },
         bound: Some(Bound::Keys(vec![key])),
         display: format!("Customer #{key}"),
+        role: None,
     }
 }
 
@@ -160,6 +161,13 @@ pub fn fixture() -> Connection {
         .unwrap();
     }
     db
+}
+
+/// Plan 50 T4: one open invoice (id 9999, 40.00) with a NULL `customer_id`:
+/// it belongs to no customer. Only the plan 50 tests add it.
+pub fn add_orphan_invoice(db: &Connection) {
+    db.execute_batch("INSERT INTO invoices VALUES (9999, NULL, 40, 'open', '2026-03-08', 0);")
+        .unwrap();
 }
 
 /// `n` invoices spread over `n / 4` customers, for the cap tests.

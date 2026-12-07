@@ -282,6 +282,7 @@ mod tests {
             columns,
             entity: Vec::new(),
             joins: Vec::new(),
+            number_locale: None,
         }
     }
 
