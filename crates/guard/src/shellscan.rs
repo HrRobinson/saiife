@@ -56,9 +56,9 @@ const RESERVED: &[&str] = &[
 /// Builtins and closing keywords that set no variable, directory or
 /// option, and run no code, in bash, zsh and sh alike, whatever their
 /// arguments. Builtins that do only with some arguments (`cd`, `dirs`,
-/// `shift`, `type`, …) are judged in `command_unknown`. Not zsh's `which`
-/// (`whence -c`), `whence` or `where`: printing a function loads an
-/// autoloaded one, which may run its file's code (`KSH_AUTOLOAD`).
+/// `shift`, `type`, `which`, …) are judged in `command_unknown`. Not zsh's
+/// `whence` or `where`: printing a function loads an autoloaded one, which
+/// may run its file's code (`KSH_AUTOLOAD`).
 const NON_ASSIGNING: &[&str] = &[
     ":", "echo", "exec", "false", "pwd", "true", "unalias", "done", "fi", "esac",
 ];
@@ -158,6 +158,7 @@ const EXTERNAL: &[&str] = &[
     "rustc",
     "rustfmt",
     "rustup",
+    "saiife",
     "scp",
     "sed",
     "seq",
@@ -1095,6 +1096,12 @@ fn command_unknown(
         // zsh's `type` takes `whence` options (`-f`, `-c` load an
         // autoloaded function): plain names only.
         "type" => args.iter().any(|a| a.expands || !is_plain_word(&a.text)),
+        // zsh's `which` is `whence -c`: it loads an autoloaded function it
+        // prints. Only names from `EXTERNAL` (which run that function
+        // anyway), and no option.
+        "which" => args
+            .iter()
+            .any(|a| a.expands || !EXTERNAL.contains(&a.text.as_str())),
         // `dirs` with an operand sets zsh's directory stack.
         "dirs" => args
             .iter()
@@ -1686,11 +1693,11 @@ mod tests {
             "bindkey -s x y; git status",
             "compdef _f git; git status",
             "compctl -K f git; git status",
-            "which git; git status",
+            "which mytool; git status",
             "which -a git; git status",
             "whence -c f; git status",
             "where f; git status",
-            "git log $(which python)",
+            "git log $(which $p)",
             "type -f f; git status",
             "type $f; git status",
             "rehash; git status",
@@ -1743,6 +1750,8 @@ mod tests {
             "export -p; git status",
             "command -v mytool && git status",
             "git log \"$(command -v mytool)\"",
+            "which git; git status",
+            "git log $(which python)",
             "cargo test && git commit -m m",
             "./build.sh && git status",
             "/usr/bin/zformat x; git status",
