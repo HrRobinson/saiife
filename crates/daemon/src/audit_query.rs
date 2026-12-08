@@ -44,6 +44,8 @@ pub const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 /// The kinds a caller sees of its own records.
 pub const USER_KINDS: &[&str] = &[
     "guard",
+    // A hook call of the caller's own that ended without a verdict.
+    "hook",
     "connector",
     "approval",
     "blind_ask",
@@ -583,6 +585,19 @@ mod tests {
         // Another uid sees only its own.
         let p = page(&mixed(), Scope::Uid(OTHER), &q(json!({})));
         assert_eq!(inputs(&p), ["other-guard", "other-conn", "other-approval"]);
+    }
+
+    /// A caller sees its own `hook` records (and `--kind hook` finds them),
+    /// never another user's.
+    #[test]
+    fn non_auditor_sees_own_hook_records() {
+        let mut rs = mixed();
+        rs.push(rec(10, "hook", Some(ME), "my-hook"));
+        rs.push(rec(11, "hook", Some(OTHER), "other-hook"));
+        let p = page(&rs, Scope::Uid(ME), &q(json!({"kind": "hook"})));
+        assert_eq!(inputs(&p), ["my-hook"]);
+        let p = page(&rs, Scope::Uid(OTHER), &q(json!({"kind": "hook"})));
+        assert_eq!(inputs(&p), ["other-hook"]);
     }
 
     /// Plan 48 T4: `kind_prefix` narrows to the `blind_*` kinds; no other

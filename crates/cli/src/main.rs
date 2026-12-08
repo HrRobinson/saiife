@@ -8,11 +8,11 @@
 //! - `saiife status` -> tamper checks; exit 1 if any fails
 //! - `saiife packs [ID]` -> list packs and which are on here, or one pack's rules
 //! - `saiife audit` -> the audit log as a table
-//! - `saiife daemon --system` -> saiifed, the locked-mode daemon (Linux or macOS, as the daemon user)
-//! - `saiife daemon --user` -> the personal broker, as the logged-in user (Linux; not a security boundary)
-//! - `saiife system install|uninstall` -> set up or remove locked mode (Linux, root)
-//! - `saiife secret add|list|rotate|remove|import` -> the vault, through the daemon (Linux or macOS, admin)
-//! - `saiife api <service> <operation> [k=v ...]` / `--list` -> connector calls through the daemon (Linux or macOS)
+//! - `saiife daemon --system` -> saiifed, the locked-mode daemon (Linux, macOS or Windows, as the daemon user)
+//! - `saiife daemon --user` -> the personal broker, as the logged-in user (Linux, macOS or Windows; not a security boundary)
+//! - `saiife system install|uninstall` -> set up or remove locked mode (Linux, macOS or Windows; root or an elevated admin)
+//! - `saiife secret add|list|rotate|remove|import` -> the vault, through the locked daemon or the personal broker (admin)
+//! - `saiife api <service> <operation> [k=v ...]` / `--list` / `result <id>` -> connector calls through the locked daemon or the personal broker
 //! - `saiife policy check|test <file>` / `show` / `reload` -> check and test a policy file; show or reload the one in force
 //! - `saiife doctor [--json]` -> locked-mode host checks; exit 0 pass / 1 warning / 2 failure
 
@@ -150,7 +150,7 @@ enum Cmd {
         /// Which agent is calling (claude, codex, gemini); recorded in the audit log.
         #[arg(long = "agent", default_value = "unknown")]
         agent: String,
-        /// Locked mode (Linux, macOS): judge in a worker process, record through
+        /// Locked mode (Linux, macOS, Windows): judge in a worker process, record through
         /// the saiife daemon, fail closed on every error. Implies --hook-exit.
         #[arg(long)]
         managed: bool,
@@ -233,8 +233,9 @@ enum Cmd {
         /// Only blocked actions.
         #[arg(long)]
         blocked: bool,
-        /// Only records of this kind (locked mode).
-        #[arg(long, value_parser = ["connector", "approval", "guard"])]
+        /// Only records of this kind: connector, approval, guard, or hook (a hook
+        /// call that ended without a verdict, or whose allow the service denied).
+        #[arg(long, value_parser = ["connector", "approval", "guard", "hook"])]
         kind: Option<String>,
         /// Only records of this connector service (locked mode).
         #[arg(long, value_name = "NAME")]
@@ -250,7 +251,7 @@ enum Cmd {
         #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
         report: Option<String>,
     },
-    /// Run saiifed: the locked-mode daemon (--system, as the `[daemon] user`) or the personal broker (--user) (Linux).
+    /// Run saiifed: the locked-mode daemon (--system, as the `[daemon] user`) or the personal broker (--user) (Linux, macOS, Windows).
     Daemon {
         /// System daemon mode (locked mode).
         #[arg(long, conflicts_with = "user")]
@@ -356,8 +357,8 @@ enum Cmd {
         input: std::path::PathBuf,
         output: std::path::PathBuf,
     },
-    /// Locked mode (Linux, macOS, admin): add, list, rotate or remove the
-    /// secrets in the daemon's vault. Values never leave the daemon.
+    /// Locked mode or the personal broker (Linux, macOS, Windows, admin): add, list, rotate or
+    /// remove the secrets in the daemon's vault. Values never leave the daemon.
     Secret {
         /// The system config (default /etc/saiife/config.toml).
         #[arg(long = "system-config", hide = true, global = true)]
@@ -365,11 +366,11 @@ enum Cmd {
         #[command(subcommand)]
         action: secret_cmd::SecretAction,
     },
-    /// Locked mode (Linux, macOS, admin): set up a connector service. Stores its
+    /// Locked mode or the personal broker (Linux, macOS, Windows, admin): set up a connector service. Stores its
     /// secret and writes policy.d/<service>.toml with every operation
     /// commented out (deny-all until you edit it).
     Connect(connect_cmd::ConnectArgs),
-    /// Locked mode (Linux, macOS): run one allowed, root-owned command with a
+    /// Locked mode or the personal broker (Linux, macOS, Windows): run one allowed, root-owned command with a
     /// secret in its environment; its output is masked.
     ///
     /// Trust boundary: any process of the agent's uid can lease a listed
@@ -405,14 +406,15 @@ enum Cmd {
         #[arg(last = true, required = true, value_name = "CMD")]
         command: Vec<String>,
     },
-    /// Locked mode (Linux, macOS): call a connector operation through the daemon,
-    /// or list the ones you may call. The credential never reaches you.
+    /// Locked mode or the personal broker (Linux, macOS, Windows): call a connector operation through the
+    /// daemon, list the ones you may call (--list), or fetch the result of an
+    /// approved request (`saiife api result <id>`). The credential never reaches you.
     Api(api_cmd::ApiArgs),
-    /// Locked mode (Linux, macOS): an MCP server on stdio that offers the
+    /// Locked mode or the personal broker (Linux, macOS, Windows): an MCP server on stdio that offers the
     /// connector operations you may call as tools, each call brokered by
     /// the daemon like `saiife api`.
     Mcp(mcp_cmd::McpArgs),
-    /// Locked mode (Linux, macOS): list, show and decide ask-gated requests.
+    /// Locked mode or the personal broker (Linux, macOS, Windows): list, show and decide ask-gated requests.
     /// `approvals [list] [--all|--pending] [--json]`, `approvals show <id>`.
     Approvals {
         /// The system config (default /etc/saiife/config.toml).
@@ -431,7 +433,7 @@ enum Cmd {
         #[command(subcommand)]
         action: touch_cmd::TouchAction,
     },
-    /// Locked mode (Linux, macOS, approver): approve request <id>. For your own
+    /// Locked mode or the personal broker (Linux, macOS, Windows, approver): approve request <id>. For your own
     /// request (`same_user = "reauth"`) you are asked to authenticate.
     /// A touch-class request asks you to touch your enrolled key (saiife touch).
     Approve {
@@ -447,7 +449,7 @@ enum Cmd {
         #[arg(long)]
         accept_truncated: bool,
     },
-    /// Locked mode (Linux, macOS, approver): reject request <id>.
+    /// Locked mode or the personal broker (Linux, macOS, Windows, approver): reject request <id>.
     Reject {
         /// The system config (default /etc/saiife/config.toml).
         #[arg(long = "system-config", hide = true)]
@@ -458,7 +460,7 @@ enum Cmd {
         #[arg(long)]
         note: Option<String>,
     },
-    /// Locked mode (Linux, macOS, admin or approver): `on` denies every connector
+    /// Locked mode (Linux, macOS, Windows, admin or approver): `on` denies every connector
     /// request (`--scope connectors`) or also every hook call (`--scope
     /// all`); `off` lifts it; no subcommand shows the state.
     Lockdown {
@@ -477,8 +479,9 @@ enum Cmd {
         #[command(subcommand)]
         action: workspace_cmd::WorkspaceAction,
     },
-    /// Check and test a policy kept in a file (`check`, `test`), or show
-    /// and reload the one in force (`show`, `reload`: locked mode).
+    /// Check and test a policy kept in a file (`check`, `test`), show the
+    /// one in force (`show`: locked mode, else the system config file), or
+    /// reload it (`reload`: locked mode or the personal broker).
     Policy {
         /// The system config (default /etc/saiife/config.toml).
         #[arg(long = "system-config", hide = true, global = true)]
@@ -931,14 +934,31 @@ fn main() -> ExitCode {
         Cmd::Explain { profile, .. } => Profile::from_name(profile).unwrap_or_default(),
         _ => Profile::Host,
     };
-    let user = match &cli.command {
-        Cmd::Test { .. } | Cmd::Explain { .. } | Cmd::Packs { .. } | Cmd::Setup { .. } => {
-            dev_user_pack_list(profile)
+    // The packs `.saiife/config.toml` turns on, read once by the one loader
+    // `test`, `explain` and `packs` share; its warnings are shown once.
+    let (user, project_cfg) = match &cli.command {
+        Cmd::Test { .. } | Cmd::Explain { .. } | Cmd::Packs { .. } => {
+            let start = cwd.clone().unwrap_or_default();
+            let found = project::project_packs(&start, &packs);
+            for w in &found.warnings {
+                warn(w);
+            }
+            (dev_user_pack_list(profile), found)
         }
-        _ => Vec::new(),
+        Cmd::Setup { .. } => (
+            dev_user_pack_list(profile),
+            project::ProjectPacks::default(),
+        ),
+        _ => (Vec::new(), project::ProjectPacks::default()),
     };
+    let enabled: Vec<String> = cli
+        .packs
+        .iter()
+        .chain(&project_cfg.enabled)
+        .cloned()
+        .collect();
     let active = || {
-        let mut a = select_active(packs.clone(), &cli.packs);
+        let mut a = select_active(packs.clone(), &enabled);
         a.extend(user.iter().cloned());
         a
     };
@@ -1017,7 +1037,14 @@ fn main() -> ExitCode {
             setup_cmd::run(&packs, args, root, judge_of(engine()))
         }
         Cmd::Status { root } => status_cmd::run(&packs, root),
-        Cmd::Packs { id } => packs_cmd::run(&packs, &user, &cli.packs, &vars(), id.as_deref()),
+        Cmd::Packs { id } => packs_cmd::run(
+            &packs,
+            &user,
+            &project_cfg,
+            &cli.packs,
+            &vars(),
+            id.as_deref(),
+        ),
         Cmd::Audit {
             action:
                 Some(AuditAction::Verify {
