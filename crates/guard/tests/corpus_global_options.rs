@@ -398,7 +398,22 @@ fn git_env_set_by_a_named_fd_or_an_assigning_builtin_fails_closed() {
         // zsh builtins, and any command word the guard does not know: a
         // builtin, function or alias may assign.
         "zformat -f GIT_DIR x; git status",
+        "zregexparse a b x; git status",
         "repeat 1 GIT_DIR=x; git status",
+        "r; git status",
+        "unhash git; git status",
+        "zcompile f; git status",
+        "bindkey -s x y; git status",
+        "compdef _f git; git status",
+        "compctl -K f git; git status",
+        "which git; git status",
+        "whence -c f; git status",
+        "where f; git status",
+        "rehash; git status",
+        "disable -r if; git status",
+        "limit; git status",
+        "unlimit; git status",
+        "ttyctl -f; git status",
         "mytool; git status",
         // Arguments that mean other things in zsh (`set -P`, `set -T`), or
         // set its directory stack (`dirs +1`, `dirs -- x`).
@@ -420,6 +435,7 @@ fn git_env_set_by_a_named_fd_or_an_assigning_builtin_fails_closed() {
         "./build.sh && git status",
         "mytool; echo hi",
         "dirs -v; git status",
+        "type git; git status",
     ] {
         assert_allow(&e, cmd);
     }

@@ -56,11 +56,11 @@ const RESERVED: &[&str] = &[
 /// Builtins and closing keywords that set no variable, directory or
 /// option, and run no code, in bash, zsh and sh alike, whatever their
 /// arguments. Builtins that do only with some arguments (`cd`, `dirs`,
-/// `shift`, `export`, …) are judged in `command_unknown`; zsh's `which`,
-/// `whence` and `where` only print.
+/// `shift`, `type`, …) are judged in `command_unknown`. Not zsh's `which`
+/// (`whence -c`), `whence` or `where`: printing a function loads an
+/// autoloaded one, which may run its file's code (`KSH_AUTOLOAD`).
 const NON_ASSIGNING: &[&str] = &[
-    ":", "echo", "exec", "false", "pwd", "true", "type", "unalias", "which", "whence", "where",
-    "done", "fi", "esac",
+    ":", "echo", "exec", "false", "pwd", "true", "unalias", "done", "fi", "esac",
 ];
 
 /// Programs that are no builtin of bash or zsh (not even one a zsh module
@@ -1092,6 +1092,9 @@ fn command_unknown(
         // one operand, not a stack entry, and only `-L`/`-P`.
         "cd" | "pushd" => cd_unknown(args, name == "pushd"),
         "popd" => !args.is_empty(),
+        // zsh's `type` takes `whence` options (`-f`, `-c` load an
+        // autoloaded function): plain names only.
+        "type" => args.iter().any(|a| a.expands || !is_plain_word(&a.text)),
         // `dirs` with an operand sets zsh's directory stack.
         "dirs" => args
             .iter()
@@ -1678,6 +1681,23 @@ mod tests {
             "kill -s $s 1; git status",
             "umask $m; git status",
             "ulimit -n $n; git status",
+            "r; git status",
+            "zcompile f; git status",
+            "bindkey -s x y; git status",
+            "compdef _f git; git status",
+            "compctl -K f git; git status",
+            "which git; git status",
+            "which -a git; git status",
+            "whence -c f; git status",
+            "where f; git status",
+            "git log $(which python)",
+            "type -f f; git status",
+            "type $f; git status",
+            "rehash; git status",
+            "disable -r if; git status",
+            "limit; git status",
+            "unlimit; git status",
+            "ttyctl -f; git status",
             "mytool && git push",
             "mytool; $g status",
             "while true; do git status; mytool; done",
@@ -1721,10 +1741,8 @@ mod tests {
             "ulimit -n 1024; git status",
             "umask u=rwx,g=rx; git status",
             "export -p; git status",
-            "which git; git status",
             "command -v mytool && git status",
             "git log \"$(command -v mytool)\"",
-            "git log $(which python)",
             "cargo test && git commit -m m",
             "./build.sh && git status",
             "/usr/bin/zformat x; git status",
