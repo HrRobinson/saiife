@@ -93,6 +93,9 @@ jobs:
       - name: box manager and box.* ops (fake VM)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
+          # Its own temp base: the workspace test step that would make it may
+          # have been skipped (an earlier failure), and this step still runs.
+          mkdir -p "$SAIIFE_TEST_TMP"
           cargo test -p saiife-boxes --features fake --no-fail-fast
           cargo test -p saiife-boxhost --features fake --no-fail-fast
           cargo test -p saiife-daemon --features fake-vmm --test boxes
@@ -838,11 +841,11 @@ jobs:
           path: ${{ runner.temp }}/v010-cache
           key: saiife-v010-${{ env.V010_SHA256 }}
 
-  # Fuzzing: 60 s per target on every push; the long run is
+  # Fuzzing: 30 s per target (fuzz/targets.txt) on every push; the long run is
   # fuzz-nightly.yml. libFuzzer needs a nightly toolchain, pinned by date.
   fuzz:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # Beats rust-toolchain.toml (stable).
       RUSTUP_TOOLCHAIN: nightly-2026-10-01
@@ -866,12 +869,9 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
         run: cargo install cargo-fuzz --locked --version 0.12.0
-      - name: fuzz each target for 60 s
-        run: |
-          set -euo pipefail
-          for t in ipc_frame proxy_path params gateway_request; do
-            cargo fuzz run "$t" -- -max_total_time=60
-          done
+      # Targets come from fuzz/targets.txt.
+      - name: fuzz each target for 30 s
+        run: fuzz/run.sh all 30
       - name: upload crashes
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

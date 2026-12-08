@@ -185,11 +185,13 @@ fn unknown_connector_refused() {
         ],
     );
     assert_eq!(o.status.code(), Some(2));
+    // Self-contained: what to write and where, no path into the source repo.
+    let e = err(&o);
     assert!(
-        err(&o).contains("the http connector is configured by hand: see docs/connectors/http.md"),
-        "{}",
-        err(&o)
+        e.contains("the http connector is configured by hand: write [services.web]"),
+        "{e}"
     );
+    assert!(e.contains("web.toml") && !e.contains("docs/"), "{e}");
     assert!(secrets(&d).is_empty());
     assert!(!policy_file(&d, "nope.toml").exists());
     assert!(!policy_file(&d, "web.toml").exists());

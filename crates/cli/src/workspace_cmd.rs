@@ -17,14 +17,20 @@ const DEFAULT_PORT: u16 = 47810;
 
 #[derive(Subcommand)]
 pub enum WorkspaceAction {
-    /// Pair a browser with this machine (shows a QR code and a link).
+    /// Pair a browser with this machine (shows a QR code and a link). Say
+    /// which page pairs: --local or --hosted.
     Pair {
-        /// A name for the browser (shown in the device list).
+        /// A note on this pairing offer, written to its audit record.
         #[arg(long)]
         label: Option<String>,
-        /// The localhost UI instead of app.saiife.com.
-        #[arg(long)]
+        /// Pair the localhost page (`saiife workspace serve` running here).
+        #[arg(long, conflicts_with = "hosted")]
         local: bool,
+        /// Pair the hosted page, workspace.saiife.com. It reaches this machine
+        /// only through the hub: run `saiife workspace serve --hub
+        /// wss://relay.hub.saiife.com` here first.
+        #[arg(long)]
+        hosted: bool,
         /// The port of the localhost UI (with --local).
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
@@ -76,6 +82,29 @@ pub fn pair_url(local: bool, port: u16, fragment: &str) -> String {
 const HUB_ORIGIN: &str = "https://workspace.saiife.com";
 
 #[cfg(unix)]
+/// Printed before a hosted pairing link: the hosted page reaches the machine only
+/// through a running hub link, which `pair` cannot see.
+pub const HOSTED_NEEDS_HUB: &str = "This link works only while `saiife workspace serve --hub \
+     wss://relay.hub.saiife.com` runs on this machine, and only for a machine your saiife \
+     account has claimed.";
+
+#[cfg(unix)]
+/// Which page a `pair` is for: `Ok(true)` the localhost page, `Ok(false)` the hosted
+/// one. No hub is configured anywhere on the machine (`--hub` is a `serve` flag), so a
+/// plain `pair` cannot know whether the hosted page could reach it: it is refused
+/// with both choices spelled out, never answered with a link that may lead nowhere.
+pub fn page_choice(local: bool, hosted: bool) -> Result<bool, String> {
+    match (local, hosted) {
+        (true, _) => Ok(true),
+        (false, true) => Ok(false),
+        (false, false) => Err("say which page pairs: --local for the localhost page \
+             (run saiife workspace serve here first), or --hosted for workspace.saiife.com \
+             (run saiife workspace serve --hub wss://relay.hub.saiife.com here first)"
+            .into()),
+    }
+}
+
+#[cfg(unix)]
 /// What to tell the owner when the hosted Workspace's origin is not in the
 /// machine's effective `[workspace] origins` (touches from there would be
 /// refused). None when it is there. The daemon's built-in origins stay
@@ -97,7 +126,7 @@ pub fn origins_hint(origins: &[String]) -> Option<String> {
         "Touches from workspace.saiife.com need this in the machine's config:\n\
          Add to your [workspace] table:\n\
          origins = [{}]\n\
-         Add it, reload the daemon, then run saiife workspace pair again. \
+         Add it, reload the daemon, then run saiife workspace pair --hosted again. \
          A pairing made without it has no touches.",
         list.join(", ")
     ))
@@ -127,7 +156,9 @@ pub fn run(config: Option<PathBuf>, action: WorkspaceAction) -> ExitCode {
 
 #[cfg(unix)]
 mod imp {
-    use super::{origins_hint, pair_url, qr_text, HubAction, WorkspaceAction};
+    use super::{
+        origins_hint, page_choice, pair_url, qr_text, HubAction, WorkspaceAction, HOSTED_NEEDS_HUB,
+    };
     use crate::broker::{self, Target};
     use crate::secret_cmd::linux::{call_to, Stop};
     use crate::text::sanitize;
@@ -149,9 +180,14 @@ mod imp {
     pub fn run(config: Option<PathBuf>, action: WorkspaceAction) -> ExitCode {
         let done = match action {
             WorkspaceAction::Serve { port, hub } => return serve(config, port, hub),
-            WorkspaceAction::Pair { label, local, port } => {
-                resolve(config).and_then(|t| pair(&t, label, local, port))
-            }
+            WorkspaceAction::Pair {
+                label,
+                local,
+                hosted,
+                port,
+            } => page_choice(local, hosted)
+                .map_err(Stop::Refused)
+                .and_then(|local| resolve(config).and_then(|t| pair(&t, label, local, port))),
             WorkspaceAction::Devices => resolve(config).and_then(|t| devices(&t)),
             WorkspaceAction::Revoke { device } => resolve(config).and_then(|t| revoke(&t, &device)),
             WorkspaceAction::Hub {
@@ -334,6 +370,7 @@ mod imp {
             if let Some(h) = origins.and_then(|o| origins_hint(&o)) {
                 let _ = writeln!(io.out, "{h}");
             }
+            let _ = writeln!(io.out, "{HOSTED_NEEDS_HUB}");
         }
         // The fragment is a secret: it is shown here, once, inside the URL.
         if io.tty {
@@ -536,10 +573,13 @@ mod imp {
                 let text = String::from_utf8(out).unwrap();
                 let hint = text.find("Touches from workspace.saiife.com");
                 let url = text.find("#pair=frag").unwrap();
+                let needs_hub = text.find(HOSTED_NEEDS_HUB);
                 if local {
                     assert_eq!(hint, None, "{text}");
+                    assert_eq!(needs_hub, None, "{text}");
                 } else {
                     assert!(hint.unwrap() < url, "{text}");
+                    assert!(needs_hub.unwrap() < url, "{text}");
                     assert!(
                         text.contains("A pairing made without it has no touches."),
                         "{text}"
@@ -586,6 +626,20 @@ mod tests {
         }
     }
 
+    /// No hub is configured anywhere on the machine (`--hub` is a `serve` flag), so
+    /// `pair` cannot tell whether the hosted page can reach it: the user says which
+    /// page pairs, and a plain `pair` explains both.
+    #[test]
+    fn pair_needs_local_or_hosted() {
+        assert!(matches!(page_choice(true, false), Ok(true)));
+        assert!(matches!(page_choice(false, true), Ok(false)));
+        let Err(m) = page_choice(false, false) else {
+            panic!("a plain pair must be refused");
+        };
+        assert!(m.contains("--local") && m.contains("--hosted"), "{m}");
+        assert!(m.contains("saiife workspace serve --hub wss://"), "{m}");
+    }
+
     #[test]
     fn pair_url_hint_when_origin_missing() {
         let h = origins_hint(&["http://localhost:47810".to_string()]).unwrap();
@@ -596,7 +650,7 @@ mod tests {
                 "Touches from workspace.saiife.com need this in the machine's config:",
                 "Add to your [workspace] table:",
                 r#"origins = ["http://localhost:47810", "https://workspace.saiife.com"]"#,
-                "Add it, reload the daemon, then run saiife workspace pair again. \
+                "Add it, reload the daemon, then run saiife workspace pair --hosted again. \
                  A pairing made without it has no touches.",
             ],
             "{h}"
