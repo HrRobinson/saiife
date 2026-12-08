@@ -52,9 +52,8 @@ Honest limits:
   still blocks every value that is in the dataset.
 - The shape of a question can leak ("which customer in Tromsø over 90 owes the
   most?"). k-guard bounds this; it does not remove it.
-- Without a calculator box (see [Calculator box](#calculator-box)) the
-  calculator is a sandboxed process (Landlock, no sockets). `saiife blind
-  status`, the answer footer and every run record say so with the label
+- The calculator is a sandboxed process (Landlock, no sockets), not a box yet.
+  `saiife blind status` and every run record say so with the label
   "calculator not in a box (weaker)".
 
 ## What leaves in exact mode
@@ -66,10 +65,7 @@ The planner gets, and nothing else:
 - stand-in symbols;
 - the question with every name, ID and literal replaced by a typed parameter
   ("what does customer `:p1` (a customer key) owe, and is it over `:p2` (an
-  amount)?"). When the dataset has a free-text column, a phrase in quotes
-  (`'rykker sendt'`, `"…"`, `“…”`, `„…“`, `«…»`) becomes one `:pN` (a
-  phrase): it is bound locally and only filters that column as a
-  contains-match, a–z in any case;
+  amount)?");
 - category values from columns you marked `public`, only those that occur in at
   least k records;
 - a few synthetic sample rows built from the schema and the column classes,
@@ -166,27 +162,9 @@ offers to keep it as plain text, which takes a `blind:name` touch (see G1);
 the name then stays released for the session. Answer no and the question is
 refused, nothing sent.
 
-A name that is not in the dataset but close to up to three names that are is
-offered as "did you mean": one name is a `(y/N)` question, two or three are a
-numbered list (Enter for none). A suggestion is used only when you pick it.
-
-Some questions can be read more than one way, and `ask` asks rather than
-guesses:
-
-- `10.000` or `10,000` with no language given: ten thousand or ten? After you
-  choose, `ask` offers to read numbers like this in the dataset from now on.
-  `saiife blind prefs number-locale <dataset> da|en|unset` sets or clears that
-  choice (`da`: `10.000` is ten thousand; `en`: it is ten). An explicit
-  `--lang` comes first, then your choice, then the dataset's `number_locale`.
-- One scale word for two numbers (`between 1 and 2 million`): both in
-  millions, or only the second?
-- A quarter or half-year with no year (`Q3`): the last one that has ended is
-  offered; type another year, or no.
-- `the first 10` with no order: pick the column to order by.
-
-The rest of the ask: Pick lists, these questions and the preview need a
-terminal; without one `ask` refuses with a count only (or, for the preview,
-takes `--yes`). `--yes` is refused for a dataset that requires
+The rest of the ask: Pick lists,
+"did you mean" and the preview need a terminal; without one `ask` refuses (or,
+for the preview, takes `--yes`). `--yes` is refused for a dataset that requires
 the preview. A list answer is capped at 100 rows and says so ("showing 100 of
 2,314") above the method line. A question about a customer with no matching
 records is a refusal, never 0.
@@ -196,95 +174,10 @@ answered, 2 refused (a refusal, stop, firewall block or checker), 5 unavailable
 (daemon, vault, detector, Landlock, dataset refreshing or still opening, or not
 Linux).
 
-Exact mode never prints Identifier values. When a list would show a plain
-Identifier column (a name, an email), each distinct value is shown as a label
-instead: `[hidden A]` (Danish `[skjult A]`). A hidden cell that is empty or
-NULL shows `[none]` (`[ingen]`): that tells you the cell is empty, never a
-value. Anything else that would print an identifier (an ID number, a part of
-one) is refused with the code `identifier_output` and the reason "Data Shield
-doesn't show ID numbers. Revealing one needs a touch on your key." See
-[Hidden values](#hidden-values) for how to show one.
-
-When the method's order cuts a top-N list between two tied rows, the answer
-says so: "(the next row ties with row 3; the method's order cut the list
-here)".
-
-## Hidden values
-
-An answer that would print a plain Identifier column shows labels instead:
-
-- Each distinct value of a column gets a letter: `[hidden A]`, `[hidden B]`,
-  and so on (Danish `[skjult A]`). The same value shows the same letter.
-- An empty or NULL cell shows `[none]` (`[ingen]`). It has no letter, so
-  there is nothing to reveal.
-- The answer then prints a hint once:
-  `show a hidden value: saiife blind reveal <ask-id> <letter> (one touch per value)`.
-
-To see one value:
-
-```
-saiife blind reveal <ask-id> A     # one touch on your key (blind:show)
-```
-
-- Only the user who asked can reveal, and only on this machine. The value is
-  printed to your terminal and goes nowhere else: not to the planner, the
-  outbox, a log or a record.
-- Each value takes its own touch. Revealing `A` never reveals `B`.
-- An answer keeps its hidden values for 10 minutes after its last step (the
-  ask's lifetime). Then they are wiped from memory and `reveal` says "nothing
-  to reveal". Approving the method also ends the ask.
-- Each reveal is recorded as `blind_reveal {ask, dataset, column, label,
-  value_ref, touch}`. `value_ref` is a keyed hash of the value (16 bytes of
-  HMAC-SHA256 under the dataset's index key). Two reveals of the same value
-  link to each other locally; the record never holds the value.
-
-## Ask steps (wire)
-
-`blind.ask` and `blind.ask.answer` answer `{ask, step}`; `step` is JSON with a
-`kind`. Workspace screens build against this list. The kinds and shapes below
-are **stable**: a new field may be added, none is renamed or removed. Every
-string is for this machine's user only and is never logged. An answer that
-does not fit the step (wrong kind, a number past the list) is `bad_request`
-and leaves the ask at its step.
-
-| `kind` | Fields | Answer |
-|---|---|---|
-| `pick` | `word`, `written`, `candidates: [{n, label}]`, `too_many` | `{"pick": n}`; 0 is none of these |
-| `did_you_mean` | `word`, `written`, `suggestions: [{n, label}]` (1 to 3), `more` | `{"did_you_mean": n}`; 0 is none (then `keep_name`) |
-| `keep_name` | `name` | `{"keep_name": false}`; keeping it is a `blind:name` touch (`blind.touch.begin {purpose: "name"}`) |
-| `number_reading` | `written`, `readings: [a, b]` (grouping first) | `{"number_reading": n, "remember": bool}`; n 1 or 2, 0 refuses |
-| `scale_reading` | `written`, `readings: [[a1, b1], [a2, b2]]` (the scale on both first) | `{"scale_reading": n}`; n 1 or 2, 0 refuses; never remembered |
-| `period_year` | `written`, `period` (`Q3`, `H2`), `default_year` | `{"period_year": y}` (the default or another year, 1000 to 9998) or `{"period_year": null}` (refuses: no year given) |
-| `row_order` | `written`, `choices: [{n, label}]` | `{"row_order": n}`; 0 refuses |
-| `preview` | `text`, `planner_says?`, `approved?`, `sent: {tables, synthetic_rows, params, personal_values}`, `envelope?` | `{"run": true}` or `{"run": false}` |
-| `answer` | `text`, `method_line`, `cap_note?`, `footer`, `checked: {numbers, from_calc}`, `envelope?`, `approvable`, `tie_note?`, `hidden?: [{label, column}]` | none: the ask is answered |
-| `refused` | `code`, `head`, `reason`, `method_line?`, `envelope?` | none: the ask has ended |
-| `refreshing` | `text` | none: ask again in a moment |
-
-- `label` is a display name and the `show` values that are not identifiers
-  (`Anna Berg, Aarhus`); a `row_order` label is a column name.
-- `readings` are display strings in the question's language (`10,000`,
-  `10 000`). `remember: true` stores the locale the chosen reading implies for
-  this user and dataset; a second ambiguous number in the same question is
-  then read with it, not asked.
-- `hidden` lists the labels (`A`) and the `table.column` they come from, never
-  a value. `[none]`/`[ingen]` in `text` means the hidden cell is NULL or empty:
-  it reveals that the cell is empty, never a value, and has no label.
-- `refused.code` is one of `no_match`, `too_many`, `name_refused`,
-  `bad_literal`, `detector`, `invalid_method`, `identifier_output`,
-  `needs_judgment`, `planner`, `blocked`, `leak`, `unrecorded`,
-  `preview_required`, `stopped`, `empty_for_key`, `empty_result`,
-  `check_failed`, `param_misuse`, `snapshot_mismatch`, `time_cap`,
-  `calc_refused`.
-
-`blind.prefs.set {dataset, number_locale: "da" | "en" | null}` changes only the
-caller's own remembered locale, for a dataset in policy the caller may ask.
-
-A hidden value is revealed with a touch: `blind.touch.begin {purpose:
-"reveal", ask, label}` (class `blind:show`, the asker only), then
-`blind.touch.commit {request_id, assertion}`, which answers `{ask, label,
-value}` on that connection only. A label the answered ask does not hold, or
-an ask that ended or expired, is `bad_request` with "nothing to reveal".
+Exact mode never prints Identifier values. A method that would print one (an ID
+number, say) is refused with the code `identifier_output` and the reason "Data
+Shield doesn't show ID numbers. Revealing one needs a touch on your key." The
+touch-gated reveal comes in a later release.
 
 ## Approved methods
 
@@ -305,7 +198,7 @@ after an answer. Only on the local socket.
 ## Other commands
 
 ```
-saiife blind status [--json]                 # datasets, calculator (box or weaker label), name detector, cloud key, warnings
+saiife blind status [--json]                 # datasets, calculator label, name detector, cloud key, warnings
 saiife blind audit [--since 7d] [--user u] [--sent <sha256>] [--json]
 saiife blind keys rotate [--dataset d]       # touch (blind:keys)
 saiife blind keys delete --dataset d         # crypto-shredding, touch, you type the name
@@ -313,8 +206,6 @@ saiife blind data add [the Data and Columns flags of init]
 saiife blind data rm --dataset d             # crypto-shredding, touch (blind:keys), you type the name
 saiife blind data refresh [--dataset d] [--file f]
 saiife blind data class <dataset> <table.column> <class>
-saiife blind prefs number-locale <dataset> da|en|unset   # your own reading of 10.000
-saiife blind reveal <ask-id> <letter>        # one hidden value of your answer, one touch (blind:show)
 ```
 
 - `data refresh` rebuilds the dataset from its source, shows progress until it
@@ -339,8 +230,6 @@ saiife blind reveal <ask-id> <letter>        # one hidden value of your answer, 
   - `blind:approve`: approve or remove a method.
   - `blind:keys`: rotate or delete keys, and `data rm`.
   - `blind:loosen`: make a column's class looser.
-  - `blind:show`: show one hidden value of your own answer on this machine
-    (the asker; one touch per value).
 
   `blind:reveal` and `blind:release` are never issued in stage 1.
 
@@ -350,8 +239,6 @@ Everything is under `<state>/blind/`, mode 0700 (files 0600). Each dataset has a
 read-only snapshot, its index and its keys. `outbox/YYYY-MM.jsonl` holds the
 exact bytes of every request to the planner, readable by root or the auditor
 group (on a personal install, by the user the daemon runs as).
-`prefs/<uid>.json` holds each user's remembered number locale per dataset
-(`{"crm": "da"}`); a damaged or foreign file counts as no choice.
 
 The audit log holds the parameterized question: names, IDs and literals are
 replaced by stand-ins, and a name kept with `blind:name` is shown as
@@ -360,92 +247,11 @@ recorded only as a keyed MAC (`answer_mac`, keyed with the dataset's own key),
 not as a plain hash, so a guessed answer cannot be checked against the log. A
 kept name is recorded the same way, by keyed hash.
 
-## Calculator box
-
-Stage 2 runs each checked method in a calculator box: a small Cloud
-Hypervisor VM with no network, started by the daemon itself. It is not an
-agent box: `saiife box ls` never lists it, and a coding agent can never boot
-on its image.
-
-**Not in release builds yet.** The box is behind the `calc-box` build feature,
-which the release packages leave off until the owner's hardware smoke test
-passes. Build from source with `cargo build --release -p saiife --features
-calc-box` to use it. Without it, `"box"` mode refuses with "this saiife was
-built without calculator boxes" and `"auto"` uses the process calculator.
-
-- **One box per live snapshot.** The first ask on a dataset starts its box;
-  later asks reuse it. The box reads a copy of the snapshot on a read-only
-  data disk. A `data refresh` starts a box for the new snapshot (prewarmed
-  when the old one had a box); the old box stops when no ask still holds the
-  old snapshot. An idle box stops after `idle_minutes`. At most 2 boxes per
-  dataset and `max_boxes` in all; a start over the limit waits up to 30 s.
-- **The image.** The calculator image carries the `shield-calc` capability
-  and runs only if its manifest is signed by a key in `[blind.calc]
-  image_keys`, in personal and locked mode alike. An unsigned image, or one
-  signed by another key, never runs. The owner builds, signs and imports it:
-
-  ```
-  saiife box image build --shield --out <dir>
-  saiife box image sign <dir>/base-<sha256>.raw --key <ed25519 seed file, mode 0600>
-  saiife box image import <dir>/base-<sha256>.raw
-  ```
-
-  Without `[blind.calc] image`, the newest `shield-calc` image in the store
-  is used (it must be signed by a key in `image_keys`; an older signed image
-  is not tried instead: no box runs). An image whose calculator is older than this saiife is
-  refused ("build or pull a new shield image"); rebuild it for each release.
-- **Disk.** Each box keeps its own copy of the snapshot in an ext4 data image,
-  so a dataset with a box uses about twice its snapshot's size (three times
-  for a moment during a refresh). `saiife blind status` shows the total.
-  `data rm` stops the dataset's boxes and deletes their data images before it
-  answers; leftovers from a crash are removed when the daemon starts.
-- **Needs.** Linux with `/dev/kvm` and the VMM (as for agent boxes).
-
-Policy, with the defaults:
-
-```toml
-[blind.calc]
-mode = "auto"            # "auto", "box" or "process"
-# image = "base-<64 hex>"  # default: the newest shield-calc image in the store (it must be signed by a key in image_keys)
-image_keys = ["<64 hex ed25519 public key>"]
-vcpus = 2                # 1..=2
-mem_mib = 2048           # 1024..=4096
-idle_minutes = 15        # 1..=240
-max_boxes = 4            # 1..=16
-```
-
-Which calculator answers (chosen once per ask, at its first run, and kept for
-its retries; a box that stops working later in that ask refuses, it never
-switches silently):
-
-| mode | box usable | no usable box (no image, unsigned image, no `/dev/kvm`, stale image) |
-|---|---|---|
-| `"auto"` (default) | the box, labelled "calculator box" | the process, labelled "calculator not in a box (weaker)" |
-| `"box"` | the box | refused with the fixed reason (`status` shows it); nothing runs |
-| `"process"` | the process, labelled weaker | the process, labelled weaker |
-
-Every answer footer, every `blind_run` record and `saiife blind status` name
-the calculator that answered. Set `"box"` if you want refusals instead of
-weaker answers. `status` shows the box line, or the weaker line and why no box
-runs:
-
-```
-calculator: box (image base-ab12cd…, signed by 1f2e…) · 1 running, 2.1 GB of data images
-calculator: calculator not in a box (weaker) (Landlock: filesystem+scopes)
-  ! no calculator box: this host has no /dev/kvm for calculator boxes
-```
-
-`status --json` gives `calculator.mode`, `box` (`ready`, `unavailable` or
-`off`), `label`, `image` and `key` (the id of the signing key) when ready,
-`reason` when unavailable, and `boxes` (dataset, state, image, key, idle
-seconds, data image bytes). It never holds a path or a value.
-
 ## What stage 1 does not do
 
 - No judgment mode and no local composer (a later stage).
 - No Workspace Ask screen, no phone use.
-- Stage 1 had no calculator box; stage 2 adds one (see
-  [Calculator box](#calculator-box)).
+- No calculator box; the calculator is a sandboxed process.
 - No touch-gated reveal of Identifier values (a later release).
 - No macOS or Windows host: those users ask the Linux server.
 - No subscription login for the planner: API keys only.
