@@ -376,6 +376,73 @@ fn git_env_set_out_of_order_or_by_an_untracked_form_fails_closed() {
 }
 
 #[test]
+fn git_env_set_by_a_named_fd_or_an_assigning_builtin_fails_closed() {
+    let e = engine();
+    for cmd in [
+        // `{NAME}>file` assigns the file descriptor's number to NAME.
+        "exec {GIT_DIR}>x; git status",
+        "{GIT_DIR}>x git status",
+        ": {GIT_INDEX_FILE}<y; git commit -m m",
+        "exec {GIT_DIR}>&-; git status",
+        // A named fd in front of git does not hide what git runs.
+        "{fd}>x git push --force origin main",
+        "{fd}>x git reset --hard",
+        // `wait -p NAME` (bash 5.1+) and `coproc NAME` assign NAME.
+        "wait -p GIT_DIR; git status",
+        "wait -pGIT_DIR; git status",
+        "coproc GIT_DIR { :; }; git status",
+        // A builtin off the known non-assigning list.
+        "set -a; http_proxy=http://x; git fetch",
+        "set -k; git status GIT_DIR=/x",
+        "compgen -V GIT_DIR x; git status",
+        // zsh builtins, and any command word the guard does not know: a
+        // builtin, function or alias may assign.
+        "zformat -f GIT_DIR x; git status",
+        "zregexparse a b x; git status",
+        "repeat 1 GIT_DIR=x; git status",
+        "r; git status",
+        "unhash git; git status",
+        "zcompile f; git status",
+        "bindkey -s x y; git status",
+        "compdef _f git; git status",
+        "compctl -K f git; git status",
+        "which mytool; git status",
+        "which -c git; git status",
+        "whence -c f; git status",
+        "where f; git status",
+        "rehash; git status",
+        "disable -r if; git status",
+        "limit; git status",
+        "unlimit; git status",
+        "ttyctl -f; git status",
+        "mytool; git status",
+        // Arguments that mean other things in zsh (`set -P`, `set -T`), or
+        // set its directory stack (`dirs +1`, `dirs -- x`).
+        "set -P; git status",
+        "set -T; git status",
+        "dirs +1; git status",
+        "dirs -- x; git status",
+    ] {
+        assert_deny(&e, cmd);
+    }
+    for cmd in [
+        // No git on the line: today's verdict.
+        "exec {fd}>log; echo hi",
+        "exec {fd}>log; git status",
+        "set -euo pipefail; git status",
+        "wait; git status",
+        "cd x && git status",
+        "ls && git status",
+        "./build.sh && git status",
+        "mytool; echo hi",
+        "dirs -v; git status",
+        "type git; git status",
+    ] {
+        assert_allow(&e, cmd);
+    }
+}
+
+#[test]
 fn a_relative_work_tree_with_a_c_option_fails_closed() {
     let e = engine();
     for cmd in [
