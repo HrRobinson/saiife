@@ -1921,7 +1921,6 @@ async fn begin_for_approval_binds_the_stored_request() {
     assert_eq!(tr.challenge, saiife_touch::challenge(&rec));
     assert_eq!(tr.summary, rec.summary);
     // Each refusal has its own rule.
-    let plain = make_request(&w, None);
     let decided = make_request(&w, Some("deploy"));
     w.ctx
         .approvals
@@ -1937,7 +1936,6 @@ async fn begin_for_approval_binds_the_stored_request() {
         )
         .unwrap();
     for (args, rule) in [
-        (json!({"id": plain.id}), "invalid"),
         (json!({"id": decided.id}), "invalid"),
         (json!({"id": 999}), "not_found"),
         (json!({"id": r.id, "class": "land"}), "invalid"),
@@ -3815,6 +3813,191 @@ async fn unattested_app_key_approves_a_non_uv_class_without_uv() {
         .unwrap_or_else(|| panic!("{rs:?}"));
     assert_eq!(field(rec, "touch")["via"], "app", "{rec}");
     assert_eq!(field(rec, "touch")["uv"], false, "{rec}");
+}
+
+// ------------------------------- a plain `ask` approved remotely (2026-12-04)
+
+/// Owner decision 2026-12-04: a plain `ask` connector request (no touch
+/// class from the policy) is approved from the app or the browser with a
+/// touch of class `ask`. The list offers it as such, and the begin binds
+/// the stored request under that class.
+#[tokio::test]
+async fn plain_ask_is_listed_and_begun_as_class_ask() {
+    let (w, mut link, d, _) = paired_soft().await;
+    approvals_on(&w);
+    let plain = make_request(&w, None);
+    assert_eq!(plain.touch_class, None);
+    let a = send(&w, &mut link, &d, "approval.list", json!({})).await;
+    let items = a["result"]["items"].as_array().unwrap();
+    let it = items.iter().find(|i| i["id"] == plain.id).unwrap();
+    assert_eq!(it["touch_class"], "ask", "{a}");
+    let a = send(
+        &w,
+        &mut link,
+        &d,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": plain.id})),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["result"]["class"], "ask", "{a}");
+    let tr = touch_request(&a);
+    assert!(tr.uv, "an ask touch needs user verification");
+    let i = issued(&w, &d, 1);
+    let rec = saiife_daemon::approvals::action_record(
+        &plain,
+        saiife_touch::TouchClass::Ask,
+        w.ctx.touch.instance_id(),
+        i.nonce,
+        i.expires_at,
+    );
+    assert_eq!(tr.challenge, saiife_touch::challenge(&rec));
+    assert!(rec.canonical_action().starts_with("{\"class\":\"ask\","));
+}
+
+/// A browser passkey approves a plain ask only with user verification;
+/// without it the touch is refused and the request stays pending.
+#[tokio::test]
+async fn passkey_with_uv_approves_a_plain_ask() {
+    let (w, mut link, d, mut soft) = paired_soft().await;
+    approvals_on(&w);
+    let plain = make_request(&w, None);
+    soft.uv = false;
+    let (rid, ch) = begin_touch(
+        &w,
+        &mut link,
+        &d,
+        "approval.approve",
+        json!({"id": plain.id}),
+    )
+    .await;
+    let a = send_touch(
+        &w,
+        &mut link,
+        &d,
+        "approval.approve",
+        json!({"id": plain.id}),
+        sign_for(&soft, rid, &ch),
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_failed", "{a}");
+    assert!(
+        a["message"].as_str().unwrap().contains("user verification"),
+        "{a}"
+    );
+    assert_eq!(
+        approval_state(&w, plain.id),
+        saiife_daemon::approvals::State::Pending
+    );
+    soft.uv = true;
+    let (rid, ch) = begin_touch(
+        &w,
+        &mut link,
+        &d,
+        "approval.approve",
+        json!({"id": plain.id}),
+    )
+    .await;
+    let a = send_touch(
+        &w,
+        &mut link,
+        &d,
+        "approval.approve",
+        json!({"id": plain.id}),
+        sign_for(&soft, rid, &ch),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["result"]["state"], "approved", "{a}");
+    let rs = approval_records(&w);
+    let rec = rs
+        .iter()
+        .rev()
+        .find(|v| field(v, "action") == "approved")
+        .unwrap_or_else(|| panic!("{rs:?}"));
+    assert_eq!(field(rec, "touch")["kind"], "webauthn", "{rec}");
+    assert_eq!(field(rec, "touch")["uv"], true, "{rec}");
+}
+
+/// M3 holds for `ask`: an app key without a uv-bound attestation cannot
+/// approve a plain ask (NotVerified), whatever its authData says.
+#[tokio::test]
+async fn unattested_app_key_cannot_approve_a_plain_ask() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    approvals_on(&w);
+    let ph = pair_unattested_app(&w, &mut link).await;
+    let plain = make_request(&w, None);
+    let (rid, ch) = begin_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": plain.id}),
+    )
+    .await;
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": plain.id}),
+        ph.proof(rid, &ch),
+    )
+    .await;
+    assert_eq!(a["ok"], false, "{a}");
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_failed", "{a}");
+    assert!(
+        a["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("needs user verification"),
+        "{a}"
+    );
+    assert_eq!(
+        approval_state(&w, plain.id),
+        saiife_daemon::approvals::State::Pending
+    );
+}
+
+/// An attested app key (TEE, user verification per use) approves a plain
+/// ask; the record says it came from the app with UV.
+#[tokio::test]
+async fn attested_app_key_approves_a_plain_ask() {
+    let (w, mut link, ph) = app_world().await;
+    let plain = make_request(&w, None);
+    let (rid, ch) = begin_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": plain.id}),
+    )
+    .await;
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": plain.id}),
+        ph.proof(rid, &ch),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(
+        approval_state(&w, plain.id),
+        saiife_daemon::approvals::State::Approved
+    );
+    let rs = approval_records(&w);
+    let rec = rs
+        .iter()
+        .rev()
+        .find(|v| field(v, "action") == "approved")
+        .unwrap_or_else(|| panic!("{rs:?}"));
+    assert_eq!(field(rec, "touch")["via"], "app", "{rec}");
+    assert_eq!(field(rec, "touch")["uv"], true, "{rec}");
 }
 
 #[tokio::test]
