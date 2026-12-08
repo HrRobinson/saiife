@@ -275,7 +275,7 @@ mod tests {
         }
     }
 
-    const ALL: [TouchClass; 15] = [
+    const ALL: [TouchClass; 16] = [
         TouchClass::Land,
         TouchClass::PushProtected,
         TouchClass::Deploy,
