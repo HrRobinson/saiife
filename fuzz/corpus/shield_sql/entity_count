@@ -1,0 +1,1 @@
+SELECT COUNT(*) AS n, MAX(i.amount) AS top FROM invoices i JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1

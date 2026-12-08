@@ -70,6 +70,7 @@ const CONFIG_ONLY: &[&str] = &[
     "gateway",
     "doctor",
     "environments",
+    "workspace",
 ];
 const CONFIG_ONLY_GUARD: &[&str] = &["budget_ms", "fail"];
 

@@ -71,7 +71,7 @@ fn defaults_when_sections_missing() {
     assert_eq!(c.audit.checkpoint_interval, Duration::from_secs(900));
     assert_eq!(c.audit.min_free_mb, 512);
     assert_eq!(c.audit.fsync, Fsync::Checkpoint);
-    assert_eq!(c.audit.retention_months, 24);
+    assert_eq!(c.audit.retention_months, None);
     // Windows has no `/var` to speak of: that path would resolve on the current drive,
     // where any user could create it first (W9).
     let audit_dir = if cfg!(windows) {
@@ -283,6 +283,7 @@ fn dropin_cannot_set_daemon() {
         ("[guard]\nfail = \"open\"\n", "guard.fail"),
         ("[guard]\nbudget_ms = 1\n", "guard.budget_ms"),
         ("[audit]\nmin_free_mb = 1\n", "audit"),
+        ("[workspace]\norigins = [\"https://x.test\"]\n", "workspace"),
     ] {
         let (_d, cfg) = etc("version = 2\n", &[("x.toml", text)]);
         match load_system(&cfg) {

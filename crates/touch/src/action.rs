@@ -42,6 +42,11 @@ pub enum TouchClass {
     /// Data Shield (plan 49 R49-6, D2): show one hidden identifier value
     /// of the asker's own answer, locally; nothing leaves.
     BlindShow,
+    /// A plain `ask` connector request (its service marks no class),
+    /// approved from the phone app or the browser Workspace (owner
+    /// decision 2026-12-04). Only the remote paths use it: a local
+    /// `saiife approvals approve` of the same request needs no touch.
+    Ask,
 }
 
 impl TouchClass {
@@ -63,6 +68,7 @@ impl TouchClass {
             Self::BlindApprove => "blind:approve",
             Self::BlindName => "blind:name",
             Self::BlindShow => "blind:show",
+            Self::Ask => "ask",
         }
     }
 
@@ -84,6 +90,7 @@ impl TouchClass {
             "blind:approve" => Self::BlindApprove,
             "blind:name" => Self::BlindName,
             "blind:show" => Self::BlindShow,
+            "ask" => Self::Ask,
             _ => return None,
         })
     }
@@ -284,6 +291,7 @@ mod tests {
         TouchClass::BlindApprove,
         TouchClass::BlindName,
         TouchClass::BlindShow,
+        TouchClass::Ask,
     ];
 
     #[test]
@@ -473,11 +481,12 @@ mod tests {
                 C::BlindApprove => 13,
                 C::BlindName => 14,
                 C::BlindShow => 15,
+                C::Ask => 16,
             };
             seen.insert(i);
             assert!(crate::showable::showable_name(c.name()), "{}", c.name());
         }
-        assert_eq!(seen.len(), 16, "a class is missing from the list");
+        assert_eq!(seen.len(), 17, "a class is missing from the list");
     }
 
     #[test]
@@ -493,7 +502,7 @@ mod tests {
 
     #[test]
     fn blind_classes_need_uv() {
-        for c in &ALL[8..] {
+        for c in &ALL[8..14] {
             assert!(c.name().starts_with("blind:"));
             assert!(c.needs_uv(), "{}", c.name());
         }
@@ -507,6 +516,25 @@ mod tests {
         assert_eq!(serde_json::to_string(&c).unwrap(), "\"steer\"");
         assert_eq!(serde_json::from_str::<TouchClass>("\"steer\"").unwrap(), c);
         assert!(c.needs_uv());
+    }
+
+    /// A plain `ask` approved remotely (owner decision 2026-12-04): its
+    /// own name, and it needs user verification like the stricter classes.
+    #[test]
+    fn ask_class_roundtrip_and_needs_uv() {
+        let c = TouchClass::Ask;
+        assert_eq!(c.name(), "ask");
+        assert_eq!(TouchClass::from_name("ask"), Some(c));
+        assert_eq!(serde_json::to_string(&c).unwrap(), "\"ask\"");
+        assert_eq!(serde_json::from_str::<TouchClass>("\"ask\"").unwrap(), c);
+        assert!(c.needs_uv());
+        assert!(crate::showable::showable_name(c.name()));
+        // It never weakens a class that needs no UV into none, and is never
+        // weaker than another UV class.
+        assert_eq!(
+            TouchClass::stronger(Some(TouchClass::EgressExternal), Some(c)),
+            Some(c)
+        );
     }
 
     #[test]
