@@ -1549,6 +1549,47 @@ mod tests {
         }
     }
 
+    /// The remote ask vector (`crates/wire/tests/vectors/remote-ask-v1.json`,
+    /// owner decision 2026-12-04) is what this daemon builds for a plain ask
+    /// connector request approved remotely, byte for byte.
+    #[test]
+    fn action_record_matches_the_remote_ask_vector() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../wire/tests/vectors/remote-ask-v1.json"))
+                .unwrap();
+        let body = r#"{"note":"hi"}"#;
+        let sha = {
+            use sha2::Digest as _;
+            let d: [u8; 32] = sha2::Sha256::digest(body.as_bytes()).into();
+            crate::grants::hex(&d)
+        };
+        let r = from_json(serde_json::json!({
+            "id": 9, "created": "c", "expires": "e", "uid": 1000, "user": "agent",
+            "session": null, "agent": "claude", "project": "/home/dev/notes",
+            "type": "connector", "service": "notes", "operation": "notes.create",
+            "capability": null, "params": {}, "input": null, "grant_key": null,
+            "body_display": body, "body_sha256": sha, "body_truncated": false,
+            "headers": [], "target": "POST https://notes.example/v1/notes",
+            "display_faithful": true, "request_sealed": null, "state": "pending",
+            "decided_by": null, "note": null
+        }));
+        assert_eq!(r.touch_class, None);
+        let rec = action_record(
+            &r,
+            saiife_touch::TouchClass::Ask,
+            std::array::from_fn(|i| i as u8),
+            [0xa5; 32],
+            1_800_000_000,
+        );
+        let e = &v["approval_ask"];
+        assert_eq!(e["canonical"].as_str().unwrap(), rec.canonical_action());
+        assert_eq!(e["app_signable"], rec.signable());
+        assert_eq!(
+            e["signed_action"],
+            serde_json::to_value(rec.signed_action()).unwrap()
+        );
+    }
+
     #[test]
     fn action_record_tracks_the_request() {
         use saiife_touch::challenge;
