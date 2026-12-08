@@ -1,0 +1,42 @@
+{
+  "approval_ask": {
+    "action": {
+      "class": "ask",
+      "expires_at": 1800000000,
+      "fields": {
+        "body": "{\"note\":\"hi\"}",
+        "body_sha256": "ee25c89cefecd8378e863d5300091f578f234a6de23b319a3d86ff2179d377c8",
+        "body_truncated": "false",
+        "operation": "notes.create",
+        "project": "/home/dev/notes",
+        "service": "notes",
+        "shown": "all",
+        "target": "POST https://notes.example/v1/notes",
+        "type": "connector"
+      },
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "request_id": "9",
+      "summary": "#9 notes notes.create"
+    },
+    "app_signable": true,
+    "canonical": "{\"class\":\"ask\",\"fields\":{\"body\":\"{\\\"note\\\":\\\"hi\\\"}\",\"body_sha256\":\"ee25c89cefecd8378e863d5300091f578f234a6de23b319a3d86ff2179d377c8\",\"body_truncated\":\"false\",\"operation\":\"notes.create\",\"project\":\"/home/dev/notes\",\"service\":\"notes\",\"shown\":\"all\",\"target\":\"POST https://notes.example/v1/notes\",\"type\":\"connector\"},\"summary\":\"#9 notes notes.create\"}",
+    "challenge_hex": "87da16d7be186aa008d0e94446ad892279b8d34948a7ec92b806c0a511fa70c6",
+    "note": "approval.approve of a plain ask connector call (notes notes.create): every field shown whole (shown = all), class ask. The daemon builds this record only for a remote approval; workspace.touch.begin answers class ask, and approval.list (over the link) shows touch_class ask.",
+    "preimage_hex": "7361696966652d746f7563682d7631000102030405060708090a0b0c0d0e0f0000000000000009a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5000000006b49d20096ceccb615cdd0f0ff775916d39784b2c1f85e698300ce82efba19cbf611ac09",
+    "short_code": "903190",
+    "signed_action": {
+      "canonical": "{\"class\":\"ask\",\"fields\":{\"body\":\"{\\\"note\\\":\\\"hi\\\"}\",\"body_sha256\":\"ee25c89cefecd8378e863d5300091f578f234a6de23b319a3d86ff2179d377c8\",\"body_truncated\":\"false\",\"operation\":\"notes.create\",\"project\":\"/home/dev/notes\",\"service\":\"notes\",\"shown\":\"all\",\"target\":\"POST https://notes.example/v1/notes\",\"type\":\"connector\"},\"summary\":\"#9 notes notes.create\"}",
+      "expires_at": 1800000000,
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "request_id": "9"
+    }
+  },
+  "class": {
+    "name": "ask",
+    "needs_uv": true
+  },
+  "clock": "Every expires_at here is 1800000000 (2027-01-15). A consumer must inject its clock and never read the system time.",
+  "comment": "remote ask vectors v1. A plain ask connector request (its service marks no touch class) approved from the phone app or the browser Workspace binds touch class \"ask\" (owner decision 2026-12-04). \"ask\" needs user verification, so an app key needs a uv-bound key attestation (M3); a local `saiife approvals approve` of the same request needs no touch. No signature is frozen here: the approval is signed exactly as in app-touch-v1.json."
+}

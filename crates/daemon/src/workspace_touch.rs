@@ -217,7 +217,8 @@ async fn bind_inner(
                      approve it with `saiife approvals approve --accept-truncated`",
                 )));
             }
-            let class = crate::approval_ops::effective_class(ctx, &r)
+            // A plain ask gets class `ask` here (remote only).
+            let class = crate::approval_ops::remote_class(ctx, &r)
                 .ok_or_else(|| invalid(format!("request #{rid} needs no touch")))?;
             let rec = crate::approvals::action_record(&r, class, [0; 16], [0; 32], 0);
             Ok((class, rec.summary, rec.fields))
@@ -638,7 +639,7 @@ pub async fn verify_frame(
             let r = pending_request(ctx, owner_uid, &v.owner_user, id)
                 .await
                 .map_err(refused)?;
-            let class = crate::approval_ops::effective_class(ctx, &r).ok_or_else(|| {
+            let class = crate::approval_ops::remote_class(ctx, &r).ok_or_else(|| {
                 Refused::new(
                     ErrorCode::BadRequest,
                     "invalid",
