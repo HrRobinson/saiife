@@ -5,7 +5,8 @@ import { t } from "./i18n.js";
 export const MAX_TASK_BYTES = 8192;
 export const MAX_REPO_CHARS = 200;
 
-// The touch classes with words (inbox.class.<class> in the catalogs).
+// The touch classes with words (inbox.class.<class> in the catalogs): every
+// TouchClass::name() in crates/touch/src/action.rs.
 const CLASSES = new Set([
   "land",
   "push_protected",
@@ -16,6 +17,13 @@ const CLASSES = new Set([
   "touch_remove",
   "touch_test",
   "steer",
+  "blind:release",
+  "blind:reveal",
+  "blind:keys",
+  "blind:loosen",
+  "blind:approve",
+  "blind:name",
+  "ask",
 ]);
 
 // A touch class as words; an unknown class is shown as it came (the view escapes it).
