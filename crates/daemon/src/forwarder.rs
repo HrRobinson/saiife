@@ -149,6 +149,7 @@ pub fn transport_for(
             path.clone(),
             saiife_audit::chain::host_id().unwrap_or_else(|| "unknown".into()),
         ))),
+        ForwardCfg::Hub { .. } => Err("the hub transport is not built yet".into()),
         ForwardCfg::Https {
             url,
             auth_secret,
