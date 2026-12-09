@@ -754,6 +754,17 @@ impl Inner {
         }
     }
 
+    /// Check `tools` of `server` against the pins now, so drift is on
+    /// record even when no client asks (`mcp.list` and `mcp.call` check
+    /// again, and enforce).
+    async fn check_pins(&self, server: &str, tools: &Arc<Vec<Tool>>) {
+        let Some(ctx) = self.host.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let (_, events) = ctx.mcp_pins.observe(server, tools);
+        crate::mcp_pins_ops::record_events(&ctx, events).await;
+    }
+
     #[cfg(target_os = "linux")]
     fn home_of(&self, name: &str) -> Result<PathBuf, String> {
         let base = self.setup.state_dir.join("mcp");
@@ -908,9 +919,10 @@ async fn supervise(inner: Arc<Inner>, srv: Arc<Server>, prev: Option<JoinHandle<
             }
         };
         let n = tools.len();
+        let tools = Arc::new(tools);
         {
             let mut st = lock(&srv.state);
-            st.tools = Arc::new(tools);
+            st.tools = Arc::clone(&tools);
             st.conn = Some(Arc::clone(&running.conn));
             st.state = "running";
             st.since = now_ts();
@@ -923,8 +935,10 @@ async fn supervise(inner: Arc<Inner>, srv: Arc<Server>, prev: Option<JoinHandle<
                 Some(n),
             )
             .await;
+        inner.check_pins(&srv.name, &tools).await;
+        drop(tools);
         let up = tokio::time::Instant::now();
-        let end = run(&srv, &mut running, &mut stop, &inner.setup.log).await;
+        let end = run(&inner, &srv, &mut running, &mut stop).await;
         // The reaper drops here: the pid leaves the set and what is left of
         // the child's group is killed, whatever the end was.
         let conn = Arc::clone(&running.conn);
@@ -985,17 +999,17 @@ impl Drop for AbortOnDrop {
 
 /// Serve one running child until it exits, breaks the protocol, or a stop.
 async fn run(
+    inner: &Arc<Inner>,
     srv: &Arc<Server>,
     r: &mut Running,
     stop: &mut watch::Receiver<bool>,
-    log: &Log,
 ) -> End {
     // One relist at a time, for as long as this child runs: list_changed
     // notifications coalesce into one stored permit (see `Conn`).
     let _relister = AbortOnDrop(tokio::spawn(relist_loop(
+        Arc::clone(inner),
         Arc::clone(srv),
         Arc::clone(&r.conn),
-        log.clone(),
     )));
     let mut fatal_open = true;
     loop {
@@ -1036,7 +1050,7 @@ pub const RELIST_MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// Relist on each (coalesced) `notifications/tools/list_changed`, at most
 /// once per [`RELIST_MIN_INTERVAL`]: a notification inside the interval is
 /// kept (one stored permit) and served when it ends.
-async fn relist_loop(srv: Arc<Server>, conn: Arc<Conn>, log: Log) {
+async fn relist_loop(inner: Arc<Inner>, srv: Arc<Server>, conn: Arc<Conn>) {
     let mut last: Option<tokio::time::Instant> = None;
     loop {
         conn.list_changed.notified().await;
@@ -1044,21 +1058,31 @@ async fn relist_loop(srv: Arc<Server>, conn: Arc<Conn>, log: Log) {
             tokio::time::sleep_until(at + RELIST_MIN_INTERVAL).await;
         }
         last = Some(tokio::time::Instant::now());
-        relist(&srv, &conn, &log).await;
+        relist(&inner, &srv, &conn).await;
     }
 }
 
-/// List again; a failed list keeps the old one.
-async fn relist(srv: &Server, conn: &Arc<Conn>, log: &Log) {
+/// List again; a failed list keeps the old one. The new list is checked
+/// against the pins at once (what changed is withheld wherever it is used:
+/// `mcp.list`, `mcp.call`).
+async fn relist(inner: &Inner, srv: &Server, conn: &Arc<Conn>) {
     match child::list_tools(conn, INIT_TIMEOUT).await {
         Ok(tools) => {
-            let mut st = lock(&srv.state);
-            if st.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
-                st.tools = Arc::new(tools);
+            let tools = Arc::new(tools);
+            let current = {
+                let mut st = lock(&srv.state);
+                let current = st.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn));
+                if current {
+                    st.tools = Arc::clone(&tools);
+                }
+                current
+            };
+            if current {
+                inner.check_pins(&srv.name, &tools).await;
             }
         }
         // `ChildError` texts from the child are sanitized where built.
-        Err(e) => log.line(&format!(
+        Err(e) => inner.setup.log.line(&format!(
             "saiife: mcp {}: tools/list after list_changed failed: {e}",
             srv.name
         )),

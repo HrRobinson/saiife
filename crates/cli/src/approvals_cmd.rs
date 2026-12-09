@@ -154,7 +154,9 @@ pub use linux::{decide, run};
 /// The daemon target and calls, for `saiife touch` (plan 27).
 #[cfg(any(unix, windows))]
 pub(crate) mod client {
-    pub(crate) use super::linux::{answer, call_raw, connect, finish, target, Stop};
+    pub(crate) use super::linux::{
+        answer, call, call_raw, connect, finish, prepare_reauth, target, Stop,
+    };
 }
 
 #[cfg(any(unix, windows))]

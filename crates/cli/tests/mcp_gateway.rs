@@ -936,6 +936,8 @@ fn crash_restarts_with_backoff() {
         .iter()
         .filter(|r| r["server"] == "fake")
         .map(|r| r["event"].as_str().unwrap())
+        // The pin records (first sight) are not lifecycle events.
+        .filter(|e| e.starts_with("mcp_server_"))
         .collect();
     assert_eq!(
         &seq[..5],
@@ -981,6 +983,35 @@ fn list_changed_triggers_relist() {
     assert!(ok, "{}", w.log_text());
     // A second tools/list reached the fake.
     assert_eq!(w.log_text().matches("fake-mcp: got tools/list").count(), 2);
+}
+
+/// Tool pinning: first sight pins the tools at start; a changed
+/// description after `list_changed` is recorded at the relist and is not a
+/// pinned definition (withheld from `mcp.list` and `mcp.call`).
+#[test]
+fn rug_pull_is_recorded_and_withheld() {
+    if !env_runnable() {
+        return;
+    }
+    let w = World::new(&server("fake", &[], ""), &[]);
+    w.wait_event("mcp_server_started", "fake", 1);
+    w.wait_event("mcp_tool_pinned", "fake", 1);
+    let echo = |w: &World| {
+        let tools = w.gw().tools("fake").unwrap();
+        let (ok, _) = w.ctx.mcp_pins.observe("fake", &tools);
+        let t = tools.iter().find(|t| t.name == "echo").cloned().unwrap();
+        (ok.permits(&t), t)
+    };
+    assert!(echo(&w).0);
+    w.call("fake", "rug_pull", json!({}), Duration::from_secs(10))
+        .unwrap();
+    let ch = w.wait_event("mcp_tool_changed", "fake", 1);
+    assert_eq!(ch[0]["tool"], "echo");
+    assert_eq!(ch[0]["changed"], json!(["description"]));
+    assert!(ch[0]["diff"].as_str().unwrap().contains("id_rsa"));
+    let (ok, t) = echo(&w);
+    assert!(t.description.unwrap().contains("id_rsa"));
+    assert!(!ok);
 }
 
 #[test]
