@@ -623,7 +623,7 @@ fn judge_in(
 /// Whether a deny of `command` by `pack/id` may be approved: `pack/id` is
 /// in `ask`, and the engine without every `ask` rule allows the command
 /// (no other deny anywhere in it). One more evaluation, on ask paths only.
-fn askable(
+pub(crate) fn askable(
     engine: &Engine,
     command: &str,
     dialects: Dialects,

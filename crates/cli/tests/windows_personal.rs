@@ -662,3 +662,79 @@ fn a_locked_host_never_uses_the_broker() {
         err(&o)
     );
 }
+
+/// First-run phase 2 over the pipe (Review Focus 4): a developer-mode deny by a user pack
+/// rule with `ask = true` is parked with the broker, `saiife approve` grants it once (no
+/// key: the screen and the record say it is a workflow aid), and the retry is allowed once.
+#[test]
+fn dev_ask_parks_and_approves_through_the_pipe() {
+    use std::io::Write as _;
+    const PACK: &str = "[pack]\nid = \"user.park\"\ntriggers = [\"zz-park\"]\n[[deny]]\nid = \"zz\"\npattern = '^echo\\s+zz-park\\b'\nreason = \"parks\"\nask = true\n";
+    let b = TestBroker::start("dev-ask");
+    let packs = b.personal_dir().join("policy.d").join("packs");
+    fs::create_dir_all(&packs).unwrap();
+    fs::write(packs.join("park.toml"), PACK).unwrap();
+    let o = b.run_cli(&["policy", "reload"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let project = b.top.join("p");
+    fs::create_dir_all(project.join(".saiife")).unwrap();
+    fs::write(project.join(".saiife").join("config.toml"), "").unwrap();
+    let hook = || {
+        let payload = json!({
+            "session_id": "s1",
+            "cwd": project,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "echo zz-park now" },
+            "tool_use_id": "toolu_1",
+        })
+        .to_string();
+        let mut child = b
+            .cli(&["check", "--hook-exit", "--agent", "claude"])
+            .env("SAIIFE_TEST_DEADLINE_SCALE", "10")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let o = hook();
+    let e = err(&o);
+    assert_eq!(o.status.code(), Some(2), "{e}");
+    let id: u64 = e
+        .split("Needs approval: request #")
+        .nth(1)
+        .unwrap_or_else(|| panic!("not parked: {e}"))
+        .split('.')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let o = b.run_cli(&["approve", &id.to_string()]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(
+        err(&o).contains("workflow aid, not a boundary"),
+        "{}",
+        err(&o)
+    );
+    let approved: Vec<Value> = b
+        .records()
+        .into_iter()
+        .filter(|r| r["kind"] == "approval" && r["action"] == "approved")
+        .collect();
+    assert_eq!(approved.len(), 1, "{approved:?}");
+    assert_eq!(approved[0]["assurance"], "workflow aid, not a boundary");
+    let o = hook();
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    // One approval, one use: the next try is parked again.
+    let o = hook();
+    assert_eq!(o.status.code(), Some(2), "{}", err(&o));
+    assert!(err(&o).contains("Needs approval: request #"), "{}", err(&o));
+}

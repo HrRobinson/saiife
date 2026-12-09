@@ -192,7 +192,7 @@ fn parse_example(ex: &Example) -> Result<Case, String> {
 
 /// The built-in packs with their `[[deny]]` rule ids (for `[guard] ask`), those
 /// of every OS: a policy can be shared across a fleet and checked on any host.
-fn pack_catalog() -> Vec<PackInfo> {
+pub(crate) fn pack_catalog() -> Vec<PackInfo> {
     let (packs, _) = saiifeguard::builtins::builtin_packs_every_rule();
     packs
         .iter()

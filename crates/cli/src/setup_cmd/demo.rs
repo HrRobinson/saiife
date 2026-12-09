@@ -24,10 +24,10 @@ use super::{Asker, Ctx, StepResult, StepStatus};
 /// How the demo command spells the home directory, on every OS.
 const HOME: &str = "~";
 /// The audit agent name of the demo record.
-const AGENT: &str = "demo";
+pub(super) const AGENT: &str = "demo";
 /// How long the demo waits for the guard's verdict; then the guard is
 /// killed and the step fails (setup never hangs).
-const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn step(ctx: &Ctx, _ask: &mut dyn Asker) -> StepResult {
     let seam = seam_command();
@@ -57,7 +57,7 @@ pub fn payload(cwd: &Path, home: &str) -> String {
     payload_for(cwd, &format!("rm -rf {home}"))
 }
 
-fn payload_for(cwd: &Path, command: &str) -> String {
+pub(super) fn payload_for(cwd: &Path, command: &str) -> String {
     serde_json::json!({
         "session_id": "setup-demo",
         "cwd": cwd.to_string_lossy(),
@@ -139,7 +139,7 @@ fn developer(ctx: &Ctx, seam: Option<String>, temp: &Path, timeout: Duration) ->
 /// `exe check --hook-exit --agent demo` in `cwd` with `payload` on stdin:
 /// its exit code and stderr. stdout is discarded. A guard still running
 /// after `timeout` is killed: `Err` of kind `TimedOut`.
-fn hook(
+pub(super) fn hook(
     exe: &Path,
     cwd: &Path,
     payload: &str,
@@ -217,7 +217,7 @@ fn block_reason(stderr: &str) -> Option<String> {
 
 /// The stderr line worth showing when exit 2 was no block: the `BLOCKED`
 /// line if any, else the first non-empty one; sanitized.
-fn stderr_gist(stderr: &str) -> String {
+pub(super) fn stderr_gist(stderr: &str) -> String {
     let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
     let gist = lines
         .clone()
@@ -252,12 +252,12 @@ fn not_blocked(command: &str, how: &str) -> StepResult {
 
 /// `<temp>/saiife-setup-demo-<pid>-<nanos>`, holding a fake project with a
 /// dummy `.env`. Removed on drop, whatever path the step took.
-struct Sandbox {
+pub(super) struct Sandbox {
     root: PathBuf,
 }
 
 impl Sandbox {
-    fn create(temp: &Path) -> std::io::Result<Sandbox> {
+    pub(super) fn create(temp: &Path) -> std::io::Result<Sandbox> {
         let mut last = None;
         for attempt in 0..16u32 {
             let nanos = SystemTime::now()
@@ -285,7 +285,7 @@ impl Sandbox {
         Err(last.unwrap_or_else(|| std::io::Error::other("no free sandbox name")))
     }
 
-    fn project(&self) -> PathBuf {
+    pub(super) fn project(&self) -> PathBuf {
         self.root.join("project")
     }
 }

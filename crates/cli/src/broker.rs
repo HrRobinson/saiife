@@ -309,7 +309,7 @@ pub(crate) fn resolve_here(config_flag: Option<&Path>) -> Result<Target, String>
 /// `/etc/saiife/config.toml`; debug builds take `SAIIFE_TEST_SYSTEM_CONFIG`
 /// (an absolute path), so a test never depends on the host's config.
 #[cfg(debug_assertions)]
-fn system_config() -> PathBuf {
+pub(crate) fn system_config() -> PathBuf {
     std::env::var_os("SAIIFE_TEST_SYSTEM_CONFIG")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -317,7 +317,7 @@ fn system_config() -> PathBuf {
 }
 
 #[cfg(not(debug_assertions))]
-fn system_config() -> PathBuf {
+pub(crate) fn system_config() -> PathBuf {
     PathBuf::from(crate::audit_locked::SYSTEM_CONFIG)
 }
 
