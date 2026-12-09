@@ -213,8 +213,9 @@ fn via_label(v: &str) -> Option<&'static str> {
 /// Where an approval decision came from, and whether it had a touch.
 /// A touch names its channel (`touch.via`). Without a touch: an expiry is
 /// the machine's own sweep (`local`); a decision with `workspace` came from
-/// a paired device, and whether that was the phone app or the browser is
-/// not recorded, so it is `None` (dropped); otherwise the local socket.
+/// the Workspace, the web channel (TR1-10: a phone-app reject without a
+/// touch is not told apart, so it shows as `web`); otherwise the local
+/// socket. `None` (dropped) for a touch whose `via` is outside the set.
 fn decided_via(rec: &Record, action: &str) -> Option<(&'static str, bool)> {
     if let Some(t) = rec.extra.get("touch") {
         let via = t.get("via").and_then(Value::as_str).and_then(via_label)?;
@@ -224,7 +225,7 @@ fn decided_via(rec: &Record, action: &str) -> Option<(&'static str, bool)> {
         return Some(("local", false));
     }
     if rec.extra.contains_key("workspace") {
-        return None;
+        return Some(("web", false));
     }
     Some(("local", false))
 }
@@ -691,10 +692,25 @@ mod tests {
             let r = approval(json!({"action": "approved", "touch": touch}));
             assert_eq!(map(r), Mapped::Dropped, "{touch}");
         }
-        // A Workspace decision without a touch: app or browser is not recorded.
-        let r =
-            approval(json!({"action": "rejected", "workspace": {"device": "d1", "label": "x"}}));
-        assert_eq!(map(r), Mapped::Dropped);
+    }
+
+    #[test]
+    fn remote_reject_without_touch_is_web() {
+        // TR1-10: a Workspace decision without a touch is the web channel.
+        let v = item(approval(
+            json!({"action": "rejected", "decision": "rejected",
+            "workspace": {"device": "d1", "label": "Alice's phone"}}),
+        ));
+        assert_eq!(
+            v,
+            json!({"kind": "approval_decided", "at": MIN, "count": 1,
+                "attrs": {"request": 7, "outcome": "rejected", "via": "web", "touch": false}})
+        );
+        // A touch still names its own channel.
+        let v = item(approval(json!({"action": "approved",
+            "workspace": {"device": "d1", "label": "x"}, "touch": {"via": "app"}})));
+        assert_eq!(v["attrs"]["via"], "app");
+        assert_eq!(v["attrs"]["touch"], true);
     }
 
     #[test]
