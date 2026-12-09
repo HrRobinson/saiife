@@ -141,6 +141,7 @@ export const MESSAGES = Object.freeze({
   "inbox.class.blind:loosen": "Gør en kolonneklasse mindre streng",
   "inbox.class.blind:approve": "Godkend en metode til genbrug",
   "inbox.class.blind:name": "Send et ukendt navn",
+  "inbox.class.blind:show": "Vis én skjult værdi i dit eget svar",
   "inbox.class.ask": "Godkend en connector-anmodning",
 
   // Ny boks
