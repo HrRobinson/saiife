@@ -4,6 +4,7 @@
 //! Each step prints one status line; a failed step makes the exit code 1,
 //! and the later steps still run.
 
+mod activity;
 mod approval;
 mod demo;
 mod packs;
@@ -183,7 +184,10 @@ pub fn run(
     } else {
         &mut defaults
     };
-    for r in later_steps(&ctx, args.no_demo, ask) {
+    for r in later_steps(&ctx, args.no_demo, ask)
+        .into_iter()
+        .chain([activity::step(&ctx, ask)])
+    {
         show(&r);
         steps.push(r);
     }
