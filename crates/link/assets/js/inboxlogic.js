@@ -23,6 +23,7 @@ const CLASSES = new Set([
   "blind:loosen",
   "blind:approve",
   "blind:name",
+  "blind:show",
   "ask",
 ]);
 
