@@ -9,6 +9,9 @@
 //! 4. Anything else: approvals come with the personal broker.
 //!
 //! The step never fakes an approval and never creates a request.
+//!
+//! Phase 2: on a host whose daemon is the personal broker (developer mode)
+//! the step is [`super::approval_demo`] instead: one real approval.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -29,7 +32,7 @@ const LINE_TOUCH_TEST: &str = "run: saiife touch test";
 const LINE_TOUCH_OK: &str = "your key works for approvals (saiife touch test passed)";
 const LINE_TOUCH_FAILED: &str = "the touch test failed (see above); try again: saiife touch test";
 const LINE_ENROL: &str = "enrol a security key for approvals: saiife touch enrol";
-const LINE_LATER: &str = "approvals for agent commands arrive with the personal broker; for now see what is blocked: saiife packs";
+const LINE_LATER: &str = "approvals for agent commands need the personal broker (saiife daemon --user); for now see what is blocked: saiife packs";
 
 /// The spec table's row for this machine (1-4): the first that matches.
 pub fn row(locked_approver_ask: bool, touch: TouchState) -> u8 {
@@ -50,6 +53,21 @@ pub fn touch(ctx: &Ctx) -> TouchState {
 }
 
 pub fn step(ctx: &Ctx, ask: &mut dyn Asker) -> StepResult {
+    // Phase 2: wherever the personal broker is this machine's daemon, one
+    // real approval with it replaces the rows below.
+    if !ctx.locked {
+        if let Some(target) = super::approval_demo::personal_target() {
+            let mut flow =
+                super::approval_demo::Real::new(target, ctx.exe.clone(), std::env::temp_dir());
+            let interactive = ctx.interactive;
+            let mut show = |l: &str| {
+                if interactive {
+                    outln!("      {}", crate::text::sanitize(l));
+                }
+            };
+            return super::approval_demo::run(interactive, ask, &mut flow, &mut show);
+        }
+    }
     // Row 1 needs no probe: a locked approver is told how to approve.
     let approver = locked_approver_ask(ctx);
     let state = if approver {

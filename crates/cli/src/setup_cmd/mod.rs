@@ -5,6 +5,7 @@
 //! and the later steps still run.
 
 mod approval;
+mod approval_demo;
 mod demo;
 mod packs;
 mod platform;
@@ -154,7 +155,9 @@ pub fn run(
 
     let ctx = Ctx {
         cwd,
-        interactive: std::io::stdin().is_terminal() && !args.yes && !args.json,
+        interactive: (std::io::stdin().is_terminal() || interactive_seam())
+            && !args.yes
+            && !args.json,
         json: args.json,
         locked,
         system_root,
@@ -207,6 +210,13 @@ pub fn run(
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Debug builds only: `SAIIFE_TEST_SETUP_INTERACTIVE=1` makes setup ask its
+/// questions on stdin without a TTY, so a test can walk the approval step.
+fn interactive_seam() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var_os("SAIIFE_TEST_SETUP_INTERACTIVE").is_some_and(|v| v == "1")
 }
 
 /// `saiife blind status` exits 0 = the Data Shield daemon answers. Its output
