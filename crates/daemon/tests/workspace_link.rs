@@ -3802,8 +3802,8 @@ async fn unattested_app_key_approves_a_non_uv_class_without_uv() {
     .await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(
-        approval_state(&w, req.id),
-        saiife_daemon::approvals::State::Approved
+        state_after_send(&w, req.id).await,
+        saiife_daemon::approvals::State::SendFailed
     );
     let rs = approval_records(&w);
     let rec = rs
@@ -3987,8 +3987,8 @@ async fn attested_app_key_approves_a_plain_ask() {
     .await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(
-        approval_state(&w, plain.id),
-        saiife_daemon::approvals::State::Approved
+        state_after_send(&w, plain.id).await,
+        saiife_daemon::approvals::State::SendFailed
     );
     let rs = approval_records(&w);
     let rec = rs
@@ -4210,6 +4210,25 @@ fn approval_state(w: &World, id: u64) -> saiife_daemon::approvals::State {
     w.ctx.approvals.as_ref().unwrap().get(id).unwrap().state
 }
 
+/// The state of approved connector request `id` once its send has run.
+/// The daemon sends an approved connector request from a task it spawns
+/// with the answer, so reading the state right after the answer races that
+/// task (seen as `SendFailed` instead of `Approved` in CI). The tests'
+/// requests have no sealed copy in the vault, so that send always ends in
+/// `SendFailed`, a state reached only from `Approved`: wait for it to leave
+/// `Approved` and let the caller check the exact end state.
+async fn state_after_send(w: &World, id: u64) -> saiife_daemon::approvals::State {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let s = approval_state(w, id);
+        if s != saiife_daemon::approvals::State::Approved || tokio::time::Instant::now() >= deadline
+        {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// A connector request whose operation (so its summary and a field) is `op`.
 fn request_with_op(w: &World, op: &str) -> saiife_daemon::approvals::Request {
     let mut n = new_connector(Some("deploy"));
@@ -4269,8 +4288,8 @@ async fn app_approval_touch_approves() {
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["result"]["state"], "approved", "{a}");
     assert_eq!(
-        approval_state(&w, r.id),
-        saiife_daemon::approvals::State::Approved
+        state_after_send(&w, r.id).await,
+        saiife_daemon::approvals::State::SendFailed
     );
     let rs = approval_records(&w);
     let rec = rs
@@ -4765,8 +4784,8 @@ async fn app_signable_false_for_arrow_summary() {
     .await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(
-        approval_state(&w, r.id),
-        saiife_daemon::approvals::State::Approved
+        state_after_send(&w, r.id).await,
+        saiife_daemon::approvals::State::SendFailed
     );
 }
 

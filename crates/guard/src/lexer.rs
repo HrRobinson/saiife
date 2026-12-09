@@ -1506,6 +1506,8 @@ impl Iterator for Chars<'_> {
     fn next(&mut self) -> Option<char> {
         let c = self.peek()?;
         self.pos += c.len_utf8();
+        #[cfg(test)]
+        tests::CHARS_READ.with(|n| n.set(n.get() + 1));
         Some(c)
     }
 }
@@ -2228,6 +2230,19 @@ fn scan_brace_balanced(
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Characters every `Chars` cursor on this thread has read: the
+        /// lexer's work, counted the same on any machine and any load.
+        pub(super) static CHARS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The note of `cmd` and the characters lexing it read.
+    fn noted_and_read(cmd: &str) -> (Option<&'static str>, u64) {
+        let before = CHARS_READ.with(std::cell::Cell::get);
+        let note = split_segments_noted(cmd).1;
+        (note, CHARS_READ.with(std::cell::Cell::get) - before)
+    }
+
     fn words(cmd: &str) -> Vec<String> {
         split_segments(cmd)
             .into_iter()
@@ -2903,6 +2918,18 @@ mod tests {
 
     #[test]
     fn what_cannot_be_lexed_exactly_is_noted() {
+        // The guards below keep lexing linear in the line: a line of
+        // these shapes is read a few times over at most, never once per
+        // `((` or per nesting level (that would be billions of reads on
+        // these lines). Counted in characters read, not wall-clock time,
+        // so a loaded machine cannot fail it.
+        let linear = |cmd: &str, read: u64| {
+            assert!(
+                read <= 8 * cmd.len() as u64,
+                "{read} characters read for a {}-byte line",
+                cmd.len()
+            );
+        };
         assert_eq!(split_segments_noted("(( i++ )); echo $((1<<3))").1, None);
         let long = format!("(( x = {}1 ))", "1 + ".repeat(2000));
         assert_eq!(split_segments_noted(&long).1, Some(ARITH_TOO_LONG));
@@ -2910,22 +2937,22 @@ mod tests {
         assert_eq!(split_segments_noted(&long).1, Some(ARITH_TOO_LONG));
         // The look-aheads of one line share one budget.
         let many = "(( i++ )); ".repeat(50_000);
-        let t = std::time::Instant::now();
-        assert_eq!(split_segments_noted(&many).1, Some(ARITH_TOO_LONG));
-        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        let (note, read) = noted_and_read(&many);
+        assert_eq!(note, Some(ARITH_TOO_LONG));
+        linear(&many, read);
         // Nesting deeper than the frames allow.
         let deep = format!("echo {}x{}", "\"$(".repeat(50_000), ")\"".repeat(50_000));
-        let t = std::time::Instant::now();
-        assert_eq!(split_segments_noted(&deep).1, Some(TOO_DEEP));
+        let (note, read) = noted_and_read(&deep);
+        assert_eq!(note, Some(TOO_DEEP));
+        linear(&deep, read);
         let deep = format!("echo {}x", "$(".repeat(50_000));
-        assert_eq!(split_segments_noted(&deep).1, Some(TOO_DEEP));
+        let (note, read) = noted_and_read(&deep);
+        assert_eq!(note, Some(TOO_DEEP));
+        linear(&deep, read);
+        // Unclosed `$((` look-aheads, each of which could read 4 KiB.
         let deep = format!("echo {}x", "$((".repeat(50_000));
-        let _ = split_segments_noted(&deep);
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(1),
-            "{:?}",
-            t.elapsed()
-        );
+        let (_, read) = noted_and_read(&deep);
+        linear(&deep, read);
     }
 
     #[test]
