@@ -58,6 +58,7 @@ mod collection;
 mod connect_cmd;
 mod deadline_scale;
 mod dev_ask;
+mod dev_park;
 mod dev_cmd;
 #[cfg(any(unix, windows))]
 mod doctor_cmd;
