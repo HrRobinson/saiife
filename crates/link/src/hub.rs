@@ -137,6 +137,30 @@
 //! queue. The hub never learns the pairing secret: it sees `S`, the
 //! `pair_id` and the confirmed `device_id`, nothing else.
 //!
+//! Activity (plan T-R1, contract 2026-12-09 §1.2; additive, still protocol
+//! v1: a hub that does not know the message drops it, as it names no
+//! session):
+//! - link → hub `{"t":"events","v":1,"from":F,"to":T,"items":[…],
+//!   "sig":b64u}`: the daemon's pending activity batch, fixed labels only.
+//!   The same outbox poll hands it over as `events: {id, msg}`; `msg` is the
+//!   whole text, signed by the machine key (domain
+//!   `saiife_wire::events::EVENTS_DOMAIN`) over `events_msg(nonce,
+//!   machine_id, items, F, T)` with this connection's nonce, and link sends
+//!   it as is (never re-serialised: the `items` bytes are what was signed),
+//!   once per batch id per connection (so a reconnect resends it, signed
+//!   over the new nonce). Only the link of a user who owns an active paired
+//!   device is given one.
+//! - hub → link `{"t":"events_ok","to":T}` (exactly these keys, `T` an
+//!   integer): the hub is done with the batch. Link reports it to the
+//!   daemon (`workspace.hub.events {batch, to}`, `batch` = the outbox's
+//!   `events.id`) only when `T` is the `to` of the batch it sent last on
+//!   this connection; any other `T` is ignored.
+//! - hub → link `{"t":"events_later","after":N}` (exactly these keys, `N`
+//!   an integer 1..=3600): retry after `N` s; reported as
+//!   `workspace.hub.events {batch, after}` for the batch sent last. Any
+//!   other shape (a float, a string, a missing or extra key) is dropped like
+//!   any message that names no session.
+//!
 //! Keepalive: a ping every `ws::PING_INTERVAL`; the connection is dropped
 //! as soon as no pong came for `ws::PONG_TIMEOUT` (a deadline, not checked
 //! only on the ping tick), on any WebSocket error, or when the hub closes,
@@ -148,8 +172,8 @@ use crate::ws::{Message, WsClient, PING_INTERVAL, PONG_TIMEOUT};
 use crate::{Daemon, HubConfig, HubOpts, LinkError, Rate};
 use rustls::pki_types::ServerName;
 use saiife_ipc::msg::{
-    OP_WORKSPACE_FRAME, OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_OUTBOX, OP_WORKSPACE_HUB_RELEASED,
-    OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE,
+    OP_WORKSPACE_FRAME, OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_EVENTS, OP_WORKSPACE_HUB_OUTBOX,
+    OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE,
 };
 use saiife_wire::b64;
 use saiife_wire::seal::{hub_hello_msg, Channel, MachineHandshake};
@@ -189,6 +213,8 @@ pub const WAKE_INTERVAL: Duration = Duration::from_secs(30);
 pub const OUTBOX_POLL: Duration = Duration::from_secs(2);
 /// The hub's answer to a `release`, byte for byte.
 pub const RELEASED_MSG: &str = r#"{"t":"released"}"#;
+/// `events_later`'s `after`, in seconds (contract 2026-12-09 §1.2).
+const EVENTS_LATER_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
 /// A write to the hub that takes longer drops the connection.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Answers of all sessions waiting to be written.
@@ -583,6 +609,10 @@ enum HubMsg {
     Close(String),
     /// `{"t":"released"}`: the hub took the machine's release.
     Released,
+    /// `{"t":"events_ok","to":T}`: the hub is done with the batch up to `T`.
+    EventsOk(u64),
+    /// `{"t":"events_later","after":N}`: resend the batch after `N` s.
+    EventsLater(u64),
 }
 
 /// `Err(Some(S))`: not a valid message, but it names session `S`.
@@ -590,8 +620,25 @@ fn parse_hub(s: &str) -> Result<HubMsg, Option<String>> {
     let Ok(Value::Object(m)) = serde_json::from_str::<Value>(s) else {
         return Err(None);
     };
-    if m.len() == 1 && m.get("t").and_then(Value::as_str) == Some("released") {
+    let t = m.get("t").and_then(Value::as_str);
+    if m.len() == 1 && t == Some("released") {
         return Ok(HubMsg::Released);
+    }
+    // Exactly two keys, the second an integer (`as_u64` is `None` for a
+    // float, a negative number or a string).
+    let int = |k: &str| m.get(k).and_then(Value::as_u64).filter(|_| m.len() == 2);
+    match t {
+        Some("events_ok") => {
+            if let Some(to) = int("to") {
+                return Ok(HubMsg::EventsOk(to));
+            }
+        }
+        Some("events_later") => {
+            if let Some(n) = int("after").filter(|n| EVENTS_LATER_SECS.contains(n)) {
+                return Ok(HubMsg::EventsLater(n));
+            }
+        }
+        _ => {}
     }
     let session = m.get("session").and_then(Value::as_str).map(str::to_string);
     let Some(sid) = session.clone() else {
@@ -677,12 +724,18 @@ async fn serve(
     )));
     // The id of the release sent on this connection, for the hub's answer.
     let release_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // The (batch id, `to`) of the activity batch sent last on this
+    // connection, for the hub's `events_ok` / `events_later`.
+    let events_sent: Arc<Mutex<Option<(u64, u64)>>> = Arc::new(Mutex::new(None));
     let _outbox = AbortOnDrop(tokio::spawn(poll_outbox(
         daemon.clone(),
         nonce,
         opts.outbox_poll,
         out_tx.clone(),
-        Arc::clone(&release_id),
+        Sent {
+            release_id: Arc::clone(&release_id),
+            events: Arc::clone(&events_sent),
+        },
     )));
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut gen: u64 = 0;
@@ -773,6 +826,14 @@ async fn serve(
                     });
                     Ok(())
                 }
+                Ok(m @ (HubMsg::EventsOk(_) | HubMsg::EventsLater(_))) => {
+                    // Only for the batch sent last on this connection.
+                    let sent = events_sent.lock().ok().and_then(|g| *g);
+                    if let Some((batch, key, n)) = events_report(sent, &m) {
+                        report_events(daemon, batch, key, n);
+                    }
+                    Ok(())
+                }
                 Err(Some(s)) => {
                     if sessions.remove(&s).is_some() {
                         send_json(&mut ws, close_msg(&s)).await
@@ -856,22 +917,73 @@ async fn poll_wakes(
     }
 }
 
-/// Asks the daemon every `every` for claims and a release to send on this
-/// connection (`workspace.hub.outbox`, signed over its `nonce`), and queues
-/// each once per connection: a claim per (session, offer), a release per
-/// release id. The id of the release sent last goes to `release_id`, for
-/// the hub's `released`. A daemon that does not answer sends nothing.
+/// The daemon report (batch, `to`|`after`, value) for the hub's activity
+/// answer `m`, given the (batch id, `to`) sent last on this connection: an
+/// `events_ok` counts only with that `to`; nothing before a batch was sent.
+fn events_report(sent: Option<(u64, u64)>, m: &HubMsg) -> Option<(u64, &'static str, u64)> {
+    let (batch, sent_to) = sent?;
+    match *m {
+        HubMsg::EventsOk(to) if to == sent_to => Some((batch, "to", to)),
+        HubMsg::EventsLater(after) => Some((batch, "after", after)),
+        _ => None,
+    }
+}
+
+/// Reports the hub's answer to activity batch `batch` (`key` = `to` or
+/// `after`) to the daemon, without blocking the connection. A refusal
+/// (`forbidden` for a user who owns no paired device) is one warning, never
+/// retried.
+fn report_events(daemon: &Daemon, batch: u64, key: &'static str, n: u64) {
+    let d = daemon.clone();
+    tokio::spawn(async move {
+        let mut a = Map::new();
+        a.insert("batch".into(), batch.into());
+        a.insert(key.into(), n.into());
+        if let Err(e) = d.call(OP_WORKSPACE_HUB_EVENTS, a).await {
+            eprintln!(
+                "saiife: warning: workspace hub: the hub's activity answer could not be \
+                 noted: {}",
+                daemon_err(e)
+            );
+        }
+    });
+}
+
+/// What the outbox poller shares with its connection: the id of the
+/// release and the (batch id, `to`) of the activity batch sent last.
+struct Sent {
+    release_id: Arc<Mutex<Option<String>>>,
+    events: Arc<Mutex<Option<(u64, u64)>>>,
+}
+
+/// Activity batches sent on one connection.
+#[derive(Debug, Default)]
+struct EventsSent {
+    /// Every batch id sent on this connection (each goes once).
+    ids: HashSet<u64>,
+    /// The (batch id, `to`) of the one sent last.
+    last: Option<(u64, u64)>,
+}
+
+/// Asks the daemon every `every` for claims, a release and an activity
+/// batch to send on this connection (`workspace.hub.outbox`, signed over
+/// its `nonce`), and queues each once per connection: a claim per
+/// (session, offer), a release per release id, a batch per batch id. The
+/// id of the release sent last goes to `shared.release_id`, for the hub's
+/// `released`; the batch sent last to `shared.events`, for `events_ok` and
+/// `events_later`. A daemon that does not answer sends nothing.
 async fn poll_outbox(
     daemon: Daemon,
     nonce: Vec<u8>,
     every: Duration,
     out: mpsc::Sender<Out>,
-    release_id: Arc<Mutex<Option<String>>>,
+    shared: Sent,
 ) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut sent: HashSet<(String, String)> = HashSet::new();
     let mut release_sent: Option<String> = None;
+    let mut events_sent = EventsSent::default();
     loop {
         tick.tick().await;
         let mut a = Map::new();
@@ -879,9 +991,16 @@ async fn poll_outbox(
         let Ok(ans) = daemon.call(OP_WORKSPACE_HUB_OUTBOX, a).await else {
             continue;
         };
-        let msgs = outbox_messages(&ans, &mut sent, &mut release_sent);
-        if let Ok(mut g) = release_id.lock() {
+        let mut msgs = outbox_messages(&ans, &mut sent, &mut release_sent);
+        if let Ok(mut g) = shared.release_id.lock() {
             g.clone_from(&release_sent);
+        }
+        if let Some(msg) = outbox_events(&ans, &mut events_sent) {
+            // Noted before it is queued: an answer cannot outrun it.
+            if let Ok(mut g) = shared.events.lock() {
+                *g = events_sent.last;
+            }
+            msgs.push(msg);
         }
         for msg in msgs {
             if out.send(Out::Text(msg)).await.is_err() {
@@ -931,6 +1050,29 @@ fn outbox_messages(
         }
     }
     v
+}
+
+/// The outbox's activity batch (`events: {id, msg}`), as is, if its id was
+/// not sent on this connection yet. Its `to` is read from `msg` (never
+/// re-serialised: its `items` bytes are what the machine signed); a `msg`
+/// that is not an `events` text with an integer `to` is not sent.
+fn outbox_events(ans: &Map<String, Value>, sent: &mut EventsSent) -> Option<String> {
+    let ev = ans.get("events")?.as_object()?;
+    let id = ev.get("id")?.as_u64()?;
+    let msg = ev.get("msg")?.as_str()?;
+    if sent.ids.contains(&id) {
+        return None;
+    }
+    let Ok(Value::Object(m)) = serde_json::from_str::<Value>(msg) else {
+        return None;
+    };
+    if m.get("t").and_then(Value::as_str) != Some("events") {
+        return None;
+    }
+    let to = m.get("to")?.as_u64()?;
+    sent.ids.insert(id);
+    sent.last = Some((id, to));
+    Some(msg.to_string())
 }
 
 /// Why a session closed (never sent; the hub only learns `close`).
@@ -1220,6 +1362,124 @@ mod tests {
         assert!(matches!(parse_hub("nope"), Err(None)));
         assert!(matches!(parse_hub(RELEASED_MSG), Ok(HubMsg::Released)));
         assert!(matches!(parse_hub(r#"{"t":"released","x":1}"#), Err(None)));
+        // Activity answers: exact key sets, integers only.
+        assert!(matches!(
+            parse_hub(r#"{"t":"events_ok","to":180}"#),
+            Ok(HubMsg::EventsOk(180))
+        ));
+        assert!(matches!(
+            parse_hub(r#"{"t":"events_ok","to":0}"#),
+            Ok(HubMsg::EventsOk(0))
+        ));
+        assert!(matches!(
+            parse_hub(r#"{"t":"events_later","after":1}"#),
+            Ok(HubMsg::EventsLater(1))
+        ));
+        assert!(matches!(
+            parse_hub(r#"{"t":"events_later","after":3600}"#),
+            Ok(HubMsg::EventsLater(3600))
+        ));
+        for bad in [
+            r#"{"t":"events_ok","to":180.0}"#,
+            r#"{"t":"events_ok","to":1.5}"#,
+            r#"{"t":"events_ok","to":"180"}"#,
+            r#"{"t":"events_ok","to":-1}"#,
+            r#"{"t":"events_ok","to":null}"#,
+            r#"{"t":"events_ok","to":180,"x":1}"#,
+            r#"{"t":"events_ok","after":5}"#,
+            r#"{"t":"events_ok"}"#,
+            r#"{"t":"events_later","after":0}"#,
+            r#"{"t":"events_later","after":3601}"#,
+            r#"{"t":"events_later","after":30.0}"#,
+            r#"{"t":"events_later","after":"30"}"#,
+            r#"{"t":"events_later","after":30,"to":5}"#,
+            r#"{"t":"events_later","to":30}"#,
+            r#"{"t":"events_later"}"#,
+            r#"{"to":180}"#,
+        ] {
+            assert!(matches!(parse_hub(bad), Err(None)), "{bad}");
+        }
+        // One that names a session keeps today's rule: it closes it.
+        assert!(matches!(
+            parse_hub(r#"{"t":"events_ok","to":1,"session":"a"}"#),
+            Err(Some(s)) if s == "a"
+        ));
+    }
+
+    #[test]
+    fn events_answers_count_only_for_the_batch_sent_last() {
+        // Nothing sent on this connection: nothing reported.
+        assert_eq!(events_report(None, &HubMsg::EventsOk(9)), None);
+        assert_eq!(events_report(None, &HubMsg::EventsLater(30)), None);
+        let sent = Some((4, 9));
+        assert_eq!(
+            events_report(sent, &HubMsg::EventsOk(9)),
+            Some((4, "to", 9))
+        );
+        // Another `to` (an older or a forged batch): ignored.
+        assert_eq!(events_report(sent, &HubMsg::EventsOk(8)), None);
+        assert_eq!(events_report(sent, &HubMsg::EventsOk(10)), None);
+        assert_eq!(
+            events_report(sent, &HubMsg::EventsLater(30)),
+            Some((4, "after", 30))
+        );
+        assert_eq!(events_report(sent, &HubMsg::Released), None);
+    }
+
+    #[test]
+    fn outbox_events_go_once_per_connection() {
+        let msg = |to: u64| {
+            format!(
+                r#"{{"t":"events","v":1,"from":3,"to":{to},"items":[{{"kind":"lockdown","at":1765280000,"count":1,"attrs":{{"on":true}}}}],"sig":"SIG"}}"#
+            )
+        };
+        let ans = |events: Value| json!({"claims": [], "release": null, "events": events});
+        let ev = |id: u64, to: u64| json!({"id": id, "msg": msg(to)});
+        let go = |a: Value, s: &mut EventsSent| outbox_events(a.as_object().unwrap(), s);
+        let mut s = EventsSent::default();
+        // Nothing pending: nothing sent, nothing noted.
+        assert_eq!(go(ans(Value::Null), &mut s), None);
+        assert_eq!(go(json!({"claims": []}), &mut s), None);
+        assert_eq!(s.last, None);
+        // Sent byte for byte, its (id, to) noted.
+        assert_eq!(go(ans(ev(1, 9)), &mut s).as_deref(), Some(msg(9).as_str()));
+        assert_eq!(s.last, Some((1, 9)));
+        // The same id again (a fresh signature from the next poll): not sent.
+        assert_eq!(go(ans(ev(1, 9)), &mut s), None);
+        // The outbox no longer offers it: nothing, and the last stays noted
+        // for a late answer.
+        assert_eq!(go(ans(Value::Null), &mut s), None);
+        assert_eq!(s.last, Some((1, 9)));
+        // A newer batch goes and becomes the last.
+        assert_eq!(
+            go(ans(ev(2, 12)), &mut s).as_deref(),
+            Some(msg(12).as_str())
+        );
+        assert_eq!(s.last, Some((2, 12)));
+        // An older id offered again is still not resent on this connection.
+        assert_eq!(go(ans(ev(1, 9)), &mut s), None);
+        assert_eq!(s.last, Some((2, 12)));
+        // Malformed: no id, a float id, a msg that is no events text or has
+        // no integer `to`: not sent, and the last is kept.
+        for bad in [
+            json!({"msg": msg(20)}),
+            json!({"id": 3.0, "msg": msg(20)}),
+            json!({"id": 3, "msg": 5}),
+            json!({"id": 3, "msg": "nope"}),
+            json!({"id": 3, "msg": r#"{"t":"claim","to":20}"#}),
+            json!({"id": 3, "msg": r#"{"t":"events","to":20.5}"#}),
+            json!("x"),
+        ] {
+            assert_eq!(go(ans(bad.clone()), &mut s), None, "{bad}");
+        }
+        assert_eq!(s.last, Some((2, 12)));
+        // A new connection (fresh state) sends id 2 again, once.
+        let mut s2 = EventsSent::default();
+        assert_eq!(
+            go(ans(ev(2, 12)), &mut s2).as_deref(),
+            Some(msg(12).as_str())
+        );
+        assert_eq!(go(ans(ev(2, 12)), &mut s2), None);
     }
 
     #[test]
