@@ -4,6 +4,18 @@
 //! Env knobs: FAKE_CH_IGNORE_POWER=1, FAKE_CH_HANG=1, FAKE_CH_EXIT_AT_START=<code>,
 //! FAKE_CH_SAYS_SHUTDOWN=1 (alive, but vm.info answers Shutdown and neither
 //! the power button nor vmm.shutdown ends it: a lying VMM).
+//!
+//! Calculator VMs (plan 53): FAKE_CH_CALC_GUEST=<exe> binds the `--vsock`
+//! socket, answers `CONNECT 1100\n` with `OK 1\n` and runs
+//! `<exe> __calc-guest --stdio --data <the readonly --disk path>` on that
+//! connection; any other port is refused (closed, nothing written). Knobs
+//! on top (each serves `PING` only, through the guest): FAKE_CH_CALC_PONG_BUMP=1
+//! (`PING` answers the guest's Pong with `calc_job_version + 1`: a stale
+//! image; a `JOB` is closed unanswered); FAKE_CH_CALC_HANG_JOB=1 (from the
+//! first `JOB` on, the guest answers nothing at all: a wedged VM). A
+//! calculator VM exits when the process that launched it is gone (tests
+//! never leave one behind). FAKE_CH_STDERR=<text> prints the text to stderr
+//! (ch.log) at start.
 
 #[cfg(unix)]
 mod imp {
@@ -395,6 +407,140 @@ mod imp {
         }
     }
 
+    /// The calculator guest a FAKE_CH_CALC_GUEST VM runs per connection.
+    struct CalcGuest {
+        exe: PathBuf,
+        data: PathBuf,
+        bump: bool,
+        hang: bool,
+        hung: std::sync::atomic::AtomicBool,
+    }
+
+    /// The vsock multiplexer of a calculator VM: `CONNECT <port>\n`, then
+    /// the guest on port 1100 only.
+    fn serve_vsock(listener: UnixListener, g: Arc<CalcGuest>) {
+        for conn in listener.incoming().flatten() {
+            let g = Arc::clone(&g);
+            std::thread::spawn(move || vsock_conn(conn, &g));
+        }
+    }
+
+    /// One line of at most `max` bytes before the newline, read a byte at
+    /// a time (nothing after it is consumed).
+    fn read_line_raw(s: &mut UnixStream, max: usize) -> Option<String> {
+        let mut line = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            if s.read(&mut b).ok()? == 0 {
+                return None;
+            }
+            if b[0] == b'\n' {
+                return String::from_utf8(line).ok();
+            }
+            if line.len() == max {
+                return None;
+            }
+            line.push(b[0]);
+        }
+    }
+
+    /// Holds the connection open, answering nothing, until the host goes.
+    fn hold(mut s: UnixStream) {
+        let mut buf = [0u8; 4096];
+        while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+    }
+
+    fn guest_cmd(g: &CalcGuest) -> std::process::Command {
+        let mut c = std::process::Command::new(&g.exe);
+        c.arg("__calc-guest")
+            .arg("--stdio")
+            .arg("--data")
+            .arg(&g.data);
+        c
+    }
+
+    fn vsock_conn(mut s: UnixStream, g: &CalcGuest) {
+        use std::process::Stdio;
+        use std::sync::atomic::Ordering;
+        let Some(line) = read_line_raw(&mut s, 32) else {
+            return;
+        };
+        if line != "CONNECT 1100" {
+            return;
+        }
+        if g.hung.load(Ordering::SeqCst) {
+            return hold(s);
+        }
+        if s.write_all(b"OK 1\n").is_err() {
+            return;
+        }
+        if !g.bump && !g.hang {
+            // The guest gets the connection itself, as stdin and stdout.
+            let (Ok(r), Ok(w)) = (s.try_clone(), s.try_clone()) else {
+                return;
+            };
+            drop(s);
+            let r: std::os::fd::OwnedFd = r.into();
+            let w: std::os::fd::OwnedFd = w.into();
+            if let Ok(mut c) = guest_cmd(g)
+                .stdin(Stdio::from(r))
+                .stdout(Stdio::from(w))
+                .spawn()
+            {
+                let _ = c.wait();
+            }
+            return;
+        }
+        let Some(req) = read_line_raw(&mut s, 8) else {
+            return;
+        };
+        if req == "JOB" && g.hang {
+            g.hung.store(true, Ordering::SeqCst);
+            return hold(s);
+        }
+        if req != "PING" {
+            // A stale guest never gets a job (the host stops it at PING).
+            return;
+        }
+        let Ok(mut c) = guest_cmd(g)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        let (Some(mut cin), Some(mut cout)) = (c.stdin.take(), c.stdout.take()) else {
+            return;
+        };
+        let _ = cin.write_all(b"PING\n");
+        drop(cin);
+        let mut out = Vec::new();
+        let _ = cout.read_to_end(&mut out);
+        let _ = c.wait();
+        if g.bump && out.len() >= 4 {
+            let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&out[4..]) else {
+                return;
+            };
+            let n = v["calc_job_version"].as_u64().unwrap_or(0);
+            v["calc_job_version"] = (n + 1).into();
+            let body = v.to_string().into_bytes();
+            out = (body.len() as u32).to_be_bytes().to_vec();
+            out.extend(body);
+        }
+        let _ = s.write_all(&out);
+    }
+
+    /// The `--vsock` socket and the read-only data disk of a calculator VM.
+    fn calc_paths(p: &Parsed) -> Option<(PathBuf, PathBuf)> {
+        let sock = p.one("--vsock").and_then(|v| opt(v, "socket"))?;
+        let data = p
+            .many("--disk")
+            .into_iter()
+            .find(|d| opt(d, "readonly") == Some("on"))
+            .and_then(|d| opt(&d, "path").map(PathBuf::from))?;
+        Some((PathBuf::from(sock), data))
+    }
+
     pub fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let parsed = match parse(&args) {
@@ -415,6 +561,9 @@ mod imp {
             let lines: String = args.iter().map(|a| json_str(a) + "\n").collect();
             let _ = std::fs::write(dir.join("fake-ch.argv"), lines);
         }
+        if let Some(t) = std::env::var_os("FAKE_CH_STDERR") {
+            eprintln!("{}", t.to_string_lossy());
+        }
         if let Some(code) = std::env::var("FAKE_CH_EXIT_AT_START")
             .ok()
             .and_then(|c| c.parse::<i32>().ok())
@@ -429,6 +578,32 @@ mod imp {
                 std::process::exit(1);
             }
         };
+        if let Some(exe) = std::env::var_os("FAKE_CH_CALC_GUEST").filter(|e| !e.is_empty()) {
+            if let Some((vsock, data)) = calc_paths(&parsed) {
+                let _ = std::fs::remove_file(&vsock);
+                match UnixListener::bind(&vsock) {
+                    Ok(l) => {
+                        let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+                        let g = Arc::new(CalcGuest {
+                            exe: PathBuf::from(exe),
+                            data,
+                            bump: on("FAKE_CH_CALC_PONG_BUMP"),
+                            hang: on("FAKE_CH_CALC_HANG_JOB"),
+                            hung: std::sync::atomic::AtomicBool::new(false),
+                        });
+                        std::thread::spawn(move || serve_vsock(l, g));
+                        let parent = std::os::unix::process::parent_id();
+                        std::thread::spawn(move || loop {
+                            std::thread::sleep(Duration::from_millis(500));
+                            if std::os::unix::process::parent_id() != parent {
+                                std::process::exit(0);
+                            }
+                        });
+                    }
+                    Err(e) => eprintln!("saiife-fake-ch: bind {}: {e}", vsock.display()),
+                }
+            }
+        }
         let hang = std::env::var("FAKE_CH_HANG").is_ok_and(|v| v == "1");
         let sh = Arc::new(Shared {
             paused: Mutex::new(restore),

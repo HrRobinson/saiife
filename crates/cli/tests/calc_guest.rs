@@ -53,6 +53,7 @@ fn job(snapshot: &Path, real: &Path) -> CalcJob {
         checks: vec![],
         params: vec![p],
         caps: Default::default(),
+        mask_identifiers: false,
     }
 }
 
@@ -120,6 +121,15 @@ fn answer(out: &[u8]) -> CalcAnswer {
     let mut r = out;
     let a: CalcAnswer = read_frame(&mut r, MAX_ANSWER_BYTES).unwrap();
     assert!(r.is_empty(), "one answer frame only");
+    a
+}
+
+/// The answer with `ResultSet::ms` zeroed: `ms` is the run's wall-clock
+/// time, so two runs of the same job differ there and nowhere else.
+fn without_ms(mut a: CalcAnswer) -> CalcAnswer {
+    if let CalcAnswer::Ok { result, .. } = &mut a {
+        result.ms = 0;
+    }
     a
 }
 
@@ -209,7 +219,8 @@ fn job_runs_in_a_child() {
     let j = job(Path::new(GUEST_SNAPSHOT), &snap);
     let out = guest(&snap, d.path(), None).exchange(&job_bytes(&j));
     let got = answer(&out);
-    assert_eq!(got, direct);
+    // `ms` is each run's own wall-clock time; everything else must match.
+    assert_eq!(without_ms(got.clone()), without_ms(direct));
     if matches!(got, CalcAnswer::Ok { .. }) {
         eprintln!("job_runs_in_a_child: ran a method");
     } else {

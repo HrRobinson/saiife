@@ -27,7 +27,7 @@ use super::{keys, private_dir, write_private, Blind, DatasetState, LiveHandles, 
 use crate::ops::{Conn, Ctx};
 use saiife_ipc::msg::ErrorCode;
 use saiife_ipc::peer::PeerCred;
-use saiife_policy::blind::{BlindDataset, BlindSource};
+use saiife_policy::blind::{BlindDataset, BlindSource, CalcMode};
 use saiife_shield::dataset::{
     finish, load_manifest, propose, stage_snapshot, DatasetDir, Manifest, Proposal,
     MANIFEST_VERSION,
@@ -39,7 +39,7 @@ use saiife_shield::methods::MethodStore;
 use saiife_shield::ner::{DetectError, NameDetector, SpanLabel};
 use saiife_shield::public::{PublicValues, NO_IDENTIFIER};
 use saiife_shield::schema::{
-    rows_band, ColType, ColumnClass, ColumnInfo, DatasetName, EntitySpec, KeyJoin, Schema,
+    rows_band, ColType, ColumnClass, ColumnInfo, DatasetName, EntitySpec, KeyJoin, RowKey, Schema,
     TableInfo,
 };
 use saiife_shield::source::{CsvSource, RowSource, SqliteSource, XlsxSource, MAX_FILE_BYTES};
@@ -224,11 +224,22 @@ fn schema_for(
         .collect();
     joins.sort();
     joins.dedup();
+    let mut row_keys: Vec<RowKey> = cfg
+        .keys
+        .iter()
+        .map(|k| RowKey {
+            table: k.table.clone(),
+            column: k.column.clone(),
+        })
+        .collect();
+    row_keys.sort();
+    row_keys.dedup();
     let schema = Schema {
         dataset: name.clone(),
         tables,
         entities,
         joins,
+        row_keys,
     };
     (schema, warnings, applied)
 }
@@ -1513,6 +1524,15 @@ pub async fn refresh(
         first: !guard.had_live(),
         started,
     };
+    // Plan 53 T4: a dataset with a running box gets one for the new build,
+    // unless `[blind.calc] mode` is "process" (a leftover box warms none).
+    let warm = super::calc::calc_mode(ctx) != CalcMode::Process
+        && ctx
+            .blind
+            .calcboxes
+            .status()
+            .iter()
+            .any(|b| b.dataset == name.as_str() && b.state == "running");
     let task_ctx = Arc::clone(ctx);
     let h = tokio::spawn(async move {
         let ctx = task_ctx;
@@ -1536,12 +1556,28 @@ pub async fn refresh(
             ctx.blind.set_build_error(&name, Some(r.text.clone()));
         }
         let why = end_build(guard, &name, res).err().map(|r| r.text);
+        if warm && why.is_none() {
+            prewarm(&ctx, &name);
+        }
         ctx.blind.set_build_error(&name, why);
     });
     ctx.blind.track_build(h);
     let mut a = Map::new();
     a.insert("started".into(), Value::Bool(true));
     Ok(Value::Object(a))
+}
+
+/// Starts the calculator box of `name`'s live build in the background
+/// (plan 53 T4): never awaited; a failure leaves only the box records.
+fn prewarm(ctx: &Arc<Ctx>, name: &DatasetName) {
+    let Ok(snap) = live_snapshot(ctx, name) else {
+        return;
+    };
+    let ctx = Arc::clone(ctx);
+    tokio::spawn(async move {
+        let boxes = &ctx.blind.calcboxes;
+        boxes.prewarm(&ctx, &snap.dataset, snap.held()).await;
+    });
 }
 
 /// The snapshot from `input`, then the build (blocking).
@@ -1651,16 +1687,20 @@ pub(crate) async fn rm_as(
     )));
     keys::shred(ctx, &name).map_err(|e| e.refusal(&name))?;
     let root = dir.root.clone();
-    tokio::task::spawn_blocking(move || {
+    let removed = tokio::task::spawn_blocking(move || {
         remove_entry(&root)?;
         match root.parent() {
             Some(p) => crate::fsx::sync_dir(p),
             None => Ok(()),
         }
     })
-    .await
-    .map_err(join_err)?
-    .map_err(|e| unavailable(format!("could not remove {name}: {e}")))?;
+    .await;
+    // Plan 53 T4: the calculator boxes stop and their data images go
+    // before the answer, whether or not the dir went.
+    ctx.blind.calcboxes.forget(ctx, &name).await;
+    removed
+        .map_err(join_err)?
+        .map_err(|e| unavailable(format!("could not remove {name}: {e}")))?;
     guard.done(DatasetState::Absent);
     ctx.blind.set_build_error(&name, None);
     a.insert("removed".into(), Value::Bool(true));

@@ -119,6 +119,7 @@ fn tag_param(i: usize, tag: &str, schema: &Schema) -> Result<Param, MethodError>
             "percent" => ParamType::Percent,
             "date" => ParamType::Date,
             "date_range" => ParamType::DateRange,
+            "phrase" => ParamType::Phrase,
             _ => return Err(bad()),
         }
     };
@@ -345,6 +346,7 @@ mod tests {
                 word_da: "kunde".into(),
             }],
             joins: vec![],
+            row_keys: vec![],
         }
     }
 

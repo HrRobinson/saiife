@@ -1530,3 +1530,141 @@ fn policy_number_locale() {
         blind_hash(&format!("version = 2\n{BLIND_CRM}number_locale = \"da\"\n"))
     );
 }
+
+/// Plan 51 T1 (R51-1): `keys = [{ table, column }]` declares row keys; an
+/// empty field is refused, an unknown field fails to parse, and absent keys
+/// leave the hash where it was.
+#[test]
+fn blind_keys_parse() {
+    let with =
+        format!("version = 2\n{BLIND_CRM}keys = [{{ table = \"invoices\", column = \"id\" }}]\n");
+    let (_d, cfg) = etc(&with, &[]);
+    let p = load_system(&cfg).unwrap();
+    let k = &p.config.blind.dataset[0].keys;
+    assert_eq!(k.len(), 1);
+    assert_eq!(
+        (k[0].table.as_str(), k[0].column.as_str()),
+        ("invoices", "id")
+    );
+    for bad in [
+        "keys = [{ table = \"\", column = \"id\" }]",
+        "keys = [{ table = \"invoices\", column = \"\" }]",
+    ] {
+        let e = blind_err(&format!("version = 2\n{BLIND_CRM}{bad}\n"), &[]);
+        assert!(e.contains("a key needs table and column"), "{e}");
+    }
+    let e = blind_err(
+        &format!(
+            "version = 2\n{BLIND_CRM}keys = [{{ table = \"invoices\", column = \"id\", x = 1 }}]\n"
+        ),
+        &[],
+    );
+    assert!(e.contains("unknown field"), "{e}");
+    // Absent: out of the serialised form, so the hash is the old one.
+    let (_d, cfg) = etc(&format!("version = 2\n{BLIND_CRM}"), &[]);
+    let p = load_system(&cfg).unwrap();
+    assert!(p.config.blind.dataset[0].keys.is_empty());
+    let v = saiife_policy::effective_policy(&p.config, &[], None, None);
+    let ds = serde_json::to_string(&v["system"]["blind"]).unwrap();
+    assert!(!ds.contains("keys"), "{ds}");
+    assert_ne!(
+        blind_hash(&format!("version = 2\n{BLIND_CRM}")),
+        blind_hash(&with)
+    );
+}
+
+/// Plan 53 T1: `[blind.calc]` defaults, ranges and hash stability.
+#[test]
+fn calc_defaults() {
+    use saiife_policy::blind::{CalcCfg, CalcMode};
+    let c = CalcCfg::default();
+    assert_eq!(c.mode(), CalcMode::Auto);
+    assert_eq!(c.vcpus(), 2);
+    assert_eq!(c.mem_mib(), 2048);
+    assert_eq!(c.idle(), Duration::from_secs(15 * 60));
+    assert_eq!(c.max_boxes(), 4);
+    assert!(c.keys().is_empty());
+    let (_d, cfg) = etc(
+        "version = 2\n[blind.calc]\nmode = \"box\"\nimage_keys = [\"0a0b0c0d0e0f0a0b0c0d0e0f0a0b0c0d0e0f0a0b0c0d0e0f0a0b0c0d0e0f0a0b\"]\n",
+        &[],
+    );
+    let c = load_system(&cfg).unwrap().config.blind.calc.unwrap();
+    assert_eq!(c.mode(), CalcMode::Box);
+    assert_eq!(c.keys()[0][..3], [0x0a, 0x0b, 0x0c]);
+    assert_eq!(c.keys()[0].len(), 32);
+}
+
+#[test]
+fn calc_ranges() {
+    let ok = |c: &str| {
+        let (_d, cfg) = etc(c, &[]);
+        load_system(&cfg).map(|_| ())
+    };
+    let h = "ab".repeat(32);
+    for (key, lo, hi) in [
+        ("vcpus", 1u32, 2u32),
+        ("mem_mib", 1024, 4096),
+        ("idle_minutes", 1, 240),
+        ("max_boxes", 1, 16),
+    ] {
+        for v in [lo, hi] {
+            ok(&format!("version = 2\n[blind.calc]\n{key} = {v}\n")).unwrap();
+        }
+        for v in [lo - 1, hi + 1] {
+            let e = blind_err(&format!("version = 2\n[blind.calc]\n{key} = {v}\n"), &[]);
+            assert!(
+                e.contains(&format!("[blind.calc] {key} must be {lo}..={hi}")),
+                "{e}"
+            );
+        }
+    }
+    ok(&format!(
+        "version = 2\n[blind.calc]\nimage = \"base-{h}\"\n"
+    ))
+    .unwrap();
+    for (line, key) in [
+        ("mode = \"fast\"", "mode"),
+        ("image = \"base-xyz-secret\"", "image"),
+        (&format!("image = \"base-{}\"", "A".repeat(64)), "image"),
+        ("image_keys = [\"nothex-secret\"]", "image_keys"),
+        (
+            &format!("image_keys = [\"{h}\", \"{}\"]", "g".repeat(64)),
+            "image_keys",
+        ),
+    ] {
+        let e = blind_err(&format!("version = 2\n[blind.calc]\n{line}\n"), &[]);
+        assert!(e.contains(&format!("[blind.calc] {key}")), "{e}");
+        assert!(!e.contains("secret") && !e.contains("fast"), "{e}");
+    }
+    let e = blind_err("version = 2\n[blind.calc]\nbogus = 1\n", &[]);
+    assert!(e.contains("bogus"), "{e}");
+}
+
+#[test]
+fn calc_absent_keeps_policy_hash() {
+    use saiife_policy::effective_policy;
+    let (_d, cfg) = etc("version = 2\n", &[]);
+    let p = load_system(&cfg).unwrap();
+    assert!(p.config.blind.calc.is_none() && p.config.blind.is_default());
+    let v = effective_policy(&p.config, &[], None, None);
+    assert!(v["system"].get("blind").is_none());
+    assert_ne!(
+        blind_hash("version = 2\n"),
+        blind_hash("version = 2\n[blind.calc]\nmode = \"box\"\n")
+    );
+}
+
+#[test]
+fn calc_in_dropin_merges_once() {
+    let (_d, cfg) = etc(
+        "version = 2\n",
+        &[("c.toml", "[blind.calc]\nmax_boxes = 2\n")],
+    );
+    let c = load_system(&cfg).unwrap().config.blind.calc.unwrap();
+    assert_eq!(c.max_boxes(), 2);
+    let e = blind_err(
+        "version = 2\n[blind.calc]\nmax_boxes = 3\n",
+        &[("c.toml", "[blind.calc]\nmax_boxes = 2\n")],
+    );
+    assert!(e.contains("blind.calc is already set"), "{e}");
+}

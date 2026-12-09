@@ -21,8 +21,9 @@ pub const MAX_JOB_BYTES: usize = 1024 * 1024;
 /// The largest answer frame the calculator writes (and the daemon reads).
 pub const MAX_ANSWER_BYTES: usize = 64 * 1024 * 1024;
 
-/// The job format this calculator runs.
-pub const CALC_JOB_VERSION: u32 = 1;
+/// The job format this calculator runs. 2 (plan 49 T6): a job's params
+/// may carry `Bound::Phrase`; a calculator of version 1 refuses the job.
+pub const CALC_JOB_VERSION: u32 = 2;
 /// Debug builds only: the confinement probe (tries to read `/etc/passwd`,
 /// open a TCP socket, write `$TMPDIR/x`, exec `/bin/true`, then read the
 /// snapshot as a control) instead of a method. Release calculators refuse it
@@ -60,6 +61,17 @@ pub struct CalcJob {
     pub checks: Vec<SelfCheck>,
     pub params: Vec<Param>,
     pub caps: Caps,
+    /// Plan 49 R49-6 (owner decision D1): re-validate with masked identifier
+    /// outputs ([`crate::sql::ValidateOpts::mask_identifiers`]); the caller
+    /// sets it only after its strict validation said `identifier_output`.
+    /// Left out of the frame when false, so a strict job's frame is as
+    /// before.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mask_identifiers: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// What the calculator's sandbox gave it (the daemon reports it).
@@ -128,6 +140,14 @@ pub fn read_frame<T: DeserializeOwned>(r: &mut dyn Read, max: usize) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan 49 T6: jobs carry `Bound::Phrase` from version 2 on.
+    #[test]
+    fn job_version_is_pinned() {
+        assert_eq!(CALC_JOB_VERSION, 2);
+        let b = serde_json::to_string(&crate::schema::Bound::Phrase("x".into())).unwrap();
+        assert_eq!(b, r#"{"phrase":"x"}"#);
+    }
 
     #[test]
     fn frames_round_trip_and_bound() {

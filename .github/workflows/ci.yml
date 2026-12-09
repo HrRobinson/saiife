@@ -107,6 +107,21 @@ jobs:
         env:
           SAIIFE_TEST_TMP: ${{ runner.temp }}/s
           TMPDIR: ${{ runner.temp }}
+      # The Data Shield calculator box (plan 53): `calc-box` stays off in every
+      # release workflow until the owner's hardware smoke passes (D53-1), so
+      # only CI builds it. blind_calcbox boots saiife-fake-ch, whose guest is
+      # the debug `saiife __calc-guest`.
+      - name: calculator box (calc-box, fake VM)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          cargo clippy -p saiife-daemon --features calc-box --all-targets -- -D warnings
+          cargo build -p saiife-boxhost --features fake --bin saiife-fake-ch
+          cargo build -p saiife --bin saiife
+          cargo test -p saiife-daemon --features calc-box --test blind_calcbox
+        env:
+          SAIIFE_TEST_TMP: ${{ runner.temp }}/s
+          TMPDIR: ${{ runner.temp }}
       # The co-signer's macOS asker reads XNU's private pcblist_n layout (plan 21, D4):
       # its live test, on its own line, so a macOS that changes the layout is named here.
       - name: pcblist_n layout (live)

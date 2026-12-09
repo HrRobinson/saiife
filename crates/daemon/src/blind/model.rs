@@ -74,9 +74,11 @@ schema. Rules:
 - Refer to every specific value only through its parameter :pN. The only literals you may write \
 are the public values listed in the schema, numbers in LIMIT, and strftime/date format strings \
 and modifiers.
+- A parameter of type phrase may only appear as the WHERE condition t.c LIKE :pN on a free_text \
+column: write no ESCAPE and no pattern (saiife binds it as a contains-match).
 - One statement; SELECT only; at most two non-recursive WITH blocks; at most four INNER JOINs, \
-each ON an equality of a key pair the schema's joins declare (entity.key = table.column); no \
-CASE, no COALESCE, no CAST, no OFFSET.
+each ON an equality of a key pair the schema's joins declare (key table.key = table.column); no \
+CASE, no CAST, no OFFSET.
 - Subqueries only in these forms, never nested, and counted with the joins (at most four in all): \
 a WHERE condition [NOT] EXISTS (SELECT * FROM t WHERE t.a = o.b AND ...), where t.a = o.b is a \
 declared key pair between t and a table o of the enclosing query and the other conditions name \
@@ -88,6 +90,14 @@ whose only outputs are ratios (SELECT COUNT(*) FROM t WHERE ...) / (SELECT COUNT
 share, with / only. In a scalar subquery write the bare aggregate with no AS alias. No other \
 LEFT JOIN, no NOT EXISTS from a row to its parent table, no IN (SELECT ...), no other subquery \
 in the SELECT list, none in FROM.
+- For an amount still owed or open (an amount less what was paid against it, where some rows may \
+have no payment): WITH x AS (SELECT c.fk AS fk, SUM(c.amount) AS paid FROM child c [WHERE \
+conditions on c] GROUP BY c.fk) SELECT SUM(p.amount) - COALESCE(SUM(x.paid), 0) AS owed FROM \
+parent p ... LEFT JOIN x ON x.fk = p.key ..., where p.key = child.fk is a declared key pair with \
+p.key its key side; x is used nowhere else; the amount and the paid sum come from p and x only. \
+When the question pins one entity that is joined directly to p, the amount may be written \
+COALESCE(SUM(p.amount), 0), so a pinned entity whose rows are all paid gets 0. No other \
+COALESCE, no other LEFT JOIN, never join the child table directly.
 - Output aggregates or grouped columns. Never output an identifier-class column; you may count \
 it.
 - Name every output column with AS.

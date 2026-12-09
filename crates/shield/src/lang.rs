@@ -882,6 +882,12 @@ fn month_range(y: u32, m: u32, months: u32) -> Literal {
     }
 }
 
+/// A month name or abbreviation of either language (`januar`, `may`,
+/// `dec`), lower case: a period VALUE word (plan 49 T9a review M1).
+pub(crate) fn is_month_word(w: &str) -> bool {
+    MONTHS.iter().chain(MONTH_ABBR).any(|(n, _)| *n == w)
+}
+
 fn month_at(text: &str, i: usize) -> Option<(usize, u32)> {
     let (ws, we) = word_at(text, i)?;
     let w = text[ws..we].to_lowercase();

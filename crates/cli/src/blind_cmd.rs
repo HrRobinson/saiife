@@ -102,6 +102,33 @@ pub enum BlindAction {
         #[command(subcommand)]
         action: admin::DataAction,
     },
+    /// Your own Data Shield preferences.
+    Prefs {
+        #[command(subcommand)]
+        action: PrefsAction,
+    },
+    /// Show one hidden value ([hidden A]) of your own answer, here only:
+    /// one touch on your key per value (blind:show), recorded without the
+    /// value. An answer is kept 10 minutes.
+    Reveal {
+        /// The ask id the answer printed.
+        ask: String,
+        /// The hidden value's letter: A, B, ...
+        label: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PrefsAction {
+    /// How an ambiguous number like 10.000 or 10,000 is read in a
+    /// dataset's questions: da (10.000 is ten thousand), en (10.000 is
+    /// ten), or unset (you are asked each time).
+    NumberLocale {
+        /// The dataset.
+        dataset: String,
+        /// da, en or unset.
+        locale: String,
+    },
 }
 
 /// Where `ask` reads its answers: the terminal, or a test's script.
@@ -184,6 +211,8 @@ pub fn run(config: Option<PathBuf>, a: BlindAction) -> ExitCode {
         BlindAction::Methods { action } => admin::methods(&t, action),
         BlindAction::Data { action } => admin::data(&t, action, &mut prompt::Stdin::new()),
         BlindAction::Init(a) => init::init(&t, *a, &mut prompt::Stdin::new()),
+        BlindAction::Prefs { action } => admin::prefs(&t, action),
+        BlindAction::Reveal { ask, label } => ask::reveal(&t, &ask, &label),
     };
     match r {
         Ok(code) => code,
@@ -434,20 +463,69 @@ mod imp {
         }
     }
 
+    /// `id` cut to its first `n` characters and `…` when it is longer.
+    fn short(id: &str, n: usize) -> String {
+        let id = sanitize(id);
+        if id.chars().count() > n {
+            format!("{}…", id.chars().take(n).collect::<String>())
+        } else {
+            id
+        }
+    }
+
+    /// The calculator's lines (plan 53): the box with its image, key,
+    /// running boxes and data image bytes; mode `"box"` with no box that
+    /// can run (asks are refused); else the process with its weaker label,
+    /// its Landlock gap and why no box runs.
+    fn calculator_lines(c: &Value, out: &mut Vec<String>) {
+        let (mut running, mut bytes) = (0u64, 0u64);
+        let boxes = c.get("boxes").and_then(Value::as_array);
+        for b in boxes.into_iter().flatten() {
+            if s(b, "state") == "running" {
+                running += 1;
+            }
+            bytes += u(b, "data_bytes");
+        }
+        match (s(c, "box"), s(c, "mode")) {
+            ("ready", _) => {
+                let image = short(s(c, "image"), 11);
+                let key = short(s(c, "key"), 4);
+                let gb = bytes as f64 / 1_000_000_000.0;
+                out.push(format!(
+                    "calculator: box (image {image}, signed by {key}) · {running} running, \
+                     {gb:.1} GB of data images"
+                ));
+            }
+            ("unavailable", "box") => out.push(format!(
+                "calculator: box not available: {} (mode \"box\": asks are refused)",
+                sanitize(s(c, "reason"))
+            )),
+            (state, _) => {
+                let mut calc = format!("calculator: {}", sanitize(s(c, "label")));
+                if !s(c, "landlock").is_empty() {
+                    calc.push_str(&format!(" (Landlock: {})", sanitize(s(c, "landlock"))));
+                }
+                out.push(calc);
+                if !s(c, "gap").is_empty() {
+                    out.push(format!("  ! {}", sanitize(s(c, "gap"))));
+                }
+                let why = s(c, "reason");
+                if !why.is_empty() {
+                    out.push(format!("  ! no calculator box: {}", sanitize(why)));
+                } else if state == "off" {
+                    out.push("  no calculator box (mode \"process\")".into());
+                }
+            }
+        }
+    }
+
     /// `blind.status` as lines: the calculator first (its weaker label),
     /// the name detector, the cloud, the sessions, then each dataset with
     /// its warnings.
     pub(super) fn status_lines(v: &Value) -> Vec<String> {
         let mut out = Vec::new();
         let c = v.get("calculator").cloned().unwrap_or(Value::Null);
-        let mut calc = format!("calculator: {}", sanitize(s(&c, "label")));
-        if !s(&c, "landlock").is_empty() {
-            calc.push_str(&format!(" (Landlock: {})", sanitize(s(&c, "landlock"))));
-        }
-        out.push(calc);
-        if !s(&c, "gap").is_empty() {
-            out.push(format!("  ! {}", sanitize(s(&c, "gap"))));
-        }
+        calculator_lines(&c, &mut out);
         out.push(ner_line(v.get("ner").unwrap_or(&Value::Null)));
         let cloud = v.get("cloud").cloned().unwrap_or(Value::Null);
         let key = match cloud.get("secret_present").and_then(Value::as_bool) {
@@ -750,6 +828,60 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn cli_status_prints_box_line() {
+            let b = |state: &str| {
+                json!({"dataset": "crm", "state": state, "image": "shield-ab12cd34",
+                       "key": "1f2e3d4c", "idle_s": 0, "data_bytes": 1_050_000_000u64})
+            };
+            let c = json!({"mode": "auto", "box": "ready", "label": "calculator box",
+                           "image": "shield-ab12cd34", "key": "1f2e3d4c", "landlock": "none",
+                           "boxes": [b("running"), b("starting")]});
+            let mut l = Vec::new();
+            calculator_lines(&c, &mut l);
+            assert_eq!(
+                l,
+                [
+                    "calculator: box (image shield-ab12…, signed by 1f2e…) · 1 running, \
+                  2.1 GB of data images"
+                ]
+            );
+            // "auto" with no box: the weaker line and why
+            let c = json!({"mode": "auto", "box": "unavailable",
+                           "label": "calculator not in a box (weaker)",
+                           "reason": "this host has no /dev/kvm for calculator boxes",
+                           "landlock": "filesystem+scopes", "boxes": []});
+            let mut l = Vec::new();
+            calculator_lines(&c, &mut l);
+            assert_eq!(
+                l,
+                [
+                    "calculator: calculator not in a box (weaker) (Landlock: filesystem+scopes)",
+                    "  ! no calculator box: this host has no /dev/kvm for calculator boxes",
+                ]
+            );
+            // "box" with no box: refused
+            let c = json!({"mode": "box", "box": "unavailable", "label": "calculator box",
+                           "reason": "no Data Shield calculator image is in the image store",
+                           "landlock": "none", "gap": "no Landlock", "boxes": []});
+            let mut l = Vec::new();
+            calculator_lines(&c, &mut l);
+            assert_eq!(
+                l,
+                [
+                    "calculator: box not available: no Data Shield calculator image is in the \
+                  image store (mode \"box\": asks are refused)"
+                ]
+            );
+            // "process": no box asked for
+            let c = json!({"mode": "process", "box": "off",
+                           "label": "calculator not in a box (weaker)",
+                           "landlock": "filesystem+scopes", "boxes": []});
+            let mut l = Vec::new();
+            calculator_lines(&c, &mut l);
+            assert_eq!(l[1], "  no calculator box (mode \"process\")");
+        }
 
         #[test]
         fn status_shows_the_weaker_label_opening_fetch_and_refresh() {

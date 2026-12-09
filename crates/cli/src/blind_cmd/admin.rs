@@ -91,12 +91,13 @@ pub enum DataAction {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) use imp::{data, keys, methods, open_source, parse_class};
+pub(super) use imp::{data, keys, methods, open_source, parse_class, prefs};
 
 #[cfg(target_os = "linux")]
 mod imp {
     use super::super::ask::touch;
     use super::super::imp::{args, call, call_fds, s, Stop, READ_TIMEOUT};
+    use super::super::PrefsAction;
     use super::super::{policy_file, Prompter};
     use super::{DataAction, KeysAction, MethodsAction};
     use crate::broker::Target;
@@ -322,6 +323,39 @@ mod imp {
         format!(
             "This removes {ds}: its snapshot, its stand-in keys and its approved methods. Type the dataset name to go on: "
         )
+    }
+
+    /// `saiife blind prefs number-locale <dataset> da|en|unset` (plan 49
+    /// R49-5): the caller's own remembered reading of an ambiguous number
+    /// (`blind.prefs.set`).
+    pub(crate) fn prefs(t: &Target, a: PrefsAction) -> Result<ExitCode, Stop> {
+        match a {
+            PrefsAction::NumberLocale { dataset, locale } => {
+                let l = match locale.as_str() {
+                    "da" | "en" => json!(locale),
+                    "unset" => Value::Null,
+                    _ => {
+                        return Err(Stop::Refused(
+                            "the number locale must be da, en or unset".into(),
+                        ))
+                    }
+                };
+                call(
+                    t,
+                    "blind.prefs.set",
+                    args([("dataset", json!(dataset)), ("number_locale", l.clone())]),
+                    READ_TIMEOUT,
+                )?;
+                let ds = sanitize(&dataset);
+                match l.as_str() {
+                    Some(l) => {
+                        outln!("{ds}: numbers like 10.000 and 10,000 are read as {l} from now on")
+                    }
+                    None => outln!("{ds}: numbers like 10.000 and 10,000 are asked about again"),
+                }
+            }
+        }
+        Ok(ExitCode::SUCCESS)
     }
 
     /// `saiife blind data refresh | rm | class`.

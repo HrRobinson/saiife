@@ -118,7 +118,9 @@ pub struct EntitySpec {
 }
 
 /// One declared key relation (plan 45 ruling C-G1): the INTEGER column
-/// `table.column` holds keys of the entity `entity.key`. Snapshot names
+/// `table.column` holds keys of the key side `entity.key`, an entity's key or
+/// a declared row key ([`RowKey`], plan 51 R51-1; the field names stay for
+/// compatibility). Snapshot names
 /// throughout (never aliases).
 ///
 /// **Invariant (plan 48 C5, owner ruling D51-4):** in a built dataset the
@@ -137,6 +139,17 @@ pub struct KeyJoin {
     pub column: String,
 }
 
+/// A declared row key (plan 51 R51-1): an INTEGER column that is not an
+/// entity's key but may be the key side of a [`KeyJoin`], e.g. `invoices.id`.
+/// Snapshot names. Like an entity key it is UNIQUE and NON-NULL in a built
+/// dataset (`dataset::finish` refuses a build otherwise). It may not be on
+/// an entity table (make it a separate table): the build refuses that.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RowKey {
+    pub table: String,
+    pub column: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schema {
     pub dataset: DatasetName,
@@ -148,6 +161,10 @@ pub struct Schema {
     /// stored and gets the conventional ones on load.
     #[serde(default)]
     pub joins: Vec<KeyJoin>,
+    /// Plan 51 R51-1: declared row keys, sorted and without duplicates.
+    /// Absent from a manifest that has none, so its hash is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_keys: Vec<RowKey>,
 }
 
 /// Plan 45 (S1) names its own CTEs and aliases `_p_...`: no snapshot table
@@ -203,6 +220,13 @@ impl Schema {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// The column `t.c` is a key side: an entity's key or a declared row key
+    /// (plan 51 R51-1). Snapshot names.
+    pub fn is_key_side(&self, t: &str, c: &str) -> bool {
+        self.entities.iter().any(|e| e.table == t && e.key == c)
+            || self.row_keys.iter().any(|k| k.table == t && k.column == c)
     }
 
     /// The declared join between two snapshot columns `(table, column)`, in
@@ -429,13 +453,23 @@ impl<'de> Deserialize<'de> for Decimal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParamType {
-    Entity { table: String, word: String },
+    Entity {
+        table: String,
+        word: String,
+    },
     Amount,
     Integer,
     Percent,
     Date,
     DateRange,
-    Text { table: String, column: String },
+    Text {
+        table: String,
+        column: String,
+    },
+    /// Plan 49 R49-2: a quoted phrase, bound locally and matched as a
+    /// contains-match on a free-text column (`t.c LIKE :pN`). The cloud sees
+    /// the tag `phrase` only.
+    Phrase,
 }
 
 impl ParamType {
@@ -449,6 +483,7 @@ impl ParamType {
             ParamType::Date => "date".to_string(),
             ParamType::DateRange => "date_range".to_string(),
             ParamType::Text { table, column } => format!("text:{table}.{column}"),
+            ParamType::Phrase => "phrase".to_string(),
         }
     }
 }
@@ -463,6 +498,9 @@ pub enum Bound {
     Date(String),
     DateRange(String, String),
     Text(String),
+    /// R49-2: the phrase as the user quoted it (trimmed, inner whitespace
+    /// collapsed, NFC); the executor binds it as `%…%` with `\` escapes.
+    Phrase(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,6 +542,7 @@ impl fmt::Debug for Bound {
             Bound::Date(_) => f.write_str("Date(..)"),
             Bound::DateRange(..) => f.write_str("DateRange(..)"),
             Bound::Text(_) => f.write_str("Text(..)"),
+            Bound::Phrase(_) => f.write_str("Phrase(..)"),
         }
     }
 }
@@ -616,6 +655,11 @@ mod tests {
         assert_eq!(t.tag(), "text:customers.city");
         assert_eq!(ParamType::DateRange.tag(), "date_range");
         assert_eq!(ParamType::Amount.tag(), "amount");
+        assert_eq!(ParamType::Phrase.tag(), "phrase");
+        assert_eq!(
+            serde_json::to_string(&ParamType::Phrase).unwrap(),
+            "\"phrase\""
+        );
     }
 
     /// I8: the Debug text of a parameter carries no real value.
@@ -642,6 +686,7 @@ mod tests {
             Bound::Percent(dec("44.11")),
             Bound::Date("1980-04-11".into()),
             Bound::DateRange("1980-04-11".into(), "1980-04-12".into()),
+            Bound::Phrase("Anna Berg 4411".into()),
         ] {
             let d = format!("{b:?}");
             assert!(
@@ -669,6 +714,7 @@ mod tests {
             }],
             entities: vec![],
             joins: vec![],
+            row_keys: vec![],
         };
         assert_eq!(s.cloud_name("customers", None), "t1");
         assert_eq!(s.cloud_name("customers", Some("city")), "city");
@@ -732,6 +778,7 @@ mod tests {
                 word_da: "kunde".into(),
             }],
             joins: vec![],
+            row_keys: vec![],
         };
         let j = |c: &str| KeyJoin {
             entity: "customers".into(),

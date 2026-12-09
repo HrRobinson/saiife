@@ -17,9 +17,9 @@ use super::{
     Item, Kind, MethodError, Scope, SubQuery, Suffix, Walk, MAX_JOINS, R,
 };
 use sqlparser::ast::{
-    BinaryOperator, Expr, GroupByExpr, JoinConstraint, JoinOperator, ObjectNamePart, OrderBy,
-    Query, Select, SelectFlavor, SelectItem, SetExpr, Statement, TableFactor, Value,
-    WildcardAdditionalOptions, With,
+    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
+    JoinConstraint, JoinOperator, ObjectNamePart, OrderBy, Query, Select, SelectFlavor, SelectItem,
+    SetExpr, Statement, TableFactor, Value, WildcardAdditionalOptions, With,
 };
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
@@ -65,7 +65,7 @@ fn sym(c: Cmp) -> &'static str {
 }
 
 /// Strip redundant parentheses.
-fn bare_expr(e: &Expr) -> &Expr {
+pub(super) fn bare_expr(e: &Expr) -> &Expr {
     let mut e = e;
     while let Expr::Nested(i) = e {
         e = i;
@@ -162,7 +162,7 @@ fn names(text: &str) -> R<Names> {
 
 /// The reference name of a `FROM` / `JOIN` table factor (its alias, or the
 /// table's own one-part name); `None` for anything else.
-fn ref_name(tf: &TableFactor) -> Option<String> {
+pub(super) fn ref_name(tf: &TableFactor) -> Option<String> {
     let TableFactor::Table { name, alias, .. } = tf else {
         return None;
     };
@@ -176,7 +176,7 @@ fn ref_name(tf: &TableFactor) -> Option<String> {
 }
 
 /// The `ON` of a join the block may keep (inner) or rewrite (LEFT).
-fn on_of(op: &JoinOperator) -> Option<&Expr> {
+pub(super) fn on_of(op: &JoinOperator) -> Option<&Expr> {
     match op {
         JoinOperator::Join(JoinConstraint::On(e))
         | JoinOperator::Inner(JoinConstraint::On(e))
@@ -186,21 +186,165 @@ fn on_of(op: &JoinOperator) -> Option<&Expr> {
     }
 }
 
-fn eq_ci(a: &str, b: &str) -> bool {
+pub(super) fn eq_ci(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// R50-3: R's reference name `r` appears nowhere in `text`, and no bare
+/// R50-3: the reference name `r` appears nowhere in `text`, and no bare
 /// word of it names a column of R (`r_cols`, cloud names), compared
-/// ignoring case as SQLite binds names.
-fn no_ref(text: &str, r: &str, r_cols: &[String]) -> R<()> {
-    let n = names(text)?;
+/// ignoring case as SQLite binds names. A text the tokenizer refuses counts
+/// as a use (fail closed).
+fn text_used(text: &str, r: &str, r_cols: &[String]) -> bool {
+    let Ok(n) = names(text) else {
+        return true;
+    };
     let named = n.words.iter().any(|w| eq_ci(w, r));
     let bare = n.bare.iter().any(|b| r_cols.iter().any(|c| eq_ci(b, c)));
-    if named || bare {
-        return construct();
+    named || bare
+}
+
+/// The top-level AND conjuncts of `e` (through parentheses), by
+/// reference, split exactly as [`conjuncts`] splits them.
+pub(super) fn conjuncts_ref<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            conjuncts_ref(left, out);
+            conjuncts_ref(right, out);
+        }
+        Expr::Nested(i) => conjuncts_ref(i, out),
+        other => out.push(other),
     }
-    Ok(())
+}
+
+fn is_allowed(e: &Expr, allowed: &[*const Expr]) -> bool {
+    allowed.contains(&(e as *const Expr))
+}
+
+/// The plain expression arguments of a function call.
+pub(super) fn fn_args(f: &Function) -> Vec<&Expr> {
+    match &f.args {
+        FunctionArguments::List(l) => l
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => Some(x),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `e` is an allowed node, or holds one through the nodes [`expr_used`]
+/// splits (parentheses, binary operators, plain function arguments).
+fn holds(e: &Expr, allowed: &[*const Expr]) -> bool {
+    if is_allowed(e, allowed) {
+        return true;
+    }
+    match e {
+        Expr::Nested(i) => holds(i, allowed),
+        Expr::BinaryOp { left, right, .. } => holds(left, allowed) || holds(right, allowed),
+        Expr::Function(f) => fn_args(f).into_iter().any(|a| holds(a, allowed)),
+        _ => false,
+    }
+}
+
+/// One expression uses `r` or a bare column of it outside the `allowed`
+/// nodes. A node that holds no allowed node is judged by its whole text;
+/// one that does is split, and each other part judged by its text.
+fn expr_used(e: &Expr, r: &str, r_cols: &[String], allowed: &[*const Expr]) -> bool {
+    if is_allowed(e, allowed) {
+        return false;
+    }
+    if !holds(e, allowed) {
+        return text_used(&e.to_string(), r, r_cols);
+    }
+    match e {
+        Expr::Nested(i) => expr_used(i, r, r_cols, allowed),
+        Expr::BinaryOp { left, op, right } => {
+            text_used(&op.to_string(), r, r_cols)
+                || expr_used(left, r, r_cols, allowed)
+                || expr_used(right, r, r_cols, allowed)
+        }
+        Expr::Function(f) => {
+            // Everything but the arguments (the name, FILTER, OVER, …).
+            let mut g = f.clone();
+            g.args = FunctionArguments::None;
+            if text_used(&g.to_string(), r, r_cols) {
+                return true;
+            }
+            let FunctionArguments::List(l) = &f.args else {
+                return true;
+            };
+            l.clauses
+                .iter()
+                .any(|c| text_used(&c.to_string(), r, r_cols))
+                || l.args.iter().any(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => {
+                        expr_used(x, r, r_cols, allowed)
+                    }
+                    other => text_used(&other.to_string(), r, r_cols),
+                })
+        }
+        // `holds` splits no other node.
+        _ => true,
+    }
+}
+
+/// R50-3 / R51-2: the reference name `r` (or a bare column name of it,
+/// `r_cols`) appears nowhere in the block outside the `allowed` nodes: not
+/// in a WHERE conjunct, the `SELECT` list, `GROUP BY`, `HAVING`, `ORDER BY`
+/// or an `ON`. Read on the unwalked AST, as the planner wrote it, ignoring
+/// case as SQLite binds names. An allowed node is a WHERE conjunct, an `ON`,
+/// or a node inside a `SELECT` item (reached through parentheses, binary
+/// operators and plain function arguments).
+pub(super) fn ref_used_elsewhere(
+    sel: &Select,
+    order_by: Option<&OrderBy>,
+    r: &str,
+    r_cols: &[String],
+    allowed: &[*const Expr],
+) -> bool {
+    if let Some(w) = &sel.selection {
+        let mut cs = Vec::new();
+        conjuncts_ref(w, &mut cs);
+        if cs.iter().any(|c| expr_used(c, r, r_cols, allowed)) {
+            return true;
+        }
+    }
+    for p in &sel.projection {
+        let used = match p {
+            SelectItem::UnnamedExpr(e) => expr_used(e, r, r_cols, allowed),
+            SelectItem::ExprWithAlias { expr, alias } if holds(expr, allowed) => {
+                expr_used(expr, r, r_cols, allowed) || text_used(&alias.to_string(), r, r_cols)
+            }
+            other => text_used(&other.to_string(), r, r_cols),
+        };
+        if used {
+            return true;
+        }
+    }
+    if text_used(&sel.group_by.to_string(), r, r_cols) {
+        return true;
+    }
+    if let Some(h) = &sel.having {
+        if expr_used(h, r, r_cols, allowed) {
+            return true;
+        }
+    }
+    if let Some(o) = order_by {
+        if text_used(&o.to_string(), r, r_cols) {
+            return true;
+        }
+    }
+    sel.from
+        .iter()
+        .flat_map(|t| &t.joins)
+        .any(|j| on_of(&j.join_operator).is_some_and(|e| expr_used(e, r, r_cols, allowed)))
 }
 
 impl Walk<'_> {
@@ -215,6 +359,10 @@ impl Walk<'_> {
     /// side an earlier source, and R's reference name (or a bare column name
     /// of R) nowhere else in the block. Other non-inner joins are left for
     /// the JOIN loop of [`Walk::select`] to refuse.
+    ///
+    /// Plan 51 R51-2: a `LEFT JOIN` of a CTE of the method with no top-level
+    /// `IS NULL` conjunct on it is left untouched for [`Walk::left_balance`]
+    /// to judge; with such an `IS NULL` it stays this refusal.
     pub(super) fn left_anti(&self, sel: &mut Select, order_by: Option<&OrderBy>) -> R<()> {
         loop {
             let [twj] = sel.from.as_slice() else {
@@ -225,7 +373,7 @@ impl Walk<'_> {
                 matches!(
                     j.join_operator,
                     JoinOperator::Left(_) | JoinOperator::LeftOuter(_)
-                )
+                ) && !self.balance_candidate(sel, &j.relation)
             }) else {
                 return Ok(());
             };
@@ -270,6 +418,38 @@ impl Walk<'_> {
                 negated: true,
             };
         }
+    }
+
+    /// R51-2: the right side `tf` of a LEFT join is a CTE of the method
+    /// (ignoring case) and no top-level WHERE conjunct is `IS NULL` on a
+    /// column qualified with its reference or CTE name.
+    fn balance_candidate(&self, sel: &Select, tf: &TableFactor) -> bool {
+        let TableFactor::Table { name, .. } = tf else {
+            return false;
+        };
+        let [ObjectNamePart::Identifier(tn)] = name.0.as_slice() else {
+            return false;
+        };
+        if !self.ctes.iter().any(|c| eq_ci(&c.name, &tn.value)) {
+            return false;
+        }
+        let Some(r) = ref_name(tf) else {
+            return false;
+        };
+        let Some(w) = &sel.selection else {
+            return true;
+        };
+        let mut cs = Vec::new();
+        conjuncts_ref(w, &mut cs);
+        !cs.iter().any(|c| match c {
+            Expr::IsNull(x) => match bare_expr(x) {
+                Expr::CompoundIdentifier(p) => {
+                    matches!(p.as_slice(), [q, _] if eq_ci(&q.value, &r) || eq_ci(&q.value, &tn.value))
+                }
+                _ => false,
+            },
+            _ => false,
+        })
     }
 
     /// R50-3: the conditions for rewriting join `k` of the block; returns
@@ -392,16 +572,15 @@ impl Walk<'_> {
             return construct();
         };
 
-        // The WHERE: exactly one `R.<key col> IS NULL`, R nowhere else.
+        // The WHERE: exactly one `R.<key col> IS NULL`.
         let Some(w) = &sel.selection else {
             return construct();
         };
-        let mut w = w.clone();
         let mut cs = Vec::new();
-        conjuncts(&mut w, &mut cs);
+        conjuncts_ref(w, &mut cs);
         let mut at = None;
         for (i, c) in cs.iter().enumerate() {
-            if let Expr::IsNull(x) = &**c {
+            if let Expr::IsNull(x) = c {
                 if let Expr::CompoundIdentifier(p) = bare_expr(x) {
                     if let [q, col] = p.as_slice() {
                         if eq_ci(&q.value, &r) {
@@ -409,35 +588,20 @@ impl Walk<'_> {
                                 return construct();
                             }
                             at = Some(i);
-                            continue;
                         }
                     }
                 }
             }
-            no_ref(&c.to_string(), &r, &r_cols)?;
         }
         let Some(at) = at else {
             return construct();
         };
 
-        // Nowhere else in the block either.
-        for p in &sel.projection {
-            no_ref(&p.to_string(), &r, &r_cols)?;
-        }
-        no_ref(&sel.group_by.to_string(), &r, &r_cols)?;
-        if let Some(h) = &sel.having {
-            no_ref(&h.to_string(), &r, &r_cols)?;
-        }
-        if let Some(o) = order_by {
-            no_ref(&o.to_string(), &r, &r_cols)?;
-        }
-        for (x, o) in twj.joins.iter().enumerate() {
-            if x == k {
-                continue;
-            }
-            if let Some(e) = on_of(&o.join_operator) {
-                no_ref(&e.to_string(), &r, &r_cols)?;
-            }
+        // R nowhere else in the block: not in the other WHERE conjuncts,
+        // the `SELECT` list, `GROUP BY`, `HAVING`, `ORDER BY` or another ON.
+        let allowed = [cs[at] as *const Expr, on as *const Expr];
+        if ref_used_elsewhere(sel, order_by, &r, &r_cols, &allowed) {
+            return construct();
         }
         Ok(at)
     }

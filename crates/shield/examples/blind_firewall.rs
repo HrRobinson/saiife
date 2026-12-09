@@ -13,7 +13,7 @@
 use rusqlite::{Connection, OpenFlags};
 use saiife_shield::dataset::{load_manifest, DatasetDir};
 use saiife_shield::envelope::{
-    build_envelope, cloud_schema, schema_sha256, synthetic_sha256, Envelope,
+    build_envelope, cloud_row_keys, cloud_schema, schema_sha256, synthetic_sha256, Envelope,
 };
 use saiife_shield::firewall::{Expected, Firewall, Verdict};
 use saiife_shield::index::{read_allow, IndexKey, KnownIndex, ALLOW_FILE};
@@ -131,6 +131,7 @@ fn main() {
     // language, the schema and synthetic hashes, and the stand-ins the
     // session issued (looked up in the session, P-25).
     let schema_hash = schema_sha256(&cloud_schema(schema, &m.public));
+    let row_keys = cloud_row_keys(schema);
     let mut times: Vec<Duration> = Vec::with_capacity(QUESTIONS * 2);
     let mut scan = |e: &Envelope, hash: &str, lang: Lang, issued: &[String]| {
         let fw = Firewall {
@@ -145,6 +146,7 @@ fn main() {
                 synthetic_sha256: hash,
                 symbols: issued,
                 previous_method_sha256: None,
+                row_keys: &row_keys,
                 public: &m.public,
             },
         };

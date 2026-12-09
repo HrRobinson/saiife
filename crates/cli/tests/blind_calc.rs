@@ -31,8 +31,11 @@ fn scratch() -> tempfile::TempDir {
 
 /// The shield executor fixture, written to a snapshot file.
 fn snapshot(dir: &Path) -> PathBuf {
+    snapshot_of(dir, common::fixture())
+}
+
+fn snapshot_of(dir: &Path, db: rusqlite::Connection) -> PathBuf {
     let path = dir.join("snapshot.sqlite");
-    let db = common::fixture();
     db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
         .unwrap();
     path
@@ -52,6 +55,7 @@ fn job(snapshot: &Path, method: &str) -> CalcJob {
         checks: vec![],
         params: vec![p],
         caps: Default::default(),
+        mask_identifiers: false,
     }
 }
 
@@ -345,4 +349,78 @@ fn calc_answers_an_antijoin_job() {
         .unwrap();
     assert_eq!(expect, 1);
     assert_eq!(rs.rows, vec![vec![CellValue::Int(expect)]]);
+}
+
+/// Plan 51 T4: a balance (child sum per invoice, NULL guard) runs in the
+/// calculator process.
+#[test]
+fn calc_answers_a_balance_job() {
+    let d = scratch();
+    let snap = snapshot_of(d.path(), common::balance_fixture());
+    let a = run(
+        &job(
+            &snap,
+            "WITH pd AS (SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid \
+             FROM payments p GROUP BY p.invoice_id) \
+             SELECT SUM(i.amount) - COALESCE(SUM(pd.paid), 0) AS owed FROM invoices i \
+             JOIN customers c ON c.id = i.customer_id LEFT JOIN pd ON pd.invoice_id = i.id \
+             WHERE c.id = :p1 AND i.status = 'open'",
+        ),
+        d.path(),
+    );
+    if refused_without_landlock(&a, "calc_answers_a_balance_job") {
+        return;
+    }
+    let (rs, _) = ok(a);
+    assert_eq!(rs.rows, vec![vec![CellValue::Real(475.0)]]);
+}
+
+/// Plan 49 T6 (R49-2): a job carrying a `Bound::Phrase` runs in the
+/// calculator process; the phrase's `%` matches literally.
+#[test]
+fn calc_answers_a_phrase_job() {
+    use saiife_shield::schema::{Bound, ColType, ColumnClass, ColumnInfo, Param, ParamType};
+    let d = scratch();
+    let db = common::fixture();
+    db.execute_batch(
+        "ALTER TABLE invoices ADD COLUMN notes TEXT;\
+         UPDATE invoices SET notes = '100% betalt på Ærø' WHERE id = 1;\
+         UPDATE invoices SET notes = '100 betalt' WHERE id = 2;\
+         UPDATE invoices SET notes = 'rykker sendt' WHERE id = 3;",
+    )
+    .unwrap();
+    let snap = snapshot_of(d.path(), db);
+    let mut j = job(
+        &snap,
+        "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE :p1",
+    );
+    j.schema.tables[1].columns.push(ColumnInfo {
+        name: "notes".into(),
+        ty: ColType::Text,
+        class: ColumnClass::FreeText,
+        alias: None,
+    });
+    j.params = vec![Param {
+        name: "p1".into(),
+        ty: ParamType::Phrase,
+        bound: Some(Bound::Phrase("100%".into())),
+        display: String::new(),
+        role: None,
+    }];
+    let a = run(&j, d.path());
+    if refused_without_landlock(&a, "calc_answers_a_phrase_job") {
+        return;
+    }
+    let (rs, _) = ok(a);
+    assert_eq!(rs.rows, vec![vec![CellValue::Int(1)]]);
+    // A version 1 job (no phrases) is refused by this calculator.
+    j.v = 1;
+    assert_eq!(
+        run(&j, d.path()),
+        CalcAnswer::Err {
+            class: "runtime_error".into(),
+            empty_for: None,
+            confinement: None,
+        }
+    );
 }

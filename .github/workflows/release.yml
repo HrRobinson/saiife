@@ -14,27 +14,70 @@ on:
       - 'packaging/**'
       - 'scripts/package-linux/**'
       - 'scripts/package-windows/**'
+  # A dry run: allowed on main only (the guard job fails any other ref). It builds and packages
+  # unsigned, never reads a secret and never publishes.
   workflow_dispatch:
 
-permissions:
-  contents: read
+# Nothing by default; every job asks for what it needs.
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  # The release guard. Every other job needs it, so nothing builds, signs or publishes unless:
+  # a push is a v* tag whose commit is on main's history and whose version is the workspace
+  # version; a workflow_dispatch (dry run) is on main; anything else is a PR dry run.
   check-version:
+    name: guard (ref, main history, version)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          # Full history and every branch, so the main-history check below can run.
+          fetch-depth: 0
+      - name: release ref is a v* tag on main, or a dry run
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              if [ "$GITHUB_REF_TYPE" != tag ] || [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+                echo "::error::a release push must be a vMAJOR.MINOR.PATCH[-pre] tag, got $GITHUB_REF"
+                exit 1
+              fi
+              git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null \
+                || { echo "::error::origin/main is missing from the checkout"; exit 1; }
+              if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+                echo "::error::tag $GITHUB_REF_NAME ($GITHUB_SHA) is not on main's history; tag a commit that is merged to main"
+                exit 1
+              fi
+              echo "tag $GITHUB_REF_NAME ($GITHUB_SHA) is on main's history"
+              ;;
+            workflow_dispatch)
+              if [ "$GITHUB_REF" != refs/heads/main ]; then
+                echo "::error::a manual run is a dry run on main only, got $GITHUB_REF"
+                exit 1
+              fi
+              echo "dry run on main: unsigned, no secrets, nothing published"
+              ;;
+            pull_request)
+              echo "pull request dry run: unsigned, no secrets, nothing published"
+              ;;
+            *)
+              echo "::error::unexpected event $GITHUB_EVENT_NAME"
+              exit 1
+              ;;
+          esac
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - id: version
-        name: tag matches Cargo.toml version
+        name: tag matches the workspace Cargo version
         shell: bash
         run: |
           set -euo pipefail
@@ -44,10 +87,23 @@ jobs:
             echo "::error::could not read the saiife version from cargo metadata"
             exit 1
           fi
+          workspace_version="$(awk '
+            /^\[workspace\.package\]/ { f = 1; next }
+            /^\[/ { f = 0 }
+            f && /^version[[:space:]]*=/ { v = $0; sub(/^[^"]*"/, "", v); sub(/".*$/, "", v); print v; exit }
+          ' Cargo.toml)"
+          if [ -z "$workspace_version" ]; then
+            echo "::error::could not read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          if [ "$cargo_version" != "$workspace_version" ]; then
+            echo "::error::saiife version $cargo_version differs from the workspace version $workspace_version"
+            exit 1
+          fi
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             tag_version="${GITHUB_REF_NAME#v}"
-            if [ "$tag_version" != "$cargo_version" ]; then
-              echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_version"
+            if [ "$tag_version" != "$workspace_version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match the workspace Cargo version $workspace_version"
               exit 1
             fi
           fi
@@ -87,6 +143,11 @@ jobs:
             # Cross-compiled on an x64 runner: it cannot run here.
             run: false
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    # Signing secrets live in the protected `release` environment (v* tags, owner approval).
+    # Only a v* tag push enters it; PR runs and dry runs use no environment and get no secrets.
+    environment: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.check-version.outputs.version }}
@@ -95,6 +156,7 @@ jobs:
       # (Linux key support comes from the packaged saiife-fido helper, plan 41, built by the fido-helper job),
       # and off for Windows, where raw HID access to a FIDO key needs an elevated shell (shared uid 0).
       # Written as darwin && flag || '': an '' in the middle of a && / || chain is falsy and would fall through to the flag.
+      # TODO(C19): add the daemon `boxes` feature here once launch checklist A5 (owner box smoke) and C16 are done.
       FEATURES: ${{ contains(matrix.target, 'apple-darwin') && '--features fido-hid' || '' }}
       LLVM_VERSION: 23.1.2
       LLVM_SHA256: 8fb91cdc44fcbbdcf6b3ffd0a1f9859abd14a3c3aae4423c2b6d4a4f90bf0095
@@ -230,12 +292,12 @@ jobs:
         # included) get empty strings, see "none" and take the ad-hoc path.
         # All six use the same gate, so it can never yield a partial set.
         env:
-          MACOS_SIGN_P12_BASE64: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SIGN_P12_BASE64 || '' }}
-          MACOS_SIGN_P12_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SIGN_P12_PASSWORD || '' }}
-          MACOS_SIGN_IDENTITY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SIGN_IDENTITY || '' }}
-          APPLE_TEAM_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_TEAM_ID || '' }}
-          APPLE_NOTARY_APPLE_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_NOTARY_APPLE_ID || '' }}
-          APPLE_NOTARY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_NOTARY_PASSWORD || '' }}
+          MACOS_SIGN_P12_BASE64: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SIGN_P12_BASE64 || '' }}
+          MACOS_SIGN_P12_PASSWORD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SIGN_P12_PASSWORD || '' }}
+          MACOS_SIGN_IDENTITY: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SIGN_IDENTITY || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_NOTARY_APPLE_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_NOTARY_APPLE_ID || '' }}
+          APPLE_NOTARY_PASSWORD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_NOTARY_PASSWORD || '' }}
         run: bash scripts/release/macos-sign.sh "target/$TARGET/release/saiife" "$TARGET"
       # Authenticode via Azure Artifact Signing, only when all six secrets
       # exist (none: unsigned with a warning; some: fail). Same gate as macOS:
@@ -248,23 +310,23 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         env:
-          WINDOWS_SIGN_AZURE_TENANT_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_TENANT_ID || '' }}
-          WINDOWS_SIGN_AZURE_CLIENT_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_ID || '' }}
-          WINDOWS_SIGN_AZURE_CLIENT_SECRET: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_SECRET || '' }}
-          WINDOWS_SIGN_ENDPOINT: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ENDPOINT || '' }}
-          WINDOWS_SIGN_ACCOUNT: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ACCOUNT || '' }}
-          WINDOWS_SIGN_PROFILE: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_PROFILE || '' }}
+          WINDOWS_SIGN_AZURE_TENANT_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_TENANT_ID || '' }}
+          WINDOWS_SIGN_AZURE_CLIENT_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_ID || '' }}
+          WINDOWS_SIGN_AZURE_CLIENT_SECRET: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_SECRET || '' }}
+          WINDOWS_SIGN_ENDPOINT: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ENDPOINT || '' }}
+          WINDOWS_SIGN_ACCOUNT: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ACCOUNT || '' }}
+          WINDOWS_SIGN_PROFILE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_PROFILE || '' }}
         run: bash scripts/release/windows-sign-mode.sh "$TARGET"
       - name: sign (Windows)
         if: runner.os == 'Windows' && steps.winsign.outputs.mode == 'artifact-signing'
         uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
-          azure-tenant-id: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_TENANT_ID || '' }}
-          azure-client-id: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_ID || '' }}
-          azure-client-secret: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_SECRET || '' }}
-          endpoint: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ENDPOINT || '' }}
-          signing-account-name: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ACCOUNT || '' }}
-          certificate-profile-name: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_PROFILE || '' }}
+          azure-tenant-id: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_TENANT_ID || '' }}
+          azure-client-id: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_ID || '' }}
+          azure-client-secret: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_SECRET || '' }}
+          endpoint: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ENDPOINT || '' }}
+          signing-account-name: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ACCOUNT || '' }}
+          certificate-profile-name: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_PROFILE || '' }}
           cache-dependencies: 'false'
           files: ${{ github.workspace }}\target\${{ matrix.target }}\release\saiife.exe
           file-digest: SHA256
@@ -337,6 +399,8 @@ jobs:
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -372,6 +436,8 @@ jobs:
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -379,7 +445,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: ${{ matrix.target }}
-      - run: rustup target add "${{ matrix.target }}"
+      - name: rustup target add
+        env:
+          TARGET: ${{ matrix.target }}
+        run: rustup target add "$TARGET"
       - name: install musl-tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: build saiife-ner
@@ -408,6 +477,11 @@ jobs:
           - arch: arm64
             target: aarch64-unknown-linux-musl
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # Signing secrets live in the protected `release` environment (v* tags, owner approval).
+    # Only a v* tag push enters it; PR runs and dry runs use no environment and get no secrets.
+    environment: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
     env:
       VERSION: ${{ needs.check-version.outputs.version }}
       TARGET: ${{ matrix.target }}
@@ -484,7 +558,7 @@ jobs:
       - name: stage the rpm signing key
         shell: bash
         env:
-          PKG_GPG_PRIVATE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.PKG_GPG_PRIVATE_KEY || '' }}
+          PKG_GPG_PRIVATE_KEY: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.PKG_GPG_PRIVATE_KEY || '' }}
         run: |
           set -euo pipefail
           if [ -z "$PKG_GPG_PRIVATE_KEY" ]; then
@@ -497,7 +571,7 @@ jobs:
       - name: build the deb and rpm
         shell: bash
         env:
-          NFPM_RPM_PASSPHRASE: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.PKG_GPG_PASSPHRASE || '' }}
+          NFPM_RPM_PASSPHRASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.PKG_GPG_PASSPHRASE || '' }}
         run: |
           set -euo pipefail
           bash packaging/linux/build.sh "$SAIIFE_BIN" fido-helper/saiife-fido ner-helper/saiife-ner "$VERSION" "$ARCH" pkg
@@ -539,6 +613,11 @@ jobs:
   macos-pkg:
     needs: [check-version, build]
     runs-on: macos-latest
+    permissions:
+      contents: read
+    # Signing secrets live in the protected `release` environment (v* tags, owner approval).
+    # Only a v* tag push enters it; PR runs and dry runs use no environment and get no secrets.
+    environment: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
     outputs:
       signed: ${{ steps.pkgs.outputs.signed }}
     env:
@@ -559,13 +638,13 @@ jobs:
         name: build the pkgs
         shell: bash
         env:
-          MACOS_INSTALLER_CERT_P12: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_INSTALLER_CERT_P12 || '' }}
-          MACOS_INSTALLER_CERT_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_INSTALLER_CERT_PASSWORD || '' }}
-          MACOS_SIGN_P12_BASE64: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SIGN_P12_BASE64 || '' }}
-          MACOS_SIGN_P12_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SIGN_P12_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_TEAM_ID || '' }}
-          APPLE_NOTARY_APPLE_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_NOTARY_APPLE_ID || '' }}
-          APPLE_NOTARY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_NOTARY_PASSWORD || '' }}
+          MACOS_INSTALLER_CERT_P12: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_INSTALLER_CERT_P12 || '' }}
+          MACOS_INSTALLER_CERT_PASSWORD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_INSTALLER_CERT_PASSWORD || '' }}
+          MACOS_SIGN_P12_BASE64: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SIGN_P12_BASE64 || '' }}
+          MACOS_SIGN_P12_PASSWORD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SIGN_P12_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_NOTARY_APPLE_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_NOTARY_APPLE_ID || '' }}
+          APPLE_NOTARY_PASSWORD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_NOTARY_PASSWORD || '' }}
         run: |
           set -euo pipefail
           signed=true
@@ -605,6 +684,11 @@ jobs:
           - target: aarch64-pc-windows-msvc
             arch: arm64
     runs-on: windows-2025
+    permissions:
+      contents: read
+    # Signing secrets live in the protected `release` environment (v* tags, owner approval).
+    # Only a v* tag push enters it; PR runs and dry runs use no environment and get no secrets.
+    environment: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.check-version.outputs.version }}
@@ -632,12 +716,12 @@ jobs:
         id: msisign
         shell: bash
         env:
-          WINDOWS_SIGN_AZURE_TENANT_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_TENANT_ID || '' }}
-          WINDOWS_SIGN_AZURE_CLIENT_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_ID || '' }}
-          WINDOWS_SIGN_AZURE_CLIENT_SECRET: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_SECRET || '' }}
-          WINDOWS_SIGN_ENDPOINT: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ENDPOINT || '' }}
-          WINDOWS_SIGN_ACCOUNT: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ACCOUNT || '' }}
-          WINDOWS_SIGN_PROFILE: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_PROFILE || '' }}
+          WINDOWS_SIGN_AZURE_TENANT_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_TENANT_ID || '' }}
+          WINDOWS_SIGN_AZURE_CLIENT_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_ID || '' }}
+          WINDOWS_SIGN_AZURE_CLIENT_SECRET: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_SECRET || '' }}
+          WINDOWS_SIGN_ENDPOINT: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ENDPOINT || '' }}
+          WINDOWS_SIGN_ACCOUNT: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ACCOUNT || '' }}
+          WINDOWS_SIGN_PROFILE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_PROFILE || '' }}
           MSI_ARCH: ${{ matrix.arch }}
         # Writes dist/SIGNING-msi-<arch>.txt, which the publish job reads.
         run: bash scripts/release/windows-sign-mode.sh "msi-$MSI_ARCH"
@@ -645,12 +729,12 @@ jobs:
         if: steps.msisign.outputs.mode == 'artifact-signing'
         uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
-          azure-tenant-id: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_TENANT_ID || '' }}
-          azure-client-id: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_ID || '' }}
-          azure-client-secret: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_SECRET || '' }}
-          endpoint: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ENDPOINT || '' }}
-          signing-account-name: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ACCOUNT || '' }}
-          certificate-profile-name: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_PROFILE || '' }}
+          azure-tenant-id: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_TENANT_ID || '' }}
+          azure-client-id: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_ID || '' }}
+          azure-client-secret: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_AZURE_CLIENT_SECRET || '' }}
+          endpoint: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ENDPOINT || '' }}
+          signing-account-name: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_ACCOUNT || '' }}
+          certificate-profile-name: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.WINDOWS_SIGN_PROFILE || '' }}
           cache-dependencies: 'false'
           files: ${{ github.workspace }}\dist\saiife-${{ needs.check-version.outputs.version }}-${{ matrix.arch }}.msi
           file-digest: SHA256
@@ -708,6 +792,8 @@ jobs:
     needs: [check-version, build, linux-packages, macos-pkg, windows-msi]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # Reads the package GPG key: the protected `release` environment (tag push only, see `if`).
+    environment: release
     permissions:
       contents: write
     env:
@@ -776,8 +862,8 @@ jobs:
       - name: sign SHA256SUMS
         shell: bash
         env:
-          PKG_GPG_PRIVATE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.PKG_GPG_PRIVATE_KEY || '' }}
-          PKG_GPG_PASSPHRASE: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.PKG_GPG_PASSPHRASE || '' }}
+          PKG_GPG_PRIVATE_KEY: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.PKG_GPG_PRIVATE_KEY || '' }}
+          PKG_GPG_PASSPHRASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.PKG_GPG_PASSPHRASE || '' }}
         run: |
           set -euo pipefail
           if [ -z "$PKG_GPG_PRIVATE_KEY" ]; then

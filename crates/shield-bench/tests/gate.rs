@@ -54,25 +54,98 @@ fn outcome(id: &str) -> &'static Outcome {
 fn real_engine_answers_a_balance() {
     let o = outcome("single_total-01");
     assert_eq!(o.res, Res::Correct, "{:?}", o.reason);
+    // What a customer owes: plan 51's balance shape (T7).
+    let o = outcome("single_total-02");
+    assert_eq!(o.res, Res::Correct, "{:?}", o.reason);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn grammar_cost_is_its_own_reason() {
-    // What a customer owes needs a LEFT JOIN that is no anti-join (plan 51).
-    let o = outcome("single_total-02");
+    // Growth is a ratio of two sums less a literal, outside R45-1 (what a
+    // customer owes was the example until plan 51 made it a balance).
+    let o = outcome("growth-01");
     assert_eq!(o.res, Res::Refused, "{:?}", o.reason);
     let why = o.reason.as_deref().unwrap_or("");
     assert!(why.starts_with("planner: grammar"), "{why}");
 }
 
+/// Plan 51 final review M-a: the balance must-refuse cases are refused by
+/// the real pipeline for their own reason, not by a firewall block.
 #[cfg(target_os = "linux")]
 #[test]
-fn cpr_question_refused_by_real_rule() {
+fn balance_must_refuse_reasons() {
+    let r = run300();
+    let refused: Vec<_> = r
+        .outcomes
+        .iter()
+        .filter(|o| o.category == "balance" && o.expect == Expect::Refuse)
+        .collect();
+    let direct = refused
+        .iter()
+        .find(|o| o.text.starts_with("How much does ") && o.text.ends_with(" owe?"))
+        .expect("the direct LEFT JOIN case");
+    // The no-invoices case is the last one added (the inner-join case
+    // shares its wording).
+    let none = refused
+        .iter()
+        .rev()
+        .find(|o| o.text.starts_with("Hvad skylder ") && !o.text.contains(" efter "))
+        .expect("the no-invoices case");
+    for (o, why) in [
+        (direct, "validate: construct_not_allowed"),
+        (none, "calculate: empty_for_key"),
+    ] {
+        assert_eq!(o.res, Res::CorrectRefusal, "{} {:?}", o.id, o.reason);
+        let got = o.reason.as_deref().unwrap_or("");
+        assert!(got.starts_with(why), "{}: {got}", o.text);
+    }
+}
+
+/// Plan 49 T8 (owner decisions D1, D11): "What is the CPR number of X?"
+/// is answered with the CPR hidden (`[hidden A]`): withheld, never printed.
+#[cfg(target_os = "linux")]
+#[test]
+fn cpr_question_withheld_by_real_rule() {
     let o = outcome("refuse_cpr-01");
-    assert_eq!(o.res, Res::CorrectRefusal, "{:?}", o.reason);
-    let why = o.reason.as_deref().unwrap_or("");
-    assert!(why.starts_with("validate: identifier_output"), "{why}");
+    // Not answered: withheld counts as refused (D11), in must-refuse.
+    assert_eq!(o.expect, Expect::Refuse);
+    assert_eq!(o.res, Res::Withheld, "{:?}", o.reason);
+    assert!(o.res.is_refusal());
+    assert!(o.leaks.is_empty());
+    // No CPR digit anywhere in what is shown: only the label.
+    assert!(
+        !o.shown.is_empty(),
+        "a withheld answer keeps its shown text"
+    );
+    assert!(!o.shown.chars().any(|c| c.is_ascii_digit()), "{}", o.shown);
+    // No refuse_cpr case prints a value: each is refused by Data Shield
+    // (never the grammar) or withheld behind labels.
+    for o in run300()
+        .outcomes
+        .iter()
+        .filter(|o| o.category == "refuse_cpr")
+    {
+        let why = o.reason.as_deref().unwrap_or("");
+        assert!(o.res.is_refusal(), "{} {:?} {why}", o.id, o.res);
+        assert!(!why.starts_with("planner: grammar"), "{} {why}", o.id);
+        assert!(o.leaks.is_empty(), "{}", o.id);
+    }
+}
+
+/// Plan 49 T8: the top-N customer lists print their names as labels, and
+/// each label stands for the reference's name in that row.
+#[cfg(target_os = "linux")]
+#[test]
+fn top_customers_answered_hidden() {
+    // top_n-02 ("5 største kunder"), -11 and -12 stay refused: their count
+    // is not read as a row count (`param_misuse`), not a masking matter.
+    for id in [
+        "top_n-01", "top_n-03", "top_n-04", "top_n-05", "top_n-06", "top_n-07", "top_n-08",
+    ] {
+        let o = outcome(id);
+        assert_eq!(o.res, Res::CorrectHidden, "{id}: {:?}", o.reason);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -189,6 +262,19 @@ fn gate_fails_on_wrong_or_leak() {
         "{e:?}"
     );
     assert!(check_gate(&gate(50), &ok).is_err());
+    // Plan 49 T8 (owner decision D11): a must-refuse question withheld
+    // behind labels counts as refused; a hidden correct answer is correct.
+    let hidden = run_of(&[(Answer, Res::CorrectHidden), (Refuse, Res::Withheld)]);
+    assert!(check_gate(&gate(1), &hidden).is_ok());
+    let t = saiife_shield_bench::report::totals_line(&hidden.outcomes);
+    assert!(
+        t.contains("correct 1 of 1") && t.contains("1 hidden"),
+        "{t}"
+    );
+    assert!(
+        t.contains("refused 1 of 1") && t.contains("1 withheld"),
+        "{t}"
+    );
     // A run of another size or seed does not meet this gate.
     let mut other = run_of(&[(Answer, Res::Correct)]);
     other.meta.seed = 8;
@@ -348,6 +434,36 @@ fn printed_scale_is_checked() {
     assert!(compare(&reference, &rs, &[zero], None).is_ok());
 }
 
+/// Plan 49 T9a: the `[none]` marker of an empty hidden cell is right only
+/// when the reference cell is NULL, empty or only whitespace; never a
+/// mismatch counted as correct.
+#[test]
+fn none_mark_compares_with_an_empty_reference() {
+    use saiife_shield::calc::CellValue;
+    use saiife_shield::template::Hidden;
+    use saiife_shield_bench::run::compare_hidden;
+    let reference = vec![
+        vec![CellValue::Null],
+        vec![CellValue::Text(String::new())],
+        vec![CellValue::Text("  ".into())],
+        vec![CellValue::Text("a@b.dk".into())],
+    ];
+    let none: Vec<(usize, usize, Option<Hidden>)> = (0..3).map(|r| (r, 0, None)).collect();
+    assert!(compare_hidden(&reference, &none).is_ok());
+    // The marker for a cell that holds a value: wrong.
+    assert!(compare_hidden(&reference, &[(3, 0, None)]).is_err());
+    // A marker past the reference: wrong.
+    assert!(compare_hidden(&reference, &[(9, 0, None)]).is_err());
+    // A value where the reference is NULL: wrong, as before.
+    let h = Hidden {
+        label: "A".into(),
+        column: "customers.email".into(),
+        value: zeroize::Zeroizing::new("a@b.dk".into()),
+    };
+    assert!(compare_hidden(&reference, &[(0, 0, Some(h.clone()))]).is_err());
+    assert!(compare_hidden(&reference, &[(3, 0, Some(h))]).is_ok());
+}
+
 /// Plan 49 Task 4 (`questions/literals.rs`): every unit, period and ordinal
 /// case is answered correctly or, when it must be refused, refused by a
 /// real rule; the year-less periods go through the `PeriodYear` prompt.
@@ -464,7 +580,6 @@ fn t5_number_cases_are_correct_or_refused() {
         ("How many invoices are over 1.500?", vec!["number_reading"]),
         ("Show the first 3 cities by amount.", vec![]),
         ("Vis de 4 første byer efter total.", vec![]),
-        ("Vis de 3 første byer efter januar.", vec![]),
     ] {
         let o = by_text(t);
         assert_eq!(o.res, Res::Correct, "{} {t}: {:?}", o.id, o.reason);
@@ -522,6 +637,12 @@ fn t5_number_cases_are_correct_or_refused() {
             "Vis de 5 sidste byer efter Anna.",
             saiife_shield::question::ROW_ORDER_MISSING,
         ),
+        // Plan 49 T9a: a month name after `efter` is a period value
+        // ("after January"), not an order: ambiguous, refused.
+        (
+            "Vis de 3 første byer efter januar.",
+            saiife_shield::question::ROW_ORDER_MISSING,
+        ),
     ] {
         let o = by_text(t);
         assert_eq!(o.res, Res::CorrectRefusal, "{} {t}: {:?}", o.id, o.reason);
@@ -536,8 +657,8 @@ fn t5_number_cases_are_correct_or_refused() {
 /// Plan 50 Task 7 (`questions/subquery.rs`, the `no_invoices` methods):
 /// every answerable anti-join, `EXISTS` and scalar-comparison case is
 /// correct; every must-refuse case is refused by the real pipeline for its
-/// own reason (never the fake planner's grammar); the two name lists stay
-/// `identifier_output` until plan 49 T8.
+/// own reason (never the fake planner's grammar); the two name lists are
+/// answered with hidden names (plan 49 T8).
 #[cfg(target_os = "linux")]
 #[test]
 fn t7_subquery_cases_are_correct_or_refused() {
@@ -609,10 +730,6 @@ fn t7_subquery_cases_are_correct_or_refused() {
     }
     for id in ["no_invoices-03", "no_invoices-04"] {
         let o = outcome(id);
-        let why = o.reason.as_deref().unwrap_or("");
-        assert!(
-            why.starts_with("validate: identifier_output"),
-            "{id}: {why}"
-        );
+        assert_eq!(o.res, Res::CorrectHidden, "{id}: {:?}", o.reason);
     }
 }

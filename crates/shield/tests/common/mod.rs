@@ -86,6 +86,7 @@ pub fn schema() -> Schema {
             },
         ],
         joins: vec![],
+        row_keys: vec![],
     }
 }
 
@@ -160,6 +161,21 @@ pub fn fixture() -> Connection {
         )
         .unwrap();
     }
+    db
+}
+
+/// Plan 51: `fixture()` plus payments `(2,1,1,40)`, `(3,1,1,60)` (two on
+/// open invoice 1), `(4,1,2,25)`, and customer 4 whose one invoice is paid.
+pub fn balance_fixture() -> Connection {
+    let db = fixture();
+    db.execute_batch(
+        "INSERT INTO payments VALUES (2,1,1,40,'2026-03-11'),(3,1,1,60,'2026-03-12'),\
+         (4,1,2,25,'2026-03-13');\
+         INSERT INTO customers VALUES (4,'Alt','Betalt','Odense',1,'a');\
+         INSERT INTO invoices VALUES (6,4,80,'paid','2026-03-08',0);\
+         INSERT INTO payments VALUES (5,4,6,80,'2026-03-14');",
+    )
+    .unwrap();
     db
 }
 

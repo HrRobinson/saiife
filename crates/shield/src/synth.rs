@@ -175,6 +175,7 @@ mod tests {
                     col("land", ColType::Text, Public, None),
                 ],
             }],
+            row_keys: vec![],
         }
     }
 
