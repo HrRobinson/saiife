@@ -8,21 +8,18 @@ use saiifeguard::canon::PathVars;
 use saiifeguard::pathrule::{glob_variable, PathRule};
 use saiifeguard::Pack;
 
-use crate::project::project_packs;
-use crate::warn;
+use crate::project::ProjectPacks;
 
+/// `project` is what the caller read from `.saiife/config.toml` (and already
+/// warned about), the same read `test` and `explain` judge with.
 pub fn run(
     builtin: &[Pack],
     user: &[Pack],
+    project: &ProjectPacks,
     cli_packs: &[String],
     vars: &PathVars,
     id: Option<&str>,
 ) -> ExitCode {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let project = project_packs(&cwd, builtin);
-    for w in &project.warnings {
-        warn(w);
-    }
     if let Some(id) = id {
         if let Some(pack) = user.iter().find(|p| p.id == id) {
             out!("{}", render_user_pack(pack, Some(vars)));

@@ -551,8 +551,13 @@ async fn show(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value {
 /// `v` (the [`item`] or [`brief`] of `r`) with `touch_class` the class a
 /// decision needs now (D8), not only the stored one: `approval.list` and
 /// `approval.show` agree.
-fn with_effective_class(ctx: &Ctx, r: &ApprovalRequest, mut v: Value) -> Value {
-    if let (Some(c), Some(o)) = (effective_class(ctx, r), v.as_object_mut()) {
+fn with_effective_class(ctx: &Ctx, r: &ApprovalRequest, v: Value) -> Value {
+    with_class(effective_class(ctx, r), v)
+}
+
+/// `v` with `touch_class`, when there is a class.
+fn with_class(class: Option<TouchClass>, mut v: Value) -> Value {
+    if let (Some(c), Some(o)) = (class, v.as_object_mut()) {
         o.insert("touch_class".into(), c.name().into());
     }
     v
@@ -573,6 +578,19 @@ pub(crate) fn effective_class(ctx: &Ctx, r: &ApprovalRequest) -> Option<TouchCla
         ApprovalType::Command | ApprovalType::Mcp => None,
     };
     TouchClass::stronger(stored, now)
+}
+
+/// The touch class a REMOTE approval of `r` needs (the phone app or the
+/// browser Workspace): its [`effective_class`], else [`TouchClass::Ask`]
+/// for a plain `ask` connector request (owner decision 2026-12-04), so a
+/// remote approval always has a verified touch. Command and MCP requests
+/// get no fallback. Local decisions and views keep `effective_class`: a
+/// local `saiife approvals approve` of a plain ask needs no touch.
+pub(crate) fn remote_class(ctx: &Ctx, r: &ApprovalRequest) -> Option<TouchClass> {
+    effective_class(ctx, r).or(match r.kind {
+        ApprovalType::Connector => Some(TouchClass::Ask),
+        ApprovalType::Command | ApprovalType::Mcp => None,
+    })
 }
 
 /// The class name of connector request `r` under the current policy.
@@ -1036,7 +1054,8 @@ pub(crate) enum ApprovalLookup {
 
 /// `approval.list` from the Workspace: the pending requests the device
 /// owner may decide, each masked and cut short as `approval.list` gives
-/// them, plus `touch_class` (D8). A non-approver gets none; an unavailable
+/// them, plus `touch_class`: the class a remote approval needs
+/// ([`remote_class`], so a plain ask says `ask`). A non-approver gets none; an unavailable
 /// store is `unavailable`.
 pub(crate) async fn list_remote(
     ctx: &Arc<Ctx>,
@@ -1062,7 +1081,7 @@ pub(crate) async fn list_remote(
     Ok(items
         .iter()
         .filter(|r| owner_may_decide(ctx, &owner, owner_user, r).is_ok())
-        .map(|r| with_effective_class(ctx, r, brief(r)))
+        .map(|r| with_class(remote_class(ctx, r), brief(r)))
         .collect())
 }
 
@@ -3716,6 +3735,61 @@ pub(crate) mod touch_tests {
         let rec = approval_records(&w, rid, "approved");
         assert_eq!(rec.len(), 1);
         assert!(rec[0].get("touch").is_none(), "{}", rec[0]);
+    }
+
+    /// Owner decision 2026-12-04: a remote approval of a plain ask needs a
+    /// touch of class `ask`, but a local `saiife approvals approve` stays
+    /// touch-free: no touch is begun, none is asked for, none is recorded.
+    #[tokio::test]
+    async fn local_approve_of_a_plain_ask_needs_no_touch() {
+        let w = personal(MARKED);
+        let rid = ask(&w, "a", "objects:read").await;
+        let r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(
+            remote_class(&w.ctx, &r),
+            Some(saiife_touch::TouchClass::Ask)
+        );
+        let v = begin(&w.ctx, OWN, rid).await;
+        assert_eq!(v["error"], "bad_request", "{v}");
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["state"], "approved", "{v}");
+        let rec = approval_records(&w, rid, "approved");
+        assert_eq!(rec.len(), 1);
+        assert!(rec[0].get("touch").is_none(), "{}", rec[0]);
+    }
+
+    /// `effective_class` (the local list, show and decision) is unchanged
+    /// for a plain ask: none. Only `remote_class` falls back to `ask`, and
+    /// only for a connector request; a marked class always wins.
+    #[tokio::test]
+    async fn effective_class_of_a_plain_ask_is_unchanged() {
+        use saiife_touch::TouchClass as C;
+        let w = personal(MARKED);
+        let rid = ask(&w, "a", "objects:read").await;
+        let mut r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(effective_class(&w.ctx, &r), None);
+        let s = op(&w.ctx, OWN, OP_APPROVAL_SHOW, json!({"request": rid})).await;
+        assert!(s["item"].get("touch_class").is_none(), "{s}");
+        let l = op(&w.ctx, OWN, OP_APPROVAL_LIST, json!({})).await;
+        let it = l["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == rid)
+            .unwrap()
+            .clone();
+        assert!(it.get("touch_class").is_none(), "{l}");
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
+        // A marked request keeps its class remotely too.
+        let marked = ask(&w, "b", "objects:write").await;
+        let m = w.ctx.approvals.as_ref().unwrap().get(marked).unwrap();
+        assert_eq!(remote_class(&w.ctx, &m), Some(C::Deploy));
+        // Commands and MCP calls are not connector asks: no fallback.
+        r.kind = ApprovalType::Command;
+        assert_eq!(remote_class(&w.ctx, &r), None);
+        r.kind = ApprovalType::Mcp;
+        assert_eq!(remote_class(&w.ctx, &r), None);
     }
 
     /// A stored class this version cannot read is the strictest, never none.

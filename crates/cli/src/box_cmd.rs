@@ -153,9 +153,13 @@ pub fn run(config: Option<PathBuf>, action: BoxAction) -> ExitCode {
         };
     }
     let _ = (config, action);
-    eprintln!("saiife: {}", saiife_system::NOT_SUPPORTED_OS);
+    eprintln!("saiife: {BOXES_NEED_LINUX}");
     ExitCode::from(5)
 }
+
+/// What `saiife box` says where boxes do not run.
+#[cfg(not(unix))]
+const BOXES_NEED_LINUX: &str = "boxes need Linux";
 
 #[cfg(unix)]
 pub fn run(config: Option<PathBuf>, action: BoxAction) -> ExitCode {

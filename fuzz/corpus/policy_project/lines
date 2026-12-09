@@ -1,0 +1,11 @@
+30s
+15m
+2h
+orders:read
+files:read:a/*
+core.git/force-push
+*:delete
+products:delete
+files:read:a/**
+files:read:a/b/c
+files:read:A/B

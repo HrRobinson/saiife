@@ -1,4 +1,4 @@
-//! `saiife system install|uninstall`: locked mode on Linux (spec §7). The
+//! `saiife system install|uninstall`: locked mode on Linux, macOS and Windows (spec §7). The
 //! hidden `--root <dir>` runs the same steps against a tree below `<dir>`
 //! with a fake host (tests); without it, the real machine (root only).
 
@@ -21,9 +21,24 @@ use saiife_system::{host_for, refusal_line, Host, Layout};
 
 #[derive(Subcommand)]
 pub enum SystemAction {
-    /// Install locked mode: users, the binary in /opt/saiife, /etc/saiife,
-    /// the vault key, the systemd unit and the managed agent hooks; then
-    /// start the daemon. Idempotent. Needs root.
+    #[cfg_attr(
+        target_os = "linux",
+        doc = "Install locked mode: users, the binary in /opt/saiife, /etc/saiife,\n\
+               the vault key, the systemd unit and the managed agent hooks; then\n\
+               start the daemon. Idempotent. Needs root."
+    )]
+    #[cfg_attr(
+        target_os = "macos",
+        doc = "Install locked mode: users, the binary in /opt/saiife, /etc/saiife,\n\
+               the vault key, the launchd daemon and the managed agent hooks; then\n\
+               start the daemon. Idempotent. Needs root."
+    )]
+    #[cfg_attr(
+        windows,
+        doc = "Install locked mode: the binary and config under C:\\ProgramData\\saiife,\n\
+               the vault key, the Windows service and the managed agent hooks; then\n\
+               start the service. Idempotent. Needs an elevated administrator."
+    )]
     Install {
         /// The system config to install (validated; must say `locked = true`).
         /// Default: keep the current one, or write a commented default.
@@ -74,7 +89,7 @@ pub enum SystemAction {
     },
     /// Remove exactly what `system install` listed in installed.toml. The
     /// config, vault key, state, audit, users and groups are kept unless
-    /// --purge. Needs root.
+    /// --purge. Needs root (an elevated administrator on Windows).
     Uninstall {
         /// Keep the audit, state, config and users (the default).
         #[arg(long, conflicts_with = "purge")]

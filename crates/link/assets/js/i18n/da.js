@@ -135,6 +135,13 @@ export const MESSAGES = Object.freeze({
   "inbox.class.touch_remove": "Fjern en adgangsnøgle",
   "inbox.class.touch_test": "Test en adgangsnøgle",
   "inbox.class.steer": "Styr en boks",
+  "inbox.class.blind:release": "Frigiv et Data Shield-svar",
+  "inbox.class.blind:reveal": "Vis rigtige dataværdier",
+  "inbox.class.blind:keys": "Rotér eller slet en datasætnøgle",
+  "inbox.class.blind:loosen": "Gør en kolonneklasse mindre streng",
+  "inbox.class.blind:approve": "Godkend en metode til genbrug",
+  "inbox.class.blind:name": "Send et ukendt navn",
+  "inbox.class.ask": "Godkend en connector-anmodning",
 
   // Ny boks
   "spawn.title": "Ny boks",

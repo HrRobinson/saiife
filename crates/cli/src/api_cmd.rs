@@ -1,5 +1,5 @@
-//! `saiife api`: connector calls through the daemon (spec §6.7.2). Linux
-//! only. The upstream data goes to stdout, a one-line summary to stderr.
+//! `saiife api`: connector calls through the locked-mode daemon or the
+//! personal broker (spec §6.7.2), on Linux, macOS and Windows. The upstream data goes to stdout, a one-line summary to stderr.
 //! Exit codes: 0 done, 1 upstream status >= 400 or an upstream failure, 2
 //! denied, 3 pending approval, 4 limit reached, 5 saiife unavailable.
 //! `--wait` polls `api.result` every 2 s (at most 1 h, decision 3);
@@ -36,7 +36,8 @@ pub struct ApiArgs {
     #[arg(long = "system-config", hide = true)]
     pub system_config: Option<PathBuf>,
     /// `<service> <operation> [k=v ...]`, `[<service>]` with --list,
-    /// `token` (a 12 h bearer token for the gateway's TCP listener), or
+    /// `result <id>` (the result of a request that waited for approval, kept
+    /// 24 h), `token` (a 12 h bearer token for the gateway's TCP listener), or
     /// `collection list` / `collection run <name> [k=v ...]`.
     #[arg(value_name = "ARGS")]
     pub args: Vec<String>,

@@ -20,6 +20,14 @@
 //!   `declare`/`typeset`/`local` with `-n`/`-i` or a subscript, `${!x}`,
 //!   `${x@…}`, a process substitution a shell runs (`bash <(…)`), and a
 //!   command word that expands on a line that also runs `git`;
+//! - a named file descriptor (`{NAME}>file`, `exec {NAME}<&-`): it assigns
+//!   NAME the descriptor's number, so NAME must be plain lower case;
+//! - before a git (or a command word that expands, which may be git), a
+//!   command word not known to set nothing git reads: only `NON_ASSIGNING`
+//!   builtins, the builtins judged here (`read`, `printf`, `wait`, `set`,
+//!   …), `EXTERNAL` programs and a path (`./x.sh`, `/usr/bin/x`) pass. A
+//!   builtin or function off those lists may assign anything (`wait -p`,
+//!   `coproc`, zsh's `zformat`, `vared`, `repeat`);
 //! - anything the tracker cannot follow to its end (an unclosed quote,
 //!   substitution or here-document, too deep a nesting).
 //!
@@ -44,6 +52,170 @@ const LOWER_GIT_ENV: &[&str] = &[
 const RESERVED: &[&str] = &[
     "!", "if", "then", "elif", "else", "while", "until", "do", "{", "}", "time",
 ];
+
+/// Builtins and closing keywords that set no variable, directory or
+/// option, and run no code, in bash, zsh and sh alike, whatever their
+/// arguments. Builtins that do only with some arguments (`cd`, `dirs`,
+/// `shift`, `type`, `which`, …) are judged in `command_unknown`. Not zsh's
+/// `whence` or `where`: printing a function loads an autoloaded one, which
+/// may run its file's code (`KSH_AUTOLOAD`).
+const NON_ASSIGNING: &[&str] = &[
+    ":", "echo", "exec", "false", "pwd", "true", "unalias", "done", "fi", "esac",
+];
+
+/// Programs that are no builtin of bash or zsh (not even one a zsh module
+/// adds, as `stat` or `strftime`): run as a child, they cannot set the
+/// shell's variables. A word with a `/` names a program too.
+const EXTERNAL: &[&str] = &[
+    "awk",
+    "aws",
+    "az",
+    "base64",
+    "basename",
+    "bat",
+    "brew",
+    "cargo",
+    "cat",
+    "chmod",
+    "chown",
+    "clang",
+    "cmake",
+    "cmp",
+    "code",
+    "column",
+    "comm",
+    "cp",
+    "curl",
+    "cut",
+    "date",
+    "df",
+    "diff",
+    "dirname",
+    "docker",
+    "du",
+    "env",
+    "fd",
+    "file",
+    "find",
+    "gawk",
+    "gcc",
+    "gcloud",
+    "gh",
+    "git",
+    "go",
+    "gradle",
+    "grep",
+    "gsutil",
+    "gunzip",
+    "gzip",
+    "head",
+    "helm",
+    "hexdump",
+    "hostname",
+    "id",
+    "install",
+    "java",
+    "jq",
+    "kubectl",
+    "less",
+    "ln",
+    "ls",
+    "make",
+    "md5sum",
+    "mkdir",
+    "mktemp",
+    "mongosh",
+    "more",
+    "mv",
+    "mvn",
+    "mysql",
+    "nice",
+    "nl",
+    "node",
+    "nohup",
+    "npm",
+    "npx",
+    "nproc",
+    "od",
+    "paste",
+    "patch",
+    "pip",
+    "pip3",
+    "pnpm",
+    "printenv",
+    "ps",
+    "psql",
+    "pytest",
+    "python",
+    "python3",
+    "readlink",
+    "realpath",
+    "rg",
+    "rm",
+    "rmdir",
+    "rsync",
+    "ruby",
+    "rustc",
+    "rustfmt",
+    "rustup",
+    "saiife",
+    "scp",
+    "sed",
+    "seq",
+    "sha1sum",
+    "sha256sum",
+    "sha512sum",
+    "sleep",
+    "sort",
+    "split",
+    "ssh",
+    "strings",
+    "sudo",
+    "tac",
+    "tail",
+    "tar",
+    "tee",
+    "terraform",
+    "timeout",
+    "touch",
+    "tr",
+    "tree",
+    "uname",
+    "uniq",
+    "unzip",
+    "wc",
+    "wget",
+    "whoami",
+    "xargs",
+    "xxd",
+    "yarn",
+    "yes",
+    "zip",
+];
+
+/// `set -o` options that mean the same in bash, zsh and sh and change no
+/// variable, directory or parsing the scan relies on. zsh reads option
+/// names case- and `_`-blind (`ALL_EXPORT`): only these exact spellings
+/// pass.
+const SET_O_KNOWN: &[&str] = &[
+    "errexit",
+    "ignoreeof",
+    "monitor",
+    "noclobber",
+    "noexec",
+    "noglob",
+    "notify",
+    "nounset",
+    "pipefail",
+    "verbose",
+    "xtrace",
+];
+
+/// `set` flags harmless in bash, zsh and sh alike: `-e`, `-u`, `-x`, `-v`,
+/// `-n`, `-f` (noglob; zsh: no rc files), `-h`, `-m`, `-b`, `-C`. Not `-a`
+/// or `-k` (export what is set), nor zsh's `-A` (assigns an array), `-P`,
+/// `-T`, … which mean other things there.
+const SET_FLAGS_KNOWN: &str = "euxvnfhmbC";
 
 /// Programs that run a process substitution handed to them as a script.
 const SHELLS: &[&str] = &[
@@ -141,6 +313,9 @@ struct Scan<'a> {
     params: Vec<String>,
     pending: Vec<Heredoc>,
     funcdef: bool,
+    /// A named file descriptor (`{NAME}>f`) whose NAME is not plain lower
+    /// case.
+    named_fd: bool,
     ok: bool,
     depth: u32,
 }
@@ -154,6 +329,7 @@ impl<'a> Scan<'a> {
             params: Vec::new(),
             pending: Vec::new(),
             funcdef: false,
+            named_fd: false,
             ok: true,
             depth: 0,
         }
@@ -218,6 +394,7 @@ impl<'a> Scan<'a> {
                 }
                 b'&' if b.get(i + 1) == Some(&b'>') => {
                     // `&>file`, `&>>file`.
+                    self.named_fd(&mut w);
                     end_word(&mut cmd, &mut w, &mut cond);
                     i += 2;
                     if b.get(i) == Some(&b'>') {
@@ -264,6 +441,7 @@ impl<'a> Scan<'a> {
                     self.ok = false;
                 }
                 b'<' | b'>' if b.get(i + 1) == Some(&b'(') => {
+                    self.named_fd(&mut w);
                     w.started = true;
                     w.procsub = true;
                     w.expands = true;
@@ -271,6 +449,7 @@ impl<'a> Scan<'a> {
                     i = self.commands(i + 2, Some(b')'));
                 }
                 b'<' if b.get(i + 1) == Some(&b'<') && b.get(i + 2) != Some(&b'<') => {
+                    self.named_fd(&mut w);
                     end_word(&mut cmd, &mut w, &mut cond);
                     i = self.heredoc_op(i + 2);
                 }
@@ -283,6 +462,7 @@ impl<'a> Scan<'a> {
                     {
                         w.redirect = true;
                     }
+                    self.named_fd(&mut w);
                     end_word(&mut cmd, &mut w, &mut cond);
                     i += 1;
                     // `>>`, `<<<`, `>&`, `<&`, `>|`, `<>`.
@@ -342,6 +522,21 @@ impl<'a> Scan<'a> {
         }
         self.depth -= 1;
         i.min(b.len())
+    }
+
+    /// The word `w` directly before a redirection operator: `{NAME}` names
+    /// a file descriptor and assigns NAME its number (bash). It is no
+    /// argument; a NAME that is not plain lower case, or not a plain
+    /// identifier at all, counts.
+    fn named_fd(&mut self, w: &mut TWord) {
+        let t = w.text.as_str();
+        if !w.started || t.len() < 3 || !t.starts_with('{') || !t.ends_with('}') {
+            return;
+        }
+        if w.quoted || w.expands || !plain_lower(&t[1..t.len() - 1]) {
+            self.named_fd = true;
+        }
+        w.redirect = true;
     }
 
     /// Ends a simple command. A redirection's target is dropped, unless
@@ -691,7 +886,7 @@ impl<'a> Scan<'a> {
     }
 
     fn verdict(&self) -> bool {
-        if self.funcdef {
+        if self.funcdef || self.named_fd {
             return true;
         }
         let strings = self.string_names();
@@ -712,8 +907,20 @@ impl<'a> Scan<'a> {
                 })
             })
             .collect();
+        // Git, or a command word that expands and so may be git.
+        let maybe_git: Vec<bool> = self
+            .cmds
+            .iter()
+            .zip(&is_git)
+            .map(|(c, git)| {
+                let c: Vec<TWord> = c.iter().filter(|w| !w.redirect).cloned().collect();
+                *git || command_index(&c).is_some_and(|at| c[at].expands)
+            })
+            .collect();
         let last_git = is_git.iter().rposition(|g| *g);
         let gits = is_git.iter().filter(|g| **g).count();
+        let last_maybe = maybe_git.iter().rposition(|g| *g);
+        let maybes = maybe_git.iter().filter(|g| **g).count();
         // A loop runs what comes before a command after it as well.
         let looped =
             self.cmds.iter().flatten().any(|w| {
@@ -723,12 +930,18 @@ impl<'a> Scan<'a> {
         // command word comes before it: only a git run after it (or in a
         // loop) can see what an expanding command word sets.
         self.cmds.iter().enumerate().any(|(k, c)| {
-            let git_after = if looped {
-                gits > usize::from(is_git[k])
+            let (git_after, maybe_after) = if looped {
+                (
+                    gits > usize::from(is_git[k]),
+                    maybes > usize::from(maybe_git[k]),
+                )
             } else {
-                last_git.is_some_and(|j| j > k)
+                (
+                    last_git.is_some_and(|j| j > k),
+                    last_maybe.is_some_and(|j| j > k),
+                )
             };
-            command_unknown(c, git_after, &strings)
+            command_unknown(c, git_after, maybe_after, &strings)
         })
     }
 }
@@ -788,10 +1001,12 @@ fn is_subscript_assignment(text: &str) -> bool {
 }
 
 /// Where the command word of a simple command is: past reserved words,
-/// assignments and `builtin`/`command` (with their options).
+/// assignments and `builtin`/`command` (with their options). `command -v`
+/// and `-V` only print where a name is found: no command runs.
 fn command_index(cmd: &[TWord]) -> Option<usize> {
     let mut at = 0;
     let mut wrapped = false;
+    let mut command = false;
     while let Some(w) = cmd.get(at) {
         let t = w.text.as_str();
         let plain = !w.quoted && !w.expands;
@@ -799,8 +1014,16 @@ fn command_index(cmd: &[TWord]) -> Option<usize> {
             at += 1;
         } else if plain && (t == "builtin" || t == "command") {
             wrapped = true;
+            command |= t == "command";
             at += 1;
         } else if wrapped && t.starts_with('-') {
+            if command
+                && plain
+                && t[1..].bytes().all(|c| b"pvV".contains(&c))
+                && t.contains(['v', 'V'])
+            {
+                return None;
+            }
             at += 1;
         } else {
             return Some(at);
@@ -818,7 +1041,14 @@ fn bad_name(w: Option<&TWord>) -> bool {
     }
 }
 
-fn command_unknown(cmd: &[TWord], runs_git: bool, strings: &HashSet<String>) -> bool {
+/// `runs_git`: a git runs after `cmd` (or in a loop with it); `maybe_git`:
+/// so does git or a command word that expands.
+fn command_unknown(
+    cmd: &[TWord],
+    runs_git: bool,
+    maybe_git: bool,
+    strings: &HashSet<String>,
+) -> bool {
     if cmd.iter().any(|w| is_subscript_assignment(&w.text)) {
         return true;
     }
@@ -852,6 +1082,57 @@ fn command_unknown(cmd: &[TWord], runs_git: bool, strings: &HashSet<String>) -> 
             operands.len() >= 2 && bad_name(operands.get(1).copied())
         }
         "printf" => printf_unknown(args),
+        "wait" => wait_unknown(args),
+        "set" => set_unknown(args),
+        // `hash -p FILE git` (bash) and `hash git=FILE` (zsh) run FILE as
+        // git: only `-r`, `-l`, `-t` and plain names pass.
+        "hash" => args.iter().any(|a| {
+            a.expands || !(matches!(a.text.as_str(), "-r" | "-l" | "-t") || is_plain_word(&a.text))
+        }),
+        // zsh's `cd old new` substitutes, `cd +1` rotates the stack:
+        // one operand, not a stack entry, and only `-L`/`-P`.
+        "cd" | "pushd" => cd_unknown(args, name == "pushd"),
+        "popd" => !args.is_empty(),
+        // zsh's `type` takes `whence` options (`-f`, `-c` load an
+        // autoloaded function): plain names only.
+        "type" => args.iter().any(|a| a.expands || !is_plain_word(&a.text)),
+        // zsh's `which` is `whence -c`: it loads an autoloaded function it
+        // prints. Only names from `EXTERNAL` (which run that function
+        // anyway), and no option.
+        "which" => args
+            .iter()
+            .any(|a| a.expands || !EXTERNAL.contains(&a.text.as_str())),
+        // `dirs` with an operand sets zsh's directory stack.
+        "dirs" => args
+            .iter()
+            .any(|a| a.expands || !matches!(a.text.as_str(), "-c" | "-l" | "-p" | "-v")),
+        // zsh evaluates their operand as arithmetic (`shift` takes an array
+        // name too): a literal number only.
+        "shift" | "exit" | "return" | "break" | "continue" => {
+            args.len() > 1
+                || args
+                    .iter()
+                    .any(|a| a.expands || !a.text.bytes().all(|c| c.is_ascii_digit()))
+        }
+        "kill" => args.iter().any(|a| {
+            let t = a.text.strip_prefix(['-', '%']).unwrap_or(&a.text);
+            a.expands || t.is_empty() || !t.bytes().all(|c| c.is_ascii_alphanumeric())
+        }),
+        "ulimit" | "times" => args
+            .iter()
+            .any(|a| a.expands || !(is_plain_word(&a.text) || is_option(&a.text))),
+        "umask" => args.iter().any(|a| {
+            a.expands
+                || !a
+                    .text
+                    .bytes()
+                    .all(|c| b"01234567ugoa=+-,rwxXst".contains(&c))
+        }),
+        // `GitEnv` notes the names; zsh's `export`/`readonly` take every
+        // `typeset` flag (`-T` ties, `-n` names a reference): only `-p`.
+        "export" | "readonly" => args
+            .iter()
+            .any(|a| a.text.starts_with(['-', '+']) && !matches!(a.text.as_str(), "-p" | "--")),
         "for" | "select" => args.first().is_some_and(|a| bad_name(Some(a))),
         "let" => args
             .iter()
@@ -864,7 +1145,14 @@ fn command_unknown(cmd: &[TWord], runs_git: bool, strings: &HashSet<String>) -> 
             args.iter().any(|a| a.text == "-v") && args.iter().any(|a| a.text.contains('['))
         }
         "[[" => cond_unknown(args, strings),
-        _ => false,
+        // Any other word may be a builtin, a function or an alias that
+        // assigns (zsh's `zformat`, `repeat`): fail closed before git.
+        _ => {
+            maybe_git
+                && !word.text.contains('/')
+                && !NON_ASSIGNING.contains(&name)
+                && !EXTERNAL.contains(&name)
+        }
     }
 }
 
@@ -942,13 +1230,99 @@ fn mapfile_unknown(args: &[TWord]) -> bool {
 
 /// `printf -v NAME …`: counts whatever NAME is. Kept stricter than the
 /// other named forms, as the guard pinned it before (`corpus_global_options`).
+/// A word that expands may expand to `-vNAME`: it counts too.
 fn printf_unknown(args: &[TWord]) -> bool {
     for w in args {
-        if w.text.starts_with("-v") {
+        if w.expands || w.text.starts_with("-v") {
             return true;
         }
         if !w.text.starts_with('-') || w.text == "--" {
             return false;
+        }
+    }
+    false
+}
+
+/// `-x`, `-xy`: an option of letters only.
+fn is_option(t: &str) -> bool {
+    t.len() > 1 && t.starts_with('-') && t[1..].bytes().all(|c| c.is_ascii_alphabetic())
+}
+
+/// `cd`/`pushd`: `-L`/`-P`, then at most one operand that is no stack entry
+/// (`+1`, `-1`) and no option (`-q`); `-` alone is `OLDPWD`. `pushd`
+/// needs its operand (alone it swaps the stack).
+fn cd_unknown(args: &[TWord], pushd: bool) -> bool {
+    let mut operands = 0;
+    let mut options = true;
+    for a in args {
+        let t = a.text.as_str();
+        if options && !a.expands && matches!(t, "-L" | "-P") {
+            continue;
+        }
+        if options && !a.expands && t == "--" {
+            options = false;
+            continue;
+        }
+        options = false;
+        if !a.expands && t != "-" && t.starts_with(['+', '-']) {
+            return true;
+        }
+        operands += 1;
+    }
+    operands > 1 || (pushd && operands == 0)
+}
+
+/// A word of letters, digits, `_`, `-` and `.` that is not an option.
+fn is_plain_word(t: &str) -> bool {
+    !t.is_empty()
+        && !t.starts_with('-')
+        && t.bytes().all(|c| is_name_byte(c) || c == b'-' || c == b'.')
+}
+
+/// `wait [-fn] [-p NAME] [ID…]` (bash 5.1+): `-p`, attached or not, counts
+/// whatever NAME is, as does a word that expands where an option may be.
+fn wait_unknown(args: &[TWord]) -> bool {
+    for w in args {
+        if w.expands {
+            return true;
+        }
+        if !w.text.starts_with('-') || w.text == "--" {
+            return false;
+        }
+        if w.text.contains('p') {
+            return true;
+        }
+    }
+    false
+}
+
+/// `set [-+FLAGS] [-+o NAME] [--] [ARG…]`: `-a`/`-k` (`allexport`,
+/// `keyword`) export what is set; an option off the known lists, or a word
+/// that expands where an option may be, counts. Positional arguments
+/// (`set -- a b`) set nothing git reads.
+fn set_unknown(args: &[TWord]) -> bool {
+    let mut k = 0;
+    while let Some(w) = args.get(k) {
+        k += 1;
+        if w.expands {
+            return true;
+        }
+        let t = w.text.as_str();
+        if t == "--" || t == "-" || !t.starts_with(['-', '+']) {
+            return false;
+        }
+        for ch in t[1..].chars() {
+            if ch == 'o' {
+                // `set -o` alone prints the options.
+                if let Some(o) = args.get(k) {
+                    k += 1;
+                    if o.expands || !SET_O_KNOWN.contains(&o.text.as_str()) {
+                        return true;
+                    }
+                }
+            } else if !SET_FLAGS_KNOWN.contains(ch) {
+                return true;
+            }
         }
     }
     false
@@ -1210,6 +1584,183 @@ mod tests {
             "cat <<EOF\n$(read GIT_DIR)\nEOF\ngit status",
         ] {
             assert!(unparsed_construct(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn named_fd_redirections_that_assign_count() {
+        for line in [
+            "exec {GIT_DIR}>x; git status",
+            "{GIT_DIR}>x git status",
+            ": {GIT_INDEX_FILE}<y; git commit -m m",
+            "exec {GIT_DIR}>>x; git status",
+            "exec {GIT_DIR}>&-; git status",
+            "exec {GIT_DIR}<&0; git status",
+            "exec {GIT_DIR}<>x; git status",
+            "exec {GIT_DIR}>|x; git status",
+            "exec {HOME}<<<x; git status",
+            "exec {GIT_DIR}<<EOF\nx\nEOF\ngit status",
+            "exec {http_proxy}>x; git fetch",
+            // Not a plain identifier: not followed.
+            "exec {$x}>f; git status",
+            "exec {a-b}>f; git status",
+            "exec {\"GIT_DIR\"}>f; git status",
+            "git status; exec {GIT_DIR}>x",
+        ] {
+            assert!(unparsed_construct(line), "{line:?}");
+        }
+        for line in [
+            "exec {fd}>log; echo hi",
+            "exec {fd}>log; git status",
+            "exec {fd}>&-; git status",
+            "exec 3>log; git status",
+            "echo {GIT_DIR} >x; git status",
+        ] {
+            assert!(!unparsed_construct(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn builtins_that_may_assign_count() {
+        for line in [
+            "wait -p GIT_DIR; git status",
+            "wait -pGIT_DIR; git status",
+            "wait -n -p GIT_DIR; git status",
+            "wait -np GIT_DIR; git status",
+            "wait -f -p x; git status",
+            "wait $o; git status",
+            "coproc GIT_DIR { :; }; git status",
+            "coproc { :; }; git status",
+            "coproc cat; git status",
+            "set -a; http_proxy=x; git fetch",
+            "set -ea; git status",
+            "set -o allexport; git status",
+            "set -k; git status GIT_DIR=/x",
+            "set $x; git status",
+            "shopt -s extglob; git status",
+            "compgen -V GIT_DIR x; git status",
+            "compgen -F f x; git status",
+            "complete -F f x; git status",
+            "fc -s; git status",
+            "bind -x '\"x\": y'; git status",
+            "hash -p /x/evil git; git status",
+            "printf \"$f\" x; git status",
+            "printf $f x; git status",
+            "builtin wait -p GIT_DIR; git status",
+            // zsh builtins that assign or run code.
+            "print -v GIT_DIR x; git status",
+            "zparseopts -A GIT_DIR a; git status",
+            "vared GIT_DIR; git status",
+            "setopt allexport; git status",
+            "emulate sh -c 'export GIT_DIR=/x'; git status",
+            "zformat -f GIT_DIR x; git status",
+            "zregexparse a b x; git status",
+            "repeat 1 GIT_DIR=x; git status",
+            "unhash git; git status",
+            "hash git=/x/evil; git status",
+            "strftime -s GIT_DIR %s 0; git status",
+            "stat -A GIT_DIR f; git status",
+            // Any word off the known lists: a function or alias may assign.
+            "mytool; git status",
+            "command mytool; git status",
+            "command -p mytool; git status",
+            // Builtins whose arguments mean other things in zsh.
+            "set -P; git status",
+            "set -T; git status",
+            "set -A GIT_DIR x; git status",
+            "set -o ALL_EXPORT; git status",
+            "set -o physical; git status",
+            "dirs +1; git status",
+            "dirs -- x; git status",
+            "dirs $d; git status",
+            "shift GIT_DIR; git status",
+            "shift $n; git status",
+            "break GIT_DIR=1; git status",
+            "exit $x; git status",
+            "cd a b; git status",
+            "cd +1; git status",
+            "cd -q x; git status",
+            "pushd +1; git status",
+            "pushd; git status",
+            "popd +1; git status",
+            "export -n r=GIT_DIR; git status",
+            "readonly -T x X; git status",
+            "kill -s $s 1; git status",
+            "umask $m; git status",
+            "ulimit -n $n; git status",
+            "r; git status",
+            "zcompile f; git status",
+            "bindkey -s x y; git status",
+            "compdef _f git; git status",
+            "compctl -K f git; git status",
+            "which mytool; git status",
+            "which -a git; git status",
+            "whence -c f; git status",
+            "where f; git status",
+            "git log $(which $p)",
+            "type -f f; git status",
+            "type $f; git status",
+            "rehash; git status",
+            "disable -r if; git status",
+            "limit; git status",
+            "unlimit; git status",
+            "ttyctl -f; git status",
+            "mytool && git push",
+            "mytool; $g status",
+            "while true; do git status; mytool; done",
+        ] {
+            assert!(unparsed_construct(line), "{line:?}");
+        }
+        for line in [
+            "set -e; git status",
+            "set -euo pipefail; git status",
+            "set -x; git status",
+            "set +e; git status",
+            "set -- a b; git status",
+            "wait; git status",
+            "wait 12; git status",
+            "wait -n; git status",
+            "cd x && git status",
+            "pushd x && git status",
+            "echo hi; git status",
+            "true; git status",
+            ": ; git status",
+            "test -f x && git status",
+            "[ -f x ] && git status",
+            "pwd; git status",
+            "type git; git status",
+            "hash git; git status",
+            "umask 022; git status",
+            "printf '%s\\n' \"$x\"; git status",
+            "export LANG=C; git status",
+            "ls; git status",
+            "dirs; git status",
+            "dirs -v; git status",
+            "shift; git status",
+            "shift 2; git status",
+            "exit 1; git status",
+            "cd -P x && git status",
+            "cd - && git status",
+            "cd \"$d\" && git status",
+            "popd; git status",
+            "kill -9 123; git status",
+            "kill %1; git status",
+            "ulimit -n 1024; git status",
+            "umask u=rwx,g=rx; git status",
+            "export -p; git status",
+            "command -v mytool && git status",
+            "git log \"$(command -v mytool)\"",
+            "which git; git status",
+            "git log $(which python)",
+            "cargo test && git commit -m m",
+            "./build.sh && git status",
+            "/usr/bin/zformat x; git status",
+            // Nothing after it may be git.
+            "git status; mytool",
+            "git log | mytool",
+            "mytool; echo hi",
+        ] {
+            assert!(!unparsed_construct(line), "{line:?}");
         }
     }
 }

@@ -3,3 +3,5 @@
 * text=auto eol=lf
 # raw HTTP fixtures keep their CRLF
 *.http -text
+# fuzz seeds are raw bytes
+fuzz/corpus/** -text

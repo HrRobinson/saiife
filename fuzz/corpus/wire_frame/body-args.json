@@ -1,0 +1,1 @@
+{"v":1,"machine_id":"0123456789abcdef0123456789abcdef","epoch":"AwMDAwMDAwMDAwMDAwMDAw","device_id":"d-2b7a6867b8754f7f","action":"box.stop","args":{"a":[1,2.5,{"b":null}],"s":"x\u00e9","n":-3},"nonce":"BAQEBAQEBAQEBAQEBAQEBA","issued_at":1700000000,"expires_at":1700000060}

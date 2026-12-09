@@ -788,6 +788,13 @@ impl Lexer<'_, '_> {
         } else {
             // A word of bare digits right before the operator is its
             // descriptor (`2>f`); anything else ends the word (`x>f`).
+            // `{NAME}` right before it (bash) names a descriptor the shell
+            // opens at 10 or above, and assigns NAME its number.
+            let named = self.expect_delim.is_none()
+                && self.word.in_word
+                && !self.word.quoted
+                && !self.word.has_sub
+                && names_a_descriptor(&self.word.text);
             let w = &mut self.word;
             let fd =
                 w.in_word && !w.quoted && !w.has_sub && w.text.bytes().all(|b| b.is_ascii_digit());
@@ -795,6 +802,9 @@ impl Lexer<'_, '_> {
                 w.in_word = false;
                 w.glob = false;
                 std::mem::take(&mut w.text)
+            } else if named {
+                self.word = WordState::default();
+                String::from("10")
             } else {
                 self.flush_word();
                 String::new()
@@ -1392,6 +1402,21 @@ fn read_heredoc(
             return body;
         }
     }
+}
+
+/// `{NAME}` or `{NAME[…]}`, the bash form that names a descriptor when a
+/// redirection operator follows it directly.
+fn names_a_descriptor(text: &str) -> bool {
+    let Some(inner) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) else {
+        return false;
+    };
+    let (name, subscript) = match inner.split_once('[') {
+        Some((name, rest)) => (name, Some(rest)),
+        None => (inner, None),
+    };
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && subscript.is_none_or(|r| r.ends_with(']') && !r[..r.len() - 1].contains(['[', ']']))
 }
 
 fn redirect_tok(text: String) -> LexTok {
@@ -2604,6 +2629,23 @@ mod tests {
             segs("make 2>&1 | tee log"),
             vec![vec!["make", "2>&", "1"], vec!["tee", "log"]]
         );
+    }
+
+    #[test]
+    fn a_named_descriptor_is_part_of_its_redirection() {
+        // `{NAME}>f` (bash): the shell opens a descriptor of 10 or above and
+        // assigns NAME its number; NAME is no word of the command.
+        assert_eq!(words("{fd}>x git push"), vec!["10>", "x", "git", "push"]);
+        assert_eq!(words("exec {GIT_DIR}>&-"), vec!["exec", "10>&", "-"]);
+        assert_eq!(words("x {a[1]}<f"), vec!["x", "10<", "f"]);
+        assert_eq!(words("x {_v2}>>f"), vec!["x", "10>>", "f"]);
+        // Not an identifier, quoted, spaced or expanded: a word as before.
+        assert_eq!(words("rm {a,b}>f"), vec!["rm", "a", "b", ">", "f"]);
+        assert_eq!(words("x {a-b}>f"), vec!["x", "{a-b}", ">", "f"]);
+        assert_eq!(words("x \"{a}\">f"), vec!["x", "{a}", ">", "f"]);
+        assert_eq!(words("x {a} >f"), vec!["x", "{a}", ">", "f"]);
+        assert_eq!(words("x {$a}>f"), vec!["x", "{$a}", ">", "f"]);
+        assert!(flagged("{fd}>x git push")[0].1);
     }
 
     #[test]

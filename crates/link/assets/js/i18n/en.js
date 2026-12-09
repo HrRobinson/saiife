@@ -136,6 +136,13 @@ export const MESSAGES = Object.freeze({
   "inbox.class.touch_remove": "Remove a passkey",
   "inbox.class.touch_test": "Test a passkey",
   "inbox.class.steer": "Steer a box",
+  "inbox.class.blind:release": "Release a Data Shield answer",
+  "inbox.class.blind:reveal": "Reveal real data values",
+  "inbox.class.blind:keys": "Rotate or delete a dataset key",
+  "inbox.class.blind:loosen": "Make a column class less strict",
+  "inbox.class.blind:approve": "Approve a method for reuse",
+  "inbox.class.blind:name": "Send an unknown name",
+  "inbox.class.ask": "Approve a connector request",
 
   // Spawn
   "spawn.title": "New box",

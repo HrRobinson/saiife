@@ -72,7 +72,8 @@ pub enum PolicyAction {
         #[arg(long, value_name = "USER")]
         user: Option<String>,
     },
-    /// Locked mode (admin): load the policy again, like SIGHUP. Prints
+    /// Locked mode (admin) or the personal broker: load the policy again, like
+    /// SIGHUP. Prints
     /// `loaded` or `rejected: <reason>` (the old policy stays).
     Reload,
 }
