@@ -897,6 +897,9 @@ async fn apply_decision(
     };
     let action = if approve { "approved" } else { "rejected" };
     let mut rec = decided_record(ctx, &r, action, by);
+    if approve && evidence.is_none() && ctx.mode == crate::ops::Mode::Personal {
+        rec.extra.insert("assurance".into(), WORKFLOW_AID.into());
+    }
     if let Some(w) = workspace {
         rec.extra.insert("workspace".into(), w);
     }
@@ -1697,6 +1700,7 @@ async fn command_create(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value 
     if ctx.approvals.is_err() {
         return unavailable(id, ctx);
     }
+    let touch_class = personal_command_class(ctx, peer).await.map(str::to_string);
     let new = NewRequest {
         uid: peer.uid,
         sid: peer.sid.clone(),
@@ -1713,7 +1717,7 @@ async fn command_create(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value 
         grant_key: Some(crate::grants::hex(&f.key(peer))),
         scope: Some(f.key_project.clone()),
         ask_rule: f.ask(),
-        touch_class: None,
+        touch_class,
         send: SendDisplay::default(),
     };
     match store_new(ctx, new, None, sys.approval.timeout).await {
@@ -1739,6 +1743,33 @@ async fn command_create(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value 
         }
     }
 }
+
+/// The touch class a personal broker's command request needs (first-run
+/// phase 2): a touch on the own user's enrolled key (`egress:external`: no
+/// PIN; the command reaches the real system) when one is enrolled, else
+/// none, and then its approval is a workflow aid, not a boundary
+/// ([`WORKFLOW_AID`]). A touch store that cannot be read, or a lookup that
+/// fails, counts as a key: the touch is required and the approval is
+/// refused visibly, never let through without one (fail closed). Locked
+/// mode: none (its approvers re-authenticate).
+async fn personal_command_class(ctx: &Arc<Ctx>, peer: &PeerCred) -> Option<&'static str> {
+    if ctx.mode != crate::ops::Mode::Personal {
+        return None;
+    }
+    let c = Arc::clone(ctx);
+    let uid = peer.uid;
+    let enrolled = tokio::task::spawn_blocking(move || {
+        c.touch.is_unreadable() || !c.touch.credentials_of(uid).is_empty()
+    })
+    .await
+    // Cannot tell: ask for the touch (an approval then needs one).
+    .unwrap_or(true);
+    enrolled.then_some(TouchClass::EgressExternal.name())
+}
+
+/// What a personal broker's approval without a touch is, on its record and
+/// on the approve screen: any program running as the user could approve.
+pub const WORKFLOW_AID: &str = "workflow aid, not a boundary";
 
 /// Keep the grant of approved command request `r` for `[approval]
 /// grant_ttl`, then move it to `sent` (its record says so). A grant that
@@ -4040,5 +4071,89 @@ pub(crate) mod touch_tests {
         let mut w = remote("deny");
         Arc::get_mut(&mut w.ctx).unwrap().approvals = Err("gone".into());
         assert!(list_remote(&w.ctx, 4545, "carl").await.is_err());
+    }
+
+    /// A personal broker policy that asks for `core.git/force-push`.
+    const ASK_FORCE_PUSH: &str = "version = 2\n[guard]\nask = [\"core.git/force-push\"]\n";
+
+    /// `approval.create` by `OWN` for `git push --force origin main` in
+    /// `/w/sub` (project root `/w`), as the developer hook sends it.
+    async fn create_command(w: &World) -> u64 {
+        use sha2::Digest;
+        let cmd = "git push --force origin main";
+        let raw: [u8; 32] = sha2::Sha256::digest(cmd.as_bytes()).into();
+        let v = op(
+            &w.ctx,
+            OWN,
+            OP_APPROVAL_CREATE,
+            json!({
+                "rec": {"agent": "claude", "project": "/w/sub", "tool": "Bash",
+                        "input": cmd, "pack": "core.git", "rule_id": "force-push"},
+                "raw_sha256": crate::grants::hex(&raw),
+                "project": "/w",
+            }),
+        )
+        .await;
+        assert_eq!(v["ok"], true, "{v}");
+        v["request"].as_u64().unwrap()
+    }
+
+    /// First-run phase 2: with a key enrolled, a personal command request
+    /// needs a touch on it (no PIN); the touch approves it.
+    #[tokio::test]
+    async fn personal_command_with_key_needs_touch() {
+        let w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(r.touch_class.as_deref(), Some("egress:external"));
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(refused_rule(&v), "touch_unavailable");
+        assert_eq!(state(&w, rid), State::Pending);
+        let tr = treq(&begin(&w.ctx, OWN, rid).await);
+        assert!(!tr.uv);
+        let asr = w.soft.request(&tr).unwrap();
+        let v = decide_with(&w.ctx, OWN, rid, "approve", Some(&asr)).await;
+        assert_eq!(v["ok"], true, "{v}");
+        let rec = approval_records(&w, rid, "approved").remove(0);
+        assert!(rec.get("assurance").is_none(), "{rec}");
+    }
+
+    /// Without a key the approval goes through and its record says it is a
+    /// workflow aid, not a boundary. Locked mode never gets the label.
+    #[tokio::test]
+    async fn personal_approval_without_touch_is_labelled() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_command(&w).await;
+        let r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(r.touch_class, None);
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(v["ok"], true, "{v}");
+        let rec = approval_records(&w, rid, "approved").remove(0);
+        assert_eq!(rec["assurance"], WORKFLOW_AID, "{rec}");
+        // A rejection lets nothing through: no label.
+        let rid = create_command(&w).await;
+        decide_with(&w.ctx, OWN, rid, "reject", None).await;
+        let rec = approval_records(&w, rid, "rejected").remove(0);
+        assert!(rec.get("assurance").is_none(), "{rec}");
+    }
+
+    /// An unreadable touch store is never "no key": the personal command
+    /// request needs the touch, and an approval without one is refused.
+    #[tokio::test]
+    async fn personal_unreadable_touch_store_requires_the_touch() {
+        let mut w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let td = tempfile::tempdir().unwrap();
+        let _ = crate::touch::TouchState::open(td.path());
+        std::fs::write(td.path().join("state/touch/credentials.json"), "{").unwrap();
+        let (bad, why) = crate::touch::TouchState::open(td.path());
+        assert!(why.is_some() && bad.is_unreadable());
+        Arc::get_mut(&mut w.ctx).unwrap().touch = Arc::new(bad);
+        let rid = create_command(&w).await;
+        let r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(r.touch_class.as_deref(), Some("egress:external"));
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(refused_rule(&v), "touch_unavailable");
+        assert_eq!(state(&w, rid), State::Pending);
+        assert!(approval_records(&w, rid, "approved").is_empty());
     }
 }

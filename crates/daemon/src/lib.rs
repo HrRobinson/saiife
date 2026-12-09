@@ -56,6 +56,8 @@ pub mod limits;
 pub mod lockdown;
 pub mod mcp_gateway;
 pub mod mcp_ops;
+pub mod mcp_pins;
+pub mod mcp_pins_ops;
 pub mod notifier;
 #[cfg(unix)]
 pub mod notify;

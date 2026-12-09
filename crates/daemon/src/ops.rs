@@ -387,6 +387,9 @@ pub struct Ctx {
     /// request) reach the servers through: [`Ctx::mcp`]; tests replace it
     /// before the context is shared.
     pub tool_caller: Arc<dyn crate::mcp_gateway::ToolCaller>,
+    /// The MCP tool pins (`<state>/state/mcp_pins.json`): a gateway tool
+    /// that is new or changed since its pin is withheld until approved.
+    pub mcp_pins: Arc<crate::mcp_pins::Pins>,
     /// Locked mode: every socket peer of the daemon's own uid is closed
     /// before it is read (no client runs as the daemon user; gateway
     /// children do). Set by the daemon's start; off in test contexts.
@@ -469,6 +472,8 @@ pub struct CtxInit {
     /// The MCP gateway (plan 17, Task 6); attached to the context by
     /// [`Ctx::new`]'s caller once the context is shared.
     pub mcp: Arc<crate::mcp_gateway::Gateway>,
+    /// See [`Ctx::mcp_pins`]. `minimal` opens it under `state_dir`.
+    pub mcp_pins: Arc<crate::mcp_pins::Pins>,
     /// See [`Ctx::refuse_own_uid_peers`]. `minimal` leaves it off.
     pub refuse_own_uid_peers: bool,
     // Workspace (plan 29)
@@ -542,6 +547,7 @@ impl CtxInit {
             mcp: Arc::new(crate::mcp_gateway::Gateway::new(
                 crate::mcp_gateway::GatewaySetup::in_state(state_dir),
             )),
+            mcp_pins: Arc::new(crate::mcp_pins::Pins::open(crate::mcp_pins::path_in(state_dir)).0),
             refuse_own_uid_peers: false,
             // Workspace (plan 29)
             workspace: Arc::new(crate::workspace::Workspace::memory()),
@@ -785,6 +791,7 @@ impl Ctx {
             reloads: tokio::sync::Mutex::new(()),
             mcp: i.mcp,
             tool_caller,
+            mcp_pins: i.mcp_pins,
             refuse_own_uid_peers: i.refuse_own_uid_peers,
             hooks,
             cosign: Mutex::default(),
@@ -1405,6 +1412,8 @@ pub async fn dispatch_conn(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         }
         OP_API_TOKEN => Box::pin(crate::api_ops::token(ctx, peer, req.id)).await,
         OP_MCP_LIST | OP_MCP_CALL => Box::pin(crate::mcp_ops::handle(ctx, peer, req)).await,
+        // Machine local: the control socket only.
+        saiife_ipc::msg::OP_MCP_PINS => Box::pin(crate::mcp_pins_ops::handle(ctx, conn, req)).await,
         OP_LOCKDOWN_SET => Box::pin(crate::lockdown::set(ctx, conn, req)).await,
         OP_POLICY_SHOW | OP_POLICY_RELOAD => {
             Box::pin(crate::policy_ops::handle(ctx, peer, req)).await

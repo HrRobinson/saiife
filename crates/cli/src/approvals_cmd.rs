@@ -154,7 +154,9 @@ pub use linux::{decide, run};
 /// The daemon target and calls, for `saiife touch` (plan 27).
 #[cfg(any(unix, windows))]
 pub(crate) mod client {
-    pub(crate) use super::linux::{answer, call_raw, connect, finish, target, Stop};
+    pub(crate) use super::linux::{
+        answer, call, call_raw, connect, finish, prepare_reauth, target, Stop,
+    };
 }
 
 #[cfg(any(unix, windows))]
@@ -540,6 +542,9 @@ mod linux {
                 // D6: a touch may take 120 s; the decision goes over a
                 // new connection, never one left idle that long.
                 c = connect(config)?;
+            } else if !config.is_locked() {
+                // The personal broker without a touch: say what this is.
+                eprintln!("saiife: {WORKFLOW_AID_LINE}");
             }
             let uid = shown["item"]["uid"].as_u64();
             // The personal broker needs no re-authentication for the
@@ -557,6 +562,10 @@ mod linux {
         outln!("request #{id} {state}");
         Ok(())
     }
+
+    /// Shown when the personal broker approves without a touch (first-run
+    /// phase 2; the broker's record says the same).
+    pub(crate) const WORKFLOW_AID_LINE: &str = "workflow aid, not a boundary: any program running as you could approve this; to require a touch, enrol a security key: saiife touch enrol";
 
     /// The touch an approval of request `id` needs (D6): the key's
     /// assertion over the challenge of `touch.begin {purpose: "approve"}`,

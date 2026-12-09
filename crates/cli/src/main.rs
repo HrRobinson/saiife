@@ -59,7 +59,9 @@ mod check_managed;
 mod collection;
 mod connect_cmd;
 mod deadline_scale;
+mod dev_ask;
 mod dev_cmd;
+mod dev_park;
 #[cfg(any(unix, windows))]
 mod doctor_cmd;
 #[cfg(any(unix, windows))]
@@ -73,6 +75,7 @@ mod import_cmd;
 mod init_cmd;
 mod lockdown_cmd;
 mod mcp_cmd;
+mod mcp_pins_cmd;
 #[cfg(target_os = "linux")]
 mod mcp_spawn;
 mod next_step;

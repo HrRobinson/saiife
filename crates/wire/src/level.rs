@@ -142,6 +142,8 @@ const IPC_OPS: &[&str] = &[
     "lockdown.set",
     "mcp.call",
     "mcp.list",
+    // MCP tool pins: machine local, never a remote Workspace device.
+    "mcp.pins",
     "policy.reload",
     "policy.show",
     "secret.add",

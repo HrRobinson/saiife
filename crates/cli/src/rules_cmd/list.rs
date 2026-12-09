@@ -78,7 +78,7 @@ fn host_status(r: &UserRuleView, locked: bool) -> &'static str {
     match (r.ask, locked) {
         (false, _) => "enforced",
         (true, true) => "ask",
-        (true, false) => "ask (denied: approvals need locked mode)",
+        (true, false) => "ask (parked when the personal broker runs)",
     }
 }
 

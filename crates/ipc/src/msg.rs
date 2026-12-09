@@ -198,6 +198,14 @@ pub const OP_MCP_LIST: &str = "mcp.list";
 /// masked `CallToolResult`), `{pending}`, or an error with code `denied`
 /// (`rule`), `limited` (`limit`) or `upstream_failed` (`reason`).
 pub const OP_MCP_CALL: &str = "mcp.call";
+/// The MCP tool pins (machine local): `{action: "list", server?}` ->
+/// `{pins: [{server, tool, status, hash, pinned_hash?, ...}]}` (the
+/// withheld text and `diff` only for someone who may approve);
+/// `{action: "begin", op: "approve" | "forget", server, tools?, tool?}` ->
+/// a touch request, or `{touch: null}` when the caller has no key;
+/// `{action: "approve", server, tools: [{tool, hash}], assertion?, auth?}`;
+/// `{action: "forget", server, tool?, assertion?, auth?}`.
+pub const OP_MCP_PINS: &str = "mcp.pins";
 /// The managed hook, first thing on its connection, before it reads its
 /// input (plan 20): `{agent, event}` -> `{}`. The daemon then follows the
 /// connection; one that ends without an `audit.append` is recorded as a

@@ -1069,6 +1069,13 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
     if let Some(why) = &grants_unreadable {
         eprintln!("saiife: warning: {why}: approved commands need approval again");
     }
+    // The MCP tool pins; an unusable file withholds every gateway tool (and
+    // a `mcp_pins_unavailable` record).
+    let (mcp_pins, mcp_pins_unavailable) =
+        crate::mcp_pins::Pins::open(crate::mcp_pins::path_in(&state_dir));
+    if let Some(why) = &mcp_pins_unavailable {
+        eprintln!("saiife: warning: {why}: every MCP gateway tool is withheld");
+    }
     // The touch devices; an unusable directory or file is no devices (every
     // touch is refused) and a `touch_unreadable` record.
     let (touch, touch_unreadable) = crate::touch::TouchState::open(&state_dir);
@@ -1165,6 +1172,7 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
         grants,
         touch,
         mcp,
+        mcp_pins: Arc::new(mcp_pins),
         refuse_own_uid_peers: mode == Mode::Locked
             && !crate::mcp_gateway::own_uid_peers_allowed()
             && !test_pipe_in_use,
@@ -1240,6 +1248,7 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
         ("lockdown_unreadable", lockdown_unreadable),
         ("grants_unreadable", grants_unreadable),
         ("touch_unreadable", touch_unreadable),
+        ("mcp_pins_unavailable", mcp_pins_unavailable),
     ]
     .into_iter()
     .filter_map(|(e, r)| Some((e, r?, serde_json::Map::new())))
