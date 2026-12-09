@@ -270,11 +270,14 @@ pub fn validate_item(item: &Value, now: u64) -> Result<(), &'static str> {
         "shield_release" | "shield_reveal" | "shield_loosen" | "shield_refused" => {
             str_in(&a["via"], VIA) && a["touch"].is_boolean()
         }
-        _ => {
+        "rules_applied" | "rules_partial" | "rules_rejected" | "rules_loosen_accepted" => {
             int_in(&a["seq"], 0, MAX_SAFE)
                 && int_in(&a["pending_loosen"], 0, 10_000)
                 && (str_in(&a["reason"], &["none"]) || str_in(&a["reason"], RULES_REASONS))
         }
+        // A kind the first match let through but this one does not know:
+        // refused, never an index into a missing attr.
+        _ => false,
     };
     if ok {
         Ok(())

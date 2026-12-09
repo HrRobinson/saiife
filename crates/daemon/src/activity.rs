@@ -511,14 +511,51 @@ pub enum Answer {
 }
 
 /// The one batch the hub link sends next, and its waiting transport.
-#[derive(Default)]
 pub struct Outbox {
     next: std::sync::atomic::AtomicU64,
     pending: Mutex<Option<(Pending, oneshot::Sender<Answer>)>>,
 }
 
+/// Ids per millisecond of the start time: a run that starts at least one
+/// millisecond after another (and hands out fewer than this many ids per
+/// millisecond it runs) never reuses one of its ids.
+const ID_SHIFT: u32 = 10;
+
+/// The first id of a new outbox, less one: the unix time in milliseconds
+/// (capped at 2^42, about the year 2109) shifted up by [`ID_SHIFT`], so at
+/// most 2^52 and an exact JSON integer everywhere; and above the base of
+/// any earlier outbox of this process. The link keeps the ids it sent for
+/// its whole hub connection, which can outlive a daemon run: ids that
+/// restarted at 1 would be dropped as already sent.
+fn id_base() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let now = millis.min(1 << 42) << ID_SHIFT;
+    let mut prev = LAST.load(Ordering::SeqCst);
+    loop {
+        let base = now.max(prev + (1 << ID_SHIFT));
+        match LAST.compare_exchange(prev, base, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return base,
+            Err(p) => prev = p,
+        }
+    }
+}
+
+impl Default for Outbox {
+    fn default() -> Outbox {
+        Outbox {
+            next: std::sync::atomic::AtomicU64::new(id_base()),
+            pending: Mutex::default(),
+        }
+    }
+}
+
 impl Outbox {
-    /// A fresh batch id (increasing for the daemon's run; the first is 1).
+    /// A fresh batch id, increasing for the daemon's run and unique across
+    /// runs (see [`id_base`]).
     pub fn next_id(&self) -> u64 {
         self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
     }
@@ -590,6 +627,21 @@ pub fn events_text(from: u64, to: u64, canonical: &[u8], sig: &[u8]) -> Option<S
         "{{\"t\":\"events\",\"v\":1,\"from\":{from},\"to\":{to},\"items\":{items},\"sig\":\"{}\"}}",
         saiife_wire::b64::enc(sig)
     ))
+}
+
+/// `Fatal` when the `events` text of the batch, with its 64-byte
+/// signature, is over `limit` bytes (the hub's [`MAX_MSG_BYTES`]).
+///
+/// [`MAX_MSG_BYTES`]: saiife_wire::events::MAX_MSG_BYTES
+fn fits_message(from: u64, to: u64, canonical: &[u8], limit: usize) -> Result<(), SendError> {
+    match events_text(from, to, canonical, &[0; 64]) {
+        Some(t) if t.len() <= limit => Ok(()),
+        Some(t) => Err(SendError::Fatal(format!(
+            "activity batch is {} bytes, over the {limit} bytes of one message",
+            t.len()
+        ))),
+        None => Err(SendError::Fatal("activity items are not text".into())),
+    }
 }
 
 #[derive(Debug)]
@@ -683,6 +735,9 @@ impl HubTransport {
         // nothing is sent for it.
         let canonical = saiife_wire::events::canonical_items(&b.items)
             .map_err(|e| SendError::Fatal(format!("activity items: {e}")))?;
+        // Never sendable, so never retried (the link would refuse it on
+        // every poll and the cursor would never move).
+        fits_message(b.from, b.to, &canonical, saiife_wire::events::MAX_MSG_BYTES)?;
         let note = {
             let mut st = self.state();
             st.last_sent = Some(now);
@@ -1528,6 +1583,43 @@ mod tests {
             canonical: b"[]".to_vec(),
             items: json!([]),
         }
+    }
+
+    #[test]
+    fn outboxes_made_one_after_the_other_never_share_an_id() {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..1000 {
+            let o = Outbox::default();
+            let id = o.next_id();
+            assert!(seen.insert(id), "id {id} handed out twice");
+            assert!(id > 1, "ids restart at 1");
+            assert!(id < 1 << 53, "id {id} is not an exact JSON integer");
+        }
+        // A later run (here: a later outbox) starts above every earlier id.
+        let a = Outbox::default();
+        let first_a = a.next_id();
+        for _ in 0..100 {
+            a.next_id();
+        }
+        let b = Outbox::default();
+        assert!(b.next_id() > first_a + 100);
+    }
+
+    #[test]
+    fn an_oversize_batch_is_fatal_not_retried() {
+        let canonical = br#"[{"at":1,"k":"x"}]"#;
+        let sig = [7u8; 64];
+        let len = events_text(1, 2, canonical, &sig).unwrap().len();
+        assert!(fits_message(1, 2, canonical, len).is_ok());
+        assert!(matches!(
+            fits_message(1, 2, canonical, len - 1),
+            Err(SendError::Fatal(_))
+        ));
+        let big = format!("[\"{}\"]", "a".repeat(saiife_wire::events::MAX_MSG_BYTES));
+        assert!(matches!(
+            fits_message(1, 2, big.as_bytes(), saiife_wire::events::MAX_MSG_BYTES),
+            Err(SendError::Fatal(_))
+        ));
     }
 
     #[test]
