@@ -25,6 +25,11 @@
 //!   an outage of more than 30 s, `recovered`, `backlog_dropped`); batches
 //!   are never recorded. An outage of more than 5 min is one
 //!   `forward_failing` notification.
+//! - A transport may answer [`SendError::Wait`]: the worker waits quietly
+//!   (no `failing`, no notification, outage clock and backoff untouched) and
+//!   re-reads from the same position. A transport that says
+//!   [`Transport::start_at_end`] starts a target with no cursor file at the
+//!   current end of the log instead of at the oldest line.
 //! - Records are lost only when retention deleted the month file holding
 //!   the cursor's next `seq`: the worker goes on at the oldest line left
 //!   and records `backlog_dropped` with `from_seq`/`to_seq`.
@@ -60,6 +65,14 @@ pub enum SendError {
     /// The target is configured in a way that cannot work: the worker
     /// records it (`failing`) and stops until the target's config changes.
     Fatal(String),
+    /// Not an outage: nothing to send yet or the target asked to wait. The
+    /// worker waits `after` (or, with `wake_on_append`, until the next
+    /// append; a stop always ends it), then reads again from the same
+    /// position, so the batch may have grown. Records and notifies nothing.
+    Wait {
+        after: Duration,
+        wake_on_append: bool,
+    },
 }
 
 impl std::fmt::Display for SendError {
@@ -67,6 +80,19 @@ impl std::fmt::Display for SendError {
         match self {
             SendError::Retry(why) => write!(f, "{why}"),
             SendError::Fatal(why) => write!(f, "{why}"),
+            SendError::Wait {
+                after,
+                wake_on_append,
+            } => write!(
+                f,
+                "waiting {} s{}",
+                after.as_secs_f64(),
+                if *wake_on_append {
+                    " (or until the next append)"
+                } else {
+                    ""
+                }
+            ),
         }
     }
 }
@@ -91,6 +117,11 @@ pub trait Transport: Send + Sync {
     fn requests(&self, lines: &[Bytes]) -> usize {
         let _ = lines;
         1
+    }
+    /// With no cursor file, start at the current end of the log (the last
+    /// complete line), not at the oldest line: only later lines are sent.
+    fn start_at_end(&self) -> bool {
+        false
     }
 }
 
@@ -490,6 +521,59 @@ fn locate(dir: &Path, cursor: Option<&Cursor>) -> Result<Option<Located>, String
     }))
 }
 
+/// The end of the log for a target that starts there: the cursor of the
+/// last complete line with a `seq`, and the position after the last
+/// complete line (so seq-less lines after the cursor's line are skipped
+/// too). Same file order and completeness as [`read_batch`]: in the newest
+/// file a line without its `\n` is not complete. `None`: no complete
+/// non-blank line yet (nothing to skip).
+fn locate_end(dir: &Path) -> Result<Option<(Option<Cursor>, Pos)>, String> {
+    let files = store::month_files(dir)?;
+    let mut end: Option<Pos> = None;
+    let mut last: Option<(u64, Vec<u8>)> = None;
+    let mut buf = Vec::new();
+    for (i, f) in files.iter().enumerate() {
+        let newest = i + 1 == files.len();
+        let Some(file) = store::open_regular(f) else {
+            continue;
+        };
+        let mut r = io::BufReader::new(file);
+        let mut off = 0u64;
+        loop {
+            buf.clear();
+            let n = r
+                .read_until(b'\n', &mut buf)
+                .map_err(|e| format!("{}: {e}", f.display()))?;
+            if n == 0 {
+                break;
+            }
+            let line = match buf.strip_suffix(b"\n") {
+                Some(l) => l,
+                None if !newest => &buf[..],
+                None => break,
+            };
+            off += n as u64;
+            if blank(line) {
+                continue;
+            }
+            end = Some(Pos {
+                file: f.clone(),
+                offset: off,
+            });
+            if let Some(s) = seq_of(line) {
+                last = Some((s, line.to_vec()));
+            }
+        }
+    }
+    Ok(end.map(|pos| {
+        let cursor = last.map(|(seq, line)| Cursor {
+            seq,
+            hash: Some(line_hash(&line)),
+        });
+        (cursor, pos)
+    }))
+}
+
 /// The month file after `file`, if there is one.
 fn next_file(dir: &Path, file: &Path) -> Result<Option<PathBuf>, ReadErr> {
     let files = store::month_files(dir).map_err(ReadErr::Io)?;
@@ -702,11 +786,47 @@ impl Worker {
         }
     }
 
+    /// Wait `after` (or for the next append when `wake_on_append`); `true`
+    /// when asked to stop.
+    async fn wait(&mut self, after: Duration, wake_on_append: bool) -> bool {
+        let clock = Arc::clone(&self.clock);
+        if wake_on_append {
+            tokio::select! {
+                r = self.appended.changed() => {
+                    if r.is_err() {
+                        // The writer is gone: only `after` ends the wait.
+                        tokio::select! {
+                            _ = clock.sleep(after) => {}
+                            _ = stopped(&mut self.stop) => return true,
+                        }
+                    }
+                }
+                _ = clock.sleep(after) => {}
+                _ = stopped(&mut self.stop) => return true,
+            }
+        } else {
+            tokio::select! {
+                _ = clock.sleep(after) => {}
+                _ = stopped(&mut self.stop) => return true,
+            }
+        }
+        false
+    }
+
     async fn run(mut self) {
         let p = self.cursor_path.clone();
         let guard = Arc::clone(&self.guard);
+        let start_at_end = self.transport.start_at_end();
         let mut cursor = match blocking(move || guard.read(&p)).await {
             Ok(Ok(c)) => c,
+            Ok(Err(e)) | Err(e) if start_at_end => {
+                // No history to a target that must not get any.
+                eprintln!(
+                    "saiife: warning: forward {}: {e}; starting at the end of the log",
+                    self.name
+                );
+                None
+            }
             Ok(Err(e)) | Err(e) => {
                 // Starting over sends duplicates, never leaves a gap.
                 eprintln!(
@@ -722,12 +842,40 @@ impl Worker {
         let mut outage = Outage::default();
         let mut connected = false;
         let mut backoff = BACKOFF_MIN;
+        // No cursor and a target that starts at the end: skip what is there.
+        let mut need_end = start_at_end && cursor.is_none();
         loop {
             if self.host.strong_count() == 0 || *self.stop.borrow() {
                 return;
             }
             let Some(at) = pos.clone() else {
                 let dir = self.audit_dir.clone();
+                if need_end {
+                    match blocking({
+                        let dir = dir.clone();
+                        move || locate_end(&dir)
+                    })
+                    .await
+                    {
+                        Ok(Ok(Some((c, p)))) => {
+                            need_end = false;
+                            if let Some(c) = c {
+                                cursor = Some(c.clone());
+                                self.save_cursor(c).await;
+                            }
+                            pos = Some(p);
+                        }
+                        // An empty log: nothing to skip.
+                        Ok(Ok(None)) => need_end = false,
+                        Ok(Err(e)) | Err(e) => {
+                            eprintln!("saiife: warning: forward {}: {e}", self.name);
+                            if self.idle().await {
+                                return;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let c = cursor.clone();
                 match blocking(move || locate(&dir, c.as_ref())).await {
                     Ok(Ok(Some((p, dropped)))) => {
@@ -763,6 +911,9 @@ impl Worker {
                 }
                 continue;
             };
+            // Appends before this read are in the batch: only a later one
+            // wakes a `Wait` with `wake_on_append`.
+            self.appended.borrow_and_update();
             let dir = self.audit_dir.clone();
             let batch = match blocking(move || read_batch(&dir, &at, max_n, max_bytes)).await {
                 Ok(Ok(b)) => b,
@@ -838,6 +989,15 @@ impl Worker {
                         _ = stopped(&mut self.stop) => return,
                     }
                     backoff = (backoff * 2).min(BACKOFF_MAX);
+                }
+                Err(SendError::Wait {
+                    after,
+                    wake_on_append,
+                }) => {
+                    // Not an outage: the batch is read again from `pos`.
+                    if self.wait(after, wake_on_append).await {
+                        return;
+                    }
                 }
                 Err(SendError::Fatal(why)) => {
                     eprintln!(
@@ -2134,5 +2294,143 @@ mod tests {
         // The byte limit: one line longer than it still goes, alone.
         let b = read_batch(d.path(), &Pos { file: f, offset: 0 }, 500, 1).unwrap();
         assert_eq!(b.lines.len(), 1);
+    }
+
+    /// Answers `Wait` to its first `waits` sends (each call's lines are
+    /// kept), then takes the lines.
+    #[derive(Clone)]
+    struct WaitingTransport {
+        inner: MemoryTransport,
+        waits: Arc<std::sync::atomic::AtomicUsize>,
+        calls: Arc<Mutex<Vec<Vec<u64>>>>,
+        after: Duration,
+        wake_on_append: bool,
+    }
+
+    impl WaitingTransport {
+        fn new(waits: usize, after: Duration, wake_on_append: bool) -> WaitingTransport {
+            WaitingTransport {
+                inner: MemoryTransport::new((500, 1 << 20)),
+                waits: Arc::new(std::sync::atomic::AtomicUsize::new(waits)),
+                calls: Arc::default(),
+                after,
+                wake_on_append,
+            }
+        }
+    }
+
+    impl Transport for WaitingTransport {
+        fn send<'a>(&'a self, lines: &'a [Bytes]) -> SendFuture<'a> {
+            lock(&self.calls).push(seqs(lines));
+            let wait = self.waits.load(Ordering::SeqCst) > 0
+                && self.waits.fetch_sub(1, Ordering::SeqCst) > 0;
+            if wait {
+                let (after, wake_on_append) = (self.after, self.wake_on_append);
+                return Box::pin(async move {
+                    Err(SendError::Wait {
+                        after,
+                        wake_on_append,
+                    })
+                });
+            }
+            self.inner.send(lines)
+        }
+
+        fn max_batch(&self) -> (usize, usize) {
+            self.inner.batch
+        }
+    }
+
+    /// A memory transport that starts at the end of the log.
+    #[derive(Clone)]
+    struct EndTransport(MemoryTransport);
+
+    impl Transport for EndTransport {
+        fn send<'a>(&'a self, lines: &'a [Bytes]) -> SendFuture<'a> {
+            self.0.send(lines)
+        }
+
+        fn max_batch(&self) -> (usize, usize) {
+            self.0.batch
+        }
+
+        fn start_at_end(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_records_nothing_and_resends_same_batch() {
+        let h = H::bare();
+        month(&h, "2000-01.jsonl", 1..=3);
+        // Three waits of 6 min each: the fake clock ends past NOTIFY_AFTER
+        // and FAILING_AFTER, which a `Retry` outage would have recorded.
+        let t = WaitingTransport::new(3, Duration::from_secs(6 * 60), false);
+        let fw = h.forwarders(make_with(t.clone()));
+        fw.apply(&one("a")).await;
+        until("forwarded", || t.inner.got().len() == 3).await;
+        assert!(h.clock.now() > NOTIFY_AFTER);
+        assert_eq!(*lock(&t.calls), vec![vec![1, 2, 3]; 4]);
+        until("connected", || !h.host.events().is_empty()).await;
+        assert_eq!(h.host.events(), ["connected"]);
+        assert!(lock(&h.host.notes).is_empty());
+        until("cursor", || h.cursor("a") == Some(3)).await;
+        fw.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn wait_with_wake_on_append_resends_after_append() {
+        let h = H::new();
+        h.append(2).await;
+        // An hour (3.6 s of real time on the fake clock, too long for the
+        // test's patience when nothing else ends it): only the append does.
+        let t = WaitingTransport::new(1, Duration::from_secs(100_000), true);
+        let fw = h.forwarders(make_with(t.clone()));
+        fw.apply(&one("a")).await;
+        until("first send", || !lock(&t.calls).is_empty()).await;
+        // Let the worker reach its wait, then append.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        h.append(1).await;
+        until("sent again", || lock(&t.calls).len() >= 2).await;
+        let calls = lock(&t.calls).clone();
+        assert!(calls[1].len() > calls[0].len(), "{calls:?}");
+        assert_eq!(calls[1][..calls[0].len()], calls[0][..]);
+        until("forwarded", || !t.inner.got().is_empty()).await;
+        assert!(!h.host.events().iter().any(|e| e == "failing"));
+        assert!(lock(&h.host.notes).is_empty());
+        fw.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn start_at_end_skips_existing_lines() {
+        let h = H::bare();
+        month(&h, "2000-01.jsonl", 1..=5);
+        let t = MemoryTransport::new((500, 1 << 20));
+        let fw = h.forwarders(make_with(EndTransport(t.clone())));
+        fw.apply(&one("a")).await;
+        until("cursor at the end", || h.cursor("a") == Some(5)).await;
+        assert!(t.got().is_empty());
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(h.audit.join("2000-01.jsonl"))
+            .unwrap();
+        f.write_all(line(6).as_bytes()).unwrap();
+        until("line 6 forwarded", || t.got().len() == 1).await;
+        assert_eq!(seqs(&t.got()), [6]);
+        until("cursor", || h.cursor("a") == Some(6)).await;
+        fw.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn start_at_end_keeps_existing_cursor() {
+        let h = H::bare();
+        month(&h, "2000-01.jsonl", 1..=5);
+        write_cursor(&cursor_path(&h.state, "a"), &at(3)).unwrap();
+        let t = MemoryTransport::new((500, 1 << 20));
+        let fw = h.forwarders(make_with(EndTransport(t.clone())));
+        fw.apply(&one("a")).await;
+        until("forwarded", || t.got().len() == 2).await;
+        assert_eq!(seqs(&t.got()), [4, 5]);
+        fw.stop_all().await;
     }
 }
