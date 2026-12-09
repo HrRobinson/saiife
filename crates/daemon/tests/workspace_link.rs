@@ -7,6 +7,8 @@
 #![cfg(unix)]
 
 use saiife_audit::{ChainWriter, WriterOptions};
+use saiife_daemon::activity::{build_batch, Answer, HubTransport, Pending};
+use saiife_daemon::forwarder::{Host, SystemClock, Transport};
 use saiife_daemon::ops::{self, Ctx, CtxInit, Mode as DaemonMode};
 use saiife_daemon::workspace::{dir_in, now_secs, Workspace};
 use saiife_daemon::workspace_ops::{HANDLED, LATER};
@@ -14,12 +16,13 @@ use saiife_daemon::writer::{self, WriterConfig};
 use saiife_ipc::frame::{body_len_max, encode_max, MAX_ANSWER_FRAME, MAX_FRAME};
 use saiife_ipc::msg::{
     Request, LINK_OPS, LINK_SOCKET_NAME, OP_HELLO, OP_STATUS, OP_WORKSPACE_FRAME,
-    OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_OUTBOX, OP_WORKSPACE_HUB_RELEASED,
-    OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_FINISH,
-    OP_WORKSPACE_REVOKE, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE, PROTO,
+    OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_EVENTS, OP_WORKSPACE_HUB_OUTBOX,
+    OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM,
+    OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_REVOKE, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE, PROTO,
 };
 use saiife_ipc::peer::PeerCred;
 use saiife_policy::{Directory, Fsync, GroupEntry, UserEntry};
+use saiife_wire::events::{canonical_items, events_msg, EVENTS_DOMAIN};
 use saiife_wire::fake::{FakeBoxSource, FakeCall};
 use saiife_wire::frame::{Frame, SignedFrame};
 use saiife_wire::level::{Level, REMOTE};
@@ -34,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::oneshot;
 
 const ME: &str = "me";
 
@@ -5059,4 +5063,333 @@ async fn hub_outbox_needs_a_device_or_pairing_right() {
         .call(OP_WORKSPACE_HUB_RELEASED, json!({"release": "x"}))
         .await;
     assert_eq!(a["error"], "forbidden", "{a}");
+}
+
+// ---- activity batches over the hub link (plan T-R1 Task 5) ----
+
+/// An audit line: `v` over a base record whose strings would all leak.
+fn activity_line(v: Value) -> bytes::Bytes {
+    let mut base = json!({
+        "v": 2, "ts": "2025-12-09T11:34:56.789Z", "agent": "claude",
+        "project": "/home/u/zqproj", "tool": "Bash", "input": "zqcmd --token zqtok",
+        "decision": "allow", "saiife": "1.0.0",
+    });
+    for (k, x) in v.as_object().unwrap() {
+        base[k] = x.clone();
+    }
+    bytes::Bytes::from(serde_json::to_vec(&base).unwrap())
+}
+
+fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<Answer>) {
+    let b = build_batch(lines, "hub", now_secs()).unwrap();
+    let p = Pending {
+        id: w.ctx.activity.next_id(),
+        from: b.from,
+        to: b.to,
+        canonical: canonical_items(&b.items).unwrap(),
+        items: b.items,
+    };
+    let rx = w.ctx.activity.put(p.clone());
+    (p, rx)
+}
+
+fn exact_keys(v: &Value, keys: &[&str]) -> bool {
+    let m = v.as_object().unwrap();
+    m.len() == keys.len() && keys.iter().all(|k| m.contains_key(*k))
+}
+
+/// The outbox hands the link the pending batch as the contract's `events`
+/// text, signed by the machine key under `EVENTS_DOMAIN` over this
+/// connection's nonce; `workspace.sign` cannot sign one. Never recorded.
+#[tokio::test]
+async fn hub_outbox_signs_events_over_nonce() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let before = records(&w).len();
+    let raw = [3u8; 32];
+    let nonce = b64::enc(&raw);
+    let a = link
+        .call(OP_WORKSPACE_HUB_OUTBOX, json!({"nonce": nonce}))
+        .await;
+    assert_eq!(a["events"], Value::Null, "{a}");
+    let (p, _rx) = put_batch(
+        &w,
+        &[
+            activity_line(
+                json!({"seq": 7, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+            ),
+            activity_line(json!({"seq": 9, "kind": "lockdown", "action": "on"})),
+        ],
+    );
+    let a = link
+        .call(OP_WORKSPACE_HUB_OUTBOX, json!({"nonce": nonce}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert!(exact_keys(&a["events"], &["id", "msg"]), "{a}");
+    assert_eq!(a["events"]["id"], p.id);
+    let text = a["events"]["msg"].as_str().unwrap();
+    let m: Value = serde_json::from_str(text).unwrap();
+    assert!(
+        exact_keys(&m, &["t", "v", "from", "to", "items", "sig"]),
+        "{m}"
+    );
+    assert_eq!(m["t"], "events");
+    assert!(m["v"].is_u64() && m["v"] == 1, "{m}");
+    assert_eq!((m["from"].as_u64(), m["to"].as_u64()), (Some(7), Some(9)));
+    assert_eq!(m["items"], p.items);
+    assert_eq!(m["items"].as_array().unwrap().len(), 2);
+    // `items` is sent as the very bytes that were hashed.
+    let canon = std::str::from_utf8(&p.canonical).unwrap();
+    assert!(text.contains(&format!("\"items\":{canon},")), "{text}");
+    let canonical = canonical_items(&m["items"]).unwrap();
+    assert_eq!(canonical, p.canonical);
+    let sig = b64::dec_n::<64>(m["sig"].as_str().unwrap()).unwrap();
+    let mid = w.ctx.workspace.machine_id();
+    let msg = events_msg(&raw, &mid, &canonical, 7, 9).unwrap();
+    let key = machine_pub(&w);
+    assert!(saiife_wire::sig::verify_p256_domain(
+        &key,
+        EVENTS_DOMAIN,
+        &msg,
+        &sig
+    ));
+    let other = events_msg(&[4u8; 32], &mid, &canonical, 7, 9).unwrap();
+    assert!(!saiife_wire::sig::verify_p256_domain(
+        &key,
+        EVENTS_DOMAIN,
+        &other,
+        &sig
+    ));
+    assert!(!saiife_wire::sig::verify_p256_domain(
+        &key,
+        saiife_wire::seal::HUB_CLAIM_DOMAIN,
+        &msg,
+        &sig
+    ));
+    for purpose in ["hub_events", "events"] {
+        let a = link
+            .call(
+                OP_WORKSPACE_SIGN,
+                json!({"purpose": purpose, "data": b64::enc(&msg)}),
+            )
+            .await;
+        assert_eq!(a["error"], "bad_request", "{purpose} {a}");
+    }
+    assert_eq!(records(&w).len(), before);
+}
+
+/// End to end: records full of free text go through the hub transport,
+/// the outbox and the answer op; the message the link sends holds only
+/// vocabulary, and the hub's `events_ok` ends the send.
+#[tokio::test]
+async fn events_message_carries_no_free_text() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let markers = [
+        "zqcmd",
+        "zqtok",
+        "zqproj",
+        "zqservice",
+        "zqop",
+        "zqnote",
+        "zquser",
+        "zqsess",
+        "zqreason",
+        "zqlabel",
+        "zqdevice",
+        "zqpack",
+        "zqrule",
+        "zqtarget",
+        "zqdataset",
+        "zqcolumn",
+        "zqhost",
+        "AKIAZZZZZZZZZZZZZZZZ",
+    ];
+    let mut lines = Vec::new();
+    let mut seq = 0;
+    let mut add = |v: Value| {
+        seq += 1;
+        let mut v = v;
+        v["seq"] = seq.into();
+        for k in [
+            "user",
+            "session",
+            "reason",
+            "service",
+            "operation",
+            "note",
+            "host",
+        ] {
+            if v.get(k).is_none() {
+                v[k] = format!("zq{k}").into();
+            }
+        }
+        lines.push(activity_line(v));
+    };
+    add(
+        json!({"decision": "deny", "pack": "zqpack", "rule": "zqrule",
+        "reason": "zqreason AKIAZZZZZZZZZZZZZZZZ"}),
+    );
+    add(json!({"decision": "deny", "pack": "core.git", "rule": "force-push"}));
+    add(json!({"decision": "deny", "pack": "acct.zqpack", "rule": "zqrule"}));
+    add(
+        json!({"kind": "approval", "action": "created", "decision": "ask", "id": 7,
+        "approval": 7, "type": "connector", "service": "zqservice",
+        "operation": "zqop", "note": "zqnote"}),
+    );
+    add(
+        json!({"kind": "approval", "action": "approved", "decision": "approved", "id": 7,
+        "approval": 7, "type": "connector", "touch": {"via": "app", "label": "zqlabel",
+        "kind": "zqdevice"}, "workspace": {"device": "zqdevice", "label": "zqlabel"}}),
+    );
+    add(json!({"kind": "box", "action": "land", "via": "web", "request": "zqop"}));
+    add(json!({"kind": "lockdown", "action": "on"}));
+    add(json!({"kind": "forward", "event": "failing", "target": "zqtarget"}));
+    add(json!({"kind": "blind_reveal", "dataset": "zqdataset", "column": "zqcolumn"}));
+    add(json!({"decision": "deny", "ts": "zqts", "pack": "core.git", "rule": "force-push"}));
+    let ctx_host: Arc<dyn Host> = w.ctx.clone();
+    let t = HubTransport::new(
+        Arc::clone(&w.ctx.activity),
+        Arc::downgrade(&ctx_host),
+        "hub".into(),
+        Arc::new(SystemClock::default()),
+    );
+    let hub = async {
+        let p = loop {
+            if let Some(p) = w.ctx.activity.pending() {
+                break p;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let a = link
+            .call(
+                OP_WORKSPACE_HUB_OUTBOX,
+                json!({"nonce": b64::enc(&[5u8; 32])}),
+            )
+            .await;
+        assert_eq!(a["events"]["id"], p.id, "{a}");
+        let text = a["events"]["msg"].as_str().unwrap().to_string();
+        let a = link
+            .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
+            .await;
+        assert_eq!(a["ok"], true, "{a}");
+        text
+    };
+    let (r, text) = tokio::join!(t.send(&lines), hub);
+    assert_eq!(r, Ok(()));
+    assert_eq!(w.ctx.activity.pending(), None);
+    for m in markers {
+        assert!(!text.contains(m), "{m} in {text}");
+    }
+    assert!(!text.contains("zq"), "{text}");
+    let mut m: Value = serde_json::from_str(&text).unwrap();
+    m.as_object_mut().unwrap().remove("sig");
+    fn strings(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+            Value::Object(o) => o.iter().for_each(|(k, x)| {
+                out.push(k.clone());
+                strings(x, out)
+            }),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    strings(&m, &mut all);
+    for s in all {
+        assert!(
+            s.bytes().all(|c| matches!(c,
+                b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b':' | b'/' | b'-')),
+            "{s:?} in {text}"
+        );
+    }
+    let kinds: Vec<&str> = m["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["kind"].as_str().unwrap())
+        .collect();
+    for k in [
+        "guard_denied",
+        "approval_parked",
+        "approval_decided",
+        "box_landed",
+        "lockdown",
+        "forward_failing",
+    ] {
+        assert!(kinds.contains(&k), "{k} missing from {kinds:?}");
+    }
+}
+
+/// `workspace.hub.events`: exact keys, integers, exactly one of `to` and
+/// `after`; only for the pending batch (and its `to`); only from a peer
+/// that may hold the hub link.
+#[tokio::test]
+async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let before = records(&w).len();
+    let (p, mut rx) = put_batch(
+        &w,
+        &[activity_line(
+            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+        )],
+    );
+    let id = p.id;
+    for bad in [
+        json!({}),
+        json!({"batch": id}),
+        json!({"to": 5}),
+        json!({"after": 5}),
+        json!({"batch": id, "to": 5, "after": 3}),
+        json!({"batch": id, "to": 5, "x": 1}),
+        json!({"batch": id, "to": 5, "release": "x"}),
+        json!({"batch": id.to_string(), "to": 5}),
+        json!({"batch": id, "to": -1}),
+        json!({"batch": id, "to": 5.0}),
+        json!({"batch": id, "to": Value::Null}),
+        json!({"batch": id, "after": "3"}),
+    ] {
+        let a = link.call(OP_WORKSPACE_HUB_EVENTS, bad.clone()).await;
+        assert_eq!(a["error"], "bad_request", "{bad} {a}");
+    }
+    assert_eq!(w.ctx.activity.pending(), Some(p.clone()));
+    // Another batch, or another `to`: ignored, still `{}`.
+    for other in [
+        json!({"batch": id + 1, "to": 5}),
+        json!({"batch": id, "to": 4}),
+    ] {
+        let a = link.call(OP_WORKSPACE_HUB_EVENTS, other.clone()).await;
+        assert!(exact_keys(&a, &["id", "ok"]), "{other} {a}");
+        assert_eq!(a["ok"], true, "{other} {a}");
+    }
+    assert_eq!(w.ctx.activity.pending(), Some(p.clone()));
+    let a = link
+        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": id, "after": 30}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(rx.try_recv(), Ok(Answer::Later(30)));
+    assert_eq!(w.ctx.activity.pending(), None);
+    assert_eq!(records(&w).len(), before);
+
+    if me() == 0 {
+        return; // root is always an admin
+    }
+    let tmp = scratch();
+    let state = tmp.path().join("state");
+    let (ws, _) = Workspace::open(dir_in(&state));
+    let w = build_as(tmp, state, ws, DaemonMode::Locked, me().wrapping_add(1)).await;
+    let mut link = Link::open(&w).await;
+    let (p, _rx) = put_batch(
+        &w,
+        &[activity_line(
+            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+        )],
+    );
+    let a = link
+        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": 5}))
+        .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(w.ctx.activity.pending(), Some(p));
 }

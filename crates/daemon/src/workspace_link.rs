@@ -18,8 +18,8 @@ use crate::workspace::SignPurpose;
 use saiife_audit::{DecisionKind, Record};
 use saiife_ipc::msg::{
     err, err_with, ok, ErrorCode, Request, LINK_OPS, OP_HELLO, OP_WORKSPACE_FRAME,
-    OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_OUTBOX, OP_WORKSPACE_HUB_RELEASED,
-    OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE,
+    OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_EVENTS, OP_WORKSPACE_HUB_OUTBOX,
+    OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE,
 };
 use saiife_ipc::peer::comm;
 use saiife_wire::device::DeviceState;
@@ -130,9 +130,9 @@ const MAX_NAME_BYTES: usize = 256;
 const HUB_NONCE: std::ops::RangeInclusive<usize> = 16..=64;
 
 /// `link.sock`: `hello`, `workspace.hello`, `workspace.pair.finish`,
-/// `workspace.frame`, `workspace.sign`, `workspace.wake`, `workspace.hub.outbox`
-/// and `workspace.hub.released`. Any other op is `unknown_op`, with nothing
-/// read and nothing recorded.
+/// `workspace.frame`, `workspace.sign`, `workspace.wake`, `workspace.hub.outbox`,
+/// `workspace.hub.released` and `workspace.hub.events`. Any other op is
+/// `unknown_op`, with nothing read and nothing recorded.
 pub async fn dispatch_link(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     if !LINK_OPS.contains(&req.op.as_str()) {
         return unknown(&req);
@@ -146,6 +146,7 @@ pub async fn dispatch_link(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         OP_WORKSPACE_WAKE => wake(ctx, conn, req).await,
         OP_WORKSPACE_HUB_OUTBOX => hub_outbox(ctx, conn, req).await,
         OP_WORKSPACE_HUB_RELEASED => hub_released(ctx, conn, req).await,
+        OP_WORKSPACE_HUB_EVENTS => hub_events(ctx, conn, req).await,
         _ => unknown(&req),
     }
 }
@@ -1297,11 +1298,13 @@ async fn may_hold_hub_link(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
     owns_active_device(ctx, conn.peer.uid).await || may_pair(ctx, &conn.peer).await
 }
 
-/// `workspace.hub.outbox {nonce}` -> `{claims, release}`: what the hub link
-/// sends on its current connection (whose challenge was `nonce`). A claim
-/// exists only for a hub pairing whose device proved the offer's secret and
-/// that the owner then accepted; the peer gets the claims of offers its own
-/// user began. Never recorded (the accept and the release request are).
+/// `workspace.hub.outbox {nonce}` -> `{claims, release, release_id,
+/// events}`: what the hub link sends on its current connection (whose
+/// challenge was `nonce`). A claim exists only for a hub pairing whose
+/// device proved the offer's secret and that the owner then accepted; the
+/// peer gets the claims of offers its own user began. `events` is the
+/// pending activity batch (`{id, msg}`, `msg` the whole signed `events`
+/// text) or null. Never recorded (the accept and the release request are).
 async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
     if ctx.workspace.locked() {
@@ -1357,11 +1360,86 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         },
         None => (Value::Null, Value::Null),
     };
+    let events = match ctx.activity.pending() {
+        Some(p) => match hub_events_msg(ctx, &nonce, &mid, &p) {
+            Ok(v) => v,
+            Err(()) => return locked().answer(id),
+        },
+        None => Value::Null,
+    };
     let mut m = Map::new();
     m.insert("claims".into(), Value::Array(claims));
     m.insert("release".into(), release);
     m.insert("release_id".into(), release_id);
+    m.insert("events".into(), events);
     ok(id, m)
+}
+
+/// The outbox's `events`: `{id, msg}` with `msg` the signed `events` text
+/// of the pending batch `p` on the connection of `nonce`; null (with a
+/// warning) for a batch that cannot be sent. `Err` when the key cannot sign.
+fn hub_events_msg(
+    ctx: &Arc<Ctx>,
+    nonce: &[u8],
+    mid: &str,
+    p: &crate::activity::Pending,
+) -> Result<Value, ()> {
+    let msg = match saiife_wire::events::events_msg(nonce, mid, &p.canonical, p.from, p.to) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("saiifed: warning: activity batch {} not sent: {e}", p.id);
+            return Ok(Value::Null);
+        }
+    };
+    let sig = ctx
+        .workspace
+        .sign(SignPurpose::HubEvents, &msg)
+        .map_err(|_| ())?;
+    match crate::activity::events_text(p.from, p.to, &p.canonical, &sig) {
+        Some(t) if t.len() <= saiife_wire::events::MAX_MSG_BYTES => {
+            Ok(json!({"id": p.id, "msg": t}))
+        }
+        _ => {
+            eprintln!(
+                "saiifed: warning: activity batch {} not sent: over {} bytes",
+                p.id,
+                saiife_wire::events::MAX_MSG_BYTES
+            );
+            Ok(Value::Null)
+        }
+    }
+}
+
+/// `workspace.hub.events {batch, to}` or `{batch, after}` -> `{}`: the hub
+/// answered the outbox's activity batch (`batch` = the outbox's
+/// `events.id`; `id` is the request's own) with `events_ok` (`to`) or
+/// `events_later` (`after` seconds). Exactly one of `to` and `after`, all
+/// integers. The same peers as the outbox; an answer for another batch
+/// than the pending one (or an `events_ok` with another `to`) is ignored,
+/// still `{}`. Never recorded.
+async fn hub_events(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
+    const KEYS: [&str; 3] = ["batch", "to", "after"];
+    if let Some(k) = req.args.keys().find(|k| !KEYS.contains(&k.as_str())) {
+        return bad(format!("workspace.hub.events does not take {k:?}")).answer(req.id);
+    }
+    let int = |k: &str| req.args.get(k).map(Value::as_u64);
+    let Some(Some(batch)) = int("batch") else {
+        return bad("batch is the id of the outbox's events").answer(req.id);
+    };
+    let answer = match (int("to"), int("after")) {
+        (Some(Some(to)), None) => crate::activity::Answer::Ok(to),
+        (None, Some(Some(after))) => crate::activity::Answer::Later(after),
+        _ => return bad("exactly one of to and after, an integer").answer(req.id),
+    };
+    if !may_hold_hub_link(ctx, conn).await {
+        return forbidden(
+            "no_active_device",
+            "only the hub link reports the hub's answers",
+        )
+        .answer(req.id);
+    }
+    ctx.activity.answer(batch, answer);
+    ok(req.id, Map::new())
 }
 
 /// `workspace.hub.released {release}` -> `{}`: the hub confirmed the
@@ -1399,7 +1477,8 @@ async fn sign_inner(
     if let Some(k) = args.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return Err(bad(format!("workspace.sign does not take {k:?}")));
     }
-    // Claims and releases are signed only by `workspace.hub.outbox`.
+    // Claims, releases and activity batches are signed only by
+    // `workspace.hub.outbox`.
     let purpose = match args.get("purpose").and_then(Value::as_str) {
         Some("seal") => SignPurpose::Seal,
         Some("hub_hello") => SignPurpose::HubHello,
@@ -1425,7 +1504,7 @@ async fn sign_inner(
     };
     let mut m = Map::new();
     let msg = match purpose {
-        SignPurpose::HubClaim | SignPurpose::HubRelease => {
+        SignPurpose::HubClaim | SignPurpose::HubRelease | SignPurpose::HubEvents => {
             return Err(bad("purpose is \"seal\" or \"hub_hello\""))
         }
         SignPurpose::HubHello => {

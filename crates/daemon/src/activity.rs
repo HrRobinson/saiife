@@ -11,11 +11,20 @@
 //! [`saiife_wire::events::validate_item`] before it leaves (TR1-5); a
 //! record of an event kind that cannot be expressed in the vocabulary is
 //! dropped and counted, never approximated with free text.
+//!
+//! [`HubTransport`] is the `type = "hub"` forward target: it hands each
+//! batch to the [`Outbox`], where the hub link fetches it (signed by the
+//! machine key, `workspace.hub.outbox`) and reports the hub's answer
+//! (`workspace.hub.events`).
 
+use crate::forwarder::{Clock, Host, SendError, SendFuture, Transport};
 use bytes::Bytes;
 use saiife_audit::{DecisionKind, Record};
 use saiife_wire::events::{validate_item, BUILTIN_PACKS, MAX_ITEMS};
 use serde_json::{Map, Value};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use tokio::sync::oneshot;
 
 /// Largest approval request id the hub takes (2^53 - 1).
 const MAX_REQUEST: u64 = (1 << 53) - 1;
@@ -455,6 +464,295 @@ pub fn build_batch(lines: &[Bytes], own_target: &str, now: u64) -> Option<Built>
         dropped,
         urgent,
     })
+}
+
+// ---- the hub transport (plan T-R1 Task 5) ----
+
+/// How long a batch handed to the link waits for the hub's answer. Below
+/// the forwarder's [`crate::forwarder::BATCH_TIMEOUT`], so the worker never
+/// cuts a wait short.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(30);
+/// The flush interval: a batch without an approval waits until this long
+/// after the last sent batch (TR1-4).
+pub const HOLD: Duration = Duration::from_secs(5 * 60);
+/// The first wait after a batch the hub did not answer (TR1-3).
+pub const NO_ANSWER_FIRST: Duration = Duration::from_secs(5 * 60);
+/// The longest wait after unanswered batches (TR1-3).
+pub const NO_ANSWER_MAX: Duration = Duration::from_secs(60 * 60);
+/// `events_later`'s `after`, in seconds (contract 1.2).
+const LATER_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
+/// The batch size at which a batch is sent without waiting for the flush
+/// interval (TR1-2: the forwarder's record limit for this target).
+const FULL_BATCH: usize = MAX_ITEMS;
+/// The reason text of an `activity_dropped` record (TR1-5). Fixed: nothing
+/// about the dropped records goes in it.
+pub const DROPPED_REASON: &str =
+    "audit records of an activity kind did not fit the activity vocabulary and were not sent";
+
+/// A batch waiting for the hub link (`workspace.hub.outbox`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pending {
+    pub id: u64,
+    pub from: u64,
+    pub to: u64,
+    /// [`saiife_wire::events::canonical_items`] of `items`: the bytes that
+    /// are hashed into the signed message and sent as `items`.
+    pub canonical: Vec<u8>,
+    pub items: Value,
+}
+
+/// The hub's answer to a batch, as the link reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// `events_ok`: the hub is done with the batch up to `to`.
+    Ok(u64),
+    /// `events_later`: retry the same batch after this many seconds.
+    Later(u64),
+}
+
+/// The one batch the hub link sends next, and its waiting transport.
+#[derive(Default)]
+pub struct Outbox {
+    next: std::sync::atomic::AtomicU64,
+    pending: Mutex<Option<(Pending, oneshot::Sender<Answer>)>>,
+}
+
+impl Outbox {
+    /// A fresh batch id (increasing for the daemon's run; the first is 1).
+    pub fn next_id(&self) -> u64 {
+        self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(Pending, oneshot::Sender<Answer>)>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Makes `b` the pending batch; an older one is dropped (its waiter
+    /// sees no answer).
+    pub fn put(&self, b: Pending) -> oneshot::Receiver<Answer> {
+        let (tx, rx) = oneshot::channel();
+        *self.lock() = Some((b, tx));
+        rx
+    }
+
+    /// The batch the link sends next, if any.
+    pub fn pending(&self) -> Option<Pending> {
+        self.lock().as_ref().map(|(p, _)| p.clone())
+    }
+
+    /// The hub answered batch `id`. Counts only for the pending batch, and
+    /// an `Ok` only with that batch's `to`; `true` when it counted (the
+    /// batch is then no longer pending).
+    pub fn answer(&self, id: u64, a: Answer) -> bool {
+        let mut g = self.lock();
+        let fits = g.as_ref().is_some_and(|(p, _)| {
+            p.id == id
+                && match a {
+                    Answer::Ok(to) => to == p.to,
+                    Answer::Later(_) => true,
+                }
+        });
+        if !fits {
+            return false;
+        }
+        if let Some((_, tx)) = g.take() {
+            let _ = tx.send(a);
+        }
+        true
+    }
+
+    /// Drops batch `id` if it is still pending (its transport stopped
+    /// waiting), so the link never sends a batch nobody waits for.
+    pub fn clear(&self, id: u64) {
+        let mut g = self.lock();
+        if g.as_ref().is_some_and(|(p, _)| p.id == id) {
+            *g = None;
+        }
+    }
+}
+
+/// Clears its batch from the outbox when the wait ends in any way (an
+/// answer, a timeout, or the worker dropping the send).
+struct ClearOnDrop<'a>(&'a Outbox, u64);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.clear(self.1);
+    }
+}
+
+/// The `events` message text (contract 1.1), with `canonical` verbatim as
+/// `items`: the hub hashes exactly the bytes that were signed. `None` when
+/// `canonical` is not text (it always is: vocabulary ASCII).
+pub fn events_text(from: u64, to: u64, canonical: &[u8], sig: &[u8]) -> Option<String> {
+    let items = std::str::from_utf8(canonical).ok()?;
+    Some(format!(
+        "{{\"t\":\"events\",\"v\":1,\"from\":{from},\"to\":{to},\"items\":{items},\"sig\":\"{}\"}}",
+        saiife_wire::b64::enc(sig)
+    ))
+}
+
+#[derive(Debug)]
+struct TState {
+    /// When the last batch went to the outbox ([`Clock`] time).
+    last_sent: Option<Duration>,
+    /// The next wait after an unanswered batch.
+    backoff: Duration,
+    /// The last batch was not answered `events_ok`: its resend is not held.
+    retry: bool,
+    /// The `to` of the last batch whose drops were recorded.
+    noted_to: Option<u64>,
+}
+
+type UnixNow = Box<dyn Fn() -> u64 + Send + Sync>;
+
+/// The `type = "hub"` target: each batch becomes one `events` message that
+/// the hub link signs and sends from the [`Outbox`].
+pub struct HubTransport {
+    outbox: Arc<Outbox>,
+    host: Weak<dyn Host>,
+    target: String,
+    clock: Arc<dyn Clock>,
+    unix_now: UnixNow,
+    state: Mutex<TState>,
+}
+
+impl HubTransport {
+    pub fn new(
+        outbox: Arc<Outbox>,
+        host: Weak<dyn Host>,
+        target: String,
+        clock: Arc<dyn Clock>,
+    ) -> HubTransport {
+        HubTransport {
+            outbox,
+            host,
+            target,
+            clock,
+            unix_now: Box::new(crate::workspace::now_secs),
+            state: Mutex::new(TState {
+                last_sent: None,
+                backoff: NO_ANSWER_FIRST,
+                retry: false,
+                noted_to: None,
+            }),
+        }
+    }
+
+    /// The unix time items are validated at (tests fix it).
+    pub fn with_unix_now(mut self, f: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        self.unix_now = Box::new(f);
+        self
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, TState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One local `forward` record counting the batch's dropped records.
+    fn note_dropped(&self, count: usize) {
+        let Some(h) = self.host.upgrade() else {
+            return;
+        };
+        let mut r = h.new_forward_record(&format!("forward {} activity_dropped", self.target));
+        r.extra.insert("event".into(), "activity_dropped".into());
+        r.extra.insert("target".into(), self.target.clone().into());
+        r.extra.insert("count".into(), count.into());
+        r.reason = Some(DROPPED_REASON.into());
+        h.append_forward_record(r);
+    }
+
+    async fn send_batch(&self, lines: &[Bytes]) -> Result<(), SendError> {
+        let Some(b) = build_batch(lines, &self.target, (self.unix_now)()) else {
+            return Ok(());
+        };
+        let now = self.clock.now();
+        {
+            let st = self.state();
+            if let Some(last) = st.last_sent {
+                let until = last.saturating_add(HOLD);
+                if !st.retry && !b.urgent && lines.len() < FULL_BATCH && now < until {
+                    return Err(SendError::Wait {
+                        after: until - now,
+                        wake_on_append: true,
+                    });
+                }
+            }
+        }
+        // Validated items always serialise; anything else is a bug, and
+        // nothing is sent for it.
+        let canonical = saiife_wire::events::canonical_items(&b.items)
+            .map_err(|e| SendError::Fatal(format!("activity items: {e}")))?;
+        let note = {
+            let mut st = self.state();
+            st.last_sent = Some(now);
+            let note = b.dropped > 0 && st.noted_to != Some(b.to);
+            if note {
+                st.noted_to = Some(b.to);
+            }
+            note
+        };
+        if note {
+            self.note_dropped(b.dropped);
+        }
+        let id = self.outbox.next_id();
+        let rx = self.outbox.put(Pending {
+            id,
+            from: b.from,
+            to: b.to,
+            canonical,
+            items: b.items,
+        });
+        let _clear = ClearOnDrop(&self.outbox, id);
+        let answer = tokio::select! {
+            a = rx => a.ok(),
+            _ = self.clock.sleep(ANSWER_WAIT) => None,
+        };
+        let mut st = self.state();
+        match answer {
+            Some(a) => {
+                st.backoff = NO_ANSWER_FIRST;
+                match a {
+                    Answer::Ok(_) => {
+                        st.retry = false;
+                        Ok(())
+                    }
+                    Answer::Later(n) => {
+                        st.retry = true;
+                        Err(SendError::Wait {
+                            after: Duration::from_secs(
+                                n.clamp(*LATER_SECS.start(), *LATER_SECS.end()),
+                            ),
+                            wake_on_append: false,
+                        })
+                    }
+                }
+            }
+            None => {
+                st.retry = true;
+                let wait = st.backoff;
+                st.backoff = st.backoff.saturating_mul(2).min(NO_ANSWER_MAX);
+                Err(SendError::Wait {
+                    after: wait,
+                    wake_on_append: false,
+                })
+            }
+        }
+    }
+}
+
+impl Transport for HubTransport {
+    fn send<'a>(&'a self, lines: &'a [Bytes]) -> SendFuture<'a> {
+        Box::pin(self.send_batch(lines))
+    }
+
+    fn max_batch(&self) -> (usize, usize) {
+        (FULL_BATCH, 1 << 20)
+    }
+
+    fn start_at_end(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1218,5 +1516,318 @@ mod tests {
             "lockdown",
         ];
         assert_eq!(kinds.iter().map(String::as_str).collect::<Vec<_>>(), want);
+    }
+
+    // ---- the outbox and the hub transport (Task 5) ----
+
+    fn pending(id: u64, to: u64) -> Pending {
+        Pending {
+            id,
+            from: 1,
+            to,
+            canonical: b"[]".to_vec(),
+            items: json!([]),
+        }
+    }
+
+    #[test]
+    fn outbox_answer_needs_current_id_and_to() {
+        let o = Outbox::default();
+        let (a, b) = (o.next_id(), o.next_id());
+        assert!(b > a);
+        assert!(!o.answer(a, Answer::Ok(5)), "nothing pending");
+        let mut rx = o.put(pending(a, 5));
+        assert_eq!(o.pending(), Some(pending(a, 5)));
+        assert!(!o.answer(b, Answer::Ok(5)), "another id");
+        assert!(!o.answer(b, Answer::Later(5)), "another id");
+        assert!(!o.answer(a, Answer::Ok(4)), "another to");
+        assert!(!o.answer(a, Answer::Ok(6)), "another to");
+        assert!(rx.try_recv().is_err());
+        assert!(o.answer(a, Answer::Ok(5)));
+        assert_eq!(rx.try_recv(), Ok(Answer::Ok(5)));
+        assert_eq!(o.pending(), None);
+        assert!(!o.answer(a, Answer::Ok(5)), "answered once only");
+        // A newer batch replaces the pending one: the older waiter hears
+        // nothing and its id no longer counts.
+        let mut old = o.put(pending(a, 5));
+        let mut new = o.put(pending(b, 9));
+        assert!(matches!(
+            old.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(!o.answer(a, Answer::Later(3)));
+        assert!(o.answer(b, Answer::Later(3)));
+        assert_eq!(new.try_recv(), Ok(Answer::Later(3)));
+        // `clear` drops only its own batch.
+        let _rx = o.put(pending(b, 9));
+        o.clear(a);
+        assert!(o.pending().is_some());
+        o.clear(b);
+        assert_eq!(o.pending(), None);
+    }
+
+    /// Tokio's (paused) time as the transport's clock.
+    struct PausedClock(tokio::time::Instant);
+
+    impl Clock for PausedClock {
+        fn now(&self) -> Duration {
+            self.0.elapsed()
+        }
+        fn sleep(
+            &self,
+            d: Duration,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+            Box::pin(tokio::time::sleep(d))
+        }
+    }
+
+    #[derive(Default)]
+    struct NoteHost(Mutex<Vec<Record>>);
+
+    impl Host for NoteHost {
+        fn new_forward_record(&self, input: &str) -> Record {
+            rec(json!({"kind": "forward", "tool": "forward", "input": input,
+                "project": "", "decision": "allow"}))
+        }
+        fn append_forward_record(&self, rec: Record) {
+            self.0.lock().unwrap().push(rec);
+        }
+        fn notify_forward_failing(&self, _target: &str, _summary: &str) {}
+    }
+
+    struct Hub {
+        t: HubTransport,
+        o: Arc<Outbox>,
+        host: Arc<NoteHost>,
+    }
+
+    fn hub() -> Hub {
+        let o = Arc::new(Outbox::default());
+        let host = Arc::new(NoteHost::default());
+        let dyn_host: Arc<dyn Host> = host.clone();
+        let t = HubTransport::new(
+            Arc::clone(&o),
+            Arc::downgrade(&dyn_host),
+            "hub".into(),
+            Arc::new(PausedClock(tokio::time::Instant::now())),
+        )
+        .with_unix_now(|| NOW);
+        Hub { t, o, host }
+    }
+
+    impl Hub {
+        /// Sends `lines`, the hub answering the batch with `f`.
+        async fn send_answered(
+            &self,
+            lines: &[Bytes],
+            f: impl FnOnce(&Pending) -> Answer,
+        ) -> (Result<(), SendError>, Pending) {
+            let send = self.t.send(lines);
+            tokio::pin!(send);
+            loop {
+                if let Some(p) = self.o.pending() {
+                    assert!(self.o.answer(p.id, f(&p)));
+                    return (send.await, p);
+                }
+                // A send that ends without handing over a batch fails the
+                // test instead of leaving this loop spinning.
+                tokio::select! {
+                    biased;
+                    r = &mut send => panic!("the send ended without a batch: {r:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+        }
+
+        async fn send_ok(&self, lines: &[Bytes]) -> Pending {
+            let (r, p) = self.send_answered(lines, |p| Answer::Ok(p.to)).await;
+            assert_eq!(r, Ok(()));
+            assert_eq!(self.o.pending(), None);
+            p
+        }
+    }
+
+    fn denies(from: u64, n: u64) -> Vec<Bytes> {
+        (from..from + n).map(|s| deny_at(s, TS)).collect()
+    }
+
+    fn parked(seq: u64) -> Bytes {
+        line(approval(
+            json!({"seq": seq, "action": "created", "decision": "ask"}),
+        ))
+    }
+
+    fn wait(after: Duration, wake_on_append: bool) -> Result<(), SendError> {
+        Err(SendError::Wait {
+            after,
+            wake_on_append,
+        })
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[tokio::test(start_paused = true)]
+    async fn hub_transport_holds_then_sends_urgent_at_once() {
+        let h = hub();
+        assert_eq!(h.t.max_batch(), (256, 1 << 20));
+        assert!(h.t.start_at_end());
+        // The first batch goes at once.
+        let p = h.send_ok(&denies(1, 2)).await;
+        assert_eq!((p.from, p.to), (1, 2));
+        assert_eq!(
+            p.canonical,
+            saiife_wire::events::canonical_items(&p.items).unwrap()
+        );
+        // A small batch without an approval waits out the flush interval,
+        // woken early by appends; nothing goes to the outbox meanwhile.
+        tokio::time::advance(MINUTE).await;
+        assert_eq!(h.t.send(&denies(3, 1)).await, wait(4 * MINUTE, true));
+        assert_eq!(h.o.pending(), None);
+        // An approval goes at once.
+        let p = h.send_ok(&[deny_at(3, TS), parked(4)]).await;
+        assert_eq!(p.to, 4);
+        assert_eq!(p.items.as_array().unwrap().len(), 2);
+        // So does a full batch (256 lines).
+        tokio::time::advance(MINUTE).await;
+        let p = h.send_ok(&denies(5, 256)).await;
+        assert_eq!(p.to, 260);
+        // An empty batch is held like any other, then sent (no seq gaps).
+        let allow = line(json!({"seq": 261, "decision": "allow"}));
+        tokio::time::advance(MINUTE).await;
+        assert_eq!(
+            h.t.send(std::slice::from_ref(&allow)).await,
+            wait(4 * MINUTE, true)
+        );
+        tokio::time::advance(4 * MINUTE).await;
+        let p = h.send_ok(&[allow]).await;
+        assert_eq!((p.from, p.to, p.items.clone()), (261, 261, json!([])));
+        // Lines without a seq: nothing to send, done.
+        assert_eq!(h.t.send(&[Bytes::from_static(b"junk")]).await, Ok(()));
+        assert_eq!(h.o.pending(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hub_transport_no_answer_backs_off_5_10_20_40_60_min() {
+        let h = hub();
+        let lines = denies(1, 1);
+        for mins in [5, 10, 20, 40, 60, 60, 60] {
+            let start = tokio::time::Instant::now();
+            assert_eq!(h.t.send(&lines).await, wait(mins * MINUTE, false));
+            assert_eq!(start.elapsed(), ANSWER_WAIT);
+            // The link no longer sends a batch nobody waits for.
+            assert_eq!(h.o.pending(), None);
+        }
+        // Any answer resets the backoff; the resend is not held.
+        let (r, _) = h.send_answered(&lines, |_| Answer::Later(7)).await;
+        assert_eq!(r, wait(Duration::from_secs(7), false));
+        assert_eq!(h.t.send(&lines).await, wait(5 * MINUTE, false));
+        assert_eq!(h.t.send(&lines).await, wait(10 * MINUTE, false));
+        h.send_ok(&lines).await;
+        assert_eq!(h.t.send(&denies(2, 1)).await, wait(5 * MINUTE, true));
+        tokio::time::advance(5 * MINUTE).await;
+        assert_eq!(h.t.send(&denies(2, 1)).await, wait(5 * MINUTE, false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hub_transport_later_waits_after() {
+        let h = hub();
+        let lines = denies(1, 1);
+        for (after, secs) in [(90, 90), (0, 1), (1, 1), (3600, 3600), (u64::MAX, 3600)] {
+            let (r, p) = h.send_answered(&lines, |_| Answer::Later(after)).await;
+            assert_eq!(r, wait(Duration::from_secs(secs), false), "{after}");
+            assert_eq!(p.to, 1);
+            assert_eq!(h.o.pending(), None);
+        }
+        // The same batch again, not held by the flush interval.
+        let p = h.send_ok(&lines).await;
+        assert_eq!(p.to, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_items_write_one_local_note() {
+        let h = hub();
+        let secret = "zqSECRET-/home/u/.env";
+        let bad = |seq: u64| {
+            line(json!({"seq": seq, "decision": "deny", "ts": secret,
+                "pack": "core.git", "rule": "force-push", "reason": secret}))
+        };
+        let lines = vec![deny_at(1, TS), bad(2), bad(3)];
+        // Unanswered, then resent: still one note for the batch.
+        assert_eq!(h.t.send(&lines).await, wait(5 * MINUTE, false));
+        let p = h.send_ok(&lines).await;
+        assert_eq!(p.items.as_array().unwrap().len(), 1);
+        let notes = h.host.0.lock().unwrap().clone();
+        assert_eq!(notes.len(), 1);
+        let n = &notes[0];
+        assert_eq!(n.kind.as_deref(), Some("forward"));
+        assert_eq!(n.extra["event"], "activity_dropped");
+        assert_eq!(n.extra["target"], "hub");
+        assert_eq!(n.extra["count"], 2);
+        assert_eq!(n.reason.as_deref(), Some(DROPPED_REASON));
+        let text = serde_json::to_string(n).unwrap();
+        assert!(!text.contains("zqSECRET"), "{text}");
+        // Nothing dropped: no note. The next batch with drops: its own note.
+        tokio::time::advance(HOLD).await;
+        h.send_ok(&denies(4, 1)).await;
+        assert_eq!(h.host.0.lock().unwrap().len(), 1);
+        tokio::time::advance(HOLD).await;
+        h.send_ok(&[bad(5)]).await;
+        let notes = h.host.0.lock().unwrap().clone();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[1].extra["count"], 1);
+        // The note is not an event of its own target.
+        assert_eq!(to_activity(&notes[1], "hub"), Mapped::NotEvent);
+    }
+
+    /// TR1-2: a batch is at most 256 lines, so its message stays under the
+    /// hub's limit even when every item is the longest valid one.
+    #[test]
+    fn full_batch_of_longest_items_fits_the_message_limit() {
+        let rule = format!("container.docker/{}", "x".repeat(64));
+        let reason = saiife_wire::events::RULES_REASONS
+            .iter()
+            .max_by_key(|r| r.len())
+            .unwrap();
+        let max = MAX_REQUEST;
+        let candidates = [
+            json!({"kind": "guard_denied", "at": HOUR, "count": 1_000_000,
+                "attrs": {"rule": rule, "agent": "gemini"}}),
+            json!({"kind": "approval_parked", "at": MIN, "count": 1,
+                "attrs": {"request": max, "class": "secret:sensitive", "source": "connector"}}),
+            json!({"kind": "approval_decided", "at": MIN, "count": 1,
+                "attrs": {"request": max, "outcome": "approved", "via": "local", "touch": false}}),
+            json!({"kind": "shield_refused", "at": MIN, "count": 1_000_000,
+                "attrs": {"via": "local", "touch": false}}),
+            json!({"kind": "rules_loosen_accepted", "at": MIN, "count": 1,
+                "attrs": {"seq": max, "pending_loosen": 10_000, "reason": reason}}),
+            json!({"kind": "box_landed", "at": MIN, "count": 1,
+                "attrs": {"outcome": "rejected"}}),
+        ];
+        let longest = candidates
+            .iter()
+            .inspect(|c| assert_eq!(validate_item(c, NOW), Ok(()), "{c}"))
+            .max_by_key(|c| {
+                saiife_wire::events::canonical_items(&json!([c]))
+                    .unwrap()
+                    .len()
+            })
+            .unwrap();
+        let items = Value::Array(vec![longest.clone(); MAX_ITEMS]);
+        let canonical = saiife_wire::events::canonical_items(&items).unwrap();
+        let text = events_text(max, max, &canonical, &[0xff; 64]).unwrap();
+        assert!(
+            text.len() <= saiife_wire::events::MAX_MSG_BYTES,
+            "{} bytes",
+            text.len()
+        );
+        // The text is the contract's message, `items` byte for byte.
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys.len(), 6);
+        for k in ["t", "v", "from", "to", "items", "sig"] {
+            assert!(keys.contains(&k), "{k}");
+        }
+        assert_eq!(v["items"], items);
+        assert!(text.contains(std::str::from_utf8(&canonical).unwrap()));
     }
 }

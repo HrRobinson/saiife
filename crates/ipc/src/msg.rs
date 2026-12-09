@@ -259,14 +259,18 @@ pub const OP_WORKSPACE_WAKE: &str = "workspace.wake";
 /// link.sock only (hub claims and releases, security review 2026-12-01 M1):
 /// `{nonce: b64u}` (the hub's challenge of the current link connection,
 /// 16..=64 bytes) -> `{claims: [{pair_session, pair_id, device_id, sig}],
-/// release: b64u | null, release_id: string | null}`. Each claim is a hub pairing the owner accepted
+/// release: b64u | null, release_id: string | null, events: {id, msg} | null}`. Each claim is a hub pairing the owner accepted
 /// (over a session whose device proved the offer's secret), signed as
 /// `saiife_wire::seal::hub_claim_msg` (domain `HUB_CLAIM_DOMAIN`); only the
 /// claims of offers the peer's user began. `release` is the machine key's
 /// signature of `hub_release_msg(nonce, machine_id)` (domain
 /// `HUB_RELEASE_DOMAIN`) while a release asked for with
 /// [`OP_WORKSPACE_HUB_RELEASE`] waits, given only to a peer with the uid of
-/// the admin who asked for it, with `release_id` (fresh per release). The
+/// the admin who asked for it, with `release_id` (fresh per release).
+/// `events` (plan T-R1) is the pending activity batch, `{id: u64, msg:
+/// string}` with `msg` the whole `events` text to send (signed with
+/// `EVENTS_DOMAIN` over `events_msg(nonce, machine_id, items, from, to)`),
+/// or null; report the hub's answer with [`OP_WORKSPACE_HUB_EVENTS`]. The
 /// same peers as a `hub_hello` sign. Never recorded.
 pub const OP_WORKSPACE_HUB_OUTBOX: &str = "workspace.hub.outbox";
 /// link.sock only: the hub confirmed the release (`{"t":"released"}`).
@@ -274,6 +278,12 @@ pub const OP_WORKSPACE_HUB_OUTBOX: &str = "workspace.hub.outbox";
 /// [`OP_WORKSPACE_HUB_OUTBOX`]; it counts only from the uid of the admin
 /// who asked for the release and only with that release's id.
 pub const OP_WORKSPACE_HUB_RELEASED: &str = "workspace.hub.released";
+/// link.sock only: the hub answered the outbox's activity batch (plan
+/// T-R1, contract 2026-12-09 section 1.2). `{batch, to}` for `events_ok`
+/// or `{batch, after}` for `events_later` (`batch` = the outbox's
+/// `events.id`; exactly one of `to` and `after`; integers) -> `{}`. The same peers as [`OP_WORKSPACE_HUB_OUTBOX`]; an
+/// answer for another batch than the pending one is ignored.
+pub const OP_WORKSPACE_HUB_EVENTS: &str = "workspace.hub.events";
 /// Control socket: give up this machine's hub claim (`saiife workspace hub
 /// release`). `{}` -> `{released: bool}` once the hub confirmed it (true) or
 /// after about 30 s without a confirmation (false; the release stays queued
@@ -420,6 +430,7 @@ pub const LINK_OPS: &[&str] = &[
     OP_WORKSPACE_WAKE,
     OP_WORKSPACE_HUB_OUTBOX,
     OP_WORKSPACE_HUB_RELEASED,
+    OP_WORKSPACE_HUB_EVENTS,
 ];
 
 /// Largest `rec` that `audit.append` takes, as compact JSON
@@ -605,7 +616,7 @@ mod tests {
 
     #[test]
     fn link_ops_are_few() {
-        assert_eq!(LINK_OPS.len(), 8);
+        assert_eq!(LINK_OPS.len(), 9);
         assert!(!LINK_OPS.contains(&OP_WORKSPACE_HUB_RELEASE));
         for op in LINK_OPS {
             assert!(

@@ -158,7 +158,6 @@ pub fn transport_for(
     cfg: &ForwardCfg,
     ctx: &Weak<crate::ops::Ctx>,
 ) -> Result<Box<dyn Transport>, String> {
-    let _ = name;
     match cfg {
         ForwardCfg::Syslog {
             address,
@@ -180,7 +179,16 @@ pub fn transport_for(
             path.clone(),
             saiife_audit::chain::host_id().unwrap_or_else(|| "unknown".into()),
         ))),
-        ForwardCfg::Hub { .. } => Err("the hub transport is not built yet".into()),
+        ForwardCfg::Hub { .. } => {
+            let daemon = ctx.upgrade().ok_or("the daemon is stopping")?;
+            let host: Weak<dyn Host> = ctx.clone();
+            Ok(Box::new(crate::activity::HubTransport::new(
+                Arc::clone(&daemon.activity),
+                host,
+                name.to_string(),
+                Arc::new(SystemClock::default()),
+            )))
+        }
         ForwardCfg::Https {
             url,
             auth_secret,
