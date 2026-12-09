@@ -5,7 +5,10 @@
 //! a flag of `saiife workspace serve`), so the step asks only when the daemon
 //! has at least one paired Workspace device; otherwise it is skipped with a
 //! one-line hint. Without a person (`--yes`, `--json`, no TTY) it never turns
-//! activity on (TR1-7): consent needs a human answer.
+//! activity on (TR1-7): consent needs a human answer. So the step reads its
+//! own answer ([`crate::activity_cfg::consent`]) instead of the setup
+//! `Asker`, whose end of input is the default: here end of input and a read
+//! error are no; only an empty line takes the default, yes.
 
 use super::{Asker, Ctx, StepResult, StepStatus};
 
@@ -38,13 +41,16 @@ pub fn step(_ctx: &Ctx, _ask: &mut dyn Asker) -> StepResult {
 }
 
 #[cfg(unix)]
-pub fn step(ctx: &Ctx, ask: &mut dyn Asker) -> StepResult {
+pub fn step(ctx: &Ctx, _ask: &mut dyn Asker) -> StepResult {
     use crate::activity_cfg::{set, ApplyError};
     let (target, found) = match probe(ctx) {
         Some((t, p)) => (Some(t), p),
         None => (None, Probe::NoHub),
     };
-    step_for(ctx, ask, found, &mut || match &target {
+    // The question on stderr, the answer from stdin, as the setup `Asker`.
+    let mut err = std::io::stderr();
+    let mut input = std::io::stdin().lock();
+    step_for(ctx, &mut err, &mut input, found, &mut || match &target {
         Some(t) => set(t, true),
         None => Err(ApplyError::Failed("no daemon to change".into())),
     })
@@ -88,11 +94,12 @@ fn probe(ctx: &Ctx) -> Option<(crate::broker::Target, Probe)> {
 #[cfg(unix)]
 fn step_for(
     ctx: &Ctx,
-    ask: &mut dyn Asker,
+    out: &mut dyn std::io::Write,
+    input: &mut dyn std::io::BufRead,
     probe: Probe,
     set: &mut dyn FnMut() -> Result<String, crate::activity_cfg::ApplyError>,
 ) -> StepResult {
-    use crate::activity_cfg::{ApplyError, QUESTION};
+    use crate::activity_cfg::{consent, ApplyError};
     let (status, line) = match probe {
         Probe::NoHub => (StepStatus::Skipped, LINE_NO_HUB.to_string()),
         Probe::On(name) => (
@@ -100,7 +107,7 @@ fn step_for(
             format!("activity counts are on (target {name})"),
         ),
         Probe::Off if !ctx.interactive => (StepStatus::Skipped, LINE_RUN.to_string()),
-        Probe::Off if !ask.yes_no(QUESTION, true) => (StepStatus::Skipped, LINE_NO.to_string()),
+        Probe::Off if !consent(out, input) => (StepStatus::Skipped, LINE_NO.to_string()),
         Probe::Off => match set() {
             Ok(m) => (StepStatus::Done, m),
             // Not root on a locked host: the line says how; setup did not fail.
@@ -137,24 +144,12 @@ mod tests {
         }
     }
 
-    /// Answers `answer` and counts the questions.
-    struct Says(bool, usize);
-
-    impl Asker for Says {
-        fn yes_no(&mut self, question: &str, default_yes: bool) -> bool {
-            assert_eq!(question, QUESTION);
-            assert!(default_yes, "the opt-in defaults to yes");
-            self.1 += 1;
-            self.0
-        }
-    }
-
-    /// `step_for` with a `set` that answers `result`; the step, the number
-    /// of questions and of writes.
+    /// `step_for` with `typed` on stdin and a `set` that answers `result`;
+    /// the step, the number of questions and of writes.
     fn run(
         interactive: bool,
         probe: Probe,
-        answer: bool,
+        typed: &str,
         result: fn() -> Result<String, ApplyError>,
     ) -> (StepResult, usize, usize) {
         let mut sets = 0;
@@ -162,9 +157,14 @@ mod tests {
             sets += 1;
             result()
         };
-        let mut ask = Says(answer, 0);
-        let r = step_for(&ctx(interactive), &mut ask, probe, &mut set);
-        (r, ask.1, sets)
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(typed.as_bytes().to_vec());
+        let r = step_for(&ctx(interactive), &mut out, &mut input, probe, &mut set);
+        let asked = String::from_utf8(out)
+            .unwrap()
+            .matches(&format!("{QUESTION} [Y/n] "))
+            .count();
+        (r, asked, sets)
     }
 
     fn on() -> Result<String, ApplyError> {
@@ -173,8 +173,8 @@ mod tests {
 
     #[test]
     fn activity_step_non_interactive_never_enables() {
-        // Even a "yes" asker is never asked, and nothing is written.
-        let (r, asked, sets) = run(false, Probe::Off, true, on);
+        // Even a typed "yes" is never asked for, and nothing is written.
+        let (r, asked, sets) = run(false, Probe::Off, "y\n", on);
         assert_eq!((r.id, r.status), ("activity", StepStatus::Skipped));
         assert_eq!((asked, sets), (0, 0));
         assert_eq!(r.line, "run: saiife workspace activity on");
@@ -182,14 +182,22 @@ mod tests {
 
     #[test]
     fn activity_step_yes_enables() {
-        let (r, asked, sets) = run(true, Probe::Off, true, on);
-        assert_eq!((r.status, asked, sets), (StepStatus::Done, 1, 1));
-        assert_eq!(r.line, "activity counts are on (target saiife-activity)");
+        // An empty line takes the default, yes; so does a typed yes.
+        for typed in ["\n", "y\n", "yes\n"] {
+            let (r, asked, sets) = run(true, Probe::Off, typed, on);
+            assert_eq!(
+                (r.status, asked, sets),
+                (StepStatus::Done, 1, 1),
+                "{typed:?}"
+            );
+            assert_eq!(r.line, "activity counts are on (target saiife-activity)");
+        }
         // No: nothing written.
-        let (r, asked, sets) = run(true, Probe::Off, false, on);
+        let (r, asked, sets) = run(true, Probe::Off, "n\n", on);
         assert_eq!((r.status, asked, sets), (StepStatus::Skipped, 1, 0));
+        assert_eq!(r.line, LINE_NO);
         // Yes, but not root: skipped with the sudo line, setup does not fail.
-        let (r, _, _) = run(true, Probe::Off, true, || {
+        let (r, _, _) = run(true, Probe::Off, "\n", || {
             Err(ApplyError::NeedsRoot(
                 "run it as root: sudo saiife workspace activity on".into(),
             ))
@@ -200,20 +208,28 @@ mod tests {
             "{}",
             r.line
         );
-        let (r, _, _) = run(true, Probe::Off, true, || {
+        let (r, _, _) = run(true, Probe::Off, "\n", || {
             Err(ApplyError::Failed("would not load".into()))
         });
         assert_eq!(r.status, StepStatus::Failed);
         // Already on: nothing asked.
-        let (r, asked, sets) = run(true, Probe::On("saiife-activity".into()), true, on);
+        let (r, asked, sets) = run(true, Probe::On("saiife-activity".into()), "\n", on);
         assert_eq!((r.status, asked, sets), (StepStatus::Done, 0, 0));
         assert_eq!(r.line, "activity counts are on (target saiife-activity)");
     }
 
     #[test]
+    fn activity_step_end_of_input_is_no() {
+        // Ctrl-D, or a terminal that hung up: no answer is no consent.
+        let (r, asked, sets) = run(true, Probe::Off, "", on);
+        assert_eq!((r.status, asked, sets), (StepStatus::Skipped, 1, 0));
+        assert_eq!(r.line, LINE_NO);
+    }
+
+    #[test]
     fn activity_step_no_hub_is_skipped() {
         for interactive in [true, false] {
-            let (r, asked, sets) = run(interactive, Probe::NoHub, true, on);
+            let (r, asked, sets) = run(interactive, Probe::NoHub, "y\n", on);
             assert_eq!((r.status, asked, sets), (StepStatus::Skipped, 0, 0));
             assert_eq!(r.line, LINE_NO_HUB);
         }

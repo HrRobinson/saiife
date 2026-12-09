@@ -25,6 +25,17 @@ pub const TARGET: &str = "saiife-activity";
 pub const QUESTION: &str =
     "Send content-free activity counts to your saiife account (no commands, files or data)?";
 
+/// Asks [`QUESTION`] on `out` and reads one answer from `input`. An empty
+/// line is yes (the spec's default); `y`/`yes` is yes. Anything else is no,
+/// and so are end of input and a read error: consent needs a typed answer.
+pub fn consent(out: &mut dyn std::io::Write, input: &mut dyn std::io::BufRead) -> bool {
+    let _ = write!(out, "{QUESTION} [Y/n] ");
+    let _ = out.flush();
+    let mut line = String::new();
+    matches!(input.read_line(&mut line), Ok(n) if n > 0)
+        && matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
+}
+
 fn parse(text: &str) -> Result<DocumentMut, String> {
     text.parse::<DocumentMut>()
         .map_err(|e| format!("the config is not valid TOML: {e}"))
@@ -186,7 +197,17 @@ fn check_loads(config: &Path, text: &str, on: bool) -> Result<(), ApplyError> {
         .create(&dir)
         .map_err(|e| fail(format!("{}: {e}", dir.display())))?;
     let file = dir.join("config.toml");
-    let result = std::fs::write(&file, text)
+    let written = (|| {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)?;
+        f.write_all(text.as_bytes())
+    })();
+    let result = written
         .map_err(|e| fail(format!("{}: {e}", file.display())))
         .and_then(
             |()| match saiife_policy::load_system_with(&file, &dropins) {
@@ -403,6 +424,65 @@ path = \"/var/log/x.jsonl\"
             disable(&enable("version = 2\n").unwrap()).unwrap(),
             "version = 2\n"
         );
+    }
+
+    #[test]
+    fn consent_needs_a_typed_answer() {
+        for (answer, yes) in [
+            ("\n", true),
+            ("y\n", true),
+            ("Yes\n", true),
+            ("n\n", false),
+            ("maybe\n", false),
+            ("", false),
+        ] {
+            let mut out = Vec::new();
+            let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
+            assert_eq!(consent(&mut out, &mut input), yes, "{answer:?}");
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("{QUESTION} [Y/n] ")
+            );
+        }
+        /// A reader that fails, as a hung-up terminal does.
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("EIO"))
+            }
+        }
+        let mut input = std::io::BufReader::new(Broken);
+        assert!(!consent(&mut Vec::new(), &mut input));
+    }
+
+    #[test]
+    fn set_without_a_daemon_succeeds_with_the_reload_note() {
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("config.toml");
+        fs::write(&config, "version = 2\n").unwrap();
+        let t = Target::Personal {
+            config: config.clone(),
+            socket_dir: d.path().join("no-daemon"),
+            owner_uid: rustix::process::getuid().as_raw(),
+        };
+        let line = set(&t, true).unwrap();
+        assert!(
+            line.starts_with("activity counts are on (target saiife-activity)"),
+            "{line}"
+        );
+        assert!(
+            line.contains("it takes effect at the next daemon reload"),
+            "{line}"
+        );
+        assert!(state(&fs::read_to_string(&config).unwrap()).unwrap());
+        let line = set(&t, false).unwrap();
+        assert!(line.starts_with("activity counts are off"), "{line}");
+        assert!(
+            line.contains("it takes effect at the next daemon reload"),
+            "{line}"
+        );
+        // Nothing changed: no reload, no note.
+        assert_eq!(set(&t, false).unwrap(), "activity counts are already off");
     }
 
     #[test]
