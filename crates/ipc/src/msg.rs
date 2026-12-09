@@ -267,7 +267,8 @@ pub const OP_WORKSPACE_WAKE: &str = "workspace.wake";
 /// `HUB_RELEASE_DOMAIN`) while a release asked for with
 /// [`OP_WORKSPACE_HUB_RELEASE`] waits, given only to a peer with the uid of
 /// the admin who asked for it, with `release_id` (fresh per release).
-/// `events` (plan T-R1) is the pending activity batch, `{id: u64, msg:
+/// `events` (plan T-R1; null for a peer who owns no active paired device)
+/// is the pending activity batch, `{id: u64, msg:
 /// string}` with `msg` the whole `events` text to send (signed with
 /// `EVENTS_DOMAIN` over `events_msg(nonce, machine_id, items, from, to)`),
 /// or null; report the hub's answer with [`OP_WORKSPACE_HUB_EVENTS`]. The
@@ -281,8 +282,9 @@ pub const OP_WORKSPACE_HUB_RELEASED: &str = "workspace.hub.released";
 /// link.sock only: the hub answered the outbox's activity batch (plan
 /// T-R1, contract 2026-12-09 section 1.2). `{batch, to}` for `events_ok`
 /// or `{batch, after}` for `events_later` (`batch` = the outbox's
-/// `events.id`; exactly one of `to` and `after`; integers) -> `{}`. The same peers as [`OP_WORKSPACE_HUB_OUTBOX`]; an
-/// answer for another batch than the pending one is ignored.
+/// `events.id`; exactly one of `to` and `after`; integers) -> `{}`. Only from a peer who owns an active paired device
+/// (else `forbidden`); an answer for another batch than the pending one is
+/// ignored.
 pub const OP_WORKSPACE_HUB_EVENTS: &str = "workspace.hub.events";
 /// Control socket: give up this machine's hub claim (`saiife workspace hub
 /// release`). `{}` -> `{released: bool}` once the hub confirmed it (true) or

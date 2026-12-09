@@ -5103,8 +5103,7 @@ fn exact_keys(v: &Value, keys: &[&str]) -> bool {
 /// connection's nonce; `workspace.sign` cannot sign one. Never recorded.
 #[tokio::test]
 async fn hub_outbox_signs_events_over_nonce() {
-    let w = world().await;
-    let mut link = Link::open(&w).await;
+    let (w, mut link, _d) = paired().await;
     let before = records(&w).len();
     let raw = [3u8; 32];
     let nonce = b64::enc(&raw);
@@ -5183,8 +5182,7 @@ async fn hub_outbox_signs_events_over_nonce() {
 /// vocabulary, and the hub's `events_ok` ends the send.
 #[tokio::test]
 async fn events_message_carries_no_free_text() {
-    let w = world().await;
-    let mut link = Link::open(&w).await;
+    let (w, mut link, _d) = paired().await;
     let markers = [
         "zqcmd",
         "zqtok",
@@ -5327,8 +5325,7 @@ async fn events_message_carries_no_free_text() {
 /// that may hold the hub link.
 #[tokio::test]
 async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
-    let w = world().await;
-    let mut link = Link::open(&w).await;
+    let (w, mut link, _d) = paired().await;
     let before = records(&w).len();
     let (p, mut rx) = put_batch(
         &w,
@@ -5392,4 +5389,64 @@ async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
         .await;
     assert_eq!(a["error"], "forbidden", "{a}");
     assert_eq!(w.ctx.activity.pending(), Some(p));
+}
+
+/// Security review of 92841e79: only the owner of an active paired device
+/// gets the activity batch and may answer it. A local user who may pair
+/// (here the broker's own admin uid once the device's owner names another
+/// uid) gets `events: null` and cannot ack the batch away.
+#[tokio::test]
+async fn activity_batch_only_for_the_device_owner() {
+    let (w, mut link, _d) = paired().await;
+    let (p, mut rx) = put_batch(
+        &w,
+        &[activity_line(
+            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+        )],
+    );
+    let nonce = json!({"nonce": b64::enc(&[6u8; 32])});
+    // The device's owner is now another uid; this peer still may pair.
+    w.users.set(ME, me().wrapping_add(7));
+    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["events"], Value::Null, "{a}");
+    for ack in [
+        json!({"batch": p.id, "to": p.to}),
+        json!({"batch": p.id, "after": 1}),
+    ] {
+        let a = link.call(OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
+        assert_eq!(a["error"], "forbidden", "{ack} {a}");
+    }
+    assert_eq!(w.ctx.activity.pending(), Some(p.clone()));
+    assert!(rx.try_recv().is_err());
+    // A user with no device at all who may pair: the same.
+    let w2 = world().await;
+    let mut l2 = Link::open(&w2).await;
+    let (p2, _rx2) = put_batch(
+        &w2,
+        &[activity_line(
+            json!({"seq": 1, "kind": "lockdown", "action": "on"}),
+        )],
+    );
+    let a = l2.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["events"], Value::Null, "{a}");
+    let a = l2
+        .call(
+            OP_WORKSPACE_HUB_EVENTS,
+            json!({"batch": p2.id, "to": p2.to}),
+        )
+        .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(w2.ctx.activity.pending(), Some(p2));
+    // The owner gets the batch and acks it.
+    w.users.set(ME, me());
+    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
+    assert_eq!(a["events"]["id"], p.id, "{a}");
+    let a = link
+        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
+    assert_eq!(w.ctx.activity.pending(), None);
 }

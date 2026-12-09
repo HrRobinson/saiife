@@ -1298,13 +1298,25 @@ async fn may_hold_hub_link(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
     owns_active_device(ctx, conn.peer.uid).await || may_pair(ctx, &conn.peer).await
 }
 
+/// Whether the peer's link gets and answers the machine's activity batches
+/// (`events` in the outbox, `workspace.hub.events`): only a user who owns
+/// an active paired device, as the hub's owner of this machine. Being
+/// allowed to pair is not enough, so another local admin or approver can
+/// neither read a batch nor ack it away (security review of 92841e79).
+/// Devices do not record whether they paired over the hub, so this is the
+/// owner of any active device.
+async fn may_send_activity(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
+    owns_active_device(ctx, conn.peer.uid).await
+}
+
 /// `workspace.hub.outbox {nonce}` -> `{claims, release, release_id,
 /// events}`: what the hub link sends on its current connection (whose
 /// challenge was `nonce`). A claim exists only for a hub pairing whose
 /// device proved the offer's secret and that the owner then accepted; the
 /// peer gets the claims of offers its own user began. `events` is the
 /// pending activity batch (`{id, msg}`, `msg` the whole signed `events`
-/// text) or null. Never recorded (the accept and the release request are).
+/// text), only for a peer that [`may_send_activity`]; null otherwise or
+/// with no batch. Never recorded (the accept and the release request are).
 async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
     if ctx.workspace.locked() {
@@ -1360,7 +1372,12 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         },
         None => (Value::Null, Value::Null),
     };
-    let events = match ctx.activity.pending() {
+    let pending = if may_send_activity(ctx, conn).await {
+        ctx.activity.pending()
+    } else {
+        None
+    };
+    let events = match pending {
         Some(p) => match hub_events_msg(ctx, &nonce, &mid, &p) {
             Ok(v) => v,
             Err(()) => return locked().answer(id),
@@ -1414,9 +1431,10 @@ fn hub_events_msg(
 /// answered the outbox's activity batch (`batch` = the outbox's
 /// `events.id`; `id` is the request's own) with `events_ok` (`to`) or
 /// `events_later` (`after` seconds). Exactly one of `to` and `after`, all
-/// integers. The same peers as the outbox; an answer for another batch
-/// than the pending one (or an `events_ok` with another `to`) is ignored,
-/// still `{}`. Never recorded.
+/// integers. Only a peer that [`may_send_activity`] (else `forbidden`, as
+/// `workspace.hub.released`); an answer for another batch than the
+/// pending one (or an `events_ok` with another `to`) is ignored, still
+/// `{}`. Never recorded.
 async fn hub_events(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     const KEYS: [&str; 3] = ["batch", "to", "after"];
     if let Some(k) = req.args.keys().find(|k| !KEYS.contains(&k.as_str())) {
@@ -1431,10 +1449,10 @@ async fn hub_events(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         (None, Some(Some(after))) => crate::activity::Answer::Later(after),
         _ => return bad("exactly one of to and after, an integer").answer(req.id),
     };
-    if !may_hold_hub_link(ctx, conn).await {
+    if !may_send_activity(ctx, conn).await {
         return forbidden(
             "no_active_device",
-            "only the hub link reports the hub's answers",
+            "only the link of a paired device's owner reports the hub's answers",
         )
         .answer(req.id);
     }
