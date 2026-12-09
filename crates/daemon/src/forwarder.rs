@@ -919,6 +919,11 @@ impl Worker {
                 Ok(Ok(b)) => b,
                 Ok(Err(ReadErr::Gone)) => {
                     pos = None;
+                    // Without a cursor, `locate` would go back to the oldest
+                    // line: a start-at-end target starts at the end again.
+                    if start_at_end && cursor.is_none() {
+                        need_end = true;
+                    }
                     continue;
                 }
                 Ok(Err(ReadErr::Io(e))) | Err(e) => {
@@ -994,8 +999,9 @@ impl Worker {
                     after,
                     wake_on_append,
                 }) => {
-                    // Not an outage: the batch is read again from `pos`.
-                    if self.wait(after, wake_on_append).await {
+                    // Not an outage: the batch is read again from `pos`. Never
+                    // shorter than POLL, so a zero wait cannot busy-loop.
+                    if self.wait(after.max(POLL), wake_on_append).await {
                         return;
                     }
                 }
@@ -1534,6 +1540,14 @@ mod tests {
                 );
             }
             out
+        }
+
+        /// Like `cursor`, but a missing or corrupt file is `None`.
+        fn cursor_ok(&self, name: &str) -> Option<u64> {
+            read_cursor(&cursor_path(&self.state, name))
+                .ok()
+                .flatten()
+                .map(|c| c.seq)
         }
 
         fn cursor(&self, name: &str) -> Option<u64> {
@@ -2382,14 +2396,12 @@ mod tests {
     async fn wait_with_wake_on_append_resends_after_append() {
         let h = H::new();
         h.append(2).await;
-        // An hour (3.6 s of real time on the fake clock, too long for the
-        // test's patience when nothing else ends it): only the append does.
+        // A wait of about 28 h (100 s of real time on the fake clock, longer
+        // than `until` waits): only the append can end it in time.
         let t = WaitingTransport::new(1, Duration::from_secs(100_000), true);
         let fw = h.forwarders(make_with(t.clone()));
         fw.apply(&one("a")).await;
         until("first send", || !lock(&t.calls).is_empty()).await;
-        // Let the worker reach its wait, then append.
-        tokio::time::sleep(Duration::from_millis(100)).await;
         h.append(1).await;
         until("sent again", || lock(&t.calls).len() >= 2).await;
         let calls = lock(&t.calls).clone();
@@ -2431,6 +2443,53 @@ mod tests {
         fw.apply(&one("a")).await;
         until("forwarded", || t.got().len() == 2).await;
         assert_eq!(seqs(&t.got()), [4, 5]);
+        fw.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn start_at_end_with_a_corrupt_cursor_sends_no_history() {
+        let h = H::bare();
+        month(&h, "2000-01.jsonl", 1..=5);
+        let p = cursor_path(&h.state, "a");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "7\n").unwrap();
+        let t = MemoryTransport::new((500, 1 << 20));
+        let fw = h.forwarders(make_with(EndTransport(t.clone())));
+        fw.apply(&one("a")).await;
+        until("cursor at the end", || h.cursor_ok("a") == Some(5)).await;
+        assert!(t.got().is_empty());
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(h.audit.join("2000-01.jsonl"))
+            .unwrap();
+        f.write_all(line(6).as_bytes()).unwrap();
+        until("line 6 forwarded", || t.got().len() == 1).await;
+        assert_eq!(seqs(&t.got()), [6]);
+        fw.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn start_at_end_without_seq_lines_stays_at_the_end_after_gone() {
+        let h = H::bare();
+        let f = h.audit.join("2000-01.jsonl");
+        // Four lines without a seq: no cursor can be saved at start.
+        let odd = "{\"foreign\":\"line without a seq number\"}\n".repeat(4);
+        std::fs::write(&f, &odd).unwrap();
+        let t = MemoryTransport::new((500, 1 << 20));
+        let fw = h.forwarders(make_with(EndTransport(t.clone())));
+        fw.apply(&one("a")).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The file is replaced by a shorter one (retention): the worker's
+        // position is gone. Its lines are history and must not be sent.
+        let new = h._tmp.path().join("replacement");
+        std::fs::write(&new, (1..=2).map(line).collect::<String>()).unwrap();
+        std::fs::rename(&new, &f).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(t.got().is_empty(), "{:?}", seqs(&t.got()));
+        let mut file = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
+        file.write_all(line(3).as_bytes()).unwrap();
+        until("line 3 forwarded", || t.got().len() == 1).await;
+        assert_eq!(seqs(&t.got()), [3]);
         fw.stop_all().await;
     }
 }
