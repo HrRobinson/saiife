@@ -1761,9 +1761,9 @@ async fn personal_command_class(ctx: &Arc<Ctx>, peer: &PeerCred) -> Option<&'sta
     let enrolled = tokio::task::spawn_blocking(move || {
         c.touch.is_unreadable() || !c.touch.credentials_of(uid).is_empty()
     })
-        .await
-        // Cannot tell: ask for the touch (an approval then needs one).
-        .unwrap_or(true);
+    .await
+    // Cannot tell: ask for the touch (an approval then needs one).
+    .unwrap_or(true);
     enrolled.then_some(TouchClass::EgressExternal.name())
 }
 
