@@ -37,7 +37,7 @@ pub mod box_setup;
 pub mod box_unit;
 /// The Cloud Hypervisor box driver and its audit hook (plan 35; the
 /// `boxes` feature, R38).
-#[cfg(all(target_os = "linux", feature = "boxes"))]
+#[cfg(all(target_os = "linux", any(feature = "boxes", feature = "calc-box")))]
 pub mod box_vmm;
 pub mod cloud_ops;
 pub mod cosign;

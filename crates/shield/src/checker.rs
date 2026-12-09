@@ -25,6 +25,11 @@
 //! words beside a number, no Roman numerals. `parse_template` enforces it and
 //! `check` re-checks it over the filled text, so no equivalent spelling of a
 //! number has to be denied one by one.
+//!
+//! Plan 49 R49-6: a hidden-value label span (`Printed::masked`) is a source
+//! like a parameter span. It must be exactly one label (`[hidden A]`,
+//! `[skjult A]`: no digit) and sit inside a non-parameter slot span (a
+//! list); anything else refuses.
 
 use crate::bind::{bind, BindCtx};
 use crate::grammar::{grammar_ok, Seg};
@@ -33,7 +38,10 @@ use crate::lang::{
 };
 use crate::schema::{Decimal, Lang, Param};
 use crate::sql::{ErrorClass, Validated};
-use crate::template::{check_params_covered, entity_display_ok, Filled, Printed, Template};
+use crate::template::{
+    check_params_covered, entity_display_ok, is_label, is_none_mark, masked_cols, Filled, Printed,
+    Template,
+};
 
 /// How many numbers and dates each source accounted for. A found number or
 /// date counts once, under the first source that accepts it (calculator,
@@ -68,6 +76,18 @@ fn refuse(reason: String) -> CheckRefusal {
 
 const COVER_REASON: &str = "the method does not apply every part of your question";
 const ENTITY_REASON: &str = "the answer names a record by values from the data";
+const MASKED_REASON: &str = "the answer does not hide every identifier output";
+
+/// R49-6 (final review I1): every masked output of the method (its output
+/// name and origin) is masked in the template, and the template masks
+/// nothing else. Otherwise a list could print a masked column's values.
+fn masked_tied(method: &Validated, template: &Template) -> bool {
+    let Ok(want) = masked_cols(method) else {
+        return false;
+    };
+    let have = template.masked();
+    have.len() == want.len() && want.iter().all(|m| have.contains(m))
+}
 
 /// The checker's entry point for an answer (R45-10, ruling F-f): the method
 /// must apply every bound parameter of the question, filter or threshold
@@ -95,6 +115,9 @@ pub fn check(
     spans: &[(String, usize, usize)],
     ctx: &BindCtx,
 ) -> Result<CheckReport, CheckRefusal> {
+    if !masked_tied(method, template) {
+        return Err(refuse(MASKED_REASON.into()));
+    }
     if check_params_covered(method, template, params).is_err() {
         return Err(CheckRefusal {
             class: ErrorClass::ParamMisuse,
@@ -337,6 +360,21 @@ fn check_text_with(f: &Filled, lang: Lang) -> Result<CheckReport, CheckRefusal> 
             return Err(refuse(SPAN_REASON.into()));
         }
     }
+    // R49-6: a label span is exactly one label, inside a slot's span (not
+    // a parameter display, not another label), and shows nothing else.
+    for p in f.printed.iter().filter(|p| p.masked) {
+        let in_slot = f
+            .printed
+            .iter()
+            .any(|q| !q.masked && !q.from_param && q.start <= p.start && p.end <= q.end);
+        // Plan 49 T9a: or the marker of an empty masked cell.
+        let label = text
+            .get(p.start..p.end)
+            .is_some_and(|l| is_label(l) || is_none_mark(l));
+        if !in_slot || !label || p.from_param || !p.values.is_empty() || !p.dates.is_empty() {
+            return Err(refuse(SPAN_REASON.into()));
+        }
+    }
     // An unreadable numeral anywhere outside a parameter display refuses.
     // Non-ASCII numerals (`²`, `５`, `½`) are never sources: even those the
     // lexicon folds refuse in the answer.
@@ -347,7 +385,8 @@ fn check_text_with(f: &Filled, lang: Lang) -> Result<CheckReport, CheckRefusal> 
             .map(|(i, c)| (i, i + c.len_utf8())),
     );
     for (s, e) in runs {
-        if !matches!(place(&f.printed, s, e), Place::Inside(v) if v.iter().any(|p| p.from_param)) {
+        if !matches!(place(&f.printed, s, e), Place::Inside(v) if v.iter().any(|p| p.from_param || p.masked))
+        {
             return Err(refuse(UNREADABLE_REASON.into()));
         }
     }
@@ -376,10 +415,10 @@ fn check_text_with(f: &Filled, lang: Lang) -> Result<CheckReport, CheckRefusal> 
             Place::Inside(spans) => {
                 if spans
                     .iter()
-                    .any(|p| !p.from_param && !is_range && p.dates.contains(&iso))
+                    .any(|p| !p.from_param && !p.masked && !is_range && p.dates.contains(&iso))
                 {
                     Some(Source::Calc)
-                } else if spans.iter().any(|p| p.from_param) {
+                } else if spans.iter().any(|p| p.from_param || p.masked) {
                     Some(Source::Params)
                 } else {
                     None
@@ -406,10 +445,10 @@ fn check_text_with(f: &Filled, lang: Lang) -> Result<CheckReport, CheckRefusal> 
             Place::Inside(spans) => {
                 if spans
                     .iter()
-                    .any(|p| !p.from_param && p.values.contains(&value))
+                    .any(|p| !p.from_param && !p.masked && p.values.contains(&value))
                 {
                     Some(Source::Calc)
-                } else if spans.iter().any(|p| p.from_param) {
+                } else if spans.iter().any(|p| p.from_param || p.masked) {
                     Some(Source::Params)
                 } else {
                     None
@@ -450,7 +489,7 @@ fn check_text_with(f: &Filled, lang: Lang) -> Result<CheckReport, CheckRefusal> 
             continue;
         }
         match place(&f.printed, s, e) {
-            Place::Inside(v) if v.iter().any(|p| p.from_param) => {}
+            Place::Inside(v) if v.iter().any(|p| p.from_param || p.masked) => {}
             Place::Fixed => {
                 return Err(refuse(match text.get(s..e) {
                     Some(n) => format!("the word {n} states a number outside a slot"),
@@ -469,7 +508,9 @@ const GRAMMAR_REASON: &str = "the answer's fixed text is outside the allowed gra
 /// Re-check the fixed text (outside every printed span) against the grammar
 /// of `grammar.rs`, with each numeric or date span as a number slot.
 fn fixed_text_grammar(f: &Filled) -> Result<(), CheckRefusal> {
-    let mut spans: Vec<&Printed> = f.printed.iter().collect();
+    // A label span sits inside its slot's span (checked above): only the
+    // slot spans border the fixed text.
+    let mut spans: Vec<&Printed> = f.printed.iter().filter(|p| !p.masked).collect();
     spans.sort_by_key(|p| (p.start, p.end));
     let mut segs: Vec<Seg> = Vec::new();
     let mut at = 0;

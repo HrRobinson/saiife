@@ -291,6 +291,7 @@ fn schema(rows: u64) -> Schema {
             word_da: "kunde".into(),
         }],
         joins: vec![],
+        row_keys: vec![],
     }
 }
 
@@ -478,6 +479,7 @@ impl Fx {
                 synthetic_sha256: &self.synth_hash,
                 symbols: &[],
                 previous_method_sha256: None,
+                row_keys: &[],
                 public: &[],
             },
         }
@@ -552,7 +554,7 @@ fn pin_envelope() -> Envelope {
 
 /// The SYSTEM_PROMPT is pinned by its hash; the body around it by bytes.
 const PROMPT_SHA256: &str =
-    "sha256:13603b2582f81794dbaf3913c396587703e889fdcc4509aeb85fc64ac90b24ec";
+    "sha256:3b660f6bb411e99cab54e13ad32ee737040f059fe72dbe2862fa44e9d8aa2497";
 
 const PINNED_BODY: &str = concat!(
     r#"{"model":"claude-opus-5-5","max_tokens":16000,"system":<SYSTEM>,"#,

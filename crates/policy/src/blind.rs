@@ -17,6 +17,15 @@ pub const DEFAULT_CLOUD_MODEL: &str = "claude-opus-5-5";
 /// The five column classes.
 pub const COLUMN_CLASSES: [&str; 5] = ["identifier", "quasi", "sensitive", "free_text", "public"];
 
+pub const DEFAULT_CALC_VCPUS: u32 = 2;
+pub const DEFAULT_CALC_MEM_MIB: u32 = 2048;
+pub const DEFAULT_CALC_IDLE_MINUTES: u32 = 15;
+pub const DEFAULT_CALC_MAX_BOXES: u32 = 4;
+pub const CALC_VCPUS_RANGE: std::ops::RangeInclusive<u32> = 1..=2;
+pub const CALC_MEM_MIB_RANGE: std::ops::RangeInclusive<u32> = 1024..=4096;
+pub const CALC_IDLE_MINUTES_RANGE: std::ops::RangeInclusive<u32> = 1..=240;
+pub const CALC_MAX_BOXES_RANGE: std::ops::RangeInclusive<u32> = 1..=16;
+
 fn exact() -> String {
     "exact".to_string()
 }
@@ -36,6 +45,9 @@ pub struct BlindCfg {
     pub ner: Option<NerCfg>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<CloudModelCfg>,
+    /// `[blind.calc]` (plan 53): the calculator box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calc: Option<CalcCfg>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dataset: Vec<BlindDataset>,
 }
@@ -52,6 +64,118 @@ pub struct NerCfg {
     /// Default 1 GiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+}
+
+/// `[blind.calc]` (plan 53): where checked methods run.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalcCfg {
+    /// "auto" (default), "box" or "process".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// An image id, `base-<64 hex>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Ed25519 public keys (64 hex each) that may sign images.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_boxes: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalcMode {
+    Auto,
+    Box,
+    Process,
+}
+
+impl CalcCfg {
+    pub fn mode(&self) -> CalcMode {
+        match self.mode.as_deref() {
+            Some("box") => CalcMode::Box,
+            Some("process") => CalcMode::Process,
+            _ => CalcMode::Auto,
+        }
+    }
+
+    pub fn vcpus(&self) -> u32 {
+        self.vcpus.unwrap_or(DEFAULT_CALC_VCPUS)
+    }
+
+    pub fn mem_mib(&self) -> u32 {
+        self.mem_mib.unwrap_or(DEFAULT_CALC_MEM_MIB)
+    }
+
+    pub fn idle(&self) -> Duration {
+        Duration::from_secs(60 * u64::from(self.idle_minutes.unwrap_or(DEFAULT_CALC_IDLE_MINUTES)))
+    }
+
+    pub fn max_boxes(&self) -> u32 {
+        self.max_boxes.unwrap_or(DEFAULT_CALC_MAX_BOXES)
+    }
+
+    /// The trusted image keys. Validation guarantees each is 64 hex digits;
+    /// an entry that somehow is not is skipped.
+    pub fn keys(&self) -> Vec<[u8; 32]> {
+        self.image_keys
+            .iter()
+            .filter_map(|k| {
+                let b = k.as_bytes();
+                if !is_hex64(k) {
+                    return None;
+                }
+                let mut out = [0u8; 32];
+                for (i, o) in out.iter_mut().enumerate() {
+                    let h = |c: u8| if c <= b'9' { c - b'0' } else { c - b'a' + 10 };
+                    *o = (h(b[2 * i]) << 4) | h(b[2 * i + 1]);
+                }
+                Some(out)
+            })
+            .collect()
+    }
+
+    /// `Err` names the key at fault, never its value.
+    fn validate(&self) -> Result<(), String> {
+        if !matches!(
+            self.mode.as_deref(),
+            None | Some("auto" | "box" | "process")
+        ) {
+            return Err("[blind.calc] mode must be \"auto\", \"box\" or \"process\"".to_string());
+        }
+        if let Some(i) = &self.image {
+            if !i.strip_prefix("base-").is_some_and(is_hex64) {
+                return Err("[blind.calc] image must be base-<64 lowercase hex digits>".to_string());
+            }
+        }
+        if self.image_keys.iter().any(|k| !is_hex64(k)) {
+            return Err(
+                "[blind.calc] image_keys has an entry that is not 64 lowercase hex digits"
+                    .to_string(),
+            );
+        }
+        for (key, v, r) in [
+            ("vcpus", self.vcpus, &CALC_VCPUS_RANGE),
+            ("mem_mib", self.mem_mib, &CALC_MEM_MIB_RANGE),
+            ("idle_minutes", self.idle_minutes, &CALC_IDLE_MINUTES_RANGE),
+            ("max_boxes", self.max_boxes, &CALC_MAX_BOXES_RANGE),
+        ] {
+            if v.is_some_and(|v| !r.contains(&v)) {
+                return Err(format!(
+                    "[blind.calc] {key} must be {}..={}",
+                    r.start(),
+                    r.end()
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -92,6 +216,20 @@ pub struct BlindDataset {
     /// follow-up): checked when the dataset is built.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joins: Vec<JoinCfg>,
+    /// Plan 51 R51-1: declared row keys, INTEGER columns that are not an
+    /// entity's key but may be the key side of a `joins` entry (e.g.
+    /// `invoices.id`). Checked unique and non-empty when the dataset is
+    /// built (a repeated or empty key is refused by the existing
+    /// `check_unique_keys` check, `ShieldError::RepeatedKey`). Example:
+    /// `keys = [{ table = "invoices", column = "id" }]` together with a
+    /// `joins` entry `{ entity = "invoices", key = "id", table = "payments",
+    /// column = "invoice_id" }` lets the planner join payments to invoices.
+    /// A declared key may not be on an entity table (make it a separate
+    /// table). Declaring a join says the other table is the full record of
+    /// that relation: a missing row there counts as none. Left out of the
+    /// serialised form while empty (policy hash).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<KeyCfg>,
     /// Plan 49 R49-5: how an ambiguous grouping (`10.000`, `10,000`) in a
     /// question reads: `"da"` or `"en"`. Absent (the default), the user is
     /// asked. Left out of the serialised form while absent (policy hash).
@@ -102,8 +240,18 @@ pub struct BlindDataset {
 /// The values `number_locale` may take.
 pub const NUMBER_LOCALES: [&str; 2] = ["da", "en"];
 
+/// One declared row key (plan 51 R51-1): the INTEGER column `table.column`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyCfg {
+    pub table: String,
+    pub column: String,
+}
+
 /// One declared key relation: the INTEGER column `table.column` holds keys
-/// of the entity whose table is `entity` and key column is `key`.
+/// of the entity whose table is `entity` and key column is `key`, or of a
+/// declared row key ([`KeyCfg`]) named the same way (plan 51 R51-1). A row
+/// key may not be on an entity table.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JoinCfg {
@@ -214,6 +362,9 @@ impl BlindCfg {
             if c.model.as_deref() == Some("") {
                 return Err("[blind.cloud] model is empty".to_string());
             }
+        }
+        if let Some(c) = &self.calc {
+            c.validate()?;
         }
         let mut seen = BTreeSet::new();
         for d in &self.dataset {
@@ -333,6 +484,13 @@ impl BlindDataset {
             {
                 return Err(format!(
                     "[[blind.dataset]] {n}: a join needs entity, key, table and column"
+                ));
+            }
+        }
+        for k in &self.keys {
+            if k.table.is_empty() || k.column.is_empty() {
+                return Err(format!(
+                    "[[blind.dataset]] {n}: a key needs table and column"
                 ));
             }
         }

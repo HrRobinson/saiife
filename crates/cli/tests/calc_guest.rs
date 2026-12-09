@@ -53,6 +53,7 @@ fn job(snapshot: &Path, real: &Path) -> CalcJob {
         checks: vec![],
         params: vec![p],
         caps: Default::default(),
+        mask_identifiers: false,
     }
 }
 

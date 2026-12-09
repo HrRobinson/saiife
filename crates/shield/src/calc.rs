@@ -21,13 +21,17 @@
 //! indexes ([`crate::dataset::snapshot_index_columns`]) make each probe a
 //! `SEARCH`.
 //!
+//! Plan 49 R49-2: a phrase parameter binds as [`like_contains`] (`%…%`,
+//! its `\`, `%` and `_` escaped) into the validator's `LIKE :pN ESCAPE
+//! '\'`.
+//!
 //! `PRAGMA hard_heap_limit` is process-wide in SQLite: the calculator process
 //! runs one job.
 
 use crate::schema::{rows_band, Bound, Lang, Param};
 use crate::sql::{
-    limit_value, split_placeholder, EntityFilter, ErrorClass, ScalarSub, Suffix, Validated,
-    ValidatedCheck,
+    limit_value, split_placeholder, Balance, EntityFilter, ErrorClass, ScalarSub, Suffix,
+    Validated, ValidatedCheck,
 };
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, ErrorCode, Statement};
@@ -286,6 +290,10 @@ fn run_one(
     for s in &v.scalars {
         scalar_guard(conn, s, ctx)?;
     }
+    // R51-4: a NULL amount in a balance's columns is "unknown", never 0.
+    if let Some(b) = &v.balance {
+        balance_guard(conn, b, ctx)?;
+    }
     let started = Instant::now();
     // R49-4: N + 1 for the fetch only; `v.sql` (with N) is the count's.
     let limit = limit_value(v, ctx.params).map_err(|e| class(e.class))?;
@@ -443,6 +451,24 @@ fn scalar_guard(conn: &Connection, s: &ScalarSub, ctx: &Ctx<'_>) -> Result<(), C
     Ok(())
 }
 
+/// R51-4: saiife's own two NULL guards of a balance, built by the validator
+/// from the schema (no parameters), run under the connection's caps. Any row
+/// means a NULL amount in the parent's or the child's summed column: the
+/// balance would treat it as "paid 0", so the method is `check_failed` with
+/// no `empty_for`. Over-strict by design (any NULL in the column refuses).
+fn balance_guard(conn: &Connection, b: &Balance, ctx: &Ctx<'_>) -> Result<(), CalcFailure> {
+    for sql in &b.guards {
+        let mut stmt = conn.prepare(sql).map_err(|e| ctx.map_err(&e))?;
+        let mut q = stmt.raw_query();
+        match q.next() {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(class(ErrorClass::CheckFailed)),
+            Err(e) => return Err(ctx.map_err(&e)),
+        }
+    }
+    Ok(())
+}
+
 fn quote(id: &str) -> String {
     format!("\"{}\"", id.replace('"', "\"\""))
 }
@@ -485,6 +511,23 @@ fn single_key(params: &[Param], name: &str) -> Result<i64, CalcFailure> {
     }
 }
 
+/// R49-2: the `LIKE` pattern of a phrase: `%` + the phrase with each `\`,
+/// `%` and `_` escaped by `\` + `%` (the validator renders `ESCAPE '\'`),
+/// so the user's wildcards match literally. Case: SQLite's `LIKE` folds
+/// a–z only (the preview says so).
+pub fn like_contains(phrase: &str) -> String {
+    let mut out = String::with_capacity(phrase.len() + 2);
+    out.push('%');
+    for c in phrase.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
 fn bound_value(b: &Bound, sfx: Suffix) -> Option<Value> {
     Some(match (b, sfx) {
         (Bound::Keys(k), Suffix::None) if k.len() == 1 => Value::Integer(k[0]),
@@ -493,6 +536,7 @@ fn bound_value(b: &Bound, sfx: Suffix) -> Option<Value> {
         }
         (Bound::Integer(i), Suffix::None) => Value::Integer(*i),
         (Bound::Date(s) | Bound::Text(s), Suffix::None) => Value::Text(s.clone()),
+        (Bound::Phrase(s), Suffix::None) => Value::Text(like_contains(s)),
         (Bound::DateRange(from, _), Suffix::From) => Value::Text(from.clone()),
         (Bound::DateRange(_, to), Suffix::To) => Value::Text(to.clone()),
         _ => return None,

@@ -2,6 +2,11 @@
 //! `saiife __blind-calc` (plan 45, `crates/cli/src/blind_calc.rs`), a child
 //! process that confines itself before it touches the snapshot.
 //!
+//! **Plan 53 (R53-1):** [`run`] is the one dispatch point: a calculator
+//! box ([`super::calcbox`]), this process, or a refusal
+//! ([`CLASS_BOX_UNAVAILABLE`]), by `[blind.calc] mode` and the ask's kept
+//! choice; its [`Ran`] names the [`Calculator`] that answered.
+//!
 //! **Always a child, one job per process** (plan 45 carry 1): SQLite's
 //! `hard_heap_limit`, the resource limits and the sandbox are process-wide
 //! and for good, so the executor never runs in the daemon, including any
@@ -35,13 +40,16 @@
 //! no `runtime_error`. The calculator itself is unchanged (it opens the
 //! path once, checks SQLite holds that inode, hashes through its fd).
 
+use super::calcbox::{BoxError, BoxRun, BOX_LABEL, IMAGE_STALE_TEXT};
 use crate::ops::{Ctx, Mode};
+use saiife_policy::blind::CalcMode;
 use saiife_shield::calc::ResultSet;
 use saiife_shield::calc_proto::{
     read_frame, write_frame, CalcAnswer, CalcJob, ConfinementInfo, MAX_ANSWER_BYTES, MAX_JOB_BYTES,
 };
 pub use saiife_shield::calc_proto::{CLASS_SANDBOX_UNAVAILABLE, CLASS_SNAPSHOT_MISMATCH};
-use saiife_system::sandbox::{sandbox_strength, Strength};
+use saiife_shield::schema::DatasetName;
+use saiife_system::sandbox::{sandbox_strength, Strength, CALC_LABEL};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -256,21 +264,211 @@ impl Drop for HeldSnapshot {
     }
 }
 
-/// Runs `job` on the snapshot `snap` (a `data::LiveSnapshot`, or a
-/// [`HeldSnapshot`] itself) in a calculator child and returns its answer.
-/// `job.snapshot` and `job.snapshot_sha256` are set from `snap`; what the
-/// job held there is ignored. `Err` only when nothing could run: no
-/// Landlock ([`NO_LANDLOCK`]), a relative snapshot path, a job over 1 MiB,
-/// or a calculator that cannot be started.
+/// A box that cannot run in mode `"box"`, or after an ask chose the box
+/// (R53-1): the run is refused, no method runs. A run-time class: it ends
+/// the ask and never goes to the planner (plan 45 R45-8; it is not in
+/// `firewall::PLANNER_ERROR_CLASSES`).
+pub const CLASS_BOX_UNAVAILABLE: &str = "box_unavailable";
+
+/// The calculator an answer came from (R53-1, R53-8). An ask keeps the
+/// first one for its later runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Calculator {
+    /// A calculator box on the image `image` (an image id). It verified
+    /// against `[blind.calc] image_keys`: a box runs no other image
+    /// (security review M2).
+    Box { image: String },
+    /// The stage-1 sandboxed process ([`CALC_LABEL`], weaker).
+    Process,
+}
+
+impl Calculator {
+    /// The label every answer footer, `blind_run` record and `status`
+    /// shows: [`BOX_LABEL`] or [`CALC_LABEL`].
+    pub fn label(&self) -> &'static str {
+        match self {
+            Calculator::Box { .. } => BOX_LABEL,
+            Calculator::Process => CALC_LABEL,
+        }
+    }
+
+    /// The box's image id; none for the process.
+    pub fn image(&self) -> Option<&str> {
+        match self {
+            Calculator::Box { image, .. } => Some(image),
+            Calculator::Process => None,
+        }
+    }
+}
+
+/// A method's answer and the calculator it came from. `Debug` prints no
+/// value (an answer holds real aggregates).
+pub struct Ran {
+    pub answer: CalcAnswer,
+    pub calculator: Calculator,
+}
+
+impl std::fmt::Debug for Ran {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ran")
+            .field("answer", &outcome(&self.answer))
+            .field("calculator", &self.calculator)
+            .finish()
+    }
+}
+
+/// Why [`run`] gave no answer: nothing ran either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunError {
+    /// The process calculator could not start (no Landlock, a relative
+    /// snapshot path, a job over 1 MiB, no calculator binary).
+    Failed(String),
+    /// [`CLASS_BOX_UNAVAILABLE`] with its fixed reason (a calcbox text,
+    /// never a VMM log line).
+    BoxUnavailable(&'static str),
+}
+
+impl RunError {
+    /// The class: [`CLASS_BOX_UNAVAILABLE`], or `calculator_unavailable`.
+    pub fn class(&self) -> &'static str {
+        match self {
+            RunError::Failed(_) => "calculator_unavailable",
+            RunError::BoxUnavailable(_) => CLASS_BOX_UNAVAILABLE,
+        }
+    }
+
+    /// What the user sees.
+    pub fn reason(&self) -> &str {
+        match self {
+            RunError::Failed(t) => t,
+            RunError::BoxUnavailable(t) => t,
+        }
+    }
+}
+
+/// Runs `job` of `dataset` on the snapshot `snap` (a `data::LiveSnapshot`,
+/// or a [`HeldSnapshot`] itself) and says which calculator answered: the
+/// one dispatch point of R53-1.
+///
+/// `kept` is the ask's choice from its first run: the same calculator
+/// again, and a box that can no longer run is refused
+/// ([`RunError::BoxUnavailable`]), never a silent switch. With none, the
+/// choice is made from `[blind.calc] mode`:
+/// - `"process"`: the stage-1 process.
+/// - `"box"`: the box only; no box that can run is refused with its fixed
+///   reason (an image older than this saiife: [`IMAGE_STALE_TEXT`]).
+/// - `"auto"`: the box when [`CalcBoxes::usable`] has an image and KVM and
+///   it starts; otherwise the process, labelled weaker.
+///
+/// A box run past its time answers `time_cap` (a method outcome, not
+/// unavailability).
+///
+/// [`CalcBoxes::usable`]: super::calcbox::CalcBoxes::usable
 pub async fn run(
     ctx: &Ctx,
+    dataset: &DatasetName,
     snap: &impl AsRef<HeldSnapshot>,
+    job: CalcJob,
+    kept: Option<&Calculator>,
+) -> Result<Ran, RunError> {
+    let held = snap.as_ref();
+    let boxes = &ctx.blind.calcboxes;
+    match kept {
+        Some(Calculator::Process) => return process(ctx, held, job).await,
+        Some(chosen @ Calculator::Box { .. }) => {
+            return in_box(ctx, dataset, held, job, chosen.clone()).await
+        }
+        None => {}
+    }
+    match calc_mode(ctx) {
+        CalcMode::Process => process(ctx, held, job).await,
+        CalcMode::Box => {
+            let guess = match boxes.usable(ctx) {
+                Ok((image, _key)) => Calculator::Box { image },
+                // `run` refuses (and records the refused start).
+                Err(_) => Calculator::Box {
+                    image: String::new(),
+                },
+            };
+            in_box(ctx, dataset, held, job, guess).await
+        }
+        CalcMode::Auto => {
+            let Ok((image, _key)) = boxes.usable(ctx) else {
+                return process(ctx, held, job).await;
+            };
+            match boxes.run(ctx, dataset, held, job.clone()).await {
+                Ok(b) => Ok(from_box(b)),
+                Err(BoxError::TimeCap) => Ok(time_cap(Calculator::Box { image })),
+                // The first decision: the labelled process (R53-1).
+                Err(BoxError::Stale | BoxError::Unavailable(_)) => process(ctx, held, job).await,
+            }
+        }
+    }
+}
+
+/// The box, and nothing else: mode `"box"` or a kept box choice.
+async fn in_box(
+    ctx: &Ctx,
+    dataset: &DatasetName,
+    held: &HeldSnapshot,
+    job: CalcJob,
+    chosen: Calculator,
+) -> Result<Ran, RunError> {
+    match ctx.blind.calcboxes.run(ctx, dataset, held, job).await {
+        Ok(b) => Ok(from_box(b)),
+        Err(BoxError::TimeCap) => Ok(time_cap(chosen)),
+        Err(BoxError::Stale) => Err(RunError::BoxUnavailable(IMAGE_STALE_TEXT)),
+        Err(BoxError::Unavailable(why)) => Err(RunError::BoxUnavailable(why)),
+    }
+}
+
+fn from_box(b: BoxRun) -> Ran {
+    Ran {
+        answer: b.answer,
+        calculator: Calculator::Box { image: b.image },
+    }
+}
+
+fn time_cap(calculator: Calculator) -> Ran {
+    Ran {
+        answer: no_frame(CLASS_TIME_CAP),
+        calculator,
+    }
+}
+
+/// `[blind.calc] mode` in force.
+pub(super) fn calc_mode(ctx: &Ctx) -> CalcMode {
+    ctx.policy()
+        .system
+        .and_then(|s| s.blind.calc.clone())
+        .unwrap_or_default()
+        .mode()
+}
+
+async fn process(ctx: &Ctx, held: &HeldSnapshot, job: CalcJob) -> Result<Ran, RunError> {
+    let answer = run_process(ctx, held, job)
+        .await
+        .map_err(RunError::Failed)?;
+    Ok(Ran {
+        answer,
+        calculator: Calculator::Process,
+    })
+}
+
+/// Runs `job` on the held snapshot in a calculator child (the stage-1
+/// calculator) and returns its answer. `job.snapshot` and
+/// `job.snapshot_sha256` are set from `held`; what the job held there is
+/// ignored. `Err` only when nothing could run: no Landlock
+/// ([`NO_LANDLOCK`]), a relative snapshot path, a job over 1 MiB, or a
+/// calculator that cannot be started.
+async fn run_process(
+    ctx: &Ctx,
+    held: &HeldSnapshot,
     mut job: CalcJob,
 ) -> Result<CalcAnswer, String> {
     if strength() == Strength::None {
         return Err(NO_LANDLOCK.into());
     }
-    let held = snap.as_ref();
     job.snapshot = held.path().to_path_buf();
     job.snapshot_sha256 = held.sha256().to_string();
     if !job.snapshot.is_absolute() {

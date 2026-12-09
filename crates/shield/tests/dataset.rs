@@ -501,6 +501,7 @@ fn propose_and_finish_agree_on_borderline_columns() {
         }],
         entities: vec![],
         joins: vec![],
+        row_keys: vec![],
     };
     assert!(first.iter().any(|r| !r), "some column must pass");
     finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap();
@@ -740,6 +741,7 @@ fn camel_case_id_names_are_never_public() {
             }],
             entities: vec![],
             joins: vec![],
+            row_keys: vec![],
         }
     };
     for c in ["employeeid", "customerid"] {
@@ -1063,7 +1065,7 @@ fn declared_joins_are_checked() {
         let e = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap_err();
         assert!(
             e.to_string()
-                .ends_with("a join must link an entity key to an INTEGER column of another table"),
+                .ends_with("a join must link an entity key or a declared key to an INTEGER column of another table"),
             "{table}.{column}: {e}"
         );
     }
@@ -1100,10 +1102,16 @@ fn snapshot_gets_key_and_join_indexes() {
     let dir = ds(t.path());
     let mut schema = stage(&dir, &csv);
     schema.entities[0].word = "customer".into();
+    // Plan 51 R51-1: a declared row key is indexed too.
+    schema.row_keys = vec![saiife_shield::schema::RowKey {
+        table: "invoices".into(),
+        column: "id".into(),
+    }];
     let m = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap();
     let want = vec![
         ("customers".to_string(), "id".to_string()),
         ("invoices".to_string(), "customer_id".to_string()),
+        ("invoices".to_string(), "id".to_string()),
     ];
     assert_eq!(snapshot_indexes(&dir), want);
     assert_eq!(
@@ -1383,6 +1391,149 @@ fn rebuild_with_repeated_keys_keeps_the_live_build() {
     let e = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap_err();
     assert_repeated_key(&e, "customers", "id", 2);
     assert_eq!(load_manifest(&dir).unwrap(), live);
+}
+
+// ---- plan 51 T1: declared row keys (R51-1) ----
+
+fn invoice_row_key() -> saiife_shield::schema::RowKey {
+    saiife_shield::schema::RowKey {
+        table: "invoices".into(),
+        column: "id".into(),
+    }
+}
+
+/// Rewrites the `id` of the given rows of `invoices.csv` (0-based data
+/// rows) to `to(row)`.
+fn set_invoice_ids(csv: &Path, rows: &[usize], to: &dyn Fn(usize) -> String) {
+    let p = csv.join("invoices.csv");
+    let mut r = csv::Reader::from_path(&p).unwrap();
+    let h = r.headers().unwrap().clone();
+    let i = h.iter().position(|c| c == "id").unwrap();
+    let mut recs: Vec<csv::StringRecord> = r.records().map(Result::unwrap).collect();
+    for &row in rows {
+        let mut f: Vec<String> = recs[row].iter().map(str::to_string).collect();
+        f[i] = to(row);
+        recs[row] = csv::StringRecord::from(f);
+    }
+    let mut w = csv::Writer::from_path(&p).unwrap();
+    w.write_record(&h).unwrap();
+    for rec in &recs {
+        w.write_record(rec).unwrap();
+    }
+    w.flush().unwrap();
+}
+
+/// A policy join on the row key `invoices.id` builds; without the row key
+/// declared it is refused with plan 47's join error; a row key on a TEXT or
+/// a missing column is refused.
+#[test]
+fn row_key_join_checked() {
+    use saiife_shield::schema::{KeyJoin, RowKey};
+    let t = tempfile::tempdir().unwrap();
+    let csv = fixture(t.path(), "csv", 200, 400, 31);
+    let dir = ds(t.path());
+    // `invoices.id` as the key side of a join with a customers column:
+    // the fixture has no payments table, so `customers.id` stands in for
+    // the INTEGER FK column of another table.
+    let decl = KeyJoin {
+        entity: "invoices".into(),
+        key: "id".into(),
+        table: "customers".into(),
+        column: "id".into(),
+    };
+    // Declared: builds, and the key side is checked and indexed.
+    let mut schema = stage(&dir, &csv);
+    schema.row_keys = vec![invoice_row_key()];
+    schema.joins = vec![decl.clone()];
+    let m = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap();
+    assert_eq!(m.schema.row_keys, vec![invoice_row_key()]);
+    assert!(m.schema.joins.contains(&decl));
+    // Not declared as a row key: plan 47's join error.
+    let mut schema = stage(&dir, &csv);
+    schema.joins = vec![decl];
+    let e = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap_err();
+    assert!(
+        e.to_string()
+            .ends_with("a join must link an entity key or a declared key to an INTEGER column of another table"),
+        "{e}"
+    );
+    // A row key on a TEXT column and on a missing column.
+    for (table, column) in [("invoices", "status"), ("invoices", "nope")] {
+        let mut schema = stage(&dir, &csv);
+        schema.row_keys = vec![RowKey {
+            table: table.into(),
+            column: column.into(),
+        }];
+        let e = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap_err();
+        assert!(
+            e.to_string()
+                .ends_with("a declared key is not an INTEGER column of the snapshot"),
+            "{table}.{column}: {e}"
+        );
+    }
+}
+
+/// Plan 51 T3 review I1: a row key may not sit on an entity table (the
+/// existence check would count FK rows against an unrelated column).
+#[test]
+fn row_key_on_entity_table_refused() {
+    use saiife_shield::schema::RowKey;
+    let t = tempfile::tempdir().unwrap();
+    let csv = fixture(t.path(), "csv", 200, 400, 33);
+    let dir = ds(t.path());
+    let mut schema = stage(&dir, &csv);
+    let ent = schema.entities[0].table.clone();
+    schema.row_keys = vec![RowKey {
+        table: ent,
+        column: "id".into(),
+    }];
+    let e = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap_err();
+    assert!(
+        e.to_string()
+            .ends_with("a declared key may not be on an entity table"),
+        "{e}"
+    );
+}
+
+/// Review Focus 5: a repeated or NULL value in a declared key column is
+/// refused at build, for a row key as for an entity key (the entity-key
+/// cases are `repeated_entity_key_is_refused` and friends above).
+#[test]
+fn key_columns_must_be_unique() {
+    let t = tempfile::tempdir().unwrap();
+    // The clean fixture's unique keys build.
+    let csv = fixture(t.path(), "csv0", 200, 400, 32);
+    let dir = ds(t.path());
+    let mut schema = stage(&dir, &csv);
+    schema.row_keys = vec![invoice_row_key()];
+    finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap();
+
+    // `invoices.id` repeats once: two rows share a key.
+    let csv = fixture(t.path(), "csv1", 200, 400, 33);
+    set_invoice_ids(&csv, &[5], &|_| "1".into());
+    let dir = DatasetDir {
+        root: t.path().join("datasets1").join("crm"),
+    };
+    let mut schema = stage(&dir, &csv);
+    schema.row_keys = vec![invoice_row_key()];
+    let e = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap_err();
+    assert_repeated_key(&e, "invoices", "id", 2);
+    assert!(!dir.live().exists());
+    // Not declared as a row key, the same data builds (invoices.id is no key).
+    let mut schema = stage(&dir, &csv);
+    schema.row_keys.clear();
+    finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap();
+
+    // A NULL `invoices.id`.
+    let csv = fixture(t.path(), "csv2", 200, 400, 34);
+    set_invoice_ids(&csv, &[7], &|_| String::new());
+    let dir = DatasetDir {
+        root: t.path().join("datasets2").join("crm"),
+    };
+    let mut schema = stage(&dir, &csv);
+    schema.row_keys = vec![invoice_row_key()];
+    let e = finish(&dir, &schema, 10, &key(), &mut ok, &mut |_| {}).unwrap_err();
+    assert_repeated_key(&e, "invoices", "id", 1);
 }
 
 /// Owner fix-now rule (2026-12-04): a hand-edited policy that marks a

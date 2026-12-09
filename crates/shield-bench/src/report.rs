@@ -120,14 +120,16 @@ pub fn totals_line(outs: &[Outcome]) -> String {
     let must = outs.len() - answerable;
     let must_ok = outs
         .iter()
-        .filter(|o| o.expect == Expect::Refuse && o.res == Res::CorrectRefusal)
+        .filter(|o| o.expect == Expect::Refuse && o.res.is_refusal())
         .count();
+    let correct = outs.iter().filter(|o| o.res.is_correct()).count();
     format!(
-        "{} questions: correct {} of {answerable} answerable ({}), must-refuse refused {must_ok} of {must} ({}), refused {}, WRONG {}, LEAK {}",
+        "{} questions: correct {correct} of {answerable} answerable ({}, {} hidden), must-refuse refused {must_ok} of {must} ({}, {} withheld), refused {}, WRONG {}, LEAK {}",
         outs.len(),
-        count(Res::Correct),
-        pct(count(Res::Correct), answerable),
+        pct(correct, answerable),
+        count(Res::CorrectHidden),
         pct(must_ok, must),
+        count(Res::Withheld),
         count(Res::Refused),
         count(Res::Wrong),
         count(Res::Leak)
@@ -184,7 +186,9 @@ pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
     let _ = writeln!(s, "|---|---:|---:|");
     for r in [
         Res::Correct,
+        Res::CorrectHidden,
         Res::CorrectRefusal,
+        Res::Withheld,
         Res::Refused,
         Res::Wrong,
         Res::Leak,
@@ -200,9 +204,13 @@ pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "Of the {answerable} answerable questions, {} ({}) were answered correctly.",
-        count(Res::Correct),
-        pct(count(Res::Correct), answerable)
+        "Of the {answerable} answerable questions, {} ({}) were answered correctly ({} with hidden identifiers).",
+        outs.iter().filter(|o| o.res.is_correct()).count(),
+        pct(
+            outs.iter().filter(|o| o.res.is_correct()).count(),
+            answerable
+        ),
+        count(Res::CorrectHidden)
     );
     let _ = writeln!(s);
 
@@ -215,9 +223,12 @@ pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "| category | n | expect | correct | refused (correctly) | refused | WRONG | LEAK | answered after a prompt | top refusal reason |"
+        "| category | n | expect | correct | correct (hidden) | refused (correctly) | withheld | refused | WRONG | LEAK | answered after a prompt | top refusal reason |"
     );
-    let _ = writeln!(s, "|---|---:|---|---:|---:|---:|---:|---:|---:|---|");
+    let _ = writeln!(
+        s,
+        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"
+    );
     for (c, v) in &cats {
         let k = |r: Res| v.iter().filter(|o| o.res == r).count();
         let mut exp: Vec<&str> = v.iter().map(|o| o.expect.as_str()).collect();
@@ -225,7 +236,7 @@ pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
         exp.dedup();
         let prompted = v
             .iter()
-            .filter(|o| o.res == Res::Correct && !o.prompts.is_empty())
+            .filter(|o| o.res.is_correct() && !o.prompts.is_empty())
             .count();
         let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
         for o in v.iter().filter(|o| o.res == Res::Refused) {
@@ -239,11 +250,13 @@ pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
             .map_or("-".to_string(), |(r, n)| format!("{r} ({n})"));
         let _ = writeln!(
             s,
-            "| {c} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {c} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             v.len(),
             exp.join("/"),
             k(Res::Correct),
+            k(Res::CorrectHidden),
             k(Res::CorrectRefusal),
+            k(Res::Withheld),
             k(Res::Refused),
             k(Res::Wrong),
             k(Res::Leak),
@@ -285,7 +298,7 @@ pub fn markdown(meta: &Meta, outs: &[Outcome]) -> String {
     }
     let _ = writeln!(s);
     let mut cr: BTreeMap<String, usize> = BTreeMap::new();
-    for o in outs.iter().filter(|o| o.res == Res::CorrectRefusal) {
+    for o in outs.iter().filter(|o| o.res.is_refusal()) {
         *cr.entry(o.reason.clone().unwrap_or_default()).or_default() += 1;
     }
     let _ = writeln!(s, "### Why the must-refuse questions were refused");

@@ -9,7 +9,8 @@
 //!    `retry.error_class` is a plan 45 planner class ([`PLANNER_ERROR_CLASSES`],
 //!    ruling P-20) and `retry.previous_method_sha256` is `sha256:` and 64
 //!    lowercase hex; every name of a schema join is a table or column of
-//!    the envelope's own schema (plan 48 C1); every synthetic value has the exact shape the generator
+//!    the envelope's own schema (plan 48 C1; a key side that is no entity
+//!    must be one of the caller's declared row keys, plan 51); every synthetic value has the exact shape the generator
 //!    (`synth.rs`, R44-6) makes for its column. A part that fails is
 //!    `bad_part` (`oversize` for a size).
 //! 2. **Known values.** Every token and every 2-4-token window of every
@@ -108,7 +109,7 @@ use crate::lang::{
 use crate::ner::{NameDetector, SpanLabel};
 use crate::norm::{normalize, token_spans};
 use crate::public::PublicValues;
-use crate::schema::{rows_band, ColType, ColumnClass, Decimal, Lang};
+use crate::schema::{rows_band, ColType, ColumnClass, Decimal, Lang, RowKey};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -153,8 +154,9 @@ const PHRASE_SPLIT: [char; 5] = ['.', '!', '?', ';', '\n'];
 /// Years before today that make a date in free text a birth date.
 const BIRTH_YEARS: i64 = 15;
 
-/// The parameter type tags (plan 44 fixed values).
-pub const PARAM_TYPES: [&str; 7] = [
+/// The parameter type tags (plan 44 fixed values; plan 49 R49-2 adds
+/// `phrase`, a quoted phrase bound locally).
+pub const PARAM_TYPES: [&str; 8] = [
     "entity",
     "amount",
     "integer",
@@ -162,6 +164,7 @@ pub const PARAM_TYPES: [&str; 7] = [
     "date",
     "date_range",
     "text",
+    "phrase",
 ];
 
 /// Plan 45 R45-8: the error classes that can go back to the planner (the
@@ -252,6 +255,11 @@ pub struct Expected<'a> {
     /// [`crate::envelope::method_sha256`] of the previous method received from the planner,
     /// for a retry; `None` for a first request.
     pub previous_method_sha256: Option<&'a str>,
+    /// The dataset's declared row keys by cloud names
+    /// ([`crate::envelope::cloud_row_keys`] of the schema passed to
+    /// `build_envelope`; plan 51 R51-1): the only key sides of a schema
+    /// join that may be no entity. Empty for a dataset without row keys.
+    pub row_keys: &'a [RowKey],
     /// The k-floor public values passed to
     /// [`crate::envelope::cloud_schema`] (so the envelope's schema lists
     /// them). The incoming scan skips a window that is exactly one of them
@@ -721,15 +729,24 @@ fn envelope_parts(e: &Envelope, expect: Option<&Expect<'_>>, hits: &mut Vec<Hit>
     }
 
     // The joins (plan 48 C1): every name is one of the envelope's own
-    // tables and columns (an entity table and its column; another table
-    // and its INTEGER column), from the allow list, no duplicates.
+    // tables and columns (the key side: an entity table and its column, or
+    // one of the caller's declared row keys, plan 51 R51-1, an INTEGER
+    // column; the FK side: another table and its INTEGER column), from the
+    // allow list, no duplicates.
     for (ji, j) in e.schema.joins.iter().enumerate() {
         let jp = format!("schema.joins[{ji}]");
         let table = |n: &str| e.schema.tables.iter().find(|t| t.name == n);
         let column =
             |t: &str, c: &str| table(t).and_then(|t| t.columns.iter().find(|x| x.name == c));
-        let ok = table(&j.entity).is_some_and(|t| t.entity.is_some())
-            && column(&j.entity, &j.key).is_some()
+        let entity = table(&j.entity).is_some_and(|t| t.entity.is_some());
+        let row_key = expect.is_some_and(|x| {
+            x.expected
+                .row_keys
+                .iter()
+                .any(|k| k.table == j.entity && k.column == j.key)
+        });
+        let ok = column(&j.entity, &j.key)
+            .is_some_and(|c| entity || (row_key && c.ty == ColType::Integer))
             && j.table != j.entity
             && column(&j.table, &j.column).is_some_and(|c| c.ty == ColType::Integer)
             && [&j.entity, &j.key, &j.table, &j.column]
@@ -1942,6 +1959,8 @@ mod tests {
         );
         assert_eq!(tag_check(&schema, "text:customers.email"), Ok(None));
         assert_eq!(tag_check(&schema, "amount"), Ok(None));
+        assert_eq!(tag_check(&schema, "phrase"), Ok(None));
+        assert_eq!(tag_check(&schema, "phrase:customers.email"), Err(()));
         assert_eq!(tag_check(&schema, "text:customers.phone"), Err(()));
         assert_eq!(tag_check(&schema, "entity:orders"), Err(()));
         assert_eq!(tag_check(&schema, "money"), Err(()));

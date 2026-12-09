@@ -1184,6 +1184,9 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
     // Data Shield (plan 47): the datasets built before this start, opened
     // again (keys from the vault; a locked vault leaves them unavailable).
     // Plan 48 C2: in the background; they show `opening` until then.
+    // Calculator box dirs a crash left (plan 53): no box runs yet.
+    #[cfg(target_os = "linux")]
+    ctx.blind.calcboxes.sweep(&ctx);
     #[cfg(target_os = "linux")]
     drop(crate::blind::data::reopen_all(&ctx));
     // Data Shield retention (R47-9 outbox, R47-2 retired keys), off this
@@ -2138,6 +2141,9 @@ async fn serve(
     // The forwarders stop first: the stop record waits for the next start
     // (the cursors are on disk).
     ctx.forwarders.stop_all().await;
+    // Every calculator box stops and its data image is removed (plan 53).
+    #[cfg(target_os = "linux")]
+    ctx.blind.calcboxes.stop_all().await;
     unix_gateway.stop().await;
     if let Some(t) = gateway_tcp {
         t.abort();

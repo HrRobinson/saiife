@@ -86,7 +86,7 @@ Every column gets one class:
 | `identifier` | name, email, phone, national ID, customer number | never; only stand-ins |
 | `quasi` | postcode, birth date, city, job title, gender | only generalized, through k-guard |
 | `sensitive` | balance, salary, diagnosis, amount | exact mode: never. Judgment mode: only as fiction, through k-guard and touch |
-| `free_text` | notes, comments, emails | never in exact mode; judgment mode only after the firewall, with touch |
+| `free_text` | notes, comments, emails | the cloud never sees values; exact mode may filter a free-text column by a locally bound quoted phrase (R49-2); judgment mode only after the firewall, with touch |
 | `public` | product code, invoice status, currency | values that pass the k-floor only (below) |
 
 - A local, offline classifier guesses from the column name, value patterns (email, IBAN, phone, check digits) and value statistics (distinct ratio, length).
@@ -112,6 +112,7 @@ Data Shield rules are normal saiife policy, in `policy.d/` (locked mode) or the 
 | `blind:loosen` | a column class made less strict |
 | `blind:approve` | a method approved for reuse (§2.3.5); also needs the approver role **[owner]** |
 | `blind:name` | a proper name the dataset doesn't know would be sent in the stripped question (§2.1.7) **[owner]** |
+| `blind:show` | a hidden identifier value is shown locally to the asker; nothing leaves (plan 49 R49-6, D2: one touch per value, user-verified) |
 
 Data inside the dataset can never change policy: what leaves is decided by policy and deterministic code, not by any model (§6.4).
 
@@ -124,7 +125,7 @@ Before any method runs, saiife resolves **every parameter locally to primary key
 - **0 matches:** refuse with "no customer named that" (the entity word comes from the parameter type). Nothing is sent and no method runs.
 - **More than one match:** the user picks from a list shown **only locally** (name plus a few distinguishing columns the user may see, such as city or customer number). The list never leaves the daemon and is never logged; the audit records only the candidate count.
 - **Exactly one, or one picked:** only the resolved key(s) bind to the method. The method sees `:p1 = 4411`, never the name, and never runs a name match itself.
-- The checker treats **"a parameter resolved to 0 rows"** as a refusal, never as 0 or NULL. If a bound method returns no row for a resolved key, the answer is "I could not produce a verified answer: the method found no rows for Anna Berg (customer #4411)", never "Anna Berg owes 0".
+- The checker treats **"a parameter resolved to 0 rows"** as a refusal, never as 0 or NULL. If a bound method returns no row for a resolved key, the answer is "I could not produce a verified answer: the method found no rows for Anna Berg (customer #4411)", never "Anna Berg owes 0". Exception [owner, D51-3]: when Anna Berg has invoices and none of them match the question's filters (all paid), the balance method may print 0; a customer with no invoices at all is still refused.
 - Literals that are not entities (amounts, dates, thresholds) are bound as typed values after parsing; a literal that doesn't parse as its type refuses.
 
 #### 2.1.7 Local name detector **[owner]**
@@ -219,13 +220,15 @@ The validator checks, before anything runs:
 - caps on joins, result rows and estimated cost; **list answers are capped at 100 rows by default** [call] (policy can change it; a list that hits the cap says so, "showing 100 of 2,314", and never pretends to be complete);
 - every entity parameter is bound to resolved keys (§2.1.6), and the method uses it only in a key comparison.
 
-Stage 1 accepts only an allow-listed SQL shape: plain columns, single-column aggregates, date functions, inner joins on declared key pairs, and `AND`-only filters against parameters or allowed literals. It allows no `CASE`, no `COALESCE` and no constants in the output. Its only subqueries (plan 50 R50-1..R50-4, D50-1) are `[NOT] EXISTS` and the `LEFT JOIN … IS NULL` anti-join on declared key pairs, uncorrelated one-aggregate comparisons, and a ratio (`/` only) of two such aggregates as the only output of a block with no `FROM`. Before the method, saiife runs its own existence check per bound entity: no rows for the key in its table, or in a table the method links to it (unless every output is a count), is a refusal. **[call: coordinator, 2026-11-17; the FROM-less ratio of two scalar subqueries and `/` only between them confirmed by the owner, 2026-12-02]**
+Stage 1 accepts only an allow-listed SQL shape: plain columns, single-column aggregates, date functions, inner joins on declared key pairs (an entity key or a declared row key, each checked unique at build), and `AND`-only filters against parameters or allowed literals. It allows no `CASE`, no `COALESCE` other than the zero for an absent declared child in the one balance form (`SUM(parent) - COALESCE(SUM(child per key), 0)`, plan 51; under a pin linked directly to the parent, also `COALESCE(SUM(parent), 0)` as its left operand, D51-3), no subqueries other than plan 50's forms, and no constants in the output. Its only subqueries (plan 50 R50-1..R50-4, D50-1) are `[NOT] EXISTS` and the `LEFT JOIN … IS NULL` anti-join on declared key pairs, uncorrelated one-aggregate comparisons, and a ratio (`/` only) of two such aggregates as the only output of a block with no `FROM`. Before the method, saiife runs its own existence check per bound entity: no rows for the key in its table, or in a table the method links to it (unless every output is a count), is a refusal. **[call: coordinator, 2026-11-17; the FROM-less ratio of two scalar subqueries and `/` only between them confirmed by the owner, 2026-12-02]**
 
 It then runs in the **calculator**, after the method preview (§2.3.6). The snapshot is attached read-only. Time and memory are capped; a cap hit is an error, never a partial answer. A scalar subquery runs twice under these caps: once alone, as the guard that refuses an aggregate over no rows (`empty_result`), and once inside the method.
 
 **Where the calculator runs [call]:**
 - **Stage 1 (MVP):** a **Landlock-sandboxed process on Linux**: a separate `saiife-calc` process started by the daemon, with Landlock allowing read-only access to the one snapshot file and nothing else, a seccomp filter with no socket calls, a fresh empty network namespace where unprivileged user namespaces are allowed, and rlimits for time and memory. Shown in `status` and in every `blind_run` record as **"calculator not in a box (weaker)"**, the same pattern as v3 §7.9. The method is still validated; only the second wall is thinner.
 - **Stage 2:** a **dedicated calculator box** (v3 §7) with no network card and, unlike agent boxes, **no gateway listeners at all** (§5.4). The weaker label goes away.
+
+Stage 2 picks the calculator by policy, `[blind.calc] mode` (plan 53 R53-1): `"auto"` (default) runs the box when the host has a signed calculator image and `/dev/kvm`, else the stage-1 process with its weaker label; `"box"` runs only the box and refuses otherwise; `"process"` keeps stage 1. The choice is made once per ask and kept; a failure never switches silently. Only an image signed by a key in `[blind.calc] image_keys` runs, in every mode (security review M2). **[call: coordinator, 2026-12-03, plan 53]**
 
 Errors go back to the planner **as an error class only** ("unknown column", "syntax error near ORDER"), never with row counts or values. Retries are capped (3 [call]).
 

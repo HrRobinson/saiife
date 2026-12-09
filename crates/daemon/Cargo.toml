@@ -19,6 +19,11 @@ fake-vmm = ["saiife-boxes/fake"]
 # the box tests with it, the release workflows never set it, so a release
 # daemon answers every box op "boxes are not enabled in this build".
 boxes = []
+# Data Shield calculator boxes (plan 53): checked methods run in a
+# calculator VM (plan 52) per live snapshot. Linux only; off by default
+# until owner decision D53-1, CI runs it. Without it `[blind.calc] mode =
+# "box"` refuses and "auto" uses the stage-1 process calculator.
+calc-box = []
 # Test builds only (never in release CI): `SAIIFE_WORKSPACE_FAKE_BOXES=1`
 # serves the wire crate's demo boxes so the Workspace UI can be tried (plan 29).
 fake-boxes = ["saiife-wire/fake"]

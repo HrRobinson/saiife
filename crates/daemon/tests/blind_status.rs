@@ -319,6 +319,30 @@ async fn status_shows_weaker_label() {
     assert_eq!(v["sessions"], json!({"yours": 0}));
 }
 
+/// Plan 53: `"auto"` (the default) with no calculator image in the store
+/// (or a build without `calc-box`): the weaker label and the fixed reason
+/// no box runs; no image, no key, no box, no path.
+#[tokio::test]
+async fn status_auto_without_image_names_reason() {
+    use saiife_daemon::blind::calcbox::{NOT_BUILT_TEXT, NO_IMAGE_TEXT};
+    let t = scratch();
+    let f = fx(t.path());
+    build_live(&f, &[]).await;
+    let v = status_as(&f, OWN).await;
+    ok(&v);
+    let c = &v["calculator"];
+    assert_eq!(c["mode"], "auto");
+    assert_eq!(c["box"], "unavailable");
+    assert_eq!(c["label"], "calculator not in a box (weaker)");
+    let why = c["reason"].as_str().unwrap();
+    assert!(why == NO_IMAGE_TEXT || why == NOT_BUILT_TEXT, "{why}");
+    assert!(c.get("image").is_none() && c.get("key").is_none(), "{c}");
+    assert_eq!(c["boxes"], json!([]));
+    assert!(c.get("landlock").is_some());
+    let all = v.to_string();
+    assert!(!all.contains(f.root.to_str().unwrap()), "{all}");
+}
+
 #[tokio::test]
 async fn status_scoped_by_role() {
     let t = scratch();

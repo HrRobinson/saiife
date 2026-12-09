@@ -8,7 +8,8 @@ use saiife_shield::schema::{
     TableInfo,
 };
 use saiife_shield::sql::{
-    validate, validate_check, EntityFilter, ErrorClass, MethodError, SubQuery, ValidatedCheck,
+    validate, validate_check, validate_opts, EntityFilter, ErrorClass, MethodError, SubQuery,
+    ValidateOpts, ValidatedCheck,
 };
 
 fn col(name: &str, ty: ColType, class: ColumnClass) -> ColumnInfo {
@@ -97,6 +98,7 @@ fn schema() -> Schema {
             },
         ],
         joins: vec![],
+        row_keys: vec![],
     }
 }
 
@@ -3980,6 +3982,1254 @@ fn scalar_placements_refused() {
     ] {
         assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
     }
+}
+
+// ---- plan 49 T8 (R49-6, owner decision D1): hidden identifier outputs ----
+
+fn masked_ok(sql: &str, s: &Schema) -> saiife_shield::sql::Validated {
+    let o = ValidateOpts {
+        mask_identifiers: true,
+    };
+    match validate_opts(sql, s, &public(), &ps_for(sql), o) {
+        Ok(v) => {
+            prepares(&v.sql);
+            v
+        }
+        Err(e) => panic!("{sql}: refused with masking {e:?}"),
+    }
+}
+
+fn masked_class(sql: &str, s: &Schema) -> ErrorClass {
+    let o = ValidateOpts {
+        mask_identifiers: true,
+    };
+    match validate_opts(sql, s, &public(), &ps_for(sql), o) {
+        Ok(v) => panic!("{sql}: accepted with masking as {}", v.sql),
+        Err(e) => e.class,
+    }
+}
+
+const TOP_NAMES: &str = "SELECT c.first_name, c.last_name, SUM(i.amount) AS s FROM invoices i \
+    JOIN customers c ON c.id = i.customer_id GROUP BY c.id, c.first_name, c.last_name \
+    ORDER BY s DESC LIMIT 5";
+
+#[test]
+fn only_plain_identifier_columns_mask() {
+    use ErrorClass::IdentifierOutput;
+    // A plain Identifier column (by origin) is a masked output.
+    let v = masked_ok(TOP_NAMES, &schema());
+    assert_eq!(v.masked, vec![0, 1]);
+    assert_eq!(
+        v.masked_origins,
+        vec![
+            "customers.first_name".to_string(),
+            "customers.last_name".to_string()
+        ]
+    );
+    for (sql, want) in [
+        ("SELECT c.cpr FROM customers c WHERE c.id = :p1", vec![0]),
+        (
+            "SELECT c.city, c.email FROM customers c WHERE c.city = :p4 ORDER BY c.city",
+            vec![1],
+        ),
+        (
+            "WITH t AS (SELECT c.email AS e FROM customers c) SELECT t.e FROM t",
+            vec![0],
+        ),
+    ] {
+        assert_eq!(masked_ok(sql, &schema()).masked, want, "{sql}");
+    }
+    // Anything else R45-13 refuses stays refused, masking or not.
+    let not_plain = [
+        "SELECT MIN(c.cpr) AS m FROM customers c",
+        "SELECT substr(c.email, 1, 3) AS x FROM customers c",
+        "SELECT c.cpr || '' AS x FROM customers c",
+        "SELECT date(c.cpr) AS d FROM customers c",
+        "SELECT lower(c.email) AS x FROM customers c",
+        "WITH t AS (SELECT c.cpr AS k FROM customers c) SELECT MAX(t.k) AS m FROM t",
+    ];
+    for sql in not_plain {
+        assert_eq!(masked_class(sql, &schema()), IdentifierOutput, "{sql}");
+    }
+    // Without masking all four of the brief are refused as today.
+    for sql in [TOP_NAMES].into_iter().chain(not_plain.into_iter().take(3)) {
+        assert_eq!(refused(sql), IdentifierOutput, "{sql}");
+    }
+    // `validate` is masking off; nothing is masked in a plain method.
+    let v = ok(BALANCE);
+    assert!(v.masked.is_empty() && v.masked_origins.is_empty());
+    assert!(masked_ok(BALANCE, &schema()).masked.is_empty());
+    // A key or FK classed Identifier is structural, never a masked output.
+    let k = ident_keys();
+    for sql in [
+        "SELECT c.id FROM customers c",
+        "SELECT i.customer_id, SUM(i.amount) AS s FROM invoices i GROUP BY i.customer_id",
+    ] {
+        assert_eq!(masked_class(sql, &k), IdentifierOutput, "{sql}");
+    }
+    // A masked output is not an ORDER BY key: the label order would show
+    // the values' order.
+    for sql in [
+        "SELECT c.email AS contact FROM customers c ORDER BY contact",
+        "SELECT c.first_name FROM customers c ORDER BY c.first_name",
+    ] {
+        assert_eq!(masked_class(sql, &schema()), IdentifierOutput, "{sql}");
+    }
+    // A self-check is never masked.
+    let c = saiife_shield::plan::SelfCheck::Equal {
+        a: "SELECT c.cpr FROM customers c WHERE c.id = 1".into(),
+        b: "SELECT COUNT(*) AS n FROM customers c".into(),
+    };
+    assert!(validate_check(&c, &schema(), &public(), &no_entity()).is_err());
+}
+
+#[test]
+fn masked_needs_key_grouping() {
+    use ErrorClass::IdentifierOutput;
+    // Grouped by the names without the key: two namesakes would be summed
+    // into one row.
+    let no_key = "SELECT c.first_name, c.last_name, SUM(i.amount) AS s FROM invoices i \
+        JOIN customers c ON c.id = i.customer_id GROUP BY c.first_name, c.last_name";
+    assert_eq!(masked_class(no_key, &schema()), IdentifierOutput);
+    // With the entity key grouped: one row per customer.
+    let keyed = "SELECT c.first_name, c.last_name, SUM(i.amount) AS s FROM invoices i \
+        JOIN customers c ON c.id = i.customer_id GROUP BY c.id, c.first_name, c.last_name";
+    assert_eq!(masked_ok(keyed, &schema()).masked, vec![0, 1]);
+    // Or the entity pinned by its key parameter.
+    let pinned = "SELECT c.first_name, SUM(i.amount) AS s FROM invoices i \
+        JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1";
+    assert_eq!(masked_ok(pinned, &schema()).masked, vec![0]);
+    // A CTE column that is not a plain column (`MAX(c.email) AS m`) is not
+    // plain by origin.
+    let cte_max = "WITH x AS (SELECT c.city AS city, MAX(c.email) AS m FROM customers c \
+        GROUP BY c.city) SELECT x.m FROM x";
+    assert_eq!(masked_class(cte_max, &schema()), IdentifierOutput);
+    // A CTE that groups by the name without the key merged namesakes.
+    let cte_names = "WITH x AS (SELECT c.first_name AS f, SUM(i.amount) AS s FROM invoices i \
+        JOIN customers c ON c.id = i.customer_id GROUP BY c.first_name) SELECT x.f, x.s FROM x";
+    assert_eq!(masked_class(cte_names, &schema()), IdentifierOutput);
+    // DISTINCT merges namesakes too.
+    assert_eq!(
+        masked_class("SELECT DISTINCT c.first_name FROM customers c", &schema()),
+        IdentifierOutput
+    );
+    // The key grouped through the CTE that carries the name.
+    let cte_keyed = "WITH x AS (SELECT c.id AS cid, c.first_name AS f, SUM(i.amount) AS s \
+        FROM invoices i JOIN customers c ON c.id = i.customer_id \
+        GROUP BY c.id, c.first_name) SELECT x.f, x.s FROM x";
+    assert_eq!(masked_ok(cte_keyed, &schema()).masked, vec![0]);
+    // A non-aggregating list is one row per record (R50-5 anti-join list).
+    let list = "SELECT c.first_name, c.last_name FROM customers c WHERE c.city = :p4 \
+        AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)";
+    assert_eq!(masked_ok(list, &schema()).masked, vec![0, 1]);
+}
+
+// ---- plan 51 T1: declared row keys as key sides (R51-1) ----
+
+/// `schema()` without the `invoices` entity, `invoices.id` a declared row
+/// key, and its key pair with `payments.invoice_id` declared by hand (row
+/// keys have no naming convention).
+fn row_key_schema() -> Schema {
+    use saiife_shield::schema::RowKey;
+    let mut s = schema();
+    s.entities.retain(|e| e.table != "invoices");
+    s.row_keys = vec![RowKey {
+        table: "invoices".into(),
+        column: "id".into(),
+    }];
+    s.joins = s.conventional_joins();
+    s.joins.push(KeyJoin {
+        entity: "invoices".into(),
+        key: "id".into(),
+        table: "payments".into(),
+        column: "invoice_id".into(),
+    });
+    s.joins.sort();
+    s
+}
+
+fn row_key_ok(sql: &str, s: &Schema) -> saiife_shield::sql::Validated {
+    match validate(sql, s, &public(), &ps_for(sql)) {
+        Ok(v) => v,
+        Err(e) => panic!("{sql}: refused {e:?}"),
+    }
+}
+
+const ROW_KEY_PAID: &str = "SELECT SUM(p.amount) AS paid FROM payments p \
+    JOIN invoices i ON i.id = p.invoice_id \
+    JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1";
+
+#[test]
+fn row_key_pairs_join() {
+    let s = row_key_schema();
+    let v = row_key_ok(ROW_KEY_PAID, &s);
+    assert_eq!(v.entity_filters.len(), 1);
+    assert_eq!(
+        v.entity_filters[0].linked,
+        vec![("invoices".to_string(), "customer_id".to_string())],
+        "a row-key link never enters `linked`"
+    );
+    // The same method without the declared payments pair.
+    let mut s2 = row_key_schema();
+    s2.joins
+        .retain(|j| j.table != "payments" || j.entity != "invoices");
+    assert_eq!(
+        class_of(ROW_KEY_PAID, &s2, &ps_for(ROW_KEY_PAID)),
+        ErrorClass::ConstructNotAllowed
+    );
+}
+
+#[test]
+fn row_key_column_is_structural() {
+    let s = row_key_schema();
+    let q = |item: &str, wh: &str| {
+        format!(
+            "SELECT {item} AS n FROM invoices i JOIN customers c ON c.id = i.customer_id \
+             WHERE c.id = :p1{wh}"
+        )
+    };
+    let c = |sql: &str| class_of(sql, &s, &ps_for(sql));
+    assert_eq!(
+        c(&q("COUNT(*)", " AND i.id > 5")),
+        ErrorClass::LiteralNotAllowed
+    );
+    assert_eq!(c(&q("COUNT(i.id)", "")), ErrorClass::ConstructNotAllowed);
+    row_key_ok(&q("COUNT(DISTINCT i.id)", ""), &s);
+}
+
+#[test]
+fn row_key_correlation() {
+    let s = row_key_schema();
+    let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE NOT EXISTS \
+               (SELECT 1 FROM payments p WHERE p.invoice_id = i.id)";
+    let v = row_key_ok(sql, &s);
+    assert!(
+        matches!(
+            v.subqueries.as_slice(),
+            [SubQuery {
+                negated: true,
+                parent: false,
+                ..
+            }]
+        ),
+        "{:?}",
+        v.subqueries
+    );
+    // Without the row key and its pair the correlation is refused.
+    let mut none = row_key_schema();
+    none.row_keys.clear();
+    assert_eq!(
+        class_of(sql, &none, &ps_for(sql)),
+        ErrorClass::ConstructNotAllowed
+    );
+}
+
+/// `key_pair` itself refuses a declared join whose key side is neither an
+/// entity key nor a row key, even when it is in `schema.joins`.
+#[test]
+fn undeclared_key_side_refused() {
+    let mut s = row_key_schema();
+    s.row_keys.clear();
+    assert!(!s.is_key_side("invoices", "id"));
+    assert_eq!(
+        class_of(ROW_KEY_PAID, &s, &ps_for(ROW_KEY_PAID)),
+        ErrorClass::ConstructNotAllowed
+    );
+    let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE NOT EXISTS \
+               (SELECT 1 FROM payments p WHERE p.invoice_id = i.id)";
+    assert_eq!(
+        class_of(sql, &s, &ps_for(sql)),
+        ErrorClass::ConstructNotAllowed
+    );
+}
+
+// ---- plan 51 T2: the balance shape (R51-2, R51-3) ----
+
+/// The canonical balance method (Fixed values `BAL`).
+const BAL: &str = "WITH pd AS (SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid \
+    FROM payments p GROUP BY p.invoice_id) \
+    SELECT SUM(i.amount) - COALESCE(SUM(pd.paid), 0) AS owed FROM invoices i \
+    JOIN customers c ON c.id = i.customer_id LEFT JOIN pd ON pd.invoice_id = i.id \
+    WHERE c.id = :p1 AND i.status = 'open'";
+
+/// `BAL`'s child CTE body, balance item and FROM … WHERE.
+const BAL_CTE: &str = "SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid \
+    FROM payments p GROUP BY p.invoice_id";
+const BAL_ITEM: &str = "SUM(i.amount) - COALESCE(SUM(pd.paid), 0) AS owed";
+const BAL_REST: &str = "FROM invoices i JOIN customers c ON c.id = i.customer_id \
+    LEFT JOIN pd ON pd.invoice_id = i.id WHERE c.id = :p1 AND i.status = 'open'";
+
+/// `BAL` with its CTE body, its SELECT list and its FROM … replaced.
+fn bal(cte: &str, items: &str, rest: &str) -> String {
+    format!("WITH pd AS ({cte}) SELECT {items} {rest}")
+}
+
+#[test]
+fn balance_validates() {
+    use saiife_shield::sql::Balance;
+    assert_eq!(bal(BAL_CTE, BAL_ITEM, BAL_REST), BAL);
+    let v = ok(BAL);
+    prepares(&v.sql);
+    assert_eq!(
+        v.balance,
+        Some(Balance {
+            output: 0,
+            parent: ("invoices".into(), "amount".into()),
+            parent_source: 0,
+            child: ("payments".into(), "amount".into()),
+            child_fk: "invoice_id".into(),
+            cte: "pd".into(),
+            guards: [
+                "SELECT 1 FROM \"invoices\" WHERE \"amount\" IS NULL LIMIT 1".into(),
+                "SELECT 1 FROM \"payments\" WHERE \"amount\" IS NULL LIMIT 1".into(),
+            ],
+            parent_zero: false,
+        })
+    );
+    assert!(
+        v.sql
+            .contains("SUM(\"_p_i\".\"amount\") - COALESCE(SUM(\"_p_pd\".\"paid\"), 0)"),
+        "{}",
+        v.sql
+    );
+    assert!(v.sql.contains(", 0)"), "{}", v.sql);
+    assert_eq!(v.output_columns(), vec!["owed".to_string()]);
+    assert_eq!(
+        v.entity_filters[0].linked,
+        vec![("invoices".to_string(), "customer_id".to_string())],
+        "payments are never part of the existence check"
+    );
+    assert_eq!(v.aggregates_nullable, vec![0]);
+    assert!(!v.count_only);
+    assert_eq!(v.joins.len(), 2);
+    assert!(v.joins[0].fan);
+    assert_eq!(
+        (v.joins[1].key, v.joins[1].fk, v.joins[1].fan),
+        (0, 2, false)
+    );
+    assert_eq!(v.joins[1].fk_table, "pd");
+    assert_eq!(v.sources, vec!["invoices", "customers", "pd"]);
+    // A method without the balance has none.
+    assert_eq!(ok(BALANCE).balance, None);
+    // Declared row key `invoices.id` with its declared payments pair.
+    let s = row_key_schema();
+    let v = row_key_ok(BAL, &s);
+    prepares(&v.sql);
+    assert!(v.balance.is_some());
+    assert_eq!(
+        v.entity_filters[0].linked,
+        vec![("invoices".to_string(), "customer_id".to_string())]
+    );
+}
+
+#[test]
+fn balance_variants_ok() {
+    let rest_no_pin = "FROM invoices i JOIN customers c ON c.id = i.customer_id \
+        LEFT JOIN pd ON pd.invoice_id = i.id WHERE i.status = 'open'";
+    let cases = [
+        bal(
+            BAL_CTE,
+            BAL_ITEM,
+            &BAL_REST.replace("LEFT JOIN", "LEFT OUTER JOIN"),
+        ),
+        bal(
+            BAL_CTE,
+            BAL_ITEM,
+            &BAL_REST.replace("pd.invoice_id = i.id", "i.id = pd.invoice_id"),
+        ),
+        bal(
+            "SELECT SUM(p.amount) AS paid, p.invoice_id AS invoice_id FROM payments p \
+             GROUP BY p.invoice_id",
+            BAL_ITEM,
+            BAL_REST,
+        ),
+        bal(
+            "SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid FROM payments p \
+             WHERE p.paid >= :p3_from AND p.paid < :p3_to GROUP BY p.invoice_id",
+            BAL_ITEM,
+            BAL_REST,
+        ),
+        bal(BAL_CTE, &format!("{BAL_ITEM}, COUNT(*) AS n"), BAL_REST),
+        bal(
+            BAL_CTE,
+            &format!("c.city, {BAL_ITEM}"),
+            &format!("{rest_no_pin} GROUP BY c.city"),
+        ),
+        bal(
+            BAL_CTE,
+            BAL_ITEM,
+            "FROM invoices i LEFT JOIN pd ON pd.invoice_id = i.id WHERE i.status = 'open'",
+        ),
+    ];
+    for sql in &cases {
+        let v = ok(sql);
+        prepares(&v.sql);
+        assert!(v.balance.is_some(), "{sql}");
+        assert!(
+            v.sql.contains(" - COALESCE(SUM(\"_p_pd\".\"paid\"), 0)"),
+            "{}",
+            v.sql
+        );
+    }
+    assert!(!ok(&cases[0]).sql.contains("OUTER"), "canonical LEFT JOIN");
+    assert!(ok(&cases[3]).params_used.contains(&"p3".to_string()));
+    assert_eq!(ok(&cases[4]).aggregates_nullable, vec![0]);
+    assert_eq!(ok(&cases[5]).balance.unwrap().output, 1);
+    let v = ok(&cases[6]);
+    assert!(v.entity_filters.is_empty());
+    assert_eq!(v.joins.len(), 1);
+    assert!(!v.joins[0].fan);
+}
+
+/// Review Focus 1: a child joined directly counts the parent once per
+/// child row.
+#[test]
+fn direct_child_join_refused() {
+    for sql in [
+        "SELECT SUM(i.amount) - COALESCE(SUM(p.amount), 0) AS owed FROM invoices i \
+         JOIN customers c ON c.id = i.customer_id LEFT JOIN payments p ON p.invoice_id = i.id \
+         WHERE c.id = :p1"
+            .to_string(),
+        "SELECT SUM(i.amount) - SUM(p.amount) AS owed FROM invoices i \
+         JOIN customers c ON c.id = i.customer_id JOIN payments p ON p.invoice_id = i.id \
+         WHERE c.id = :p1"
+            .to_string(),
+        bal(
+            BAL_CTE,
+            BAL_ITEM,
+            &BAL_REST.replace(" WHERE", " JOIN payments q ON q.invoice_id = i.id WHERE"),
+        ),
+    ] {
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+}
+
+#[test]
+fn child_cte_must_be_per_key_sum() {
+    let item = "p.invoice_id AS invoice_id";
+    let cases = [
+        format!(
+            "SELECT {item}, SUM(p.amount) AS paid FROM payments p GROUP BY p.invoice_id, p.paid"
+        ),
+        format!("SELECT {item}, SUM(p.amount) AS paid FROM payments p GROUP BY p.customer_id"),
+        format!(
+            "SELECT {item}, SUM(p.amount) AS paid FROM payments p GROUP BY p.invoice_id \
+             HAVING SUM(p.amount) > 0"
+        ),
+        format!(
+            "SELECT {item}, SUM(DISTINCT p.amount) AS paid FROM payments p GROUP BY p.invoice_id"
+        ),
+        format!("SELECT {item}, AVG(p.amount) AS paid FROM payments p GROUP BY p.invoice_id"),
+        format!("SELECT {item}, MAX(p.amount) AS paid FROM payments p GROUP BY p.invoice_id"),
+        format!("SELECT {item}, COUNT(*) AS paid FROM payments p GROUP BY p.invoice_id"),
+        format!(
+            "SELECT {item}, SUM(p.amount) AS paid, MAX(p.paid) AS last FROM payments p \
+             GROUP BY p.invoice_id"
+        ),
+        format!(
+            "SELECT {item}, SUM(p.amount) AS paid FROM payments p \
+             JOIN invoices k ON k.id = p.invoice_id GROUP BY p.invoice_id"
+        ),
+        format!(
+            "SELECT DISTINCT {item}, SUM(p.amount) AS paid FROM payments p GROUP BY p.invoice_id"
+        ),
+        format!("SELECT {item}, SUM(p.customer_id) AS paid FROM payments p GROUP BY p.invoice_id"),
+    ];
+    for cte in &cases {
+        let sql = bal(cte, BAL_ITEM, BAL_REST);
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+    // Over another CTE.
+    let sql = format!(
+        "WITH q AS (SELECT p.invoice_id AS invoice_id, p.amount AS amount FROM payments p), \
+         pd AS (SELECT q.invoice_id AS invoice_id, SUM(q.amount) AS paid FROM q \
+         GROUP BY q.invoice_id) SELECT {BAL_ITEM} {BAL_REST}"
+    );
+    assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    // Grouped by a key side (customers.id), not an FK side.
+    let sql = bal(
+        "SELECT k.id AS id, SUM(k.credit_limit) AS paid FROM customers k GROUP BY k.id",
+        BAL_ITEM,
+        &BAL_REST.replace("pd.invoice_id = i.id", "pd.id = i.customer_id"),
+    );
+    assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+}
+
+#[test]
+fn balance_join_needs_declared_pair() {
+    for on in [
+        "pd.invoice_id = i.customer_id",
+        "pd.invoice_id = i.id AND pd.paid > 0",
+        "pd.invoice_id = i.id AND pd.invoice_id = i.id",
+        "pd.invoice_id = c.id",
+        "pd.paid = i.id",
+        "pd.invoice_id = i.amount",
+    ] {
+        let sql = bal(
+            BAL_CTE,
+            BAL_ITEM,
+            &BAL_REST.replace("pd.invoice_id = i.id", on),
+        );
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+    // A LEFT JOIN of the child CTE without ON, or by USING.
+    let sql = bal(
+        BAL_CTE,
+        BAL_ITEM,
+        &BAL_REST.replace("ON pd.invoice_id = i.id", "USING (invoice_id)"),
+    );
+    assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    // The row-key dataset without the payments pair declared.
+    let mut s = row_key_schema();
+    s.joins
+        .retain(|j| !(j.table == "payments" && j.entity == "invoices"));
+    assert_eq!(
+        class_of(BAL, &s, &ps_for(BAL)),
+        ErrorClass::ConstructNotAllowed
+    );
+}
+
+#[test]
+fn balance_item_is_exact() {
+    use ErrorClass::*;
+    let c = |items: &str| bal(BAL_CTE, items, BAL_REST);
+    let cases: Vec<(String, ErrorClass)> = vec![
+        (
+            c("SUM(i.amount) - COALESCE(SUM(pd.paid), 1) AS owed"),
+            LiteralNotAllowed,
+        ),
+        (
+            c("SUM(i.amount) - COALESCE(SUM(pd.paid), 0.0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("SUM(i.amount) - COALESCE(SUM(pd.paid), :p2) AS owed"),
+            ParamMisuse,
+        ),
+        (
+            c("SUM(i.amount) - COALESCE(SUM(pd.paid), 0, 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("SUM(i.amount) - COALESCE(SUM(pd.paid)) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("COALESCE(SUM(pd.paid), 0) - SUM(i.amount) AS owed"),
+            FunctionNotAllowed,
+        ),
+        (
+            c("SUM(i.amount) + COALESCE(SUM(pd.paid), 0) AS owed"),
+            FunctionNotAllowed,
+        ),
+        (
+            c("SUM(c.credit_limit) - COALESCE(SUM(pd.paid), 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("AVG(i.amount) - COALESCE(SUM(pd.paid), 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("SUM(DISTINCT i.amount) - COALESCE(SUM(pd.paid), 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("SUM(i.customer_id) - COALESCE(SUM(pd.paid), 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("COUNT(*) - COALESCE(SUM(pd.paid), 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("SUM(i.amount) - COALESCE(AVG(pd.paid), 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("SUM(i.amount) - COALESCE(SUM(DISTINCT pd.paid), 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("SUM(i.amount) - COALESCE(SUM(pd.invoice_id), 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("SUM(i.amount) - COALESCE(SUM(i.discount), 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("SUM(i.amount) - COALESCE(SUM(paid), 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("SUM(i.amount) - IFNULL(SUM(pd.paid), 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (
+            c("COALESCE(SUM(pd.paid), 0) AS p_total"),
+            FunctionNotAllowed,
+        ),
+        (
+            c(&format!(
+                "{BAL_ITEM}, SUM(i.discount) - COALESCE(SUM(pd.paid), 0) AS owed2"
+            )),
+            ConstructNotAllowed,
+        ),
+        (c("SUM(i.amount) AS s"), ConstructNotAllowed),
+        (c("COUNT(*) AS n"), ConstructNotAllowed),
+        (
+            c("SUM(i.amount) - COALESCE(pd.paid, 0) AS owed"),
+            ConstructNotAllowed,
+        ),
+        (c("SUM(COALESCE(pd.paid, 0)) AS owed"), FunctionNotAllowed),
+        // The item needs its own name.
+        (
+            c("SUM(i.amount) - COALESCE(SUM(pd.paid), 0)"),
+            ConstructNotAllowed,
+        ),
+    ];
+    for (sql, want) in &cases {
+        assert_eq!(refused(sql), *want, "{sql}");
+    }
+    // Another numeric column of p.
+    let v = ok(&c("SUM(i.discount) - COALESCE(SUM(pd.paid), 0) AS owed"));
+    assert_eq!(
+        v.balance.unwrap().parent,
+        ("invoices".to_string(), "discount".to_string())
+    );
+    // Case and spelling of the names do not matter to the rendering.
+    let v = ok(&c("sum(i.amount) - coalesce(sum(pd.paid), 0) AS owed"));
+    assert!(
+        v.sql
+            .contains("SUM(\"_p_i\".\"amount\") - COALESCE(SUM(\"_p_pd\".\"paid\"), 0)"),
+        "{}",
+        v.sql
+    );
+}
+
+/// Review Focus 4: the child CTE's columns are read only by the balance.
+#[test]
+fn balance_cte_used_elsewhere_refused() {
+    let cases = [
+        bal(BAL_CTE, BAL_ITEM, &format!("{BAL_REST} AND pd.paid > 0")),
+        bal(
+            BAL_CTE,
+            BAL_ITEM,
+            &format!("{BAL_REST} AND pd.invoice_id IS NULL"),
+        ),
+        bal(
+            BAL_CTE,
+            BAL_ITEM,
+            &format!("{BAL_REST} AND pd.paid IS NOT NULL"),
+        ),
+        bal(
+            BAL_CTE,
+            &format!("pd.paid, {BAL_ITEM}"),
+            &format!("{BAL_REST} GROUP BY pd.paid"),
+        ),
+        bal(
+            BAL_CTE,
+            BAL_ITEM,
+            &format!("{BAL_REST} HAVING SUM(pd.paid) > 0"),
+        ),
+        bal(BAL_CTE, BAL_ITEM, &format!("{BAL_REST} ORDER BY pd.paid")),
+        bal(BAL_CTE, &format!("{BAL_ITEM}, pd.paid"), BAL_REST),
+        bal(
+            BAL_CTE,
+            &format!("{BAL_ITEM}, COUNT(pd.invoice_id) AS k"),
+            BAL_REST,
+        ),
+        bal(BAL_CTE, BAL_ITEM, &format!("{BAL_REST} AND paid > 0")),
+        bal(
+            BAL_CTE,
+            BAL_ITEM,
+            &BAL_REST.replace(
+                "JOIN customers c ON c.id = i.customer_id",
+                "JOIN customers c ON c.id = i.customer_id AND pd.invoice_id = i.id",
+            ),
+        ),
+        // A name SQLite would bind to pd's column (ignoring case).
+        bal(BAL_CTE, BAL_ITEM, &format!("{BAL_REST} AND PD.paid > 0")),
+        // An output alias that is a column name of pd.
+        bal(
+            BAL_CTE,
+            "SUM(i.amount) - COALESCE(SUM(pd.paid), 0) AS paid",
+            BAL_REST,
+        ),
+    ];
+    for sql in &cases {
+        assert_eq!(refused(sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+}
+
+#[test]
+fn coalesce_stays_closed_elsewhere() {
+    use ErrorClass::*;
+    let cases: Vec<(String, ErrorClass)> = vec![
+        (
+            format!("SELECT COALESCE(SUM(i.amount), 0) AS owed {J}"),
+            FunctionNotAllowed,
+        ),
+        (
+            format!("SELECT SUM(COALESCE(i.amount, 0)) AS owed {J}"),
+            FunctionNotAllowed,
+        ),
+        // No balance join: the hook never fires.
+        (
+            format!("SELECT SUM(i.amount) - COALESCE(SUM(i.discount), 0) AS owed {J}"),
+            FunctionNotAllowed,
+        ),
+        (
+            format!("SELECT COUNT(*) AS n {J} AND COALESCE(i.amount, 0) > 5"),
+            FunctionNotAllowed,
+        ),
+        (
+            format!("SELECT COUNT(*) AS n {J} HAVING COALESCE(SUM(i.amount), 0) > 5"),
+            FunctionNotAllowed,
+        ),
+        (
+            "WITH t AS (SELECT i.customer_id AS cid, COALESCE(SUM(i.amount), 0) AS s \
+             FROM invoices i GROUP BY i.customer_id) \
+             SELECT t.s FROM customers c JOIN t ON t.cid = c.id WHERE c.id = :p1"
+                .to_string(),
+            FunctionNotAllowed,
+        ),
+        // The balance inside a CTE.
+        (
+            format!(
+                "WITH pd AS ({BAL_CTE}), t AS (SELECT i.customer_id AS cid, {BAL_ITEM} \
+                 FROM invoices i LEFT JOIN pd ON pd.invoice_id = i.id GROUP BY i.customer_id) \
+                 SELECT t.owed FROM customers c JOIN t ON t.cid = c.id WHERE c.id = :p1"
+            ),
+            ConstructNotAllowed,
+        ),
+        // In a balance method, COALESCE elsewhere keeps its class.
+        (
+            bal(
+                BAL_CTE,
+                &format!("{BAL_ITEM}, COALESCE(SUM(i.discount), 0) AS d"),
+                BAL_REST,
+            ),
+            FunctionNotAllowed,
+        ),
+        (
+            bal(
+                BAL_CTE,
+                BAL_ITEM,
+                &format!("{BAL_REST} AND COALESCE(i.amount, 0) > 5"),
+            ),
+            FunctionNotAllowed,
+        ),
+    ];
+    for (sql, want) in &cases {
+        assert_eq!(refused(sql), *want, "{sql}");
+    }
+    // The balance as a side of a self-check.
+    let c = SelfCheck::Equal {
+        a: BAL.into(),
+        b: "SELECT SUM(i.amount) AS n FROM invoices i".into(),
+    };
+    assert_eq!(
+        validate_check(&c, &schema(), &public(), &params())
+            .unwrap_err()
+            .class,
+        ErrorClass::ConstructNotAllowed
+    );
+}
+
+#[test]
+fn balance_item_placement() {
+    let c = |items: &str, tail: &str| bal(BAL_CTE, items, &format!("{BAL_REST}{tail}"));
+    for sql in [
+        c(
+            "(SUM(i.amount) - COALESCE(SUM(pd.paid), 0)) / COUNT(*) AS r",
+            "",
+        ),
+        c("(SUM(i.amount) - COALESCE(SUM(pd.paid), 0)) AS owed", ""),
+        c(
+            BAL_ITEM,
+            " HAVING SUM(i.amount) - COALESCE(SUM(pd.paid), 0) > 0",
+        ),
+        c(
+            BAL_ITEM,
+            " ORDER BY SUM(i.amount) - COALESCE(SUM(pd.paid), 0)",
+        ),
+        c(BAL_ITEM, " HAVING owed > 0"),
+        c(BAL_ITEM, " GROUP BY owed"),
+    ] {
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+    let c = SelfCheck::Equal {
+        a: "SELECT COUNT(*) AS n FROM invoices i".into(),
+        b: BAL.into(),
+    };
+    assert_eq!(
+        validate_check(&c, &schema(), &public(), &params())
+            .unwrap_err()
+            .class,
+        ErrorClass::ConstructNotAllowed
+    );
+    // Through the output alias, ORDER BY with a LIMIT is allowed.
+    let sql = bal(
+        BAL_CTE,
+        &format!("c.city, {BAL_ITEM}"),
+        "FROM invoices i JOIN customers c ON c.id = i.customer_id \
+         LEFT JOIN pd ON pd.invoice_id = i.id WHERE i.status = 'open' \
+         GROUP BY c.city ORDER BY owed DESC LIMIT 5",
+    );
+    let v = ok(&sql);
+    prepares(&v.sql);
+    assert_eq!(v.order_outputs, vec![1]);
+    assert_eq!(v.balance.unwrap().output, 1);
+}
+
+#[test]
+fn balance_cte_read_elsewhere_refused() {
+    for sql in [
+        format!(
+            "WITH pd AS ({BAL_CTE}), y AS (SELECT pd.invoice_id AS k FROM pd) \
+             SELECT {BAL_ITEM} {BAL_REST}"
+        ),
+        format!(
+            "WITH pd AS ({BAL_CTE}), y AS (SELECT q.invoice_id AS k FROM pd q) \
+             SELECT {BAL_ITEM} {BAL_REST}"
+        ),
+        bal(
+            BAL_CTE,
+            BAL_ITEM,
+            &format!("{BAL_REST} AND i.amount > (SELECT AVG(u.paid) FROM pd u)"),
+        ),
+        bal(
+            BAL_CTE,
+            BAL_ITEM,
+            &format!("{BAL_REST} AND EXISTS (SELECT 1 FROM pd u WHERE u.invoice_id = i.id)"),
+        ),
+        // Aliased in the join, read again under its own name.
+        bal(
+            BAL_CTE,
+            "SUM(i.amount) - COALESCE(SUM(x.paid), 0) AS owed",
+            &format!(
+                "{} AND i.amount > (SELECT AVG(u.paid) FROM pd u)",
+                BAL_REST.replace("LEFT JOIN pd ON pd.", "LEFT JOIN pd x ON x.")
+            ),
+        ),
+    ] {
+        assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    }
+}
+
+#[test]
+fn left_anti_contract() {
+    // Plan 50's LEFT JOIN of a CTE with `IS NULL` on it stays refused.
+    let sql = "WITH t AS (SELECT k.customer_id AS cid FROM invoices k) \
+        SELECT COUNT(*) AS n FROM customers c LEFT JOIN t ON t.cid = c.id WHERE t.cid IS NULL";
+    assert_eq!(refused(sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    // A LEFT JOIN of a CTE that is not a child CTE.
+    let sql = "WITH t AS (SELECT k.customer_id AS cid FROM invoices k) \
+        SELECT COUNT(*) AS n FROM customers c LEFT JOIN t ON t.cid = c.id";
+    assert_eq!(refused(sql), ErrorClass::ConstructNotAllowed, "{sql}");
+    // `BAL` reaches the balance join.
+    assert!(ok(BAL).balance.is_some());
+    // Plan 50's anti-join and the balance join in one method.
+    let sql = bal(
+        BAL_CTE,
+        BAL_ITEM,
+        &format!(
+            "{} AND q.customer_id IS NULL",
+            BAL_REST.replace(
+                " WHERE",
+                " LEFT JOIN payments q ON q.customer_id = c.id WHERE"
+            )
+        ),
+    );
+    let v = ok(&sql);
+    prepares(&v.sql);
+    assert_eq!(v.subqueries.len(), 1);
+    assert!(v.balance.is_some());
+    // A second balance join.
+    let sql = format!(
+        "WITH pd AS ({BAL_CTE}), pe AS (SELECT q.invoice_id AS invoice_id, \
+         SUM(q.amount) AS paid FROM payments q GROUP BY q.invoice_id) \
+         SELECT {BAL_ITEM} {}",
+        BAL_REST.replace(" WHERE", " LEFT JOIN pe ON pe.invoice_id = i.id WHERE")
+    );
+    assert_eq!(refused(&sql), ErrorClass::ConstructNotAllowed, "{sql}");
+}
+
+#[test]
+fn balance_range_halves_same_block() {
+    let split = bal(
+        "SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid FROM payments p \
+         WHERE p.paid >= :p3_from GROUP BY p.invoice_id",
+        BAL_ITEM,
+        &format!("{BAL_REST} AND i.issued < :p3_to"),
+    );
+    assert_eq!(refused(&split), ErrorClass::ParamMisuse, "{split}");
+    // Both halves inside the child CTE, or both outside.
+    ok(&bal(
+        "SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid FROM payments p \
+         WHERE p.paid >= :p3_from AND p.paid < :p3_to GROUP BY p.invoice_id",
+        BAL_ITEM,
+        BAL_REST,
+    ));
+    ok(&bal(
+        BAL_CTE,
+        BAL_ITEM,
+        &format!("{BAL_REST} AND i.issued >= :p3_from AND i.issued < :p3_to"),
+    ));
+    // One range, two ranges of one block on different columns.
+    let two_cols = bal(
+        BAL_CTE,
+        BAL_ITEM,
+        &format!("{BAL_REST} AND i.issued >= :p3_from AND date(i.issued) < :p3_to"),
+    );
+    assert_eq!(refused(&two_cols), ErrorClass::ParamMisuse, "{two_cols}");
+}
+
+#[test]
+fn balance_identifier_rule() {
+    let mut s = ident_keys();
+    for t in &mut s.tables {
+        if t.name == "payments" {
+            for c in &mut t.columns {
+                if c.name == "amount" {
+                    c.class = ColumnClass::Identifier;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        class_of(BAL, &s, &ps_for(BAL)),
+        ErrorClass::IdentifierOutput
+    );
+    assert_eq!(masked_class(BAL, &s), ErrorClass::IdentifierOutput);
+    // The parent's sum over an Identifier column too.
+    let mut s = schema();
+    s.tables[1].columns[2].class = ColumnClass::Identifier;
+    assert_eq!(
+        class_of(BAL, &s, &ps_for(BAL)),
+        ErrorClass::IdentifierOutput
+    );
+    assert_eq!(masked_class(BAL, &s), ErrorClass::IdentifierOutput);
+    // The FK column x joins on may be an Identifier (ident_keys).
+    let v = validate(BAL, &ident_keys(), &public(), &ps_for(BAL)).unwrap();
+    assert!(v.balance.is_some());
+    // Masked mode validates the balance as strict mode does.
+    let strict = ok(BAL);
+    let masked = masked_ok(BAL, &schema());
+    assert!(masked.masked.is_empty());
+    assert_eq!(masked, strict);
+}
+
+#[test]
+fn balance_counts_joins_and_ctes() {
+    let joins = bal(
+        BAL_CTE,
+        BAL_ITEM,
+        &BAL_REST.replace(
+            " WHERE",
+            " JOIN payments q ON q.customer_id = c.id JOIN payments r ON r.invoice_id = i.id \
+             JOIN invoices k ON k.customer_id = c.id WHERE",
+        ),
+    );
+    assert_eq!(refused(&joins), ErrorClass::TooManyJoins, "{joins}");
+    let ctes = format!(
+        "WITH pd AS ({BAL_CTE}), a AS (SELECT k.id AS id FROM invoices k), \
+         b AS (SELECT k.id AS id FROM invoices k) SELECT {BAL_ITEM} {BAL_REST}"
+    );
+    assert_eq!(refused(&ctes), ErrorClass::ConstructNotAllowed, "{ctes}");
+}
+
+#[test]
+fn literals_in_child_follow_k_floor() {
+    let sql = bal(
+        "SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid FROM payments p \
+         WHERE p.paid = 'soon' GROUP BY p.invoice_id",
+        BAL_ITEM,
+        BAL_REST,
+    );
+    assert_eq!(refused(&sql), ErrorClass::LiteralNotAllowed, "{sql}");
+    let v = ok(&bal(
+        "SELECT p.invoice_id AS invoice_id, SUM(p.amount) AS paid FROM payments p \
+         WHERE p.paid >= '2026-01-01' AND p.paid < '2027-01-01' GROUP BY p.invoice_id",
+        BAL_ITEM,
+        BAL_REST,
+    ));
+    prepares(&v.sql);
+    assert!(v.balance.is_some());
+}
+
+// ---- plan 51 T3: the existence-backed parent zero (R51-5, D51-3) ----
+
+/// `BAL` with the left operand wrapped in `COALESCE(…, 0)`.
+const BAL_ZERO_ITEM: &str = "COALESCE(SUM(i.amount), 0) - COALESCE(SUM(pd.paid), 0) AS owed";
+
+#[test]
+fn parent_zero_under_linked_pin() {
+    let v = ok(&bal(BAL_CTE, BAL_ZERO_ITEM, BAL_REST));
+    prepares(&v.sql);
+    assert!(v.balance.as_ref().unwrap().parent_zero);
+    assert_eq!(v.aggregates_nullable, Vec::<usize>::new());
+    assert!(
+        v.sql.contains(
+            "COALESCE(SUM(\"_p_i\".\"amount\"), 0) - COALESCE(SUM(\"_p_pd\".\"paid\"), 0)"
+        ),
+        "{}",
+        v.sql
+    );
+    // The existence check covers the parent, never the child.
+    assert_eq!(
+        v.entity_filters[0].linked,
+        vec![("invoices".to_string(), "customer_id".to_string())]
+    );
+    // The plain form is unchanged: nullable, no parent zero.
+    let plain = ok(BAL);
+    assert!(!plain.balance.unwrap().parent_zero);
+    assert_eq!(plain.aggregates_nullable, vec![0]);
+}
+
+#[test]
+fn parent_zero_needs_parent_rows() {
+    use ErrorClass::*;
+    // No pin.
+    let no_pin = "FROM invoices i JOIN customers c ON c.id = i.customer_id \
+        LEFT JOIN pd ON pd.invoice_id = i.id WHERE i.status = 'open'";
+    let sql = bal(BAL_CTE, BAL_ZERO_ITEM, no_pin);
+    assert_eq!(refused(&sql), ConstructNotAllowed, "{sql}");
+    // p is the pinned entity table itself.
+    let sql = "WITH pd AS (SELECT p.customer_id AS customer_id, SUM(p.amount) AS paid \
+        FROM payments p GROUP BY p.customer_id) \
+        SELECT COALESCE(SUM(c.credit_limit), 0) - COALESCE(SUM(pd.paid), 0) AS x \
+        FROM customers c LEFT JOIN pd ON pd.customer_id = c.id WHERE c.id = :p1";
+    assert_eq!(refused(sql), ConstructNotAllowed, "{sql}");
+    let without = sql.replace("COALESCE(SUM(c.credit_limit), 0)", "SUM(c.credit_limit)");
+    prepares(&ok(&without).sql);
+    // The left COALESCE with a wrong shape.
+    for item in [
+        "COALESCE(SUM(i.amount), 1) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(SUM(i.amount), 0.0) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(SUM(i.amount), :p2) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(SUM(DISTINCT i.amount), 0) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(i.amount, 0) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(COALESCE(SUM(i.amount), 0), 0) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(SUM(i.amount), 0, 0) - COALESCE(SUM(pd.paid), 0) AS owed",
+        "COALESCE(SUM(pd.paid), 0) - COALESCE(SUM(pd.paid), 0) AS owed",
+    ] {
+        let sql = bal(BAL_CTE, item, BAL_REST);
+        let c = class_of(&sql, &schema(), &ps_for(&sql));
+        assert!(
+            matches!(c, ConstructNotAllowed | LiteralNotAllowed | ParamMisuse),
+            "{sql}: {c:?}"
+        );
+    }
+    // P reached through another table: the pin sits two joins away.
+    let via = "FROM invoices i JOIN customers c ON c.id = i.customer_id \
+        JOIN payments q ON q.invoice_id = i.id LEFT JOIN pd ON pd.invoice_id = i.id \
+        WHERE c.id = :p1";
+    let sql = bal(
+        BAL_CTE,
+        "COALESCE(SUM(q.amount), 0) - COALESCE(SUM(pd.paid), 0) AS owed",
+        via,
+    );
+    let c = refused(&sql);
+    assert!(
+        matches!(c, ConstructNotAllowed | LiteralNotAllowed),
+        "{sql}: {c:?}"
+    );
+}
+
+/// Plan 51 T3 review I1: a row key declared on an entity table must not
+/// back the parent zero (the pin edge is not an entity-key pair).
+#[test]
+fn parent_zero_refuses_row_key_pin_edge() {
+    use saiife_shield::schema::RowKey;
+    let mut s = schema();
+    s.tables[0]
+        .columns
+        .push(col("code", ColType::Integer, ColumnClass::Identifier));
+    s.tables[1]
+        .columns
+        .push(col("cust_code", ColType::Integer, ColumnClass::Identifier));
+    s.row_keys = vec![RowKey {
+        table: "customers".into(),
+        column: "code".into(),
+    }];
+    s.joins = s.conventional_joins();
+    s.joins.push(KeyJoin {
+        entity: "customers".into(),
+        key: "code".into(),
+        table: "invoices".into(),
+        column: "cust_code".into(),
+    });
+    s.joins.sort();
+    let rest = BAL_REST.replace("c.id = i.customer_id", "c.code = i.cust_code");
+    let sql = bal(BAL_CTE, BAL_ZERO_ITEM, &rest);
+    assert_eq!(
+        class_of(&sql, &s, &ps_for(&sql)),
+        ErrorClass::ConstructNotAllowed,
+        "{sql}"
+    );
+    // The same method over the entity-key pair stays accepted.
+    prepares(&ok(&bal(BAL_CTE, BAL_ZERO_ITEM, BAL_REST)).sql);
+}
+
+// ------------------------------------------- plan 49 T6 (R49-2) ----
+
+/// The fixture plus a free-text `invoices.notes`.
+fn notes_schema() -> Schema {
+    let mut s = schema();
+    s.tables[1]
+        .columns
+        .push(col("notes", ColType::Text, ColumnClass::FreeText));
+    s
+}
+
+fn phrase(name: &str, bound: Option<&str>) -> Param {
+    Param {
+        name: name.into(),
+        ty: ParamType::Phrase,
+        bound: bound.map(|b| Bound::Phrase(b.into())),
+        display: bound.unwrap_or_default().into(),
+        role: None,
+    }
+}
+
+fn phrase_params() -> Vec<Param> {
+    let mut ps = no_entity();
+    ps.insert(0, phrase("p1", Some("rykker sendt")));
+    ps
+}
+
+#[test]
+fn like_only_on_free_text() {
+    let s = notes_schema();
+    let ps = phrase_params();
+    let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE :p1";
+    let v = validate(sql, &s, &public(), &ps).unwrap();
+    assert!(v.sql.contains("LIKE :p1 ESCAPE '\\'"), "{}", v.sql);
+    assert_eq!(v.params_used, vec!["p1".to_string()]);
+    assert_eq!(v.cloud_sql, sql);
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE invoices(id INTEGER, notes TEXT);")
+        .unwrap();
+    db.prepare(&v.sql).unwrap();
+    // With other conditions, and by origin through a CTE.
+    for ok in [
+        "SELECT COUNT(*) AS n FROM invoices i WHERE i.status = 'open' AND i.notes LIKE :p1",
+        "SELECT i.status AS s, COUNT(*) AS n FROM invoices i WHERE i.notes LIKE :p1 \
+         GROUP BY i.status",
+        "WITH x AS (SELECT i.notes AS t, i.amount AS a FROM invoices i) \
+         SELECT SUM(x.a) AS s FROM x WHERE x.t LIKE :p1",
+        "WITH x AS (SELECT i.status AS st, COUNT(*) AS n FROM invoices i \
+         WHERE i.notes LIKE :p1 GROUP BY i.status) SELECT MAX(x.n) AS m FROM x",
+    ] {
+        let v = validate(ok, &s, &public(), &ps);
+        assert!(v.is_ok(), "{ok}: {v:?}");
+    }
+    // Everywhere else a phrase is param_misuse; the planner writes no
+    // pattern and no ESCAPE.
+    for (bad, class) in [
+        (
+            "SELECT COUNT(*) AS n FROM customers c WHERE c.cpr LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM customers c WHERE c.email LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.status LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.customer_id LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes = :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes IN (:p1)",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE NOT i.notes LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes NOT LIKE :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT i.status AS s, COUNT(*) AS n FROM invoices i GROUP BY i.status \
+             HAVING COUNT(*) > :p1",
+            ErrorClass::ParamMisuse,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE '%x%'",
+            ErrorClass::ConstructNotAllowed,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE :p1 ESCAPE '\\'",
+            ErrorClass::ConstructNotAllowed,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE i.status",
+            ErrorClass::ConstructNotAllowed,
+        ),
+        // Another parameter type in a LIKE.
+        (
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.notes LIKE :p4",
+            ErrorClass::ParamType,
+        ),
+        // Inside an EXISTS sub-query.
+        (
+            "SELECT COUNT(*) AS n FROM customers c WHERE EXISTS (SELECT 1 FROM invoices i \
+             WHERE i.customer_id = c.id AND i.notes LIKE :p1)",
+            ErrorClass::ParamMisuse,
+        ),
+    ] {
+        assert_eq!(class_of(bad, &s, &ps), class, "{bad}");
+    }
+    // Without a free-text column there is nowhere a phrase can stand.
+    assert_eq!(
+        class_of(
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.status LIKE :p1",
+            &schema(),
+            &ps
+        ),
+        ErrorClass::ParamMisuse
+    );
+}
+
+#[test]
+fn phrase_must_be_used() {
+    let s = notes_schema();
+    let ps = phrase_params();
+    assert_eq!(
+        class_of(
+            "SELECT COUNT(*) AS n FROM invoices i WHERE i.status = 'open'",
+            &s,
+            &ps
+        ),
+        ErrorClass::ParamMisuse
+    );
+    // Unbound (the firewall's view of a method) it is not checked here.
+    let mut ps = no_entity();
+    ps.insert(0, phrase("p1", None));
+    assert!(validate(
+        "SELECT COUNT(*) AS n FROM invoices i WHERE i.status = 'open'",
+        &s,
+        &public(),
+        &ps
+    )
+    .is_ok());
 }
 
 /// Red-team F-2 (2026-12-03): CPR bisection. Each 0/1 answer of a range

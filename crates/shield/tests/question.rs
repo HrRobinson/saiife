@@ -54,6 +54,7 @@ fn schema(rows: u64) -> Schema {
             word_da: "kunde".into(),
         }],
         joins: vec![],
+        row_keys: vec![],
     }
 }
 
@@ -800,6 +801,12 @@ fn check(step: Result<Step, saiife_shield::ShieldError>, f: &Fx, r: &mut Rng, t:
                 let n = r.below(4) as usize;
                 (Answer::ScaleReading(n), n > 2)
             }
+            // `answer` takes only 0 here (plan 49 T9a); n > 0 is
+            // `answer_row_order`'s.
+            Pending::RowOrder { .. } => {
+                let n = r.below(2) as usize;
+                (Answer::RowOrder(n), n > 0)
+            }
         };
         answered = true;
         match answer(d, a, &f.lex) {
@@ -1544,6 +1551,7 @@ fn run_on(f: &Fx, q: &str, today: &str) -> Step {
         lang: None,
         today: today.into(),
         number_locale: None,
+        row_order_prompt: false,
     };
     parameterize_with(q, &o, &f.schema, &f.lex, &none()).unwrap()
 }
@@ -1767,6 +1775,7 @@ fn relative_periods_bind() {
         lang: None,
         today: "2026-13-01".into(),
         number_locale: None,
+        row_order_prompt: false,
     };
     assert!(parameterize_with("in Q3", &o, &f.schema, &f.lex, &none()).is_err());
 }
@@ -2627,6 +2636,7 @@ fn run_opts(f: &Fx, q: &str, lang: Option<Lang>, locale: Option<NumberLocale>) -
         lang,
         today: "2026-11-18".into(),
         number_locale: locale,
+        row_order_prompt: false,
     };
     parameterize_with(q, &o, &f.schema, &f.lex, &none()).unwrap()
 }
@@ -2815,6 +2825,7 @@ fn display_shows_reading() {
         }],
         entities: vec![],
         joins: vec![],
+        row_keys: vec![],
     };
     let sql = "SELECT COUNT(*) AS n FROM invoices i WHERE i.total > :p1";
     let v = validate(sql, &schema, &[], &two.params).unwrap();
@@ -3018,11 +3029,12 @@ fn first_or_last_n_needs_an_order() {
             Lang::Da,
             "Vis de :p1 sidste kunder efter city",
         ),
-        // Owner decision 4: a period word of the period lexicon counts.
+        // Owner decision 4: a period unit word counts (plan 49 T9a: a
+        // period value such as `januar` does not).
         (
-            "Vis de 5 første kunder efter januar",
+            "Vis de 5 første kunder efter måned",
             Lang::Da,
-            "Vis de :p1 kunder efter januar",
+            "Vis de :p1 kunder efter måned",
         ),
         (
             "Show the first 5 customers by month",
@@ -3121,4 +3133,645 @@ fn scale_range_split_by_a_name_refuses() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+// ------------------------------------------- plan 49 T6 (R49-2) ----
+
+use saiife_shield::question::{find_quotes, PHRASE_TOO_LONG, QUOTE_NOT_CLOSED};
+
+/// The `fx_with` customers plus a public `status` (`paid`, `open`) and a
+/// free-text `notes` column (synthetic Danish notes with æ ø å).
+fn fx_notes() -> Fx {
+    let people: Vec<(&str, &str, &str)> = PEOPLE.to_vec();
+    let notes = [
+        "rykker sendt",
+        "betalt med kort på Ærø",
+        "levering til Aarhus",
+        "kunden ringede om fakturaen",
+        "afhentes i butikken",
+    ];
+    let rows: Vec<Vec<Cell>> = people
+        .iter()
+        .enumerate()
+        .map(|(i, (f, l, c))| {
+            vec![
+                Cell::Int(i as i64 + 1),
+                Cell::Text((*f).into()),
+                Cell::Text((*l).into()),
+                Cell::Text((*c).into()),
+                Cell::Text("retail".into()),
+                Cell::Text(if i % 2 == 0 { "paid" } else { "open" }.into()),
+                Cell::Text(notes[i % notes.len()].into()),
+            ]
+        })
+        .collect();
+    let mut schema = schema(rows.len() as u64);
+    for (n, class) in [
+        ("status", ColumnClass::Public),
+        ("notes", ColumnClass::FreeText),
+    ] {
+        schema.tables[0].columns.push(ColumnInfo {
+            name: n.into(),
+            ty: ColType::Text,
+            class,
+            alias: None,
+        });
+    }
+    let mut src = VecSource {
+        tables: vec![(
+            SourceTable {
+                name: "customers".into(),
+                columns: schema.tables[0]
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect(),
+            },
+            rows,
+        )],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ds = dir.path().join("ds");
+    let info = build_snapshot(&mut src, &ds, &mut |_| {}).unwrap();
+    let lexp = ds.join("lexicon.sqlite");
+    build_lexicon(&info.path, &schema, &lexp).unwrap();
+    Fx {
+        _dir: dir,
+        lex: Lexicon::open(&lexp).unwrap(),
+        schema,
+    }
+}
+
+fn phrases(d: &Draft) -> Vec<String> {
+    d.params
+        .iter()
+        .filter_map(|p| match (&p.ty, &p.bound) {
+            (ParamType::Phrase, Some(Bound::Phrase(s))) => Some(s.clone()),
+            (ParamType::Phrase, other) => panic!("a phrase bound as {other:?}"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn quoted_phrase_becomes_param() {
+    let f = fx_notes();
+    let d = ready(run(
+        &f,
+        "Hvor mange fakturaer har noten 'rykker sendt'?",
+        &none(),
+    ));
+    assert_eq!(d.text, "Hvor mange fakturaer har noten :p1?");
+    assert_eq!(d.params.len(), 1);
+    assert_eq!(d.params[0].name, "p1");
+    assert_eq!(d.params[0].ty, ParamType::Phrase);
+    assert_eq!(d.params[0].ty.tag(), "phrase");
+    assert_eq!(
+        d.params[0].bound,
+        Some(Bound::Phrase("rykker sendt".into()))
+    );
+    assert_eq!(d.params[0].display, "rykker sendt");
+    // The span covers the quotes.
+    let q = "Hvor mange fakturaer har noten 'rykker sendt'?";
+    assert_eq!(d.param_spans, vec![("p1".to_string(), 31, 45)]);
+    assert_eq!(&q[31..45], "'rykker sendt'");
+    // Inner whitespace collapsed, trimmed.
+    let d = ready(run(
+        &f,
+        "How many notes say \"  reminder \t  sent \"?",
+        &none(),
+    ));
+    assert_eq!(phrases(&d), vec!["reminder sent".to_string()]);
+    assert_eq!(d.text, "How many notes say :p1?");
+    // The template key tells a phrase question apart.
+    let (_, tags) = template_key(&d);
+    assert_eq!(tags, vec!["phrase".to_string()]);
+}
+
+#[test]
+fn quotes_win_over_spans() {
+    let f = fx_notes();
+    // `paid` is a public status value; `Aarhus` a known city; `Anna Berg`
+    // two customers; `100%` and `2025` literals: inside quotes, nothing is
+    // parsed further.
+    for (q, want) in [
+        ("How many invoices say 'paid by card'?", "paid by card"),
+        (
+            "Hvor mange fakturaer har noten 'levering til Aarhus'?",
+            "levering til Aarhus",
+        ),
+        ("How many notes say 'Anna Berg'?", "Anna Berg"),
+        ("How many notes say '100% betalt 2025'?", "100% betalt 2025"),
+    ] {
+        let d = ready(run(&f, q, &none()));
+        assert_eq!(d.params.len(), 1, "{q}");
+        assert_eq!(phrases(&d), vec![want.to_string()], "{q}");
+        assert!(d.pending.is_empty(), "{q}");
+    }
+    // A span outside the quotes still binds as before.
+    let d = ready(run(
+        &f,
+        "How many paid invoices say 'reminder sent'?",
+        &none(),
+    ));
+    assert_eq!(d.params.len(), 2);
+    assert!(matches!(d.params[0].ty, ParamType::Text { .. }));
+    assert_eq!(phrases(&d), vec!["reminder sent".to_string()]);
+    // A detector span inside the quotes is dropped.
+    let det = ListDetector::new(&[("Freja Holm", SpanLabel::Person)]);
+    let d = ready(run(&f, "How many notes say 'ring til Freja Holm'?", &det));
+    assert_eq!(phrases(&d), vec!["ring til Freja Holm".to_string()]);
+    assert!(d.pending.is_empty());
+}
+
+#[test]
+fn apostrophe_is_not_a_quote() {
+    let f = fx_notes();
+    for q in [
+        "How many of Søren's notes are there?",
+        "How many customers' notes are there?",
+        "What was 2025's total?",
+    ] {
+        let s = run(&f, q, &none());
+        let d = match s {
+            Step::Ready(d) | Step::Ask(d) => d,
+            Step::Refuse(r) => panic!("{q}: refused {r:?}"),
+        };
+        assert!(phrases(&d).is_empty(), "{q}");
+        assert!(d.text.contains('\''), "{q}: {}", d.text);
+    }
+    // An apostrophe inside a phrase: the closing quote must precede a
+    // non-letter.
+    let d = ready(run(
+        &f,
+        "How many customers' notes say 'Søren's bil'?",
+        &none(),
+    ));
+    assert_eq!(phrases(&d), vec!["Søren's bil".to_string()]);
+    assert_eq!(d.text, "How many customers' notes say :p1?");
+}
+
+#[test]
+fn no_free_text_column_no_phrase() {
+    let f = fx();
+    let q = "Hvor mange fakturaer har noten 'rykker sendt'?";
+    let d = ready(run(&f, q, &none()));
+    assert!(d.params.is_empty());
+    assert_eq!(d.text, q);
+    // find_quotes itself still finds it; the parameterizer only uses it
+    // when the dataset has a free-text column.
+    assert_eq!(find_quotes(q).unwrap().len(), 1);
+}
+
+#[test]
+fn typographic_quotes() {
+    let f = fx_notes();
+    for q in [
+        "Hvor mange noter siger “rykker sendt”?",
+        "Hvor mange noter siger „rykker sendt“?",
+        "Hvor mange noter siger «rykker sendt»?",
+        "Hvor mange noter siger ‘rykker sendt’?",
+        "Hvor mange noter siger \"rykker sendt\"?",
+    ] {
+        let d = ready(run(&f, q, &none()));
+        assert_eq!(phrases(&d), vec!["rykker sendt".to_string()], "{q}");
+        assert_eq!(d.text, "Hvor mange noter siger :p1?", "{q}");
+    }
+    let spans = find_quotes("a 'x' and “y z” and «æ ø å»").unwrap();
+    let got: Vec<(usize, usize, &str)> = spans
+        .iter()
+        .map(|s| (s.start, s.end, s.phrase.as_str()))
+        .collect();
+    assert_eq!(got, vec![(2, 5, "x"), (10, 19, "y z"), (24, 36, "æ ø å")]);
+}
+
+#[test]
+fn phrase_too_long() {
+    let f = fx_notes();
+    let long = "a".repeat(201);
+    let q = format!("How many notes say '{long}'?");
+    match refusal(run(&f, &q, &none())) {
+        Refusal::BadLiteral { span, why } => {
+            assert_eq!(why, PHRASE_TOO_LONG);
+            assert_eq!(why, "phrase too long");
+            assert_eq!(&q[span.0..span.1], format!("'{long}'"));
+        }
+        other => panic!("{other:?}"),
+    }
+    // 200 characters is fine; so are 12 words; 13 are too many.
+    let ok = "b".repeat(200);
+    let d = ready(run(&f, &format!("How many notes say '{ok}'?"), &none()));
+    assert_eq!(phrases(&d), vec![ok]);
+    let twelve = ["ord"; 12].join(" ");
+    let d = ready(run(&f, &format!("How many notes say '{twelve}'?"), &none()));
+    assert_eq!(phrases(&d), vec![twelve]);
+    let thirteen = ["ord"; 13].join(" ");
+    let s = run(&f, &format!("How many notes say '{thirteen}'?"), &none());
+    assert_eq!(bad_literal_why(s), PHRASE_TOO_LONG);
+    assert!(matches!(
+        find_quotes(&q),
+        Err(Refusal::BadLiteral {
+            why: PHRASE_TOO_LONG,
+            ..
+        })
+    ));
+}
+
+/// Implementer ruling: an opening double or typographic quote with no
+/// closing one refuses (the user marked the rest as a phrase); a lone `'`
+/// is also an apostrophe (`'90s`) and stays text, as before.
+#[test]
+fn unclosed_quote() {
+    let f = fx_notes();
+    for q in [
+        "How many notes say “rykker sendt?",
+        "How many notes say \"rykker sendt?",
+        "How many notes say «rykker sendt?",
+        "How many notes say „rykker sendt?",
+    ] {
+        assert_eq!(
+            bad_literal_why(run(&f, q, &none())),
+            QUOTE_NOT_CLOSED,
+            "{q}"
+        );
+    }
+    let d = ready(run(&f, "How many notes from the '90s are there?", &none()));
+    assert!(phrases(&d).is_empty());
+    // Empty quotes carry nothing: they stay text.
+    let d = ready(run(&f, "How many notes say '' or \" \"?", &none()));
+    assert!(d.params.is_empty());
+}
+
+// ------------- plan 49 T9a: "efter januar" and the O-2 row-order prompt ----
+
+use saiife_shield::question::answer_row_order;
+use saiife_shield::schema::{KeyJoin, RowKey};
+
+/// The fixture's schema plus an `invoices` table: a row key, a foreign key,
+/// a date, a measure, an identifier number, an aliased date and a measure
+/// whose name holds a digit.
+fn order_schema(f: &Fx) -> Schema {
+    let mut s = f.schema.clone();
+    let col = |n: &str, ty: ColType, class: ColumnClass, alias: Option<&str>| ColumnInfo {
+        name: n.into(),
+        ty,
+        class,
+        alias: alias.map(str::to_string),
+    };
+    s.tables.push(TableInfo {
+        name: "invoices".into(),
+        alias: None,
+        rows: 50,
+        columns: vec![
+            col("id", ColType::Integer, ColumnClass::Public, None),
+            col("customer_id", ColType::Integer, ColumnClass::Public, None),
+            col("issued", ColType::Date, ColumnClass::Quasi, None),
+            col("total", ColType::Real, ColumnClass::Public, None),
+            col("cpr_no", ColType::Integer, ColumnClass::Identifier, None),
+            col("note", ColType::Text, ColumnClass::FreeText, None),
+            col("paid_on", ColType::Date, ColumnClass::Quasi, Some("betalt")),
+            col("rev_2025", ColType::Real, ColumnClass::Public, None),
+            col("credit_limit", ColType::Real, ColumnClass::Public, None),
+        ],
+    });
+    s.joins = vec![KeyJoin {
+        entity: "customers".into(),
+        key: "id".into(),
+        table: "invoices".into(),
+        column: "customer_id".into(),
+    }];
+    s.row_keys = vec![RowKey {
+        table: "invoices".into(),
+        column: "id".into(),
+    }];
+    s
+}
+
+fn run_rows(f: &Fx, s: &Schema, q: &str, lang: Lang, prompt: bool) -> Step {
+    let o = ParamOptions {
+        lang: Some(lang),
+        today: "2026-12-03".into(),
+        number_locale: None,
+        row_order_prompt: prompt,
+    };
+    parameterize_with(q, &o, s, &f.lex, &none()).unwrap()
+}
+
+/// The RowOrder step of a draft: (written, choices).
+fn row_order(d: &Draft) -> (String, Vec<String>) {
+    match &d.pending[0] {
+        Pending::RowOrder {
+            written, choices, ..
+        } => (written.clone(), choices.clone()),
+        other => panic!("expected RowOrder, got {other:?}"),
+    }
+}
+
+#[test]
+fn efter_month_name_is_not_an_order() {
+    let f = fx();
+    let s = order_schema(&f);
+    for (q, lang) in [
+        ("Vis de 5 sidste kunder efter januar", Lang::Da),
+        ("Show the first 5 customers by january", Lang::En),
+        ("Vis de første 3 fakturaer efter 2025", Lang::Da),
+        ("Show the last 3 invoices by Q1", Lang::En),
+        ("Vis de 5 første kunder efter mandag", Lang::Da),
+        ("Show the first 5 customers by first", Lang::En),
+    ] {
+        assert_eq!(
+            bad_literal_why(run_rows(&f, &s, q, lang, false)),
+            ROW_ORDER_MISSING,
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn by_unit_is_an_order() {
+    let f = fx();
+    let s = order_schema(&f);
+    for (q, lang, text) in [
+        (
+            "Show the first 5 invoices by date",
+            Lang::En,
+            "Show the :p1 invoices by date",
+        ),
+        (
+            "Vis de 5 første fakturaer efter måned",
+            Lang::Da,
+            "Vis de :p1 fakturaer efter måned",
+        ),
+        (
+            "Vis de 3 sidste fakturaer efter kvartal",
+            Lang::Da,
+            "Vis de :p1 sidste fakturaer efter kvartal",
+        ),
+        (
+            "Show the last 3 invoices by year",
+            Lang::En,
+            "Show the last :p1 invoices by year",
+        ),
+        (
+            "Show the first 5 customers by city",
+            Lang::En,
+            "Show the :p1 customers by city",
+        ),
+    ] {
+        let d = ready(run_rows(&f, &s, q, lang, false));
+        assert_eq!(d.text, text, "{q}");
+        assert_eq!(d.params[0].role, Some(ParamRole::RowCount), "{q}");
+    }
+}
+
+#[test]
+fn row_order_prompt_offers_columns() {
+    let f = fx();
+    let s = order_schema(&f);
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Show the first 10 invoices",
+        Lang::En,
+        true,
+    ));
+    assert_eq!(d.pending.len(), 1);
+    assert!(d.params.is_empty());
+    let (written, choices) = row_order(&d);
+    assert_eq!(written, "the first 10");
+    // Dates and measures in schema order; never an identifier, a row key,
+    // an entity key or a foreign key; the alias when there is one; a name
+    // holding a digit is left out (it would read as a number).
+    assert_eq!(choices, vec!["issued", "total", "betalt", "credit limit"]);
+    // Debug shows no question text.
+    assert!(!format!("{d:?}").contains("first 10"));
+    // Danish shapes ask too, with the phrase as written.
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Vis de 5 sidste fakturaer.",
+        Lang::Da,
+        true,
+    ));
+    assert_eq!(row_order(&d).0, "de 5 sidste");
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Show the last 4 invoices?",
+        Lang::En,
+        true,
+    ));
+    assert_eq!(row_order(&d).0, "the last 4");
+    // At most nine choices.
+    let mut many = s.clone();
+    for i in 0..12 {
+        let name = format!(
+            "measure_{}",
+            ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"][i]
+        );
+        many.tables[1].columns.push(ColumnInfo {
+            name,
+            ty: ColType::Real,
+            class: ColumnClass::Public,
+            alias: None,
+        });
+    }
+    let d = ask(run_rows(
+        &f,
+        &many,
+        "Show the first 10 invoices",
+        Lang::En,
+        true,
+    ));
+    let choices = row_order(&d).1;
+    assert_eq!(choices.len(), 9);
+    assert_eq!(
+        &choices[..5],
+        &["issued", "total", "betalt", "credit limit", "measure a"]
+    );
+}
+
+#[test]
+fn row_order_answer_binds() {
+    let f = fx();
+    let s = order_schema(&f);
+    let want = ready(run_rows(
+        &f,
+        &s,
+        "Show the first 10 invoices by issued",
+        Lang::En,
+        false,
+    ));
+    let o = ParamOptions {
+        lang: Some(Lang::En),
+        today: "2026-12-03".into(),
+        number_locale: None,
+        row_order_prompt: true,
+    };
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Show the first 10 invoices",
+        Lang::En,
+        true,
+    ));
+    let got = ready(answer_row_order(d, 1, &o, &s, &f.lex, &none()).unwrap());
+    assert_eq!(got.text, want.text);
+    assert_eq!(got.params, want.params);
+    assert_eq!(got.original, want.original);
+    // The order goes at the end of the sentence holding the phrase.
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Show the last 4 invoices? Thanks",
+        Lang::En,
+        true,
+    ));
+    let got = ready(answer_row_order(d, 2, &o, &s, &f.lex, &none()).unwrap());
+    assert_eq!(got.text, "Show the last :p1 invoices by total? Thanks");
+    let od = ParamOptions {
+        lang: Some(Lang::Da),
+        ..o.clone()
+    };
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Vis de 5 sidste fakturaer.",
+        Lang::Da,
+        true,
+    ));
+    let got = ready(answer_row_order(d, 3, &od, &s, &f.lex, &none()).unwrap());
+    assert_eq!(got.text, "Vis de :p1 sidste fakturaer efter betalt.");
+    // A choice past the list is a misfit, never a guess.
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Show the first 10 invoices",
+        Lang::En,
+        true,
+    ));
+    assert!(answer_row_order(d.clone(), 5, &o, &s, &f.lex, &none()).is_err());
+    // `answer` takes only 0 for this step (the rebuild needs the schema).
+    assert!(answer(d, Answer::RowOrder(1), &f.lex).is_err());
+}
+
+#[test]
+fn row_order_zero_refuses() {
+    let f = fx();
+    let s = order_schema(&f);
+    let o = ParamOptions {
+        lang: Some(Lang::En),
+        today: "2026-12-03".into(),
+        number_locale: None,
+        row_order_prompt: true,
+    };
+    let q = "Show the first 10 invoices";
+    let d = ask(run_rows(&f, &s, q, Lang::En, true));
+    for step in [
+        answer(d.clone(), Answer::RowOrder(0), &f.lex).unwrap(),
+        answer_row_order(d, 0, &o, &s, &f.lex, &none()).unwrap(),
+    ] {
+        match refusal(step) {
+            Refusal::BadLiteral { span, why } => {
+                assert_eq!(why, ROW_ORDER_MISSING);
+                assert_eq!(&q[span.0..span.1], "the first 10");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn row_order_off_by_default() {
+    let f = fx();
+    let s = order_schema(&f);
+    assert!(!ParamOptions::now(None, None).unwrap().row_order_prompt);
+    let q = "Show the first 10 invoices";
+    assert_eq!(
+        bad_literal_why(run_rows(&f, &s, q, Lang::En, false)),
+        ROW_ORDER_MISSING
+    );
+    assert_eq!(
+        bad_literal_why(parameterize(q, Some(Lang::En), &s, &f.lex, &none()).unwrap()),
+        ROW_ORDER_MISSING
+    );
+}
+
+#[test]
+fn row_order_no_choices_refuses() {
+    // The base fixture has only identifier columns and text: no choice.
+    let f = fx();
+    let q = "Show the first 10 customers";
+    assert_eq!(
+        bad_literal_why(run_rows(&f, &f.schema, q, Lang::En, true)),
+        ROW_ORDER_MISSING
+    );
+}
+
+#[test]
+fn efter_januar_with_prompt_asks() {
+    let f = fx();
+    let s = order_schema(&f);
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Vis de 5 sidste fakturaer efter januar",
+        Lang::Da,
+        true,
+    ));
+    let (written, choices) = row_order(&d);
+    assert_eq!(written, "de 5 sidste");
+    assert_eq!(choices[0], "issued");
+}
+
+/// T9a review M1: a column named like a value (a number word, an ordinal,
+/// a month) is no choice; M2: a multi-word choice binds through the
+/// answer as its words.
+#[test]
+fn row_order_choices_skip_value_words_and_bind_multi_word() {
+    let f = fx();
+    let mut s = order_schema(&f);
+    for (name, alias) in [
+        ("ten", None),
+        ("tre", None),
+        ("first_score", None),
+        ("januar", None),
+        ("may_total", None),
+        ("dec", None),
+        ("x_score", Some("andet")),
+    ] {
+        s.tables[1].columns.push(ColumnInfo {
+            name: name.into(),
+            ty: ColType::Real,
+            class: ColumnClass::Public,
+            alias: alias.map(str::to_string),
+        });
+    }
+    let d = ask(run_rows(
+        &f,
+        &s,
+        "Show the first 10 invoices",
+        Lang::En,
+        true,
+    ));
+    let choices = row_order(&d).1;
+    assert_eq!(choices, vec!["issued", "total", "betalt", "credit limit"]);
+    // "credit limit" (choice 4) reads back as `by credit limit`.
+    let o = ParamOptions {
+        lang: Some(Lang::En),
+        today: "2026-12-03".into(),
+        number_locale: None,
+        row_order_prompt: true,
+    };
+    let want = ready(run_rows(
+        &f,
+        &s,
+        "Show the first 10 invoices by credit limit",
+        Lang::En,
+        false,
+    ));
+    let got = ready(answer_row_order(d, 4, &o, &s, &f.lex, &none()).unwrap());
+    assert_eq!(got.text, want.text);
+    assert!(got.text.ends_with("by credit limit"), "{}", got.text);
+    assert_eq!(got.params, want.params);
 }

@@ -113,6 +113,7 @@ const IPC_OPS: &[&str] = &[
     "blind.methods.list",
     "blind.ner.fetch",
     "blind.outbox.show",
+    "blind.prefs.set",
     "blind.status",
     "blind.touch.begin",
     "blind.touch.commit",

@@ -21,7 +21,9 @@
 use crate::plan::ContextParam;
 use crate::public::PublicValues;
 use crate::question::Draft;
-use crate::schema::{rows_band, Bound, ColType, ColumnClass, Lang, Param, ParamType, Schema};
+use crate::schema::{
+    rows_band, Bound, ColType, ColumnClass, Lang, Param, ParamType, RowKey, Schema,
+};
 use crate::session::{ContextEntity, Session, Turn};
 use crate::sql::{ErrorClass, MethodError};
 use serde::{Deserialize, Serialize};
@@ -65,7 +67,8 @@ pub struct CloudSchema {
 
 /// One key relation ([`crate::schema::KeyJoin`]) as the cloud sees it:
 /// every name is the cloud name (the alias if there is one). The column
-/// `table.column` holds keys of the entity `entity.key`.
+/// `table.column` holds keys of `entity.key`: an entity key or a declared
+/// row key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloudJoin {
@@ -189,7 +192,24 @@ fn param_tag(schema: &Schema, ty: &ParamType) -> String {
         ParamType::Percent => "percent".into(),
         ParamType::Date => "date".into(),
         ParamType::DateRange => "date_range".into(),
+        ParamType::Phrase => "phrase".into(),
     }
+}
+
+/// The declared row keys (plan 51 R51-1) by cloud names, for the
+/// firewall's [`crate::firewall::Expected::row_keys`]: a join's key side
+/// that is no entity must be one of them. Built from the caller's schema,
+/// never from an envelope, and never sent (the envelope carries only the
+/// joins).
+pub fn cloud_row_keys(schema: &Schema) -> Vec<RowKey> {
+    schema
+        .row_keys
+        .iter()
+        .map(|k| RowKey {
+            table: schema.cloud_name(&k.table, None),
+            column: schema.cloud_name(&k.table, Some(&k.column)),
+        })
+        .collect()
 }
 
 /// The schema part of every envelope of a dataset: the one builder, used by
@@ -673,6 +693,7 @@ mod tests {
                 word_da: "kunde".into(),
             }],
             joins: vec![],
+            row_keys: vec![],
         };
         let ent = |n: &str, keys: Vec<i64>| Param {
             name: n.into(),

@@ -31,6 +31,9 @@ pub enum BlindRecord {
         /// (tag, candidates).
         params: Vec<(String, u32)>,
         did_you_mean: u32,
+        /// Plan 49 R49-1: the suggestions the "did you mean" steps offered
+        /// (a count; never a name).
+        suggestions: u32,
         kept_names: u32,
     },
     Preview {
@@ -70,8 +73,11 @@ pub enum BlindRecord {
         snapshot_sha256: String,
         ms: u64,
         rows_band: String,
-        /// `CALC_LABEL`.
+        /// `calc::Calculator::label`: `calculator box` or `CALC_LABEL`
+        /// (R53-8, security review M2).
         calculator: &'static str,
+        /// The box's image id; none for the process.
+        image: Option<String>,
         landlock_abi: u32,
         seccomp: bool,
         netns: bool,
@@ -84,6 +90,18 @@ pub enum BlindRecord {
         ask: String,
         /// A class or a checker reason.
         reason: String,
+    },
+    /// A calculator box start, stop or refused start (R53-8).
+    CalcBox {
+        dataset: String,
+        /// `start`, `stop` or `refused`.
+        action: &'static str,
+        /// The image id.
+        image: Option<String>,
+        /// The data image's sha256.
+        data_sha256: Option<String>,
+        /// A fixed text (a calcbox text or a stop label).
+        reason: Option<&'static str>,
     },
     Approve {
         method: String,
@@ -133,6 +151,19 @@ pub enum BlindRecord {
         /// [`name_sha256`].
         name_sha256: String,
     },
+    /// Plan 49 R49-6: one hidden value shown to its asker after a
+    /// `blind:show` touch. Never the value: [`value_ref`] only.
+    Reveal {
+        ask: String,
+        dataset: String,
+        /// `table.column`.
+        column: String,
+        /// The label (`A`).
+        label: String,
+        /// [`value_ref`].
+        value_ref: String,
+        touch: String,
+    },
 }
 
 impl BlindRecord {
@@ -146,12 +177,14 @@ impl BlindRecord {
             BlindRecord::Receive { .. } => "blind_receive",
             BlindRecord::Run { .. } => "blind_run",
             BlindRecord::CheckRefused { .. } => "blind_check_refused",
+            BlindRecord::CalcBox { .. } => "blind_calc_box",
             BlindRecord::Approve { .. } => "blind_approve",
             BlindRecord::Keys { .. } => "blind_keys",
             BlindRecord::Refresh { .. } => "blind_refresh",
             BlindRecord::Loosen { .. } => "blind_loosen",
             BlindRecord::LoosenRevoke { .. } => "blind_loosen_revoke",
             BlindRecord::Name { .. } => "blind_name",
+            BlindRecord::Reveal { .. } => "blind_reveal",
         }
     }
 }
@@ -195,6 +228,7 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
             ask,
             params,
             did_you_mean,
+            suggestions,
             kept_names,
         } => (
             "blind_resolve",
@@ -202,6 +236,7 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
                 ("ask", json!(ask)),
                 ("params", json!(params)),
                 ("did_you_mean", json!(did_you_mean)),
+                ("suggestions", json!(suggestions)),
                 ("kept_names", json!(kept_names)),
             ],
         ),
@@ -272,6 +307,7 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
             ms,
             rows_band,
             calculator,
+            image,
             landlock_abi,
             seccomp,
             netns,
@@ -285,6 +321,7 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
                 ("ms", json!(ms)),
                 ("rows_band", json!(rows_band)),
                 ("calculator", json!(calculator)),
+                ("image", json!(image)),
                 ("landlock_abi", json!(landlock_abi)),
                 ("seccomp", json!(seccomp)),
                 ("netns", json!(netns)),
@@ -294,6 +331,22 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
         BlindRecord::CheckRefused { ask, reason } => (
             "blind_check_refused",
             vec![("ask", json!(ask)), ("reason", json!(reason))],
+        ),
+        BlindRecord::CalcBox {
+            dataset,
+            action,
+            image,
+            data_sha256,
+            reason,
+        } => (
+            "blind_calc_box",
+            vec![
+                ("dataset", json!(dataset)),
+                ("action", json!(action)),
+                ("image", json!(image)),
+                ("data_sha256", json!(data_sha256)),
+                ("reason", json!(reason)),
+            ],
         ),
         BlindRecord::Approve {
             method,
@@ -389,6 +442,24 @@ fn fields(r: BlindRecord) -> (&'static str, Vec<(&'static str, Value)>) {
                 ("name_sha256", json!(name_sha256)),
             ],
         ),
+        BlindRecord::Reveal {
+            ask,
+            dataset,
+            column,
+            label,
+            value_ref,
+            touch,
+        } => (
+            "blind_reveal",
+            vec![
+                ("ask", json!(ask)),
+                ("dataset", json!(dataset)),
+                ("column", json!(column)),
+                ("label", json!(label)),
+                ("value_ref", json!(value_ref)),
+                ("touch", json!(touch)),
+            ],
+        ),
     }
 }
 
@@ -414,6 +485,21 @@ fn audit_mac(key: &IndexKey, domain: &[u8], text: &str) -> String {
     c.update(domain);
     c.update(text.as_bytes());
     crate::api_ops::hex(c.sign().as_ref())
+}
+
+/// `blind_reveal.value_ref` (plan 49 R49-6): the first 16 bytes, hex, of
+/// HMAC-SHA256 under the dataset's index key over `reveal`, the
+/// `table.column`, 0x00 and the value normalized as the known-value index
+/// folds it. Two reveals of one value link locally; without the key the
+/// value cannot be confirmed from the record.
+pub fn value_ref(key: &IndexKey, column: &str, value: &str) -> String {
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key.0[..]);
+    let mut c = ring::hmac::Context::with_key(&k);
+    c.update(b"reveal");
+    c.update(column.as_bytes());
+    c.update(&[0]);
+    c.update(normalize(value).as_bytes());
+    crate::api_ops::hex(&c.sign().as_ref()[..16])
 }
 
 /// `blind_run.answer_mac`: [`audit_mac`] of the answer text shown.
@@ -450,12 +536,14 @@ fn free_text(r: &BlindRecord) -> &'static [&'static str] {
         BlindRecord::Receive { .. } => &["stop_reason"],
         BlindRecord::Run { .. } => &[],
         BlindRecord::CheckRefused { .. } => &["reason"],
+        BlindRecord::CalcBox { .. } => &[],
         BlindRecord::Approve { .. } => &["touch"],
         BlindRecord::Keys { .. } => &["touch"],
         BlindRecord::Refresh { .. } => &["rows", "suspended"],
         BlindRecord::Loosen { .. } => &["column", "touch"],
         BlindRecord::LoosenRevoke { .. } => &["column"],
         BlindRecord::Name { .. } => &["touch"],
+        BlindRecord::Reveal { .. } => &["column", "touch"],
     }
 }
 
@@ -544,10 +632,16 @@ pub async fn write(
     if !kept.iter().any(|(n, _)| *n == "dataset") {
         rec.extra.insert("dataset".into(), dataset.into());
     }
-    for (name, v) in kept {
-        // `session` and `reason` are fields of the record itself; a second
-        // key of the same name in `extra` would write a line that cannot be
-        // read back.
+    put(&mut rec, kept);
+    ctx.writer.append(rec).await?;
+    Ok(())
+}
+
+/// Sets `fields` on `rec`. `session` and `reason` are fields of the record
+/// itself; a second key of the same name in `extra` would write a line that
+/// cannot be read back.
+fn put(rec: &mut saiife_audit::Record, fields: Vec<(&str, Value)>) {
+    for (name, v) in fields {
         if name == "session" {
             rec.session = v.as_str().map(str::to_string);
         } else if name == "reason" {
@@ -556,8 +650,20 @@ pub async fn write(
             rec.extra.insert(name.into(), v);
         }
     }
-    ctx.writer.append(rec).await?;
-    Ok(())
+}
+
+/// Sets the fields of `r`, a record with no free-text field (nothing to
+/// scrub), on `rec`: for a writer without a [`Ctx`] (the calculator box
+/// reaper writes `blind_calc_box` this way, plan 53), so the record has one
+/// shape. A record with a free-text field is not set (and fails in debug
+/// builds): it must go through [`write`].
+#[cfg_attr(not(all(target_os = "linux", feature = "calc-box")), allow(dead_code))]
+pub(crate) fn put_fixed(rec: &mut saiife_audit::Record, r: BlindRecord) {
+    if !free_text(&r).is_empty() {
+        debug_assert!(false, "{} has free text: use audit::write", r.kind());
+        return;
+    }
+    put(rec, fields(r).1);
 }
 
 #[cfg(test)]

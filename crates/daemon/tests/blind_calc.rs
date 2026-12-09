@@ -10,19 +10,25 @@
 // The shield executor tests' fixture (it allows its own dead code).
 #[path = "common/bins.rs"]
 mod bins;
+#[cfg(feature = "calc-box")]
+#[path = "common/calcbox.rs"]
+mod calcbox_fx;
 #[path = "../../shield/tests/common/mod.rs"]
 mod common;
 
 use saiife_audit::{ChainWriter, WriterOptions};
 use saiife_daemon::blind::calc::{
-    self, HeldSnapshot, Outcome, CALC_SEAM, NO_LANDLOCK, NO_LANDLOCK_SEAM,
+    self, Calculator, HeldSnapshot, Outcome, RunError, CALC_SEAM, NO_LANDLOCK, NO_LANDLOCK_SEAM,
 };
-use saiife_daemon::ops::{Ctx, CtxInit, Mode};
+use saiife_daemon::blind::calcbox::NOT_BUILT_TEXT;
+use saiife_daemon::ops::{Ctx, CtxInit, Mode, PolicyState};
 use saiife_daemon::writer::{self, WriterConfig};
 use saiife_policy::{Directory, FixedDirectory, Fsync};
 use saiife_shield::calc::{Caps, CellValue};
 use saiife_shield::calc_proto::{read_frame, CalcAnswer, CalcJob, CALC_JOB_VERSION, MAX_JOB_BYTES};
+use saiife_shield::schema::DatasetName;
 use saiife_shield::snapshot::hash_file;
+use saiife_system::sandbox::CALC_LABEL;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -73,8 +79,42 @@ fn landlock() -> bool {
     saiife_system::sandbox::landlock_abi() > 0
 }
 
-/// A personal-mode context in `root`.
+/// A personal-mode context in `root`, `[blind.calc] mode = "process"`
+/// (plan 53: the stage-1 tests run unchanged in process mode).
 fn ctx(root: &Path) -> Arc<Ctx> {
+    let c = ctx_with(root, None);
+    set_calc(&c, root, "mode = \"process\"\n");
+    c
+}
+
+/// `[blind.calc]` set to `lines`.
+fn set_calc(ctx: &Ctx, root: &Path, lines: &str) {
+    let conf = root.join("config.toml");
+    std::fs::write(&conf, format!("version = 2\n\n[blind.calc]\n{lines}")).unwrap();
+    let l = saiife_policy::load_system(&conf).unwrap();
+    *ctx.policy.lock().unwrap() =
+        PolicyState::from_loaded(&l, &[], saiife_broker::Catalog::new(&[], vec![]));
+}
+
+fn crm() -> DatasetName {
+    "crm".parse().unwrap()
+}
+
+/// The stage-1 call: `calc::run` with no kept choice; the answer, or the
+/// text of a run that could not start.
+async fn run(ctx: &Ctx, snap: &HeldSnapshot, job: CalcJob) -> Result<CalcAnswer, String> {
+    match calc::run(ctx, &crm(), snap, job, None).await {
+        Ok(r) => {
+            assert_eq!(r.calculator, Calculator::Process);
+            Ok(r.answer)
+        }
+        Err(RunError::Failed(t)) => Err(t),
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+/// A personal-mode context in `root` with the image store `images`.
+fn ctx_with(root: &Path, images: Option<saiife_daemon::box_images::ImagePaths>) -> Arc<Ctx> {
     let audit = root.join("audit");
     std::fs::create_dir_all(&audit).unwrap();
     let state = root.join("state");
@@ -101,8 +141,9 @@ fn ctx(root: &Path) -> Arc<Ctx> {
     Arc::new(Ctx::new(CtxInit {
         audit_dir: audit,
         mode: Mode::Personal,
-        own_uid: 1000,
+        own_uid: rustix::process::getuid().as_raw(),
         own_user: "me".into(),
+        box_images: images,
         ..CtxInit::minimal(handle, cfg, dirs, &state)
     }))
 }
@@ -142,6 +183,7 @@ fn job(snapshot: &Path, method: &str) -> CalcJob {
         checks: vec![],
         params: vec![p],
         caps: Caps::default(),
+        mask_identifiers: false,
     }
 }
 
@@ -168,7 +210,7 @@ async fn runs_job_in_child() {
     let ctx = ctx(d.path());
     seams(&saiife_bin(), false);
     let snap = snapshot(d.path(), 0);
-    let r = calc::run(&ctx, &held(&snap), job(&snap, BALANCE)).await;
+    let r = run(&ctx, &held(&snap), job(&snap, BALANCE)).await;
     if !landlock() {
         eprintln!("runs_job_in_child: skipped: this kernel has no Landlock");
         assert_eq!(r.unwrap_err(), NO_LANDLOCK);
@@ -206,7 +248,7 @@ async fn child_timeout_kills() {
     let mut j = job(&snap, HEAVY);
     j.params.clear();
     j.caps.wall_ms = 50;
-    let a = calc::run(&ctx, &held(&snap), j).await.unwrap();
+    let a = run(&ctx, &held(&snap), j).await.unwrap();
     assert_eq!(class(&a), "time_cap");
     assert!(matches!(calc::outcome(&a), Outcome::TimeCap));
 
@@ -221,7 +263,7 @@ async fn child_timeout_kills() {
     let mut j = job(&snap, BALANCE);
     j.caps.wall_ms = 50;
     let t = Instant::now();
-    let a = calc::run(&ctx, &held(&snap), j).await.unwrap();
+    let a = run(&ctx, &held(&snap), j).await.unwrap();
     let took = t.elapsed();
     assert_eq!(class(&a), "time_cap");
     assert!(
@@ -249,9 +291,7 @@ async fn signal_exit_is_time_cap() {
     let spin = script(d.path(), "spin.sh", "ulimit -t 1\nwhile :; do :; done");
     seams(&spin, false);
     let snap = snapshot(d.path(), 0);
-    let a = calc::run(&ctx, &held(&snap), job(&snap, BALANCE))
-        .await
-        .unwrap();
+    let a = run(&ctx, &held(&snap), job(&snap, BALANCE)).await.unwrap();
     assert_eq!(class(&a), "time_cap");
 }
 
@@ -268,7 +308,7 @@ async fn no_landlock_refuses() {
     );
     seams(&fake, true);
     let snap = snapshot(d.path(), 0);
-    let r = calc::run(&ctx, &held(&snap), job(&snap, BALANCE)).await;
+    let r = run(&ctx, &held(&snap), job(&snap, BALANCE)).await;
     std::env::remove_var(NO_LANDLOCK_SEAM);
     assert_eq!(r.unwrap_err(), NO_LANDLOCK);
     assert!(!marker.exists(), "a calculator started without Landlock");
@@ -293,9 +333,7 @@ async fn job_has_no_names() {
     );
     seams(&fake, false);
     let snap = snapshot(d.path(), 0);
-    let a = calc::run(&ctx, &held(&snap), job(&snap, BALANCE))
-        .await
-        .unwrap();
+    let a = run(&ctx, &held(&snap), job(&snap, BALANCE)).await.unwrap();
     assert_eq!(class(&a), "runtime_error");
     let bytes = std::fs::read(&dump).unwrap();
     let mut r: &[u8] = &bytes;
@@ -332,7 +370,7 @@ async fn job_names_the_held_snapshot() {
     let mut j = job(&snap, BALANCE);
     j.snapshot = PathBuf::from("live/snapshot.sqlite");
     j.snapshot_sha256 = format!("sha256:{}", "1".repeat(64));
-    calc::run(&ctx, &h, j).await.unwrap();
+    run(&ctx, &h, j).await.unwrap();
     let bytes = std::fs::read(&dump).unwrap();
     let sent: CalcJob = read_frame(&mut &bytes[..], MAX_JOB_BYTES).unwrap();
     assert_eq!(sent.snapshot, h.path());
@@ -370,15 +408,13 @@ async fn held_snapshot_survives_a_swap() {
             .unwrap();
     }
     std::fs::rename(&new, &snap).unwrap();
-    let a = calc::run(&ctx, &h, job(&snap, BALANCE)).await.unwrap();
+    let a = run(&ctx, &h, job(&snap, BALANCE)).await.unwrap();
     let CalcAnswer::Ok { result, .. } = &a else {
         panic!("refused: {a:?}");
     };
     assert_eq!(result.rows[0][0], CellValue::Real(600.0));
     // A new hold reads the new file.
-    let a = calc::run(&ctx, &held(&snap), job(&snap, BALANCE))
-        .await
-        .unwrap();
+    let a = run(&ctx, &held(&snap), job(&snap, BALANCE)).await.unwrap();
     let CalcAnswer::Ok { result, .. } = &a else {
         panic!("refused: {a:?}");
     };
@@ -402,12 +438,10 @@ async fn snapshot_mismatch_passes_through() {
         format!("sha256:{}", "0".repeat(64)),
     )
     .unwrap();
-    let a = calc::run(&ctx, &bogus, job(&snap, BALANCE)).await.unwrap();
+    let a = run(&ctx, &bogus, job(&snap, BALANCE)).await.unwrap();
     assert!(matches!(calc::outcome(&a), Outcome::SnapshotMismatch));
     // The method ran and found nothing: `empty_result`, unchanged.
-    let a = calc::run(&ctx, &held(&snap), job(&snap, NOTHING))
-        .await
-        .unwrap();
+    let a = run(&ctx, &held(&snap), job(&snap, NOTHING)).await.unwrap();
     assert!(
         matches!(calc::outcome(&a), Outcome::EmptyResult { .. }),
         "{a:?}"
@@ -453,8 +487,170 @@ async fn missing_calculator_is_an_error() {
     }
     seams(&d.path().join("no-such-calculator"), false);
     let snap = snapshot(d.path(), 0);
-    let e = calc::run(&ctx, &held(&snap), job(&snap, BALANCE))
+    let e = run(&ctx, &held(&snap), job(&snap, BALANCE))
         .await
         .unwrap_err();
     assert!(e.starts_with("cannot start the calculator"), "{e}");
+}
+
+// ------------------------------------------------- plan 53: the dispatch
+
+/// R53-1 `"process"`: the stage-1 calculator, labelled weaker; a usable
+/// box (in a `calc-box` build) is not used.
+#[tokio::test]
+async fn process_mode_unchanged() {
+    let _g = SEAMS.lock().await;
+    let d = scratch();
+    let root = std::fs::canonicalize(d.path()).unwrap();
+    #[cfg(feature = "calc-box")]
+    let _env = calcbox_fx::seams(&root);
+    #[cfg(feature = "calc-box")]
+    let ctx = {
+        let paths = calcbox_fx::image_paths(&root.join("state"));
+        let c = ctx_with(&root, Some(paths.clone()));
+        calcbox_fx::add_image(&root, &paths, "shield image\n", Some(calcbox_fx::SEED));
+        set_calc(
+            &c,
+            &root,
+            &format!("mode = \"process\"\n{}", calcbox_fx::trust_seed()),
+        );
+        assert!(c.blind.calcboxes.usable(&c).is_ok());
+        c
+    };
+    #[cfg(not(feature = "calc-box"))]
+    let ctx = ctx(&root);
+    if !landlock() {
+        eprintln!("process_mode_unchanged: skipped: this kernel has no Landlock");
+        return;
+    }
+    seams(&saiife_bin(), false);
+    let snap = snapshot(&root, 0);
+    let r = calc::run(&ctx, &crm(), &held(&snap), job(&snap, BALANCE), None)
+        .await
+        .unwrap();
+    assert_eq!(r.calculator, Calculator::Process);
+    assert_eq!(r.calculator.label(), CALC_LABEL);
+    assert_eq!(r.calculator.image(), None);
+    assert!(matches!(calc::outcome(&r.answer), Outcome::Ran { .. }));
+    assert!(ctx.blind.calcboxes.status().is_empty());
+}
+
+/// R53-1: the class of a box that cannot run is a run-time class: never
+/// one the planner may see (plan 45 R45-8).
+#[test]
+fn box_unavailable_is_a_run_time_class() {
+    assert_eq!(calc::CLASS_BOX_UNAVAILABLE, "box_unavailable");
+    assert!(!saiife_shield::firewall::PLANNER_ERROR_CLASSES.contains(&calc::CLASS_BOX_UNAVAILABLE));
+    assert_eq!(
+        RunError::BoxUnavailable(NOT_BUILT_TEXT).class(),
+        calc::CLASS_BOX_UNAVAILABLE
+    );
+}
+
+/// Built without `calc-box`: `"box"` refuses with [`NOT_BUILT_TEXT`] and
+/// nothing runs; `"auto"` uses the process, labelled.
+#[cfg(not(feature = "calc-box"))]
+#[tokio::test]
+async fn not_built_refuses_box_mode() {
+    let _g = SEAMS.lock().await;
+    let d = scratch();
+    let ctx = ctx_with(d.path(), None);
+    let marker = d.path().join("started");
+    let fake = script(
+        d.path(),
+        "marker.sh",
+        &format!("echo x > {}", marker.display()),
+    );
+    seams(&fake, false);
+    let snap = snapshot(d.path(), 0);
+    set_calc(&ctx, d.path(), "mode = \"box\"\n");
+    let e = calc::run(&ctx, &crm(), &held(&snap), job(&snap, BALANCE), None)
+        .await
+        .unwrap_err();
+    assert_eq!(e, RunError::BoxUnavailable(NOT_BUILT_TEXT));
+    assert!(!marker.exists(), "a calculator ran in box mode");
+    if !landlock() {
+        eprintln!("not_built_refuses_box_mode: auto skipped: this kernel has no Landlock");
+        return;
+    }
+    set_calc(&ctx, d.path(), "mode = \"auto\"\n");
+    seams(&saiife_bin(), false);
+    let r = calc::run(&ctx, &crm(), &held(&snap), job(&snap, BALANCE), None)
+        .await
+        .unwrap();
+    assert_eq!(r.calculator, Calculator::Process);
+    assert_eq!(r.calculator.label(), CALC_LABEL);
+}
+
+/// R53-1: inside one ask the choice is made once. A box failure on a later
+/// run of an ask that chose the box is refused with `box_unavailable`,
+/// never a silent switch to the process; a new ask (no kept choice) falls
+/// back, labelled.
+#[cfg(feature = "calc-box")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn choice_kept_within_ask() {
+    let _g = SEAMS.lock().await;
+    if !landlock() {
+        eprintln!("choice_kept_within_ask: skipped: this kernel has no Landlock");
+        return;
+    }
+    let d = scratch();
+    let root = std::fs::canonicalize(d.path()).unwrap();
+    let env = calcbox_fx::seams(&root);
+    let state = root.join("state");
+    let paths = calcbox_fx::image_paths(&state);
+    let ctx = ctx_with(&root, Some(paths.clone()));
+    let image = calcbox_fx::add_image(&root, &paths, "shield image\n", Some(calcbox_fx::SEED));
+    set_calc(
+        &ctx,
+        &root,
+        &format!("mode = \"auto\"\n{}", calcbox_fx::trust_seed()),
+    );
+    let snap = snapshot(&root, 0);
+    let h = held(&snap);
+    // The first run decides: the box.
+    let first = calc::run(&ctx, &crm(), &h, job(&snap, BALANCE), None)
+        .await
+        .unwrap();
+    let kept = first.calculator.clone();
+    assert_eq!(
+        kept,
+        Calculator::Box {
+            image: image.clone()
+        }
+    );
+    assert_eq!(kept.label(), "calculator box");
+    assert!(matches!(calc::outcome(&first.answer), Outcome::Ran { .. }));
+    // The box goes and no new one can start (no /dev/kvm now).
+    ctx.blind.calcboxes.forget(&ctx, &crm()).await;
+    env.set(saiife_daemon::blind::calcbox::NO_KVM_SEAM, "1");
+    let marker = root.join("started");
+    let fake = script(
+        &root,
+        "marker.sh",
+        &format!("echo x > {}", marker.display()),
+    );
+    seams(&fake, false);
+    let e = calc::run(&ctx, &crm(), &h, job(&snap, BALANCE), Some(&kept))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e,
+        RunError::BoxUnavailable(saiife_daemon::blind::calcbox::NO_KVM_TEXT)
+    );
+    assert_eq!(e.class(), calc::CLASS_BOX_UNAVAILABLE);
+    assert!(
+        !marker.exists(),
+        "the kept box choice switched to the process"
+    );
+    // A new ask decides again: the labelled process.
+    seams(&saiife_bin(), false);
+    let r = calc::run(&ctx, &crm(), &h, job(&snap, BALANCE), None)
+        .await
+        .unwrap();
+    assert_eq!(r.calculator, Calculator::Process);
+    assert_eq!(r.calculator.label(), CALC_LABEL);
+    drop(h);
+    ctx.blind.calcboxes.stop_all().await;
+    assert_eq!(calcbox_fx::box_dirs(&state), Vec::<String>::new());
 }

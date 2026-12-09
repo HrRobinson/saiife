@@ -253,6 +253,14 @@ fn init_scripted_end_to_end() {
         "{out}"
     );
     assert!(out.contains("              method:          "), "{out}");
+    // R53-8: the calculator the answer came from, after the answer
+    let calc_at = out
+        .find("              calculator:      calculator ")
+        .unwrap_or_else(|| panic!("no calculator line:\n{out}"));
+    assert!(
+        calc_at > out.find("              answer:   ").unwrap(),
+        "{out}"
+    );
     // The policy files, each with the marker.
     let g = w.dropin_dir().join("blind.toml");
     let d = w.dropin_dir().join("blind-crm.toml");

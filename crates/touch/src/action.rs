@@ -39,6 +39,9 @@ pub enum TouchClass {
     /// Data Shield: send a proper name the dataset does not know in the
     /// stripped question (§2.1.7).
     BlindName,
+    /// Data Shield (plan 49 R49-6, D2): show one hidden identifier value
+    /// of the asker's own answer, locally; nothing leaves.
+    BlindShow,
     /// A plain `ask` connector request (its service marks no class),
     /// approved from the phone app or the browser Workspace (owner
     /// decision 2026-12-04). Only the remote paths use it: a local
@@ -64,6 +67,7 @@ impl TouchClass {
             Self::BlindLoosen => "blind:loosen",
             Self::BlindApprove => "blind:approve",
             Self::BlindName => "blind:name",
+            Self::BlindShow => "blind:show",
             Self::Ask => "ask",
         }
     }
@@ -85,6 +89,7 @@ impl TouchClass {
             "blind:loosen" => Self::BlindLoosen,
             "blind:approve" => Self::BlindApprove,
             "blind:name" => Self::BlindName,
+            "blind:show" => Self::BlindShow,
             "ask" => Self::Ask,
             _ => return None,
         })
@@ -270,7 +275,7 @@ mod tests {
         }
     }
 
-    const ALL: [TouchClass; 15] = [
+    const ALL: [TouchClass; 16] = [
         TouchClass::Land,
         TouchClass::PushProtected,
         TouchClass::Deploy,
@@ -285,8 +290,20 @@ mod tests {
         TouchClass::BlindLoosen,
         TouchClass::BlindApprove,
         TouchClass::BlindName,
+        TouchClass::BlindShow,
         TouchClass::Ask,
     ];
+
+    #[test]
+    fn blind_show_needs_uv() {
+        // D2: a reveal is user-verified, like every blind touch.
+        assert!(TouchClass::BlindShow.needs_uv());
+        assert_eq!(TouchClass::BlindShow.name(), "blind:show");
+        assert_eq!(
+            TouchClass::from_name("blind:show"),
+            Some(TouchClass::BlindShow)
+        );
+    }
 
     #[test]
     fn signed_action_matches_challenge() {
@@ -463,12 +480,13 @@ mod tests {
                 C::BlindLoosen => 12,
                 C::BlindApprove => 13,
                 C::BlindName => 14,
-                C::Ask => 15,
+                C::BlindShow => 15,
+                C::Ask => 16,
             };
             seen.insert(i);
             assert!(crate::showable::showable_name(c.name()), "{}", c.name());
         }
-        assert_eq!(seen.len(), 16, "a class is missing from the list");
+        assert_eq!(seen.len(), 17, "a class is missing from the list");
     }
 
     #[test]

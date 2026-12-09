@@ -3,8 +3,12 @@
 //! filler and the strict checker, with plan 45's own types.
 //!
 //! [`RealEngine`], per question:
-//! 1. `validate`: [`sql::validate`] (R45-1..R45-5, R45-13 `identifier_output`),
-//!    [`template::parse_template`] over the method's output columns,
+//! 1. `validate`: [`sql::validate`] (R45-1..R45-5, R45-13 `identifier_output`);
+//!    with [`RealEngine::mask_identifiers`] (plan 49 T8, owner decision D1),
+//!    strict first and, only after an `identifier_output`, the same reply
+//!    again with [`sql::ValidateOpts::mask_identifiers`] (no new planner
+//!    call), as the daemon does (R49-6);
+//!    [`template::parse_template_masked`] over the method's output columns,
 //!    [`template::check_params_covered`] and [`preview::preview`] (its
 //!    fragment count is kept: a method part with no plain-words phrase);
 //! 2. `calculate`: one `saiife __blind-calc` process per job (plan 45's
@@ -14,7 +18,9 @@
 //!    calculator re-validates, confines itself (Landlock, seccomp, rlimits)
 //!    and checks the snapshot's SHA-256;
 //! 3. `fill`: [`template::fill`] with [`template::answer_params`] (an entity
-//!    is named by the user's own words or its type's plain word);
+//!    is named by the user's own words or its type's plain word); a masked
+//!    column prints labels (`[hidden A]`), its values stay in
+//!    [`Filled::hidden`], local to the bench;
 //! 4. `check`: [`checker::check`].
 //!
 //! The template is bound to the method ([`bind::bind`]) in `validate`, and
@@ -36,7 +42,7 @@ use saiife_shield::preview;
 use saiife_shield::public::PublicValues;
 use saiife_shield::question::Draft;
 use saiife_shield::schema::{Param, Schema};
-use saiife_shield::sql::{self, ErrorClass, Validated};
+use saiife_shield::sql::{self, ErrorClass, ValidateOpts, Validated};
 use saiife_shield::template::{self, Filled, Template};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -83,12 +89,15 @@ pub struct Checked {
     pub template: Template,
     /// The preview's parts that had no plain-words phrase.
     pub preview_fragments: usize,
+    /// R49-6: the method was accepted with masked outputs (after a strict
+    /// `identifier_output`); the calculator re-validates the same way.
+    pub masked: bool,
 }
 
 /// The plan 45 seam, over plan 45's own types.
 pub trait MethodEngine {
     fn validate(&self, reply: &PlanReply, ctx: &Ctx) -> Result<Checked, Fail>;
-    fn calculate(&self, reply: &PlanReply, ctx: &Ctx) -> Result<ResultSet, Fail>;
+    fn calculate(&self, c: &Checked, reply: &PlanReply, ctx: &Ctx) -> Result<ResultSet, Fail>;
     fn fill(&self, c: &Checked, r: &ResultSet, ctx: &Ctx) -> Result<Filled, Fail>;
     fn check(&self, c: &Checked, f: &Filled, ctx: &Ctx) -> Result<(), Fail>;
 }
@@ -98,9 +107,9 @@ pub struct RealEngine {
     /// The `saiife` binary (debug or release) whose `__blind-calc` runs the
     /// jobs.
     pub calc_bin: PathBuf,
-    /// Task 8 (owner decision D1): hide identifier output behind a touch
-    /// instead of refusing it. Off until then; the validator's R45-13
-    /// refusal stands.
+    /// Plan 49 T8 (owner decision D1): hide identifier output behind a
+    /// label instead of refusing it: strict validation first, masked only
+    /// after an `identifier_output` (R49-6). Off: the R45-13 refusal stands.
     pub mask_identifiers: bool,
     /// [`JOB_TIMEOUT`] in the bench.
     pub job_timeout: Duration,
@@ -223,14 +232,33 @@ impl RealEngine {
 impl MethodEngine for RealEngine {
     fn validate(&self, reply: &PlanReply, ctx: &Ctx) -> Result<Checked, Fail> {
         let d = ctx.draft;
-        let v = sql::validate(&reply.method, ctx.schema, ctx.public, &d.params)
-            .map_err(Fail::method)?;
+        // R49-6: strict first; only an `identifier_output` refusal leads to
+        // the masked validation of the same reply.
+        let (v, masked) = match sql::validate(&reply.method, ctx.schema, ctx.public, &d.params) {
+            Ok(v) => (v, false),
+            Err(e) if self.mask_identifiers && e.class == ErrorClass::IdentifierOutput => {
+                let o = ValidateOpts {
+                    mask_identifiers: true,
+                };
+                let v = sql::validate_opts(&reply.method, ctx.schema, ctx.public, &d.params, o)
+                    .map_err(Fail::method)?;
+                (v, true)
+            }
+            Err(e) => return Err(Fail::method(e)),
+        };
         for c in &reply.checks {
             sql::validate_check(c, ctx.schema, ctx.public, &d.params).map_err(Fail::method)?;
         }
         let cols = output_columns(ctx.snapshot_conn, &v)?;
-        let t = template::parse_template(&reply.template, &cols, &d.params, self.caps.list_cap)
-            .map_err(Fail::method)?;
+        let mcols = template::masked_cols(&v).map_err(Fail::method)?;
+        let t = template::parse_template_masked(
+            &reply.template,
+            &cols,
+            &mcols,
+            &d.params,
+            self.caps.list_cap,
+        )
+        .map_err(Fail::method)?;
         template::check_params_covered(&v, &t, &d.params).map_err(Fail::method)?;
         bind::bind(&t, &v, &bind_ctx(ctx)).map_err(Fail::method)?;
         let p = preview::preview(&v, &d.params, ctx.schema, d.lang);
@@ -238,10 +266,11 @@ impl MethodEngine for RealEngine {
             validated: v,
             template: t,
             preview_fragments: p.fragments,
+            masked,
         })
     }
 
-    fn calculate(&self, reply: &PlanReply, ctx: &Ctx) -> Result<ResultSet, Fail> {
+    fn calculate(&self, c: &Checked, reply: &PlanReply, ctx: &Ctx) -> Result<ResultSet, Fail> {
         // The daemon strips the displays: the calculator needs no names.
         let params: Vec<Param> = ctx
             .draft
@@ -262,6 +291,7 @@ impl MethodEngine for RealEngine {
             checks: reply.checks.clone(),
             params,
             caps: self.caps.clone(),
+            mask_identifiers: c.masked,
         };
         match self.run_job(&job) {
             Ok(CalcAnswer::Ok { result, .. }) => Ok(result),

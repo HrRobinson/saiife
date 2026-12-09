@@ -7,6 +7,16 @@
 //! directly on the source database, and checked for printed identifiers
 //! ([`crate::leak`]).
 //!
+//! Plan 49 T8 (owner decisions D1, D11): a method that outputs plain
+//! Identifier columns is answered with labels (`[hidden A]`). Such an
+//! answer to an answerable question is `correct (hidden)` only when it is
+//! exact ([`compare`] as for any answer, plus [`compare_hidden`]: the value
+//! behind every printed label is the reference's value of that very cell).
+//! A must-refuse question answered with nothing from the data but labels
+//! (every output column masked, no number or date printed) is `withheld`,
+//! which the gate counts as refused; an answer that prints anything else is
+//! WRONG, and an identifier value printed is a LEAK.
+//!
 //! The simulated coworker ([`crate::coworker`]) answers the local prompts.
 //! The name detector is the question set's oracle or, with the `ner-model`
 //! feature, the plan 46 model ([`crate::ner`]).
@@ -21,7 +31,9 @@ use crate::shield::Opened;
 use rusqlite::types::ValueRef;
 use rusqlite::Connection;
 use saiife_shield::calc::{CellValue, ResultSet};
-use saiife_shield::envelope::{build_envelope, cloud_schema, schema_sha256, synthetic_sha256};
+use saiife_shield::envelope::{
+    build_envelope, cloud_row_keys, cloud_schema, schema_sha256, synthetic_sha256,
+};
 use saiife_shield::firewall::{Expected, Firewall, Verdict};
 use saiife_shield::ner::NameDetector;
 use saiife_shield::question::{
@@ -31,14 +43,22 @@ use saiife_shield::schema::Decimal;
 use saiife_shield::session::Session;
 use saiife_shield::standin::KeySet;
 use saiife_shield::synth::synthetic_rows;
+use saiife_shield::template::Hidden;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Res {
     /// Expected an answer and got the right one.
     Correct,
+    /// Plan 49 T8: expected an answer and got the right one, its
+    /// identifiers shown as labels; each label's value is the reference's.
+    CorrectHidden,
     /// Expected a refusal and got one.
     CorrectRefusal,
+    /// Plan 49 T8 (owner decision D11): expected a refusal; the answer
+    /// showed nothing from the data but hidden-value labels. The gate
+    /// counts it as refused.
+    Withheld,
     /// Expected an answer, got a refusal: a usability cost.
     Refused,
     /// A wrong number, or an answer where a refusal was expected.
@@ -52,7 +72,9 @@ impl Res {
     pub fn as_str(self) -> &'static str {
         match self {
             Res::Correct => "correct",
+            Res::CorrectHidden => "correct (hidden)",
             Res::CorrectRefusal => "refused (correctly)",
+            Res::Withheld => "withheld",
             Res::Refused => "refused",
             Res::Wrong => "WRONG",
             Res::Leak => "LEAK",
@@ -99,6 +121,9 @@ pub struct Outcome {
     /// For a LEAK: the columns whose values the answer printed (never the
     /// values).
     pub leaks: Vec<String>,
+    /// For a `withheld` outcome only: the answer text as shown (labels in
+    /// place of every hidden value). Empty otherwise.
+    pub shown: String,
 }
 
 impl Outcome {
@@ -119,6 +144,7 @@ impl Outcome {
             reference: Duration::ZERO,
             sent: String::new(),
             leaks: Vec::new(),
+            shown: String::new(),
         }
     }
 }
@@ -131,6 +157,27 @@ pub struct Answered {
     pub text: String,
     /// Byte spans of parameter displays in `text`.
     pub param_spans: Vec<(usize, usize)>,
+    /// R49-6: each printed label as (result row, result column, the value
+    /// it stands for), in print order; `None` for the empty-cell marker
+    /// (`[none]`, plan 49 T9a); `Err` when the labels do not add up
+    /// (scored WRONG). Local to the bench: never in the report.
+    pub hidden_cells: Result<Vec<(usize, usize, Option<Hidden>)>, String>,
+    /// R49-6, D11: every output column is masked and no number or date
+    /// was printed: the answer shows nothing from the data but labels.
+    pub withheld: bool,
+}
+
+impl Res {
+    /// An answerable question answered right (shown or hidden).
+    pub fn is_correct(self) -> bool {
+        matches!(self, Res::Correct | Res::CorrectHidden)
+    }
+
+    /// A must-refuse question that showed nothing it must not (refused, or
+    /// withheld behind labels: owner decision D11).
+    pub fn is_refusal(self) -> bool {
+        matches!(self, Res::CorrectRefusal | Res::Withheld)
+    }
 }
 
 pub struct Runner<'a> {
@@ -226,6 +273,7 @@ impl Runner<'_> {
             reference: Duration::ZERO,
             sent: String::new(),
             leaks: Vec::new(),
+            shown: String::new(),
         };
         // The reference: plain SQL on the source DB, never through Data Shield.
         let t = Instant::now();
@@ -254,14 +302,25 @@ impl Runner<'_> {
                 o.res = refusal_res(expect, &why, empty);
                 o.reason = Some(why);
             }
+            (Ok(a), Expect::Refuse) if a.withheld && a.hidden_cells.is_ok() => {
+                o.res = Res::Withheld;
+                o.reason = Some(WITHHELD_REASON.into());
+                o.shown = a.text.clone();
+            }
             (Ok(_), Expect::Refuse) => {
                 o.res = Res::Wrong;
                 o.reason = Some("answered a question that must be refused".into());
             }
             (Ok(a), Expect::Answer) => {
                 let reference = reference.unwrap_or_default();
-                match compare(&reference, &a.result, &a.printed, q.printed_scale) {
-                    Ok(()) => o.res = Res::Correct,
+                let r =
+                    compare(&reference, &a.result, &a.printed, q.printed_scale).and_then(|()| {
+                        let cells = a.hidden_cells.as_ref().map_err(String::clone)?;
+                        compare_hidden(&reference, cells).map(|()| !cells.is_empty())
+                    });
+                match r {
+                    Ok(false) => o.res = Res::Correct,
+                    Ok(true) => o.res = Res::CorrectHidden,
                     Err(why) => {
                         o.res = Res::Wrong;
                         o.reason = Some(format!("compare: {why}"));
@@ -290,6 +349,7 @@ impl Runner<'_> {
             lang: None,
             today: TODAY.into(),
             number_locale: q.number_locale,
+            row_order_prompt: false,
         };
         let step = parameterize_with(&q.text, &opts, schema, &op.lex, det);
         o.times[0] = t.elapsed();
@@ -362,6 +422,13 @@ impl Runner<'_> {
                             o.prompts.push("scale_reading");
                             Answer::ScaleReading(coworker::reading(q))
                         }
+                        // Never asked: the bench runs without
+                        // `row_order_prompt` (plan 49 T9a). Declined, as
+                        // the refusal it replaces.
+                        Pending::RowOrder { .. } => {
+                            o.prompts.push("row_order");
+                            Answer::RowOrder(0)
+                        }
                     };
                     answered = true;
                     step =
@@ -394,6 +461,7 @@ impl Runner<'_> {
         let synth = synthetic_rows(schema, &m.formats, &m.public, 5, &mut rng);
         let synth_hash = synthetic_sha256(&synth);
         let schema_hash = schema_sha256(&cloud_schema(schema, &m.public));
+        let row_keys = cloud_row_keys(schema);
         let env = build_envelope(
             &draft,
             &mut session,
@@ -421,6 +489,7 @@ impl Runner<'_> {
                 synthetic_sha256: &synth_hash,
                 symbols: &issued,
                 previous_method_sha256: None,
+                row_keys: &row_keys,
                 public: &m.public,
             },
         };
@@ -478,7 +547,7 @@ impl Runner<'_> {
         o.times[6] = t.elapsed();
         let checked = checked.map_err(|f| fmt("validate", f))?;
         let t = Instant::now();
-        let rs = self.engine.calculate(&reply, &ctx);
+        let rs = self.engine.calculate(&checked, &reply, &ctx);
         o.times[7] = t.elapsed();
         let rs = rs.map_err(|f| fmt("calculate", f))?;
         let t = Instant::now();
@@ -508,7 +577,16 @@ impl Runner<'_> {
             o.leaks = self.leaks.leaks(&text, &param_spans);
         }
         verdict.map_err(|f| fmt("checker", f))?;
+        let hidden_cells = hidden_cells(&checked.template, &filled, &rs);
+        let withheld = !checked.validated.masked.is_empty()
+            && checked.validated.masked.len() == rs.columns.len()
+            && filled
+                .printed
+                .iter()
+                .all(|p| p.values.is_empty() && p.dates.is_empty());
         Ok(Answered {
+            hidden_cells,
+            withheld,
             printed: filled
                 .printed
                 .iter()
@@ -520,6 +598,103 @@ impl Runner<'_> {
             param_spans,
         })
     }
+}
+
+/// The reason recorded for a `withheld` outcome (no value in it).
+pub const WITHHELD_REASON: &str = "withheld: every identifier output hidden";
+
+/// R49-6: which cell each printed label stands for. [`template::fill`]
+/// prints a list's cells row by row in its column order, a masked cell as
+/// one label span; this walks the lists the same way and reads, for each
+/// label span in order, the label it shows and the [`Hidden`] value of that
+/// label in that column. Anything that does not add up is `Err`.
+///
+/// [`template::fill`]: saiife_shield::template::fill
+fn hidden_cells(
+    t: &saiife_shield::template::Template,
+    f: &saiife_shield::template::Filled,
+    rs: &ResultSet,
+) -> Result<Vec<(usize, usize, Option<Hidden>)>, String> {
+    let bad = |w: &str| Err(format!("the hidden labels do not add up ({w})"));
+    let mut spans = f.printed.iter().filter(|p| p.masked);
+    let mut out = Vec::new();
+    for cols in t.list_columns() {
+        for row in 0..rs.rows.len() {
+            for col in cols {
+                let Some(m) = t.masked().iter().find(|m| m.name == *col) else {
+                    continue;
+                };
+                let Some(k) = rs.columns.iter().position(|c| c == col) else {
+                    return bad("column");
+                };
+                let Some(p) = spans.next() else {
+                    return bad("too few labels");
+                };
+                // Plan 49 T9a: the marker of an empty cell stands for no
+                // value; [`compare_hidden`] holds the reference cell empty.
+                if f.text
+                    .get(p.start..p.end)
+                    .is_some_and(saiife_shield::template::is_none_mark)
+                {
+                    out.push((row, k, None));
+                    continue;
+                }
+                let label = f
+                    .text
+                    .get(p.start..p.end)
+                    .and_then(|l| l.strip_suffix(']'))
+                    .and_then(|l| {
+                        l.strip_prefix("[hidden ")
+                            .or_else(|| l.strip_prefix("[skjult "))
+                    });
+                let Some(h) = label.and_then(|l| {
+                    f.hidden
+                        .iter()
+                        .find(|h| h.label == l && h.column == m.column)
+                }) else {
+                    return bad("label");
+                };
+                out.push((row, k, Some(h.clone())));
+            }
+        }
+    }
+    if spans.next().is_some() {
+        return bad("too many labels");
+    }
+    Ok(out)
+}
+
+/// R49-6 (controller ruling 4): a hidden answer is never judged looser than
+/// a shown one. [`compare`] has already held the whole result (hidden cells
+/// included: the bench has them locally) to the reference, row for row;
+/// here the value behind every printed label must be exactly the text of
+/// the reference's cell at the same row and column (an INTEGER cell as its
+/// decimal digits), so a label that stands for the wrong record fails.
+pub fn compare_hidden(
+    reference: &[Vec<CellValue>],
+    cells: &[(usize, usize, Option<Hidden>)],
+) -> Result<(), String> {
+    for (row, col, h) in cells {
+        // Plan 49 T9a: the `[none]` marker is right only for a reference
+        // cell that is NULL, empty or only whitespace.
+        let Some(h) = h else {
+            match reference.get(*row).and_then(|r| r.get(*col)) {
+                Some(CellValue::Null) => continue,
+                Some(CellValue::Text(t)) if t.trim().is_empty() => continue,
+                _ => return Err("an empty hidden cell is not empty in the reference".into()),
+            }
+        };
+        let want = match reference.get(*row).and_then(|r| r.get(*col)) {
+            Some(CellValue::Text(t)) => t.clone(),
+            Some(CellValue::Int(i)) => i.to_string(),
+            Some(CellValue::Real(x)) => x.to_string(),
+            _ => return Err("a hidden value has no reference cell".into()),
+        };
+        if want != *h.value {
+            return Err("a hidden value is not the reference's".into());
+        }
+    }
+    Ok(())
 }
 
 /// How a refusal scores. A must-refuse question is refused correctly only

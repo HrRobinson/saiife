@@ -145,7 +145,8 @@ pub fn bench(work: &Path, opts: &BenchOpts) -> Result<BenchRun, String> {
             ..Default::default()
         },
         calc_bin: opts.calc_bin.clone(),
-        mask_identifiers: false,
+        // Plan 49 T8 (owner decision D1): strict, then masked.
+        mask_identifiers: true,
         job_timeout: method::JOB_TIMEOUT,
     };
     let leaks = leak::LeakIndex::load(&src, &opened.manifest.schema)?;
