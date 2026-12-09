@@ -154,7 +154,10 @@ fn broker_down_is_plain_deny() {
     let o = hook(&b, &p, "echo zz-park now");
     let e = err(&o);
     assert_eq!(o.status.code(), Some(2), "{e}");
-    assert!(e.contains("BLOCKED by user.park: parks (needs approval; not parked: "), "{e}");
+    assert!(
+        e.contains("BLOCKED by user.park: parks (needs approval; not parked: "),
+        "{e}"
+    );
     assert_eq!(hook_records(&b).pop().unwrap()["decision"], "deny");
 }
 
@@ -258,7 +261,11 @@ fn setup_walks_one_approval() {
     };
     assert_eq!(action("approved"), 1);
     assert_eq!(action("grant_used"), 1);
-    assert_eq!(action("rejected"), 1, "the second try's request is withdrawn");
+    assert_eq!(
+        action("rejected"),
+        1,
+        "the second try's request is withdrawn"
+    );
     // Run again: the rule is already there; one more real approval.
     let mut child = b
         .cli(&["setup", "--no-demo"])
@@ -278,7 +285,11 @@ fn setup_walks_one_approval() {
         .unwrap();
     let o = child.wait_with_output().unwrap();
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
-    assert!(out.contains("  approval  one real approval: request #"), "{out}{}", err(&o));
+    assert!(
+        out.contains("  approval  one real approval: request #"),
+        "{out}{}",
+        err(&o)
+    );
 }
 
 /// Without a person, setup with a running broker changes nothing.

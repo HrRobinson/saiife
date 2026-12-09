@@ -55,7 +55,8 @@ const START_WAIT: Duration = Duration::from_secs(15);
 /// The deadline of one broker call.
 const CALL_WAIT: Duration = Duration::from_secs(5);
 
-const Q_START: &str = "Start the personal broker now (saiife daemon --user, as you, in the background)?";
+const Q_START: &str =
+    "Start the personal broker now (saiife daemon --user, as you, in the background)?";
 const Q_RULE: &str = "Add this demo rule?";
 
 /// The demo pack file as found.
@@ -167,7 +168,10 @@ pub fn run(
         }
     }
     if let Err(e) = flow.reload() {
-        return result(Failed, format!("the broker did not load the demo rule: {e}"));
+        return result(
+            Failed,
+            format!("the broker did not load the demo rule: {e}"),
+        );
     }
     // 3. park
     let id = match flow.hook() {
@@ -211,7 +215,10 @@ pub fn run(
             );
         }
         Retry::Other(why) => {
-            return result(Failed, format!("the approved retry was not allowed ({why})"))
+            return result(
+                Failed,
+                format!("the approved retry was not allowed ({why})"),
+            )
         }
     }
     let once = match flow.hook() {
@@ -282,7 +289,11 @@ impl Real {
                 .map_err(|e| format!("no sandbox in the temp dir: {e}"))?;
             self.sandbox = Some(s);
         }
-        Ok(self.sandbox.as_ref().map(Sandbox::project).unwrap_or_default())
+        Ok(self
+            .sandbox
+            .as_ref()
+            .map(Sandbox::project)
+            .unwrap_or_default())
     }
 }
 
@@ -320,7 +331,10 @@ impl Flow for Real {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        Err(format!("it did not answer within {} s", START_WAIT.as_secs()))
+        Err(format!(
+            "it did not answer within {} s",
+            START_WAIT.as_secs()
+        ))
     }
 
     fn pack_path(&self) -> PathBuf {
@@ -345,11 +359,17 @@ impl Flow for Real {
     fn reload(&mut self) -> Result<(), String> {
         let ans = self.call(saiife_ipc::msg::OP_POLICY_RELOAD, Map::new())?;
         if ans.get("result").and_then(Value::as_str) != Some("loaded") {
-            let why = ans.get("reason").and_then(Value::as_str).unwrap_or("no reason");
+            let why = ans
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("no reason");
             return Err(format!("rejected: {}", crate::text::sanitize(why)));
         }
         let ask = crate::dev_ask::load(self.target.config())?;
-        if !ask.iter().any(|a| a == &format!("{DEMO_PACK_ID}/approval-demo")) {
+        if !ask
+            .iter()
+            .any(|a| a == &format!("{DEMO_PACK_ID}/approval-demo"))
+        {
             return Err("the developer [guard] ask does not list the demo rule".into());
         }
         Ok(())
@@ -401,9 +421,7 @@ fn parked_id(stderr: &str) -> Option<u64> {
 /// The personal broker this setup talks to, or `None` (a locked host, or
 /// one whose target cannot be resolved: the phase 1 rows apply).
 pub fn personal_target() -> Option<Target> {
-    broker::resolve_here(None)
-        .ok()
-        .filter(|t| !t.is_locked())
+    broker::resolve_here(None).ok().filter(|t| !t.is_locked())
 }
 
 #[cfg(test)]
@@ -458,7 +476,9 @@ mod tests {
         }
         fn hook(&mut self) -> Retry {
             self.log.push("hook".into());
-            self.hooks.pop_front().unwrap_or(Retry::Other("no more".into()))
+            self.hooks
+                .pop_front()
+                .unwrap_or(Retry::Other("no more".into()))
         }
         fn approve(&mut self, id: u64) -> bool {
             self.log.push(format!("approve {id}"));
@@ -480,7 +500,11 @@ mod tests {
         }
     }
 
-    fn go(interactive: bool, answers: &[bool], f: &mut Fake) -> (StepResult, Vec<String>, Vec<String>) {
+    fn go(
+        interactive: bool,
+        answers: &[bool],
+        f: &mut Fake,
+    ) -> (StepResult, Vec<String>, Vec<String>) {
         let mut a = Answers(answers.iter().copied().collect(), Vec::new());
         let mut shown = Vec::new();
         let r = run(interactive, &mut a, f, &mut |l| shown.push(l.to_string()));
@@ -503,14 +527,27 @@ mod tests {
         assert_eq!(
             f.log,
             [
-                "reachable", "start", "write", "reload", "hook", "approve 4", "hook", "hook",
+                "reachable",
+                "start",
+                "write",
+                "reload",
+                "hook",
+                "approve 4",
+                "hook",
+                "hook",
                 "withdraw 5"
             ]
         );
         assert_eq!(asked, [Q_START, Q_RULE, "Approve request #4 now?"]);
         // The rule is shown, line by line, before it is written.
-        assert!(shown.iter().any(|l| l.contains("approval-demo")), "{shown:?}");
-        assert!(shown.iter().any(|l| l.contains("saiife approve 4")), "{shown:?}");
+        assert!(
+            shown.iter().any(|l| l.contains("approval-demo")),
+            "{shown:?}"
+        );
+        assert!(
+            shown.iter().any(|l| l.contains("saiife approve 4")),
+            "{shown:?}"
+        );
     }
 
     #[test]
@@ -519,7 +556,11 @@ mod tests {
             let mut f = Fake::new(up, PackState::Missing, &[]);
             let (r, asked, shown) = go(false, &[], &mut f);
             assert_eq!(r.status, StepStatus::Skipped);
-            assert!(r.line.contains("run saiife setup in a terminal"), "{}", r.line);
+            assert!(
+                r.line.contains("run saiife setup in a terminal"),
+                "{}",
+                r.line
+            );
             assert_eq!(f.log, ["reachable"]);
             assert!(asked.is_empty() && shown.is_empty());
         }
@@ -600,8 +641,16 @@ mod tests {
         .unwrap();
         assert_eq!(packs[0].id, DEMO_PACK_ID);
         assert_eq!(packs[0].ask_ids, ["approval-demo"]);
-        assert!(saiifeguard::builtins::pack_rule_denies(&packs[0], "approval-demo", DEMO_COMMAND));
-        for other in ["echo hi", "echo saiife-approval-demox", "printf saiife-approval-demo"] {
+        assert!(saiifeguard::builtins::pack_rule_denies(
+            &packs[0],
+            "approval-demo",
+            DEMO_COMMAND
+        ));
+        for other in [
+            "echo hi",
+            "echo saiife-approval-demox",
+            "printf saiife-approval-demo",
+        ] {
             assert!(
                 !saiifeguard::builtins::pack_rule_denies(&packs[0], "approval-demo", other),
                 "{other}"

@@ -1748,14 +1748,19 @@ async fn command_create(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value 
 /// phase 2): a touch on the own user's enrolled key (`egress:external`: no
 /// PIN; the command reaches the real system) when one is enrolled, else
 /// none, and then its approval is a workflow aid, not a boundary
-/// ([`WORKFLOW_AID`]). Locked mode: none (its approvers re-authenticate).
+/// ([`WORKFLOW_AID`]). A touch store that cannot be read, or a lookup that
+/// fails, counts as a key: the touch is required and the approval is
+/// refused visibly, never let through without one (fail closed). Locked
+/// mode: none (its approvers re-authenticate).
 async fn personal_command_class(ctx: &Arc<Ctx>, peer: &PeerCred) -> Option<&'static str> {
     if ctx.mode != crate::ops::Mode::Personal {
         return None;
     }
     let c = Arc::clone(ctx);
     let uid = peer.uid;
-    let enrolled = tokio::task::spawn_blocking(move || !c.touch.credentials_of(uid).is_empty())
+    let enrolled = tokio::task::spawn_blocking(move || {
+        c.touch.is_unreadable() || !c.touch.credentials_of(uid).is_empty()
+    })
         .await
         // Cannot tell: ask for the touch (an approval then needs one).
         .unwrap_or(true);
@@ -4130,5 +4135,25 @@ pub(crate) mod touch_tests {
         decide_with(&w.ctx, OWN, rid, "reject", None).await;
         let rec = approval_records(&w, rid, "rejected").remove(0);
         assert!(rec.get("assurance").is_none(), "{rec}");
+    }
+
+    /// An unreadable touch store is never "no key": the personal command
+    /// request needs the touch, and an approval without one is refused.
+    #[tokio::test]
+    async fn personal_unreadable_touch_store_requires_the_touch() {
+        let mut w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let td = tempfile::tempdir().unwrap();
+        let _ = crate::touch::TouchState::open(td.path());
+        std::fs::write(td.path().join("state/touch/credentials.json"), "{").unwrap();
+        let (bad, why) = crate::touch::TouchState::open(td.path());
+        assert!(why.is_some() && bad.is_unreadable());
+        Arc::get_mut(&mut w.ctx).unwrap().touch = Arc::new(bad);
+        let rid = create_command(&w).await;
+        let r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(r.touch_class.as_deref(), Some("egress:external"));
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(refused_rule(&v), "touch_unavailable");
+        assert_eq!(state(&w, rid), State::Pending);
+        assert!(approval_records(&w, rid, "approved").is_empty());
     }
 }

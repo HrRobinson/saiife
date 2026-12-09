@@ -719,7 +719,11 @@ fn dev_ask_parks_and_approves_through_the_pipe() {
         .unwrap();
     let o = b.run_cli(&["approve", &id.to_string()]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-    assert!(err(&o).contains("workflow aid, not a boundary"), "{}", err(&o));
+    assert!(
+        err(&o).contains("workflow aid, not a boundary"),
+        "{}",
+        err(&o)
+    );
     let approved: Vec<Value> = b
         .records()
         .into_iter()

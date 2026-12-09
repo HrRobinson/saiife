@@ -133,7 +133,10 @@ fn unreachable(t: &Target, e: &ClientError) -> String {
 fn failed(t: &Target, e: &ClientError) -> String {
     match e {
         ClientError::Refused { message, .. } => {
-            format!("the personal broker refused it: {}", crate::text::sanitize(message))
+            format!(
+                "the personal broker refused it: {}",
+                crate::text::sanitize(message)
+            )
         }
         other => unreachable(t, other),
     }

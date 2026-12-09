@@ -154,7 +154,8 @@ pub fn run(
                 Err(code) => return code,
             };
             let audit = audit;
-            let park_config = system_config.map_or_else(crate::broker::system_config, Path::to_path_buf);
+            let park_config =
+                system_config.map_or_else(crate::broker::system_config, Path::to_path_buf);
             let park = |c: &crate::dev_park::Call| crate::dev_park::park(c, &park_config);
             // Built inside `decide`'s unwind guard: a panic while reading
             // the project config, building the engine or hashing the policy
@@ -300,8 +301,7 @@ const NOT_SET_UP: &str = "not parked: start the personal broker once: saiife dae
 const ONLY_SHELL: &str = "only shell commands can be approved";
 /// Why an ask rule's deny was not parked when the record would not show the
 /// exact command: what an approver saw would not be what runs.
-const CANNOT_APPROVE: &str =
-    "cannot be approved: the command contains masked or overlong content";
+const CANNOT_APPROVE: &str = "cannot be approved: the command contains masked or overlong content";
 /// The answer when this user already has the most pending requests.
 const TOO_MANY_PENDING: &str =
     "Too many pending approval requests (20); ask an approver to decide the open ones.";
@@ -350,10 +350,11 @@ fn ask_hit(
     let id = engine.rule_id(pack, pattern)?;
     let key = format!("{pack}/{id}");
     match dev() {
-        Ok(list) if list.contains(&key) => eval::askable(engine, command, dialects, pack, id, &list)
-            .then(|| AskHit::Park {
+        Ok(list) if list.contains(&key) => {
+            eval::askable(engine, command, dialects, pack, id, &list).then(|| AskHit::Park {
                 rule_id: id.to_string(),
-            }),
+            })
+        }
         Ok(_) if user_ask.contains(&key) => Some(AskHit::Note(NOT_SET_UP.into())),
         _ => None,
     }
@@ -727,7 +728,10 @@ fn asked(
             .via_inline
             .map(|i| format!(" (inline: {i})"))
             .unwrap_or_default();
-        deny_out(hook_exit, &format!("BLOCKED by {}: {reason}{where_}", d.pack))
+        deny_out(
+            hook_exit,
+            &format!("BLOCKED by {}: {reason}{where_}", d.pack),
+        )
     };
     let rule_id = match hit {
         AskHit::Note(n) => return plain(&n),
@@ -1394,14 +1398,17 @@ reason = "drops the thing"
             })
         );
         // Another rule denies the same line too: a plain deny.
-        assert_eq!(
-            hit("zz asked; zz plain", vec!["user.t/asked".into()]),
-            None
-        );
+        assert_eq!(hit("zz asked; zz plain", vec!["user.t/asked".into()]), None);
         // A developer config that does not load: a plain deny.
         let d = a.engine.evaluate("zz asked");
         assert_eq!(
-            ask_hit(&a.engine, ("zz asked", posix), &d, &[], || Err("bad".into())),
+            ask_hit(
+                &a.engine,
+                ("zz asked", posix),
+                &d,
+                &[],
+                || Err("bad".into())
+            ),
             None
         );
     }
@@ -1454,7 +1461,10 @@ reason = "drops the thing"
         let (code, recs, _) = run_asked("zz asked", park_hit(), Ok(Parked::Pending(8)));
         assert_eq!(code, ExitCode::from(2));
         assert_eq!(recs[0].decision, DecisionKind::Ask);
-        assert_eq!(recs[0].reason.as_deref(), Some("needs approval: request #8"));
+        assert_eq!(
+            recs[0].reason.as_deref(),
+            Some("needs approval: request #8")
+        );
         let (code, recs, _) = run_asked("zz asked", park_hit(), Ok(Parked::TooMany));
         assert_eq!(code, ExitCode::from(2));
         assert_eq!(recs[0].decision, DecisionKind::Deny);
@@ -1472,10 +1482,14 @@ reason = "drops the thing"
             Some("r (needs approval; not parked: broker down)")
         );
         // Masked (a token-shaped value) or overlong: never sent to the broker.
-        let secret = format!("zz asked {}", concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789"));
+        let secret = format!(
+            "zz asked {}",
+            concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789")
+        );
         let long = format!("zz asked {}", "x".repeat(5000));
         for cmd in [secret.as_str(), long.as_str()] {
-            let (code, recs, calls) = run_asked(cmd, park_hit(), Ok(crate::dev_park::Parked::Granted(1)));
+            let (code, recs, calls) =
+                run_asked(cmd, park_hit(), Ok(crate::dev_park::Parked::Granted(1)));
             assert_eq!((code, calls), (ExitCode::from(2), 0), "{cmd}");
             assert_eq!(recs[0].decision, DecisionKind::Deny);
             assert!(recs[0].reason.as_deref().unwrap().contains(CANNOT_APPROVE));
