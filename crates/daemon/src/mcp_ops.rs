@@ -8,7 +8,8 @@
 //! 1. identify (`api_ops::identify`); 2. the disk gate; 3. lockdown;
 //! 4. scope: it must list `mcp:<name>` (`no_scope`);
 //! 5. resolve: the tool must be in the server's current `tools/list`,
-//!    compared byte for byte (`unknown_operation`);
+//!    compared byte for byte (`unknown_operation`), and be the exact
+//!    definition pinned for it (`tool_unpinned`, see [`crate::mcp_pins`]);
 //! 6. validate: the arguments are the JSON text of an object, at most
 //!    256 KiB, parsed refusing duplicate keys (`bad_param`);
 //! 7. decide: [`decide_tool`] with the project overlay (it only tightens:
@@ -606,6 +607,14 @@ async fn steps(
     let Some(tool) = listed.iter().find(|t| t.name == call.tool) else {
         return denied("unknown_operation");
     };
+    // Pinned: only the exact definition a person trusted (first sight or
+    // approved) is called; a new or changed tool, or a name listed twice,
+    // is withheld until approved (`saiife mcp pins`).
+    let (allowed, events) = ctx.mcp_pins.observe(&call.server, &listed);
+    crate::mcp_pins_ops::record_events(ctx, events).await;
+    if !allowed.permits(tool) {
+        return denied(crate::mcp_pins::TOOL_UNPINNED);
+    }
     let kind = match tool_kind(cfg, &tool.name) {
         "read" => OpKind::Read,
         _ => OpKind::Write,
@@ -820,7 +829,10 @@ pub fn mcp_record(
         McpOutcome::Denied { rule } => (
             DecisionKind::Deny,
             Some(rule.clone()),
-            deny_reason(rule).map(str::to_string),
+            deny_reason(rule)
+                .or((rule == crate::mcp_pins::TOOL_UNPINNED)
+                    .then_some(crate::mcp_pins::TOOL_UNPINNED_REASON))
+                .map(str::to_string),
             None,
         ),
         McpOutcome::PolicyMoved => (
@@ -1080,8 +1092,17 @@ pub(crate) async fn servers_for(
         let (Some(cfg), Some(listed)) = (snap.config.mcp.get(name), tools.tools(name)) else {
             continue;
         };
+        let (allowed, events) = ctx.mcp_pins.observe(name, &listed);
+        crate::mcp_pins_ops::record_events(ctx, events).await;
         let mut items = Vec::new();
+        let mut withheld = 0usize;
         for t in listed.iter() {
+            // Only pinned definitions are shown: a new or changed text
+            // never reaches the agent before a person approved it.
+            if !allowed.permits(t) {
+                withheld += 1;
+                continue;
+            }
             let action = match decide_tool(cfg, overlays.get(name), snap.mode, &t.name) {
                 Verdict::Allow => "allow",
                 Verdict::Ask => "ask",
@@ -1100,7 +1121,11 @@ pub(crate) async fn servers_for(
             o.insert("action".into(), action.into());
             items.push(Value::Object(o));
         }
-        out.push(json!({"name": name, "tools": items}));
+        let mut o = json!({"name": name, "tools": items});
+        if withheld > 0 {
+            o["withheld"] = withheld.into();
+        }
+        out.push(o);
     }
     out
 }

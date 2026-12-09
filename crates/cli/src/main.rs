@@ -71,6 +71,7 @@ mod import_cmd;
 mod init_cmd;
 mod lockdown_cmd;
 mod mcp_cmd;
+mod mcp_pins_cmd;
 #[cfg(target_os = "linux")]
 mod mcp_spawn;
 mod next_step;

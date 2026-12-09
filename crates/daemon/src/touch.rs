@@ -58,6 +58,8 @@ pub enum IssueKey {
     Push(u64),
     /// A Data Shield touch (plan 48 T3): `blind.touch.begin`'s request id.
     Blind(u64),
+    /// An MCP tool pin approve or forget (`mcp.pins begin`), per uid.
+    McpPin(u32),
 }
 
 /// One live challenge.
