@@ -264,23 +264,40 @@ fn the_runner_resolves_through_the_directory() {
     assert_eq!(dir.name_of_sid(&me).as_deref(), Some(user.as_str()));
 }
 
-/// The tree's config with the loopback listener on a free port, a scope for the runner and
+/// The tree's config with the loopback listener on a port the daemon picks, a scope for the runner and
 /// `extra` (any earlier `[gateway]` and what followed it are replaced).
-fn with_tcp(t: &Tree, extra: &str) -> std::net::SocketAddr {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = free.local_addr().unwrap();
-    drop(free);
+fn with_tcp(t: &Tree, extra: &str) {
     let user = account::lookup_sid(&me()).unwrap();
     let text = std::fs::read_to_string(&t.config).unwrap();
     let base = text.split("[gateway]").next().unwrap();
+    // Port 0: the daemon takes a free port itself. A port picked here, freed and named in
+    // the config could be taken by anything else before the daemon binds it (Windows CI saw
+    // 10048, "address in use"); `gateway_addr` reads the one the daemon got.
     std::fs::write(
         &t.config,
         format!(
-            "{base}[gateway]\ntcp = \"{addr}\"\n[[scope]]\nname = \"s\"\nusers = [{user:?}]\nservices = []\n{extra}"
+            "{base}[gateway]\ntcp = \"127.0.0.1:0\"\n[[scope]]\nname = \"s\"\nusers = [{user:?}]\nservices = []\n{extra}"
         ),
     )
     .unwrap();
-    addr
+}
+
+/// The loopback listener's address, from `status`, once the daemon has bound it. On Windows
+/// the pipe answers before the listener is bound (the start binds TCP after the pipe is
+/// open), so a call right after `connect` could find nothing listening yet.
+fn gateway_addr(c: &mut Client) -> std::net::SocketAddr {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let s = call(c, "status", json!({}));
+        if let Some(a) = s["gateway_tcp"].as_str() {
+            return a.parse().unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the gateway's TCP listener never came up: {s:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// One HTTP/1.1 exchange with the loopback listener (W13): the status, the headers (names
@@ -385,9 +402,10 @@ fn records(dir: &Path, kind: &str) -> Vec<Value> {
 fn the_gateway_goes_by_the_token_over_tcp() {
     let t = tree();
     let pipe = pipe_name("tcp");
-    let addr = with_tcp(&t, "");
+    with_tcp(&t, "");
     let (tx, join) = start(&t, &pipe);
     let mut c = connect(&pipe);
+    let addr = gateway_addr(&mut c);
     let token = token_of(&mut c);
     let bearer = format!("Bearer {token}");
 
@@ -408,9 +426,10 @@ fn the_gateway_goes_by_the_token_over_tcp() {
 fn the_tcp_listener_answers_401_without_one_good_token() {
     let t = tree();
     let pipe = pipe_name("tcp-401");
-    let addr = with_tcp(&t, "");
+    with_tcp(&t, "");
     let (tx, join) = start(&t, &pipe);
     let mut c = connect(&pipe);
+    let addr = gateway_addr(&mut c);
     let tok = token_of(&mut c);
     let wrong = format!("Bearer {}", tok.replace("saiife_gw_", "saiife_gw_x"));
     let basic = format!("Basic {tok}");
@@ -459,9 +478,10 @@ fn the_tcp_listener_answers_401_without_one_good_token() {
 fn a_tcp_call_is_recorded_with_its_peer() {
     let t = tree();
     let pipe = pipe_name("tcp-peer");
-    let addr = with_tcp(&t, "");
+    with_tcp(&t, "");
     let (tx, join) = start(&t, &pipe);
     let mut c = connect(&pipe);
+    let addr = gateway_addr(&mut c);
     let tok = token_of(&mut c);
     let bearer = format!("Bearer {tok}");
     // No such service: denied, and recorded all the same.
@@ -509,20 +529,23 @@ fn an_expired_token_is_refused_after_a_restart() {
     };
 
     // Issued, and good.
-    let addr = with_tcp(&t, "");
+    with_tcp(&t, "");
     let pipe = pipe_name("expiry-1");
     let (tx, join) = start(&t, &pipe);
-    let tok = token_of(&mut connect(&pipe));
+    let mut c = connect(&pipe);
+    let addr = gateway_addr(&mut c);
+    let tok = token_of(&mut c);
+    drop(c);
     let bearer = format!("Bearer {tok}");
     assert_eq!(services(addr, &bearer).0, 200);
     tx.send(Control::Stop).unwrap();
     assert_eq!(join.join().unwrap(), 0);
 
     // Kept across a restart: the 401 below is the expiry, not a lost file.
-    let addr = with_tcp(&t, "");
+    with_tcp(&t, "");
     let pipe = pipe_name("expiry-2");
     let (tx, join) = start(&t, &pipe);
-    drop(connect(&pipe));
+    let addr = gateway_addr(&mut connect(&pipe));
     assert_eq!(services(addr, &bearer).0, 200);
     tx.send(Control::Stop).unwrap();
     assert_eq!(join.join().unwrap(), 0);
@@ -535,10 +558,10 @@ fn an_expired_token_is_refused_after_a_restart() {
     entries[0]["expires"] = json!(1);
     std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
 
-    let addr = with_tcp(&t, "");
+    with_tcp(&t, "");
     let pipe = pipe_name("expiry-3");
     let (tx, join) = start(&t, &pipe);
-    drop(connect(&pipe));
+    let addr = gateway_addr(&mut connect(&pipe));
     let (st, h, b) = services(addr, &bearer);
     assert_eq!(st, 401);
     assert_eq!(
