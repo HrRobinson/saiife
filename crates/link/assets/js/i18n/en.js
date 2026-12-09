@@ -142,6 +142,7 @@ export const MESSAGES = Object.freeze({
   "inbox.class.blind:loosen": "Make a column class less strict",
   "inbox.class.blind:approve": "Approve a method for reuse",
   "inbox.class.blind:name": "Send an unknown name",
+  "inbox.class.blind:show": "Show one hidden value of your own answer",
   "inbox.class.ask": "Approve a connector request",
 
   // Spawn

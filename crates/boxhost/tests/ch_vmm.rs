@@ -71,6 +71,29 @@ impl VmHooks for Rec {
     }
 }
 
+/// Writes an executable script without this process ever holding it open
+/// for writing. The tests run in parallel threads, and each spawns
+/// children: a child forked while a script was open for writing here
+/// keeps that descriptor until its own exec, and running the script in
+/// that window fails with ETXTBSY ("Text file busy", seen in CI from
+/// `create`'s qemu-img). A `sh` child writes it instead, and has exited
+/// (so closed it) before anything runs it.
+fn write_executable(path: &Path, body: &str) {
+    use std::io::Write;
+    let mut sh = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    sh.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+    assert!(
+        sh.wait().unwrap().success(),
+        "cannot write {}",
+        path.display()
+    );
+}
+
 struct World {
     root: PathBuf,
     /// The daemon's record dirs (R37): `VmSpec.dir` is `<records>/<id>`.
@@ -102,8 +125,7 @@ impl World {
             "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\" >> '{}/t/qemu-argv'; prev=$last; last=$a; done\necho qcow > \"$prev\"\n",
             root.display()
         );
-        std::fs::write(&qemu, script).unwrap();
-        std::fs::set_permissions(&qemu, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&qemu, &script);
         let q = qemu.clone();
         let tools = Tools::system(&root.join("v")).with_env(&move |k: &str| {
             (k == "SAIIFE_TOOL_QEMU_IMG").then(|| q.clone().into_os_string())

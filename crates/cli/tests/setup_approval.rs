@@ -1,6 +1,6 @@
 //! `saiife setup`'s `approval` step end to end (first-run spec, "The
-//! approval step (phase 1 …)"): without a reachable daemon or broker the
-//! machine falls to row 4 and is never told to enrol a key; against the
+//! approval step (phase 1 …)" and phase 2): without a reachable daemon or
+//! broker the machine is told how to try one approval and never to enrol a key; against the
 //! in-process locked daemon of tests/touch_cmd.rs a soft key that is not
 //! enrolled gets `saiife touch enrol`, and an enrolled one `saiife touch test`.
 
@@ -11,8 +11,10 @@ mod common;
 
 use common::{absent_system_config, stderr, stdout, Env};
 
-/// Row 4's line, as the step prints it.
-const ROW4: &str = "approvals for agent commands arrive with the personal broker; for now see what is blocked: saiife packs";
+/// The step's line without a person and without a running personal broker
+/// (first-run phase 2: the broker's flow replaced phase 1's row 4 wherever
+/// the personal broker is the machine's daemon).
+const ROW4: &str = "try one real approval: start the personal broker (saiife daemon --user), then run saiife setup in a terminal";
 
 /// The `  approval  ` line of setup's text output.
 fn approval_line(text: &str) -> &str {

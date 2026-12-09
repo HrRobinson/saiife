@@ -174,6 +174,13 @@ impl TouchState {
         )
     }
 
+    /// Whether the touch directory or its credentials could not be used:
+    /// there are then no credentials to see, which must never be read as
+    /// "no key enrolled" (fail closed).
+    pub fn is_unreadable(&self) -> bool {
+        self.unreadable.is_some()
+    }
+
     pub fn instance_id(&self) -> [u8; 16] {
         self.instance_id
     }
@@ -382,6 +389,7 @@ mod tests {
         std::fs::write(&f, "{").unwrap();
         let (t, why) = TouchState::open(d.path());
         assert!(why.is_some());
+        assert!(t.is_unreadable());
         assert!(t.credentials_of(1000).is_empty());
         let s = SoftAuthenticator::new_es256();
         assert!(t.add(s.credential(RP, 1000, "k")).is_err());
