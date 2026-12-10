@@ -10,6 +10,7 @@
 pub mod diff;
 pub mod error;
 pub mod lookup;
+pub mod personal;
 pub mod recovery;
 pub mod rp;
 pub mod state;

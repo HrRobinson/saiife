@@ -25,6 +25,7 @@ const CLASSES = new Set([
   "blind:name",
   "blind:show",
   "ask",
+  "rules_loosen",
 ]);
 
 // A touch class as words; an unknown class is shown as it came (the view escapes it).
