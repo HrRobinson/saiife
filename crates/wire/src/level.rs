@@ -166,6 +166,7 @@ const IPC_OPS: &[&str] = &[
     "workspace.hub.outbox",
     "workspace.hub.release",
     "workspace.hub.released",
+    "workspace.hub.rules",
     "workspace.pair.begin",
     "workspace.pair.confirm",
     "workspace.pair.finish",

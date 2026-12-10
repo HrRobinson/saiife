@@ -161,6 +161,24 @@
 //!   other shape (a float, a string, a missing or extra key) is dropped like
 //!   any message that names no session.
 //!
+//! Account rules (account rules R3, contract 2026-12-09 sections 2.2 to
+//! 2.5; additive, still protocol v1: a hub that does not know them drops
+//! them, as they name no session). Link stays dumb: the daemon parses,
+//! verifies and signs.
+//! - hub → link: a JSON object whose `t` is one of
+//!   `saiife_wire::rules::RULES_TYPES` (`rules`, `rules_ack_ok`,
+//!   `rules_drafts`, `rules_draft`, `rules_submitted`, `rules_refused`), at
+//!   most [`RULES_MAX_BYTES`]: passed to the daemon as is
+//!   (`workspace.hub.rules {msg}`), in order, never blocking the
+//!   connection (at most [`RULES_QUEUE`] waiting; more are dropped with a
+//!   warning). Link checks nothing else; any other `rules_*` type, or a
+//!   longer text, is dropped like any message that names no session.
+//! - link → hub: the outbox poll hands over `rules: [{id, msg}]`; each
+//!   `msg` (an object whose `t` starts with `rules_`, e.g. a signed
+//!   `rules_ack` or `rules_want`) is sent as is (never re-serialised), once
+//!   per id per connection, after the release and claims and before the
+//!   activity batch. A malformed entry is skipped.
+//!
 //! Keepalive: a ping every `ws::PING_INTERVAL`; the connection is dropped
 //! as soon as no pong came for `ws::PONG_TIMEOUT` (a deadline, not checked
 //! only on the ping tick), on any WebSocket error, or when the hub closes,
@@ -173,9 +191,11 @@ use crate::{Daemon, HubConfig, HubOpts, LinkError, Rate};
 use rustls::pki_types::ServerName;
 use saiife_ipc::msg::{
     OP_WORKSPACE_FRAME, OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_EVENTS, OP_WORKSPACE_HUB_OUTBOX,
-    OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE,
+    OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_HUB_RULES, OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN,
+    OP_WORKSPACE_WAKE,
 };
 use saiife_wire::b64;
+use saiife_wire::rules::RULES_TYPES;
 use saiife_wire::seal::{hub_hello_msg, Channel, MachineHandshake};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -215,6 +235,10 @@ pub const OUTBOX_POLL: Duration = Duration::from_secs(2);
 pub const RELEASED_MSG: &str = r#"{"t":"released"}"#;
 /// `events_later`'s `after`, in seconds (contract 2026-12-09 §1.2).
 const EVENTS_LATER_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
+/// The longest account-rules text from the hub passed to the daemon.
+pub const RULES_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Account-rules texts from the hub waiting for the daemon.
+pub const RULES_QUEUE: usize = 16;
 /// A write to the hub that takes longer drops the connection.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Answers of all sessions waiting to be written.
@@ -613,6 +637,8 @@ enum HubMsg {
     EventsOk(u64),
     /// `{"t":"events_later","after":N}`: resend the batch after `N` s.
     EventsLater(u64),
+    /// An account-rules message (`t` in `RULES_TYPES`), the whole text.
+    Rules(String),
 }
 
 /// `Err(Some(S))`: not a valid message, but it names session `S`.
@@ -621,6 +647,14 @@ fn parse_hub(s: &str) -> Result<HubMsg, Option<String>> {
         return Err(None);
     };
     let t = m.get("t").and_then(Value::as_str);
+    // Account rules: before the session path (a rules message never names
+    // one). The daemon parses it strictly; link checks the type and size.
+    if t.is_some_and(|t| RULES_TYPES.contains(&t)) {
+        if s.len() <= RULES_MAX_BYTES {
+            return Ok(HubMsg::Rules(s.to_string()));
+        }
+        return Err(None);
+    }
     if m.len() == 1 && t == Some("released") {
         return Ok(HubMsg::Released);
     }
@@ -727,6 +761,9 @@ async fn serve(
     // The (batch id, `to`) of the activity batch sent last on this
     // connection, for the hub's `events_ok` / `events_later`.
     let events_sent: Arc<Mutex<Option<(u64, u64)>>> = Arc::new(Mutex::new(None));
+    // Account-rules texts for the daemon, in order, without blocking.
+    let (rules_tx, rules_rx) = mpsc::channel::<String>(RULES_QUEUE);
+    let _rules = AbortOnDrop(tokio::spawn(pass_rules(daemon.clone(), rules_rx)));
     let _outbox = AbortOnDrop(tokio::spawn(poll_outbox(
         daemon.clone(),
         nonce,
@@ -831,6 +868,15 @@ async fn serve(
                     let sent = events_sent.lock().ok().and_then(|g| *g);
                     if let Some((batch, key, n)) = events_report(sent, &m) {
                         report_events(daemon, batch, key, n);
+                    }
+                    Ok(())
+                }
+                Ok(HubMsg::Rules(text)) => {
+                    if rules_tx.try_send(text).is_err() {
+                        eprintln!(
+                            "saiife: warning: workspace hub: an account-rules message was \
+                             dropped (the daemon is behind)"
+                        );
                     }
                     Ok(())
                 }
@@ -949,6 +995,23 @@ fn report_events(daemon: &Daemon, batch: u64, key: &'static str, n: u64) {
     });
 }
 
+/// Passes the hub's account-rules texts to the daemon one at a time, in
+/// the order they came (`workspace.hub.rules {msg}`). A refusal (an older
+/// daemon, a malformed message) is one warning; nothing is retried.
+async fn pass_rules(daemon: Daemon, mut rx: mpsc::Receiver<String>) {
+    while let Some(text) = rx.recv().await {
+        let mut a = Map::new();
+        a.insert("msg".into(), text.into());
+        if let Err(e) = daemon.call(OP_WORKSPACE_HUB_RULES, a).await {
+            eprintln!(
+                "saiife: warning: workspace hub: an account-rules message could not be \
+                 passed to the daemon: {}",
+                daemon_err(e)
+            );
+        }
+    }
+}
+
 /// What the outbox poller shares with its connection: the id of the
 /// release and the (batch id, `to`) of the activity batch sent last.
 struct Sent {
@@ -965,10 +1028,11 @@ struct EventsSent {
     last: Option<(u64, u64)>,
 }
 
-/// Asks the daemon every `every` for claims, a release and an activity
-/// batch to send on this connection (`workspace.hub.outbox`, signed over
-/// its `nonce`), and queues each once per connection: a claim per
-/// (session, offer), a release per release id, a batch per batch id. The
+/// Asks the daemon every `every` for claims, a release, account-rules
+/// texts and an activity batch to send on this connection
+/// (`workspace.hub.outbox`, signed over its `nonce`), and queues each once
+/// per connection: a claim per (session, offer), a release per release id,
+/// a rules text per id, a batch per batch id. The
 /// id of the release sent last goes to `shared.release_id`, for the hub's
 /// `released`; the batch sent last to `shared.events`, for `events_ok` and
 /// `events_later`. A daemon that does not answer sends nothing.
@@ -984,6 +1048,7 @@ async fn poll_outbox(
     let mut sent: HashSet<(String, String)> = HashSet::new();
     let mut release_sent: Option<String> = None;
     let mut events_sent = EventsSent::default();
+    let mut rules_sent: HashSet<u64> = HashSet::new();
     loop {
         tick.tick().await;
         let mut a = Map::new();
@@ -995,6 +1060,7 @@ async fn poll_outbox(
         if let Ok(mut g) = shared.release_id.lock() {
             g.clone_from(&release_sent);
         }
+        msgs.extend(outbox_rules(&ans, &mut rules_sent));
         if let Some(msg) = outbox_events(&ans, &mut events_sent) {
             // Noted before it is queued: an answer cannot outrun it.
             if let Ok(mut g) = shared.events.lock() {
@@ -1048,6 +1114,39 @@ fn outbox_messages(
                     .to_string(),
             );
         }
+    }
+    v
+}
+
+/// The outbox's account-rules texts (`rules: [{id, msg}]`) not sent on this
+/// connection yet, as is (never re-serialised), in the outbox's order. An
+/// entry without an integer `id`, or whose `msg` is not a JSON object with
+/// a `t` starting `rules_`, is skipped.
+fn outbox_rules(ans: &Map<String, Value>, sent: &mut HashSet<u64>) -> Vec<String> {
+    let mut v = Vec::new();
+    let list = ans.get("rules").and_then(Value::as_array);
+    for r in list.into_iter().flatten() {
+        let (Some(id), Some(msg)) = (
+            r.get("id").and_then(Value::as_u64),
+            r.get("msg").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if sent.contains(&id) {
+            continue;
+        }
+        let Ok(Value::Object(m)) = serde_json::from_str::<Value>(msg) else {
+            continue;
+        };
+        if !m
+            .get("t")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with("rules_"))
+        {
+            continue;
+        }
+        sent.insert(id);
+        v.push(msg.to_string());
     }
     v
 }
@@ -1480,6 +1579,103 @@ mod tests {
             Some(msg(12).as_str())
         );
         assert_eq!(go(ans(ev(2, 12)), &mut s2), None);
+    }
+
+    #[test]
+    fn rules_messages_are_classified_before_sessions() {
+        // Every account-rules type goes to the daemon as the whole text.
+        for t in RULES_TYPES {
+            let text = format!(r#"{{"t":"{t}","x":[1,2],"y":"z"}}"#);
+            assert!(
+                matches!(parse_hub(&text), Ok(HubMsg::Rules(ref m)) if *m == text),
+                "{t}"
+            );
+        }
+        // Link stays dumb: odd key sets still go (the daemon parses).
+        assert!(matches!(
+            parse_hub(r#"{"t":"rules"}"#),
+            Ok(HubMsg::Rules(_))
+        ));
+        // Up to the limit, byte for byte; one more byte is dropped.
+        let pad = |n: usize| {
+            let head = r#"{"t":"rules","p":""#;
+            let tail = r#""}"#;
+            format!("{head}{}{tail}", "a".repeat(n - head.len() - tail.len()))
+        };
+        let at = pad(RULES_MAX_BYTES);
+        assert_eq!(at.len(), RULES_MAX_BYTES);
+        assert!(matches!(parse_hub(&at), Ok(HubMsg::Rules(ref m)) if *m == at));
+        assert!(matches!(parse_hub(&pad(RULES_MAX_BYTES + 1)), Err(None)));
+    }
+
+    #[test]
+    fn unknown_rules_type_dropped() {
+        for bad in [
+            r#"{"t":"rules_ack"}"#,
+            r#"{"t":"rules_want","head":1}"#,
+            r#"{"t":"rules_x"}"#,
+            r#"{"t":"Rules"}"#,
+            r#"{"t":"rules "}"#,
+            r#"{"t":["rules"]}"#,
+            r#"["rules"]"#,
+            r#""rules""#,
+        ] {
+            assert!(matches!(parse_hub(bad), Err(None)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn outbox_rules_go_once_per_connection() {
+        let ack = |seq: u64| {
+            format!(
+                r#"{{"t":"rules_ack","chain":"sha256:ab","seq":{seq},"outcome":"applied","sig":"SIG"}}"#
+            )
+        };
+        let want = r#"{"t":"rules_want", "head":3}"#.to_string();
+        let ans =
+            |rules: Value| json!({"claims": [], "release": null, "events": null, "rules": rules});
+        let go = |a: Value, s: &mut HashSet<u64>| outbox_rules(a.as_object().unwrap(), s);
+        let mut s = HashSet::new();
+        // Nothing pending: nothing sent.
+        assert!(go(json!({"claims": []}), &mut s).is_empty());
+        assert!(go(ans(Value::Null), &mut s).is_empty());
+        assert!(go(ans(json!([])), &mut s).is_empty());
+        // Sent byte for byte (the odd space survives), in order.
+        let two = json!([{"id": 1, "msg": want}, {"id": 2, "msg": ack(4)}]);
+        assert_eq!(go(ans(two.clone()), &mut s), vec![want.clone(), ack(4)]);
+        // The same ids again (fresh signatures from the next poll): not sent.
+        assert!(go(ans(two), &mut s).is_empty());
+        assert!(go(ans(json!([{"id": 2, "msg": ack(5)}])), &mut s).is_empty());
+        // A new id goes, the old ones stay quiet.
+        let three = json!([{"id": 1, "msg": want}, {"id": 3, "msg": ack(5)}]);
+        assert_eq!(go(ans(three), &mut s), vec![ack(5)]);
+        // Malformed entries are skipped (and not noted), good ones still go.
+        let mixed = json!([
+            {"msg": ack(6)},
+            {"id": 4.0, "msg": ack(6)},
+            {"id": -4, "msg": ack(6)},
+            {"id": "4", "msg": ack(6)},
+            {"id": 4, "msg": 5},
+            {"id": 4, "msg": "nope"},
+            {"id": 4, "msg": r#"["rules_ack"]"#},
+            {"id": 4, "msg": r#"{"t":"events","to":1}"#},
+            {"id": 4, "msg": r#"{"t":"rules"}"#},
+            {"id": 4, "msg": r#"{"seq":1}"#},
+            "x",
+            {"id": 5, "msg": ack(7)},
+        ]);
+        assert_eq!(go(ans(mixed), &mut s), vec![ack(7)]);
+        assert_eq!(
+            go(ans(json!([{"id": 4, "msg": ack(6)}])), &mut s),
+            vec![ack(6)]
+        );
+        // Not a list: nothing.
+        assert!(go(ans(json!({"id": 9, "msg": ack(9)})), &mut s).is_empty());
+        // A new connection (fresh state) sends id 1 again, once.
+        let mut s2 = HashSet::new();
+        let one = json!([{"id": 1, "msg": want}]);
+        assert_eq!(go(ans(one.clone()), &mut s2), vec![want.clone()]);
+        assert!(go(ans(one), &mut s2).is_empty());
     }
 
     #[test]

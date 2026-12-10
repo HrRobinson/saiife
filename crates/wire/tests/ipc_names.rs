@@ -49,6 +49,7 @@ fn machine_side_workspace_ops_are_machine_only() {
         OP_WORKSPACE_HUB_RELEASED,
         OP_WORKSPACE_HUB_RELEASE,
         OP_WORKSPACE_HUB_EVENTS,
+        OP_WORKSPACE_HUB_RULES,
     ] {
         assert_eq!(level_for(op), Some(Level::MachineOnly), "{op}");
     }

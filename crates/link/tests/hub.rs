@@ -1436,3 +1436,101 @@ async fn no_events_without_a_paired_device() {
     quiet_for(&mut c, Duration::from_millis(200)).await;
     assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
 }
+
+// ---- account rules (R3 Task 5) ----------------------------------------------------------
+
+/// A `link.sock` in a dir of its own that forwards each connection to
+/// `w`'s and keeps a copy of every byte link sent to the daemon.
+async fn recording_link_sock(w: &World) -> (tempfile::TempDir, Arc<Mutex<Vec<u8>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = common::scratch();
+    let l = tokio::net::UnixListener::bind(dir.path().join(LINK_SOCKET_NAME)).unwrap();
+    let real = w.run.join(LINK_SOCKET_NAME);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tee = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((a, _)) = l.accept().await {
+            let real = real.clone();
+            let tee = Arc::clone(&tee);
+            tokio::spawn(async move {
+                let Ok(b) = tokio::net::UnixStream::connect(&real).await else {
+                    return;
+                };
+                let (mut ar, mut aw) = a.into_split();
+                let (mut br, mut bw) = b.into_split();
+                let up = async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n) = ar.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        tee.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if bw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = bw.shutdown().await;
+                };
+                let down = async move {
+                    let _ = tokio::io::copy(&mut br, &mut aw).await;
+                };
+                tokio::join!(up, down);
+            });
+        }
+    });
+    (dir, seen)
+}
+
+/// Where `needle` first occurs in `hay`.
+fn find(hay: &[u8], needle: &str) -> Option<usize> {
+    hay.windows(needle.len())
+        .position(|w| w == needle.as_bytes())
+}
+
+/// Every account-rules type from the hub reaches the daemon as
+/// `workspace.hub.rules`, whole and in order; an unknown `rules_*` type
+/// does not. Whatever the daemon answers (before Task 7: a refusal), the
+/// link sends nothing back and stays up.
+#[tokio::test]
+async fn rules_text_is_passed_to_the_daemon() {
+    let w = world().await;
+    let (sock, seen) = recording_link_sock(&w).await;
+    let ca = ca();
+    let mut hub = FakeHub::start(&ca).await;
+    let daemon = Daemon::new(sock.path().to_path_buf(), me());
+    tokio::spawn(hub::run(hub.config(&ca.roots, claim_opts()), daemon));
+    let mut c = hub.next().await;
+    let types = [
+        "rules",
+        "rules_ack_ok",
+        "rules_drafts",
+        "rules_draft",
+        "rules_submitted",
+        "rules_refused",
+    ];
+    for (i, t) in types.iter().enumerate() {
+        c.send(json!({"t": t, "mark": format!("zqrules{i}")})).await;
+    }
+    c.send(json!({"t": "rules_x", "mark": "zqdropped"})).await;
+    c.send(json!({"t": "rules_ack", "mark": "zqdropped"})).await;
+    // All six arrive, in the order the hub sent them.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let got = seen.lock().unwrap().clone();
+        if find(&got, "zqrules5").is_some() {
+            let at: Vec<usize> = (0..types.len())
+                .map(|i| find(&got, &format!("zqrules{i}")).expect("missing"))
+                .collect();
+            assert!(at.windows(2).all(|p| p[0] < p[1]), "out of order: {at:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the daemon got no rules text");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Nothing back to the hub, and the same connection stays.
+    quiet_for(&mut c, Duration::from_millis(300)).await;
+    let got = seen.lock().unwrap().clone();
+    assert!(find(&got, "workspace.hub.rules").is_some());
+    assert_eq!(find(&got, "zqdropped"), None);
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}

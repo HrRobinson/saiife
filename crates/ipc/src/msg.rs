@@ -279,8 +279,12 @@ pub const OP_WORKSPACE_WAKE: &str = "workspace.wake";
 /// is the pending activity batch, `{id: u64, msg:
 /// string}` with `msg` the whole `events` text to send (signed with
 /// `EVENTS_DOMAIN` over `events_msg(nonce, machine_id, items, from, to)`),
-/// or null; report the hub's answer with [`OP_WORKSPACE_HUB_EVENTS`]. The
-/// same peers as a `hub_hello` sign. Never recorded.
+/// or null; report the hub's answer with [`OP_WORKSPACE_HUB_EVENTS`].
+/// `rules` (account rules R3; absent or empty when there is nothing to
+/// send) is a list of `{id: u64, msg: string}`, each `msg` a whole `rules_*`
+/// link text (contract 2026-12-09 sections 2.2-2.5) that link sends as is,
+/// once per id per connection. The same peers as a `hub_hello` sign. Never
+/// recorded.
 pub const OP_WORKSPACE_HUB_OUTBOX: &str = "workspace.hub.outbox";
 /// link.sock only: the hub confirmed the release (`{"t":"released"}`).
 /// `{release: release_id}` -> `{}`. The same peers as
@@ -294,6 +298,12 @@ pub const OP_WORKSPACE_HUB_RELEASED: &str = "workspace.hub.released";
 /// (else `forbidden`); an answer for another batch than the pending one is
 /// ignored.
 pub const OP_WORKSPACE_HUB_EVENTS: &str = "workspace.hub.events";
+/// link.sock only: an account-rules message from the hub (account rules
+/// R3: `t` one of `saiife_wire::rules::RULES_TYPES`), passed on by link as
+/// is. `{msg: string}` (the whole hub text, at most 2 MiB) -> `{}`. Link
+/// checks only that `msg` is a JSON object with such a `t`; the daemon
+/// parses it strictly and drops what does not fit. Never recorded.
+pub const OP_WORKSPACE_HUB_RULES: &str = "workspace.hub.rules";
 /// Control socket: give up this machine's hub claim (`saiife workspace hub
 /// release`). `{}` -> `{released: bool}` once the hub confirmed it (true) or
 /// after about 30 s without a confirmation (false; the release stays queued
@@ -441,6 +451,7 @@ pub const LINK_OPS: &[&str] = &[
     OP_WORKSPACE_HUB_OUTBOX,
     OP_WORKSPACE_HUB_RELEASED,
     OP_WORKSPACE_HUB_EVENTS,
+    OP_WORKSPACE_HUB_RULES,
 ];
 
 /// Largest `rec` that `audit.append` takes, as compact JSON
@@ -626,7 +637,7 @@ mod tests {
 
     #[test]
     fn link_ops_are_few() {
-        assert_eq!(LINK_OPS.len(), 9);
+        assert_eq!(LINK_OPS.len(), 10);
         assert!(!LINK_OPS.contains(&OP_WORKSPACE_HUB_RELEASE));
         for op in LINK_OPS {
             assert!(
