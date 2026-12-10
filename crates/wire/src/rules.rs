@@ -142,7 +142,9 @@ pub fn want_text(chain: Option<&str>, have: Option<u64>) -> Result<String, WireE
         (Some(c), Some(h)) if is_chain_id(c) && h <= MAX_SAFE => {}
         _ => return Err(bad("rules_want: chain and have are both set or both null")),
     }
-    Ok(json!({"t": "rules_want", "chain": chain, "have": have}).to_string())
+    // Keys in sorted order: the same text whether or not another crate
+    // turns on serde_json's `preserve_order`.
+    Ok(json!({"chain": chain, "have": have, "t": "rules_want"}).to_string())
 }
 
 /// `{"t":"rules_ack",…}` with `sig_b64u` the 64-byte signature.
@@ -158,9 +160,10 @@ pub fn ack_text(
         return Err(bad("rules_ack is not one the hub accepts"));
     }
     b64::dec_n::<64>(sig_b64u)?;
+    // Keys in sorted order (see [`want_text`]).
     Ok(json!({
-        "t": "rules_ack", "chain": chain, "seq": seq, "outcome": outcome,
-        "pending_loosen": pending, "reason": reason, "sig": sig_b64u,
+        "chain": chain, "outcome": outcome, "pending_loosen": pending,
+        "reason": reason, "seq": seq, "sig": sig_b64u, "t": "rules_ack",
     })
     .to_string())
 }
@@ -175,7 +178,7 @@ pub fn draft_text(id: &str) -> Result<String, WireError> {
     if !is_uuid(id) {
         return Err(bad("draft id is a lowercase uuid"));
     }
-    Ok(json!({"t": "rules_draft", "id": id}).to_string())
+    Ok(json!({"id": id, "t": "rules_draft"}).to_string())
 }
 
 /// `{"t":"rules_submit",…}`: signed statement bytes, the bundle bytes when
@@ -195,9 +198,10 @@ pub fn submit_text(
     if !is_chain_id(hash) || draft.is_some_and(|d| !is_uuid(d)) {
         return Err(bad("hash or draft id shape"));
     }
+    // Keys in sorted order (see [`want_text`]).
     Ok(json!({
-        "t": "rules_submit", "statement": b64::enc(statement),
-        "bundle": bundle.map(b64::enc), "hash": hash, "draft": draft,
+        "bundle": bundle.map(b64::enc), "draft": draft, "hash": hash,
+        "statement": b64::enc(statement), "t": "rules_submit",
     })
     .to_string())
 }
