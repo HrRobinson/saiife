@@ -2177,7 +2177,19 @@ async fn serve(
                 }
             },
             event = events.next() => match event {
-                ServeEvent::Reload => { let _ = reload(&ctx).await; }
+                ServeEvent::Reload => {
+                    if reload(&ctx).await.is_ok() {
+                        // `[account_rules]` may have changed: the account
+                        // rules follow (in the background: a page may hold
+                        // the engine lock).
+                        let c = Arc::clone(&ctx);
+                        tokio::spawn(async move {
+                            if let Err(why) = c.account_rules.open(&c).await {
+                                eprintln!("saiife: warning: account rules: {why}");
+                            }
+                        });
+                    }
+                }
                 ServeEvent::Stop => break,
             },
             // Outside a stop the writer never ends on its own: without it

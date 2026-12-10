@@ -55,6 +55,21 @@ pub const ACK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// do not make each other's polls new connections.
 const RECENT_NONCES: usize = 8;
 
+/// How long a CLI request waits for the hub's answer.
+pub const REQUEST_WAIT: Duration = Duration::from_secs(20);
+/// How long a probe answer may serve an `enable`.
+pub const PROBE_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// A probe's `rules` answer, kept for `enable`.
+#[derive(Debug, Clone)]
+pub struct Probe {
+    pub org: String,
+    pub chain: Option<String>,
+    pub head: Option<u64>,
+    pub items: Vec<RulesItem>,
+    pub at: Instant,
+}
+
 /// What a CLI request (Task 8) waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
@@ -78,8 +93,13 @@ impl Wait {
     fn answered_by(self, m: &HubRules) -> bool {
         match (self, m) {
             (_, HubRules::Refused { op, .. }) => op == self.op(),
-            (Wait::Want, HubRules::Rules { .. })
-            | (Wait::Drafts, HubRules::Drafts { .. })
+            // A probe asks from the genesis: the answer has no chain or
+            // starts at seq 0 (not the answer to a held chain's want, nor
+            // the second chunk of a long page).
+            (Wait::Want, HubRules::Rules { chain, items, .. }) => {
+                chain.is_none() || items.first().and_then(|i| peek_seq(&i.0)) == Some(0)
+            }
+            (Wait::Drafts, HubRules::Drafts { .. })
             | (Wait::Draft, HubRules::Draft { .. })
             | (Wait::Submit, HubRules::Submitted { .. }) => true,
             _ => false,
@@ -159,14 +179,14 @@ impl Loader {
 
 /// The open account rules of a pinned chain.
 pub struct Engine {
-    store: Store,
+    pub(super) store: Store,
     /// The chain id (`[account_rules] chain`).
-    chain: String,
-    loader: Loader,
+    pub(super) chain: String,
+    pub(super) loader: Loader,
 }
 
 impl Engine {
-    fn head_seq(&self) -> u64 {
+    pub(super) fn head_seq(&self) -> u64 {
         self.store
             .chain
             .as_ref()
@@ -174,7 +194,7 @@ impl Engine {
     }
 
     /// The engine input from the files, classified against `local`.
-    fn input(&self, local: SystemConfig, loosen: Loosen) -> Result<Input, String> {
+    pub(super) fn input(&self, local: SystemConfig, loosen: Loosen) -> Result<Input, String> {
         let chain = self
             .store
             .chain
@@ -226,11 +246,23 @@ impl Engine {
 /// (touch = false: loosening items wait for the next statement or a local
 /// accept). The bool: `current.json` was written.
 pub fn prepare(loader: Loader) -> Result<(Option<Engine>, bool), String> {
+    prepare_keeping(loader).map(|(e, wrote, _)| (e, wrote))
+}
+
+/// `target.json` and `pending.json` as [`prepare`] found them.
+type Before = (
+    Option<(u64, Bundle)>,
+    Option<(u64, Vec<saiife_policy::account::Item>)>,
+);
+
+/// [`prepare`], also handing back what `target.json` and `pending.json`
+/// held before it rewrote them (so a failed reload can put them back).
+fn prepare_keeping(loader: Loader) -> Result<(Option<Engine>, bool, Before), String> {
     let Ok(local) = loader.local() else {
-        return Ok((None, false));
+        return Ok((None, false, (None, None)));
     };
     let Some(cfg) = local.account_rules.clone() else {
-        return Ok((None, false));
+        return Ok((None, false, (None, None)));
     };
     let store = Store::open(loader.rules_dir(), loader.mode == Mode::Locked)?;
     let restored = store.restore_backup()?;
@@ -240,8 +272,9 @@ pub fn prepare(loader: Loader) -> Result<(Option<Engine>, bool), String> {
              rules before it"
         );
     }
+    let before = (store.target.clone(), store.pending.clone());
     let Some(chain) = store.chain.as_ref() else {
-        return Ok((None, restored));
+        return Ok((None, restored, before));
     };
     if chain.head.org_id != cfg.chain {
         return Err(format!(
@@ -260,12 +293,12 @@ pub fn prepare(loader: Loader) -> Result<(Option<Engine>, bool), String> {
         .as_ref()
         .is_some_and(|(seq, _)| *seq != inp.applied_seq);
     if !lag {
-        return Ok((Some(e), restored));
+        return Ok((Some(e), restored, before));
     }
     let l = e.loader.clone();
     let step = engine::reapply(&mut inp, false, VERSION, &|b, s| l.compile(b, s));
     let Some((seq, b)) = &step.write else {
-        return Ok((Some(e), restored));
+        return Ok((Some(e), restored, before));
     };
     let io = |r: std::io::Result<()>| r.map_err(|x| format!("account rules: {x}"));
     // Kept until the policy loaded it ([`Engine::confirm_current`]); a
@@ -276,7 +309,7 @@ pub fn prepare(loader: Loader) -> Result<(Option<Engine>, bool), String> {
         io(e.store.save_target(*tseq, t))?;
         io(e.store.save_pending(*tseq, &step.pending))?;
     }
-    Ok((Some(e), true))
+    Ok((Some(e), true, before))
 }
 
 /// The machine key signing an ack message (`None`: it cannot).
@@ -311,7 +344,11 @@ struct Out {
 /// The account rules service in `Ctx`.
 pub struct Rules {
     out: Mutex<Out>,
-    engine: tokio::sync::Mutex<Option<Engine>>,
+    pub(super) engine: tokio::sync::Mutex<Option<Engine>>,
+    /// The last probe's `rules` answer (for `enable`).
+    probe: Mutex<Option<Probe>>,
+    /// How long a CLI request waits for the hub, in ms.
+    wait_ms: AtomicU64,
     next: AtomicU64,
     want_every: Duration,
     ack_every: Duration,
@@ -332,7 +369,7 @@ fn peek_seq(stmt: &[u8]) -> Option<u64> {
     v.get("statement")?.get("seq")?.as_u64()
 }
 
-fn compile_failed(advanced: bool) -> Step {
+pub(super) fn compile_failed(advanced: bool) -> Step {
     Step {
         advanced,
         outcome: Outcome::Rejected,
@@ -346,7 +383,7 @@ fn compile_failed(advanced: bool) -> Step {
 /// The `account_rules` record of one processed statement (AR-12). The
 /// statement seq is `rules_seq` and the chain `rules_chain`: `seq` and
 /// `chain` are the audit chain's own keys.
-fn step_record(ctx: &Ctx, chain: &str, seq: u64, step: &Step) -> Record {
+pub(super) fn step_record(ctx: &Ctx, chain: &str, seq: u64, step: &Step) -> Record {
     let action = match step.outcome {
         Outcome::Applied => "apply",
         Outcome::Partial => "partial",
@@ -371,7 +408,7 @@ fn step_record(ctx: &Ctx, chain: &str, seq: u64, step: &Step) -> Record {
 
 /// Writes `b` at `seq` as `current.json` and reloads the policy with it; on
 /// a failed reload the old `current.json` is back (and loaded again).
-async fn apply_write(
+pub(super) async fn apply_write(
     ctx: &Arc<Ctx>,
     fault: bool,
     store: &Store,
@@ -414,6 +451,8 @@ impl Rules {
         Rules {
             out: Mutex::default(),
             engine: tokio::sync::Mutex::new(None),
+            probe: Mutex::default(),
+            wait_ms: AtomicU64::new(REQUEST_WAIT.as_millis() as u64),
             next: AtomicU64::new(crate::activity::id_base()),
             want_every,
             ack_every,
@@ -422,7 +461,7 @@ impl Rules {
     }
 
     /// Test seam: the policy reload after the next `current.json` write
-    /// counts as failed (the rollback path).
+    /// (a page's or [`Rules::open`]'s) counts as failed (the rollback path).
     #[doc(hidden)]
     pub fn fail_next_reload(&self) {
         self.reload_fault.store(true, Ordering::SeqCst);
@@ -444,10 +483,16 @@ impl Rules {
     /// Takes `e` as the open account rules (`None`: off) and queues what
     /// the hub is owed: a want, and the ack it did not confirm.
     pub async fn install(&self, e: Option<Engine>) {
+        let mut eg = self.engine.lock().await;
+        self.set(&mut eg, e);
+    }
+
+    /// [`Rules::install`] under the engine lock the caller holds.
+    pub(super) fn set(&self, eg: &mut Option<Engine>, e: Option<Engine>) {
         let snap = e
             .as_ref()
             .map(|e| ((e.chain.clone(), e.head_seq()), e.open_ack()));
-        *self.engine.lock().await = e;
+        *eg = e;
         let now = Instant::now();
         let mut g = self.lock();
         match snap {
@@ -471,29 +516,101 @@ impl Rules {
 
     /// (Re)opens the account rules from `ctx`'s config dir as the start
     /// does ([`prepare`]), reloading the policy when that wrote
-    /// `current.json`. Task 8's enable and disable call it.
+    /// `current.json`. A policy reload (`policy.reload`, SIGHUP) calls it.
+    ///
+    /// The engine lock is held from before `prepare` reads the files until
+    /// the new engine is installed, so no page writes in between. (Lock
+    /// order: engine, then `ctx.reloads`, as a page write takes them;
+    /// `start::reload` never takes the engine lock.) A failed reload puts
+    /// back `current.json`, `target.json` and `pending.json` as they were,
+    /// on disk and in the engine installed.
     pub async fn open(&self, ctx: &Arc<Ctx>) -> Result<(), String> {
+        let mut eg = self.engine.lock().await;
+        self.open_locked(ctx, &mut eg).await
+    }
+
+    /// [`Rules::open`] under the engine lock the caller holds.
+    pub(super) async fn open_locked(
+        &self,
+        ctx: &Arc<Ctx>,
+        eg: &mut Option<Engine>,
+    ) -> Result<(), String> {
         let loader = Loader::of(ctx);
-        let (e, wrote) = tokio::task::spawn_blocking(move || prepare(loader))
+        let (mut e, wrote, before) = tokio::task::spawn_blocking(move || prepare_keeping(loader))
             .await
             .map_err(|e| format!("account rules: {e}"))??;
+        let mut failed = None;
         if wrote {
-            if let Err(why) = crate::start::reload(ctx).await {
+            let fault = self.reload_fault.swap(false, Ordering::SeqCst);
+            let reloaded = match crate::start::reload(ctx).await {
+                Ok(()) if fault => Err("test fault: the reload counts as failed".to_string()),
+                r => r,
+            };
+            if let Err(why) = reloaded {
                 // Back to the rules before, as a failed page write does.
-                if let Some(e) = &e {
+                if let Some(e) = e.as_mut() {
                     if let Err(x) = e.store.restore_backup() {
+                        eprintln!("saiife: warning: account rules: {x}");
+                    }
+                    if let Err(x) = e.store.put_back(before.0, before.1) {
                         eprintln!("saiife: warning: account rules: {x}");
                     }
                     let _ = crate::start::reload(ctx).await;
                 }
-                return Err(why);
+                failed = Some(why);
             }
         }
-        if let Some(e) = &e {
-            e.confirm_current();
+        if failed.is_none() {
+            if let Some(e) = &e {
+                e.confirm_current();
+            }
         }
-        self.install(e).await;
-        Ok(())
+        self.set(eg, e);
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Test seam: how long a CLI request waits for the hub.
+    #[doc(hidden)]
+    pub fn set_request_wait(&self, d: Duration) {
+        self.wait_ms.store(
+            u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
+    }
+
+    /// Queues `text` and waits for its answer: `None` when the hub did not
+    /// answer in time (the request is dropped from the outbox).
+    pub async fn ask(&self, text: String, wait: Wait) -> Option<HubRules> {
+        let rx = self.request(text, wait);
+        let d = Duration::from_millis(self.wait_ms.load(Ordering::SeqCst));
+        let got = tokio::time::timeout(d, rx).await.ok().and_then(Result::ok);
+        if got.is_none() {
+            self.lock().requests.retain(|r| !r.tx.is_closed());
+        }
+        got
+    }
+
+    /// Keeps a probe's `rules` answer for `enable`.
+    pub(super) fn keep_probe(&self, p: Probe) {
+        *self.probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+    }
+
+    /// The kept probe of `chain`, if fresh.
+    pub(super) fn probe_of(&self, chain: &str) -> Option<Probe> {
+        self.probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|p| p.chain.as_deref() == Some(chain) && p.at.elapsed() <= PROBE_TTL)
+    }
+
+    /// Queues `a` as the ack owed to the hub, under a fresh id.
+    pub(super) fn queue_ack(&self, a: Ack) {
+        let mut g = self.lock();
+        g.ack = Some(a);
+        g.ack_id = Some(self.next_id());
+        g.ack_at = Some(Instant::now());
+        g.ack_given = false;
     }
 
     /// Queues a CLI request's text (a `rules_*` link message) and returns

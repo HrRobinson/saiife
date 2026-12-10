@@ -1431,6 +1431,10 @@ pub async fn dispatch_conn(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         | saiife_ipc::msg::OP_WORKSPACE_HUB_RELEASE => {
             Box::pin(crate::workspace_ops::handle(ctx, conn, req)).await
         }
+        // Account rules (R3): control socket, machine local only.
+        op if saiife_ipc::msg::ACCOUNT_RULES_OPS.contains(&op) => {
+            Box::pin(crate::account_rules::ops::handle(ctx, &conn.peer, req)).await
+        }
         op if crate::box_ops::OPS.contains(&op) => {
             Box::pin(crate::box_ops::handle(ctx, conn, req)).await
         }

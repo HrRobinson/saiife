@@ -442,6 +442,56 @@ pub const FD_OPS: &[&str] = &[
     OP_BLIND_DATA_STAGE,
     OP_BLIND_DATA_REFRESH,
 ];
+// Account rules (R3): control socket only, root and `[admin] groups` (the
+// personal broker's own user); everyone else gets `forbidden`. The ops that
+// wait for the hub answer `unavailable` ("try again") after about 20 s.
+/// `{}` -> the hub's answer to `rules_want{chain: null, have: null}` (this
+/// machine's owner's chain from its genesis): `{t: "rules", org, chain|null,
+/// head|null, statements: [b64u], bundles: [b64u|null], refused:
+/// [null|reason]}`, or `{t: "rules_refused", op, reason, head}`. The daemon
+/// keeps the `rules` answer for [`OP_ACCOUNT_RULES_ENABLE`].
+pub const OP_ACCOUNT_RULES_PROBE: &str = "account_rules.probe";
+/// `{chain}` -> `{chain, head, applied_seq, outcome, reason, pending_loosen}`:
+/// pins the chain of the last probe (every statement verified from its
+/// genesis, the config's `[account_rules]` naming the same chain and head),
+/// applies its rules, queues the first ack. Recorded (`account_rules`,
+/// action `enable`).
+pub const OP_ACCOUNT_RULES_ENABLE: &str = "account_rules.enable";
+/// `{}` -> `{removed: n}`: the account rules files go (the dir stays) and the
+/// policy reloads without the account layer. Recorded (action `disable`).
+pub const OP_ACCOUNT_RULES_DISABLE: &str = "account_rules.disable";
+/// `{}` -> `{enabled, chain, head, applied_seq, outcome, reason, pending:
+/// [{kind, key}], loosen, last_rules_at, stale}`.
+pub const OP_ACCOUNT_RULES_STATUS: &str = "account_rules.status";
+/// `{}` -> `{touch: TouchRequest, expires_at, class: "rules_loosen", seq,
+/// count}`: a local touch accepting every pending loosening item of the
+/// current version.
+pub const OP_ACCOUNT_RULES_ACCEPT_BEGIN: &str = "account_rules.accept.begin";
+/// `{assertion}` -> `{seq, outcome, pending_loosen}`. Recorded (action
+/// `accept`).
+pub const OP_ACCOUNT_RULES_ACCEPT_COMMIT: &str = "account_rules.accept.commit";
+/// `{}` -> the hub's `{t: "rules_drafts", chain, drafts: [{id, base_seq,
+/// short_code, created_at, size}]}` or `{t: "rules_refused", ...}`.
+pub const OP_ACCOUNT_RULES_DRAFTS: &str = "account_rules.drafts";
+/// `{id}` -> `{t: "rules_draft", id, base_seq, short_code, bundle: b64u}` or
+/// `{t: "rules_refused", ...}`.
+pub const OP_ACCOUNT_RULES_DRAFT: &str = "account_rules.draft";
+/// `{statement: b64u, bundle: b64u|null, hash, draft: uuid|null}` -> `{t:
+/// "rules_submitted", chain, seq, hash, refused}` or `{t: "rules_refused",
+/// ...}`. Nothing is applied: the statement comes back in a `rules` page.
+pub const OP_ACCOUNT_RULES_SUBMIT: &str = "account_rules.submit";
+/// Every `account_rules.*` op.
+pub const ACCOUNT_RULES_OPS: &[&str] = &[
+    OP_ACCOUNT_RULES_PROBE,
+    OP_ACCOUNT_RULES_ENABLE,
+    OP_ACCOUNT_RULES_DISABLE,
+    OP_ACCOUNT_RULES_STATUS,
+    OP_ACCOUNT_RULES_ACCEPT_BEGIN,
+    OP_ACCOUNT_RULES_ACCEPT_COMMIT,
+    OP_ACCOUNT_RULES_DRAFTS,
+    OP_ACCOUNT_RULES_DRAFT,
+    OP_ACCOUNT_RULES_SUBMIT,
+];
 /// The only ops link.sock answers; every other name is `unknown_op`.
 pub const LINK_OPS: &[&str] = &[
     OP_HELLO,

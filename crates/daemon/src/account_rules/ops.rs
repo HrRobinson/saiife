@@ -1,0 +1,847 @@
+//! The account rules control ops (R3): what `saiife account-rules` asks the
+//! daemon over the control socket. Every op is for root and `[admin] groups`
+//! (the personal broker's own user), the check `policy.reload` makes; anyone
+//! else gets `forbidden`.
+//!
+//! - `probe`, `drafts`, `draft`, `submit` queue a link message
+//!   ([`Rules::ask`](super::Rules::ask)) and answer the hub's reply as JSON,
+//!   or `unavailable` ("try again") when none came in time. Nothing is
+//!   applied from them; a probe's `rules` answer is kept for `enable`.
+//! - `enable {chain}` pins the probed chain: every statement from the
+//!   genesis must verify (signatures, thresholds and kinds checked at each
+//!   statement's own `issued_at`: the acceptance window is for live
+//!   statements, R-R8), link to its predecessor and hash to `chain` at
+//!   seq 0; the config's `[account_rules]` must name the same chain and
+//!   head. The head's rules are applied as a statement would be (Task 6,
+//!   from no applied rules), the policy reloads, the first ack is queued.
+//! - `disable` removes the files (not the dir) and reloads the policy.
+//! - `accept.begin`/`accept.commit` take a local touch (class
+//!   `rules_loosen`) bound to the version and the sorted item hashes, store
+//!   the grant (AR-6) and apply again.
+
+use super::engine::{self, Input, Outcome, Step};
+use super::service::{apply_write, compile_failed, step_record, Engine, Loader, Probe, Wait};
+use super::store::{clear_dir, Accepted, Ack, State, Store};
+use crate::ops::{Ctx, Mode, VERSION};
+use crate::touch::{unix_now, IssueKey};
+use saiife_ipc::msg::{
+    err, err_with, ok, ErrorCode, Request, OP_ACCOUNT_RULES_ACCEPT_BEGIN,
+    OP_ACCOUNT_RULES_ACCEPT_COMMIT, OP_ACCOUNT_RULES_DISABLE, OP_ACCOUNT_RULES_DRAFT,
+    OP_ACCOUNT_RULES_DRAFTS, OP_ACCOUNT_RULES_ENABLE, OP_ACCOUNT_RULES_PROBE,
+    OP_ACCOUNT_RULES_STATUS, OP_ACCOUNT_RULES_SUBMIT,
+};
+use saiife_ipc::peer::PeerCred;
+use saiife_org::verify::{verify_genesis, verify_next, verify_recovery, Head};
+use saiife_org::{Chain, OrgSig, SignedStatement};
+use saiife_policy::account::{bundle_sha256, parse_canonical, Bundle, Item};
+use saiife_policy::{Loosen, SystemConfig};
+use saiife_touch::{
+    challenge, short_code, ActionRecord, Assertion, TouchClass, TouchError, TouchRequest,
+    LOCAL_RP_ID,
+};
+use saiife_wire::b64;
+use saiife_wire::rules::{
+    draft_text, drafts_text, is_chain_id, submit_text, want_text, HubRules, RulesItem,
+};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// `status` says `stale` after this long without a `rules` answer (AR-11).
+pub const STALE_AFTER: u64 = 7 * 86_400;
+/// The touch class of a local accept.
+pub const ACCEPT_CLASS: TouchClass = TouchClass::RulesLoosen;
+
+pub async fn handle(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value {
+    if !ctx.peer_is_admin(peer).await {
+        return err(
+            req.id,
+            ErrorCode::Forbidden,
+            &format!(
+                "{} is for root and [admin] groups (the personal broker's own user)",
+                req.op
+            ),
+        );
+    }
+    match req.op.as_str() {
+        OP_ACCOUNT_RULES_PROBE => probe(ctx, req.id).await,
+        OP_ACCOUNT_RULES_ENABLE => enable(ctx, &req).await,
+        OP_ACCOUNT_RULES_DISABLE => disable(ctx, req.id).await,
+        OP_ACCOUNT_RULES_STATUS => status(ctx, req.id).await,
+        OP_ACCOUNT_RULES_ACCEPT_BEGIN => accept_begin(ctx, peer, req.id).await,
+        OP_ACCOUNT_RULES_ACCEPT_COMMIT => accept_commit(ctx, peer, &req).await,
+        OP_ACCOUNT_RULES_DRAFTS => ask(ctx, req.id, drafts_text(), Wait::Drafts).await,
+        OP_ACCOUNT_RULES_DRAFT => match str_arg(&req, "id").map(|i| draft_text(&i)) {
+            Some(Ok(t)) => ask(ctx, req.id, t, Wait::Draft).await,
+            _ => bad(req.id, "id is a draft id (a lowercase uuid)"),
+        },
+        OP_ACCOUNT_RULES_SUBMIT => match submit_args(&req) {
+            Ok(t) => ask(ctx, req.id, t, Wait::Submit).await,
+            Err(m) => bad(req.id, &m),
+        },
+        other => err(
+            req.id,
+            ErrorCode::UnknownOp,
+            &format!("unknown op {other:?}"),
+        ),
+    }
+}
+
+fn bad(id: u64, m: &str) -> Value {
+    err(id, ErrorCode::BadRequest, m)
+}
+
+fn str_arg(req: &Request, k: &str) -> Option<String> {
+    req.args.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+/// `{statement, bundle, hash, draft}` as a `rules_submit` text.
+fn submit_args(req: &Request) -> Result<String, String> {
+    let a = &req.args;
+    let stmt = a
+        .get("statement")
+        .and_then(Value::as_str)
+        .and_then(|s| b64::dec(s).ok())
+        .ok_or("statement is b64u")?;
+    let bundle = match a.get("bundle") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(b64::dec(s).map_err(|_| "bundle is b64u or null")?),
+        Some(_) => return Err("bundle is b64u or null".into()),
+    };
+    let hash = str_arg(req, "hash").ok_or("hash is sha256:<64 hex>")?;
+    let draft = match a.get("draft") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err("draft is a draft id or null".into()),
+    };
+    submit_text(&stmt, bundle.as_deref(), &hash, draft.as_deref()).map_err(|e| e.to_string())
+}
+
+/// The hub's answer as the op's answer fields (`t` names it).
+pub fn hub_json(m: &HubRules) -> Map<String, Value> {
+    let v = match m {
+        HubRules::Rules {
+            org,
+            chain,
+            head,
+            items,
+        } => json!({
+            "t": "rules", "org": org, "chain": chain, "head": head,
+            "statements": items.iter().map(|i| b64::enc(&i.0)).collect::<Vec<_>>(),
+            "bundles": items.iter().map(|i| i.1.as_deref().map(b64::enc)).collect::<Vec<_>>(),
+            "refused": items.iter().map(|i| i.2.clone()).collect::<Vec<_>>(),
+        }),
+        HubRules::AckOk { chain, seq } => json!({"t": "rules_ack_ok", "chain": chain, "seq": seq}),
+        HubRules::Drafts { chain, drafts } => json!({
+            "t": "rules_drafts", "chain": chain,
+            "drafts": drafts.iter().map(|d| json!({
+                "id": d.id, "base_seq": d.base_seq, "short_code": d.short_code,
+                "created_at": d.created_at, "size": d.size,
+            })).collect::<Vec<_>>(),
+        }),
+        HubRules::Draft {
+            id,
+            base_seq,
+            short_code,
+            bundle,
+        } => json!({
+            "t": "rules_draft", "id": id, "base_seq": base_seq,
+            "short_code": short_code, "bundle": b64::enc(bundle),
+        }),
+        HubRules::Submitted {
+            chain,
+            seq,
+            hash,
+            refused,
+        } => json!({
+            "t": "rules_submitted", "chain": chain, "seq": seq, "hash": hash, "refused": refused,
+        }),
+        HubRules::Refused { op, reason, head } => json!({
+            "t": "rules_refused", "op": op, "reason": reason, "head": head,
+        }),
+    };
+    match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
+fn no_answer(id: u64) -> Value {
+    err(
+        id,
+        ErrorCode::Unavailable,
+        "the hub did not answer in time (the hub link runs with `saiife workspace serve`, \
+         as the owner of a paired device); try again",
+    )
+}
+
+async fn ask(ctx: &Arc<Ctx>, id: u64, text: String, wait: Wait) -> Value {
+    match ctx.account_rules.ask(text, wait).await {
+        Some(m) => ok(id, hub_json(&m)),
+        None => no_answer(id),
+    }
+}
+
+async fn probe(ctx: &Arc<Ctx>, id: u64) -> Value {
+    let Ok(text) = want_text(None, None) else {
+        return err(id, ErrorCode::Internal, "cannot build rules_want");
+    };
+    let Some(m) = ctx.account_rules.ask(text, Wait::Want).await else {
+        return no_answer(id);
+    };
+    if let HubRules::Rules {
+        org,
+        chain,
+        head,
+        items,
+    } = &m
+    {
+        ctx.account_rules.keep_probe(Probe {
+            org: org.clone(),
+            chain: chain.clone(),
+            head: *head,
+            items: items.clone(),
+            at: std::time::Instant::now(),
+        });
+    }
+    ok(id, hub_json(&m))
+}
+
+/// The local config (no account layer) and its `[account_rules]`.
+async fn local_cfg(
+    loader: &Loader,
+) -> Result<(SystemConfig, saiife_policy::AccountRulesCfg), String> {
+    let l = loader.clone();
+    let local = tokio::task::spawn_blocking(move || l.local())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("the config does not load: {e}"))?;
+    let cfg = local
+        .account_rules
+        .clone()
+        .ok_or("[account_rules] is not set in the config")?;
+    Ok((local, cfg))
+}
+
+fn loosen_name(l: Loosen) -> Value {
+    serde_json::to_value(l).unwrap_or(Value::Null)
+}
+
+// ------------------------------------------------------------ enable
+
+/// A probed chain, verified from its genesis.
+#[derive(Debug)]
+pub struct Verified {
+    pub chain: Chain,
+    /// The head carries a verified app or CLI touch (AR-6 `signed`).
+    pub touch: bool,
+    /// The head's rules, or why there are none to apply (an ack reason).
+    pub target: Result<Bundle, &'static str>,
+}
+
+/// Verifies `items` (a probe's statements from seq 0) as chain `chain`:
+/// each parses strictly, has seq = its index, the first hashes to `chain`,
+/// each links to its predecessor's hash, and each verifies against the
+/// roster before it at its own `issued_at` (`verify_genesis`, `verify_next`,
+/// `verify_recovery`): signatures, thresholds and kinds, never freshness. A
+/// head that is a recovery still waiting out its delay at `now` is refused.
+pub fn verify_probe(items: &[RulesItem], chain: &str, now: u64) -> Result<Verified, String> {
+    if items.is_empty() {
+        return Err("the hub holds no statement of this chain".into());
+    }
+    let mut head: Option<Head> = None;
+    let mut touch = false;
+    for (i, (bytes, _, _)) in items.iter().enumerate() {
+        let s: SignedStatement = engine::parse_strict(bytes)
+            .ok_or_else(|| format!("statement {i} is not a signed statement"))?;
+        if s.statement.seq != i as u64 {
+            return Err(format!(
+                "statement {i} has seq {}, not {i}",
+                s.statement.seq
+            ));
+        }
+        let at = s.statement.issued_at;
+        head = Some(match &head {
+            None => {
+                if s.statement.hash() != chain {
+                    return Err(format!("the first statement is not the genesis of {chain}"));
+                }
+                let h = verify_genesis(&s, at)
+                    .map_err(|e| format!("the genesis does not verify ({e})"))?;
+                touch = engine::has_app_cli_touch(&s.statement.state, &s);
+                h
+            }
+            Some(h) => {
+                if s.statement.prev != h.hash {
+                    return Err(format!(
+                        "statement {i} does not link to statement {}",
+                        i - 1
+                    ));
+                }
+                let recovery = s.sigs.iter().any(|x| matches!(x, OrgSig::Recovery { .. }));
+                let next = if recovery {
+                    if i + 1 == items.len() && s.statement.valid_from > now {
+                        return Err(format!(
+                            "statement {i} is a recovery still waiting out its delay"
+                        ));
+                    }
+                    verify_recovery(h, &s, at)
+                } else {
+                    verify_next(h, &s, at)
+                }
+                .map_err(|e| format!("statement {i} does not verify ({e})"))?;
+                touch = !recovery && engine::has_app_cli_touch(&h.statement.state, &s);
+                next
+            }
+        });
+    }
+    let head = head.ok_or("no head")?;
+    let (_, bundle, refused) = items.last().ok_or("no head")?;
+    let target = match (&refused, head.statement.state.policy_sha256.as_deref()) {
+        (Some(_), _) => Err("hub_refused"),
+        (None, None) => Ok(Bundle::empty()),
+        (None, Some(h)) => {
+            // The head's own bundle, else one stored with an earlier
+            // statement: hash-checked either way.
+            let bytes = std::iter::once(bundle)
+                .chain(items.iter().map(|i| &i.1))
+                .flatten()
+                .find(|b| bundle_sha256(b) == h);
+            match bytes {
+                None => Err("bundle_hash"),
+                Some(b) => parse_canonical(b).map_err(|_| "bundle_invalid"),
+            }
+        }
+    };
+    Ok(Verified {
+        chain: Chain::new(head),
+        touch,
+        target,
+    })
+}
+
+fn rejected(reason: &'static str) -> Step {
+    Step {
+        reason: Some(reason),
+        ..compile_failed(false)
+    }
+}
+
+fn ack_of(chain: &str, seq: u64, step: &Step) -> Ack {
+    Ack {
+        chain: chain.to_string(),
+        seq,
+        outcome: step.outcome,
+        pending_loosen: step.pending_loosen(),
+        reason: step.reason.map(str::to_string),
+    }
+}
+
+async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
+    let id = req.id;
+    let Some(chain) = str_arg(req, "chain").filter(|c| is_chain_id(c)) else {
+        return bad(id, "chain is sha256:<64 lowercase hex>");
+    };
+    let Some(probe) = ctx.account_rules.probe_of(&chain) else {
+        return bad(
+            id,
+            "no recent probe of this chain: probe first (saiife account-rules enable does)",
+        );
+    };
+    let rules = &ctx.account_rules;
+    let mut eg = rules.engine.lock().await;
+    if eg.is_some() {
+        return bad(id, "account rules are already enabled: disable them first");
+    }
+    let loader = Loader::of(ctx);
+    let (local, cfg) = match local_cfg(&loader).await {
+        Ok(x) => x,
+        Err(m) => return bad(id, &format!("{m}: write [account_rules] and reload first")),
+    };
+    if cfg.chain != chain {
+        return bad(
+            id,
+            &format!("[account_rules] chain is {}, not {chain}", cfg.chain),
+        );
+    }
+    let now = unix_now();
+    let items = probe.items.clone();
+    let c2 = chain.clone();
+    let v = match tokio::task::spawn_blocking(move || verify_probe(&items, &c2, now)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(m)) => return bad(id, &format!("enable refused: {m}")),
+        Err(e) => return err(id, ErrorCode::Internal, &e.to_string()),
+    };
+    let head = v.chain.head.clone();
+    if cfg.head != head.hash {
+        return bad(
+            id,
+            &format!(
+                "[account_rules] head is {}, the hub's head (seq {}) is {}",
+                cfg.head, head.statement.seq, head.hash
+            ),
+        );
+    }
+    let seq = head.statement.seq;
+    let dir = loader.rules_dir();
+    let locked = loader.mode == Mode::Locked;
+    // What a crashed enable or an old chain left: a pinned chain stays
+    // until `disable`; anything else goes.
+    let d2 = dir.clone();
+    let cleared = tokio::task::spawn_blocking(move || {
+        let s = Store::open(d2.clone(), locked)?;
+        if s.chain.is_some() {
+            return Err("a chain is pinned (chain.json): disable first".to_string());
+        }
+        let had_current = d2.join(saiife_policy::CURRENT_FILE).exists();
+        clear_dir(&d2)?;
+        Ok(had_current)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let had_current = match cleared {
+        Ok(h) => h,
+        Err(m) => {
+            return bad(
+                id,
+                &format!("enable refused: {m} (disable clears the account rules dir)"),
+            )
+        }
+    };
+    let mut store = match Store::open(dir, locked) {
+        Ok(s) => s,
+        Err(m) => return err(id, ErrorCode::Internal, &m),
+    };
+    let mut inp = Input {
+        chain: v.chain,
+        applied: Bundle::empty(),
+        applied_seq: 0,
+        target: Some((seq, Bundle::empty())),
+        loosen: cfg.loosen,
+        default_on: loader.default_on(&local),
+        local,
+        accepted: None,
+    };
+    let mut step = match v.target {
+        Err(reason) => rejected(reason),
+        Ok(target) => {
+            inp.target = Some((seq, target));
+            let l = loader.clone();
+            let touch = v.touch;
+            let run = tokio::task::spawn_blocking(move || {
+                let s = engine::reapply(&mut inp, touch, VERSION, &|b, q| l.compile(b, q));
+                (inp, s)
+            })
+            .await;
+            let Ok((back, s)) = run else {
+                return err(id, ErrorCode::Internal, "account rules: the apply failed");
+            };
+            inp = back;
+            s
+        }
+    };
+    let mut reloaded = false;
+    if let Some((wseq, b)) = step.write.clone() {
+        match apply_write(ctx, false, &store, &chain, wseq, &b).await {
+            Ok(()) => reloaded = true,
+            Err(why) => {
+                eprintln!(
+                    "saiife: warning: account rules: enable: the policy reload failed: {why}"
+                );
+                step = compile_failed(false);
+            }
+        }
+    }
+    if matches!(step.outcome, Outcome::Rejected | Outcome::TooOld) {
+        // Refused content is never the target (R-R6): nothing applied.
+        inp.target = Some((seq, Bundle::empty()));
+    }
+    if !reloaded && had_current {
+        if let Err(why) = crate::start::reload(ctx).await {
+            eprintln!("saiife: warning: account rules: enable: the policy reload failed: {why}");
+        }
+    }
+    let ack = ack_of(&chain, seq, &step);
+    let state = State {
+        org: Some(probe.org.clone()),
+        last_rules_at: Some(ctx.workspace.now()),
+        ack: ack.valid().then(|| ack.clone()),
+        ack_ok: false,
+        accepted: None,
+    };
+    let saved = (|| {
+        if let Some((tseq, t)) = &inp.target {
+            store.save_target(*tseq, t)?;
+            store.save_pending(*tseq, &step.pending)?;
+        }
+        store.save_state(&state)?;
+        store.save_chain(&inp.chain)
+    })();
+    if let Err(e) = saved {
+        // Half an enable is no enable: the files go again.
+        let _ = clear_dir(store.dir());
+        let _ = crate::start::reload(ctx).await;
+        return err(
+            id,
+            ErrorCode::Internal,
+            &format!("cannot save the account rules: {e}"),
+        );
+    }
+    let applied_seq = store.applied(&chain).ok().flatten().map(|(s, _)| s);
+    rules.set(
+        &mut eg,
+        Some(Engine {
+            store,
+            chain: chain.clone(),
+            loader,
+        }),
+    );
+    drop(eg);
+    let mut r = step_record(ctx, &chain, seq, &step);
+    r.extra.insert("action".into(), "enable".into());
+    if let Err(e) = ctx.writer.append(r).await {
+        eprintln!("saiife: warning: cannot write the account rules record: {e}");
+    }
+    let mut m = Map::new();
+    m.insert("chain".into(), chain.into());
+    m.insert("head".into(), seq.into());
+    m.insert("applied_seq".into(), json!(applied_seq));
+    m.insert("outcome".into(), step.outcome.as_str().into());
+    m.insert("reason".into(), json!(step.reason));
+    m.insert("pending_loosen".into(), step.pending_loosen().into());
+    ok(id, m)
+}
+
+// ------------------------------------------------------------ disable
+
+async fn disable(ctx: &Arc<Ctx>, id: u64) -> Value {
+    let rules = &ctx.account_rules;
+    let mut eg = rules.engine.lock().await;
+    let chain = eg.as_ref().map(|e| e.chain.clone());
+    rules.set(&mut eg, None);
+    let dir = Loader::of(ctx).rules_dir();
+    let removed = tokio::task::spawn_blocking(move || clear_dir(&dir))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    let reload = crate::start::reload(ctx).await;
+    drop(eg);
+    let mut r = ctx.record("account_rules", "account rules disabled");
+    r.extra.insert("action".into(), "disable".into());
+    if let Some(c) = &chain {
+        r.extra.insert("rules_chain".into(), c.clone().into());
+    }
+    if let Err(e) = ctx.writer.append(r).await {
+        eprintln!("saiife: warning: cannot write the account rules record: {e}");
+    }
+    let removed = match removed {
+        Ok(n) => n,
+        Err(m) => {
+            return err(
+                id,
+                ErrorCode::Internal,
+                &format!("cannot remove the account rules files: {m}"),
+            )
+        }
+    };
+    let mut m = Map::new();
+    m.insert("removed".into(), removed.into());
+    match reload {
+        Ok(()) => {
+            m.insert("reload".into(), "loaded".into());
+        }
+        Err(why) => {
+            m.insert("reload".into(), "rejected".into());
+            m.insert("reason".into(), why.into());
+        }
+    }
+    ok(id, m)
+}
+
+// ------------------------------------------------------------ status
+
+async fn status(ctx: &Arc<Ctx>, id: u64) -> Value {
+    let eg = ctx.account_rules.engine.lock().await;
+    let loader = Loader::of(ctx);
+    let cfg = local_cfg(&loader).await.ok().map(|(_, c)| c);
+    let mut m = Map::new();
+    m.insert("enabled".into(), eg.is_some().into());
+    m.insert(
+        "chain".into(),
+        json!(eg
+            .as_ref()
+            .map(|e| e.chain.clone())
+            .or_else(|| cfg.as_ref().map(|c| c.chain.clone()))),
+    );
+    m.insert(
+        "loosen".into(),
+        cfg.map_or(Value::Null, |c| loosen_name(c.loosen)),
+    );
+    let (mut head, mut applied, mut outcome, mut reason) = (None, None, None, None);
+    let (mut pending, mut last) = (Vec::new(), None);
+    if let Some(e) = eg.as_ref() {
+        let st = &e.store.state;
+        head = Some(e.head_seq());
+        applied = e.store.applied(&e.chain).ok().flatten().map(|(s, _)| s);
+        if let Some(a) = &st.ack {
+            outcome = Some(a.outcome.as_str());
+            reason = a.reason.clone();
+        }
+        let tseq = e.store.target.as_ref().map(|t| t.0);
+        if let Some((pseq, items)) = &e.store.pending {
+            if Some(*pseq) == tseq {
+                pending = items
+                    .iter()
+                    .map(|i| json!({"kind": i.kind.name(), "key": i.key}))
+                    .collect();
+            }
+        }
+        last = st.last_rules_at;
+    }
+    let now = ctx.workspace.now();
+    let stale = eg.is_some() && last.is_none_or(|t| now.saturating_sub(t) > STALE_AFTER);
+    m.insert("head".into(), json!(head));
+    m.insert("applied_seq".into(), json!(applied));
+    m.insert("outcome".into(), json!(outcome));
+    m.insert("reason".into(), json!(reason));
+    m.insert("pending".into(), Value::Array(pending));
+    m.insert("last_rules_at".into(), json!(last));
+    m.insert("stale".into(), stale.into());
+    ok(id, m)
+}
+
+// ------------------------------------------------------------ accept
+
+/// What an accept is bound to: the target seq and the sorted hashes of its
+/// loosening items not applied, computed as the engine does.
+struct Pending {
+    inp: Input,
+    seq: u64,
+    hashes: Vec<String>,
+}
+
+impl Pending {
+    fn fields(&self) -> BTreeMap<String, String> {
+        let mut f = BTreeMap::new();
+        f.insert("seq".into(), self.seq.to_string());
+        f.insert("items".into(), self.hashes.join(","));
+        f
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "accept {} loosening items of version {}",
+            self.hashes.len(),
+            self.seq
+        )
+    }
+}
+
+async fn pending_of(e: &Engine) -> Result<Pending, String> {
+    let (local, cfg) = local_cfg(&e.loader).await?;
+    if cfg.chain != e.chain {
+        return Err("the configured chain changed: reload first".into());
+    }
+    if cfg.loosen == Loosen::Never {
+        return Err("[account_rules] loosen = \"never\": loosening items stay pending".into());
+    }
+    let inp = e.input(local, cfg.loosen)?;
+    let seq = inp.target.as_ref().map_or(inp.applied_seq, |(s, _)| *s);
+    let items: Vec<Item> = engine::current(&inp, false).pending;
+    if items.is_empty() {
+        return Err("no loosening items are pending".into());
+    }
+    let mut hashes: Vec<String> = items.iter().map(Item::hash).collect();
+    hashes.sort();
+    Ok(Pending { inp, seq, hashes })
+}
+
+async fn accept_begin(ctx: &Arc<Ctx>, peer: &PeerCred, id: u64) -> Value {
+    let eg = ctx.account_rules.engine.lock().await;
+    let Some(e) = eg.as_ref() else {
+        return bad(id, "account rules are not enabled");
+    };
+    let p = match pending_of(e).await {
+        Ok(p) => p,
+        Err(m) => return bad(id, &m),
+    };
+    drop(eg);
+    let uid = peer.uid;
+    let c = Arc::clone(ctx);
+    let creds = tokio::task::spawn_blocking(move || c.touch.credentials_of(uid))
+        .await
+        .unwrap_or_default();
+    if creds.is_empty() {
+        return err(
+            id,
+            ErrorCode::Forbidden,
+            "accepting loosening items needs a touch of your enrolled key (saiife touch enrol)",
+        );
+    }
+    let (f, s, seq) = (p.fields(), p.summary(), p.seq);
+    let c = Arc::clone(ctx);
+    let issued = tokio::task::spawn_blocking(move || {
+        let t = &c.touch;
+        let i = t.issue(
+            IssueKey::RulesLoosen(seq),
+            uid,
+            ACCEPT_CLASS,
+            s.clone(),
+            f.clone(),
+            unix_now(),
+        )?;
+        Ok::<_, String>(ActionRecord {
+            instance_id: t.instance_id(),
+            request_id: 0,
+            class: ACCEPT_CLASS,
+            summary: s,
+            fields: f,
+            nonce: i.nonce,
+            expires_at: i.expires_at,
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let rec = match issued {
+        Ok(r) => r,
+        Err(e) => return err(id, ErrorCode::Busy, &e),
+    };
+    let ch = challenge(&rec);
+    let tr = TouchRequest {
+        rp_id: LOCAL_RP_ID.into(),
+        challenge: ch,
+        allow: creds.into_iter().map(|c| c.id).collect(),
+        uv: ACCEPT_CLASS.needs_uv(),
+        summary: rec.summary.clone(),
+        short_code: short_code(&ch),
+    };
+    let mut m = Map::new();
+    m.insert("touch".into(), json!(tr));
+    m.insert("expires_at".into(), rec.expires_at.into());
+    m.insert("class".into(), ACCEPT_CLASS.name().into());
+    m.insert("seq".into(), seq.into());
+    m.insert("count".into(), p.hashes.len().into());
+    ok(id, m)
+}
+
+async fn accept_commit(ctx: &Arc<Ctx>, peer: &PeerCred, req: &Request) -> Value {
+    let id = req.id;
+    let asr: Assertion = match req
+        .args
+        .get("assertion")
+        .map(|v| serde_json::from_value(v.clone()))
+    {
+        Some(Ok(a)) => a,
+        _ => return bad(id, "assertion is a touch assertion (begin first)"),
+    };
+    let rules = &ctx.account_rules;
+    let mut eg = rules.engine.lock().await;
+    let Some(e) = eg.as_mut() else {
+        return bad(id, "account rules are not enabled");
+    };
+    let p = match pending_of(e).await {
+        Ok(p) => p,
+        Err(m) => return bad(id, &m),
+    };
+    let uid = peer.uid;
+    let want = p.fields();
+    let seq = p.seq;
+    let c = Arc::clone(ctx);
+    let done = tokio::task::spawn_blocking(move || {
+        let t = &c.touch;
+        let instance = t.instance_id();
+        let (_, rec) = t.consume(
+            &IssueKey::RulesLoosen(seq),
+            uid,
+            |i| ActionRecord {
+                instance_id: instance,
+                request_id: 0,
+                class: i.class,
+                summary: i.summary.clone(),
+                fields: i.fields.clone(),
+                nonce: i.nonce,
+                expires_at: i.expires_at,
+            },
+            &asr,
+            LOCAL_RP_ID,
+            unix_now(),
+        )?;
+        // The touch accepted exactly the items pending now.
+        if rec.fields != want || rec.class != ACCEPT_CLASS {
+            return Err(TouchError::Mismatch);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or(Err(TouchError::Unavailable));
+    if let Err(te) = done {
+        let mut x = Map::new();
+        x.insert("rule".into(), te.rule().into());
+        return err_with(id, ErrorCode::Forbidden, &te.to_string(), x);
+    }
+    let Pending {
+        mut inp, hashes, ..
+    } = p;
+    inp.accepted = Some((seq, hashes.clone()));
+    let l = e.loader.clone();
+    let run = tokio::task::spawn_blocking(move || {
+        let s = engine::reapply(&mut inp, false, VERSION, &|b, q| l.compile(b, q));
+        (inp, s)
+    })
+    .await;
+    let Ok((inp, step)) = run else {
+        return err(id, ErrorCode::Internal, "account rules: the apply failed");
+    };
+    if let Some((wseq, b)) = step.write.clone() {
+        if let Err(why) = apply_write(ctx, false, &e.store, &e.chain, wseq, &b).await {
+            return err(
+                id,
+                ErrorCode::Unavailable,
+                &format!(
+                    "the policy did not load with the accepted rules (nothing changed): {why}"
+                ),
+            );
+        }
+    } else if step.outcome == Outcome::Rejected {
+        return err(
+            id,
+            ErrorCode::Unavailable,
+            &format!(
+                "the accepted rules do not apply (nothing changed): {}",
+                step.reason.unwrap_or("internal")
+            ),
+        );
+    }
+    let head = e.head_seq();
+    let ack = ack_of(&e.chain, head, &step);
+    let mut state = e.store.state.clone();
+    state.accepted = Some(Accepted { seq, hashes });
+    if ack.valid() {
+        state.ack = Some(ack.clone());
+        state.ack_ok = false;
+    }
+    let saved = (|| {
+        if let Some((tseq, t)) = &inp.target {
+            e.store.save_target(*tseq, t)?;
+            e.store.save_pending(*tseq, &step.pending)?;
+        }
+        e.store.save_state(&state)
+    })();
+    if let Err(x) = saved {
+        eprintln!("saiife: warning: account rules: cannot save the account rules: {x}");
+    }
+    if ack.valid() {
+        rules.queue_ack(ack);
+    }
+    let chain = e.chain.clone();
+    drop(eg);
+    let mut r = step_record(ctx, &chain, seq, &step);
+    r.extra.insert("action".into(), "accept".into());
+    if let Err(e) = ctx.writer.append(r).await {
+        eprintln!("saiife: warning: cannot write the account rules record: {e}");
+    }
+    let mut m = Map::new();
+    m.insert("seq".into(), seq.into());
+    m.insert("outcome".into(), step.outcome.as_str().into());
+    m.insert("pending_loosen".into(), step.pending_loosen().into());
+    ok(id, m)
+}

@@ -123,7 +123,7 @@ fn reject(advanced: bool, reason: &'static str) -> Step {
 
 /// `bytes` as a `SignedStatement`, only when they are its `serde_json`
 /// normal form (anything else would hash differently on the hub).
-fn parse_strict(bytes: &[u8]) -> Option<SignedStatement> {
+pub fn parse_strict(bytes: &[u8]) -> Option<SignedStatement> {
     if bytes.len() > MAX_STATEMENT_BYTES {
         return None;
     }

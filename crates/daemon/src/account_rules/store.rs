@@ -304,6 +304,37 @@ impl Store {
         Ok(true)
     }
 
+    /// Puts `target.json` and `pending.json` back as they were when opened
+    /// (`None`: the file goes), on disk and here.
+    pub fn put_back(
+        &mut self,
+        target: Option<(u64, Bundle)>,
+        pending: Option<(u64, Vec<Item>)>,
+    ) -> io::Result<()> {
+        match &target {
+            Some((seq, b)) => self.save_target(*seq, b)?,
+            None => {
+                self.remove(TARGET_FILE)?;
+                self.target = None;
+            }
+        }
+        match &pending {
+            Some((seq, items)) => self.save_pending(*seq, items)?,
+            None => {
+                self.remove(PENDING_FILE)?;
+                self.pending = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        match std::fs::remove_file(self.dir.join(name)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     fn modes(&self) -> (u32, u32) {
         if self.locked {
             (0o755, 0o644)
@@ -347,6 +378,27 @@ impl Store {
         }
         crate::fsx::sync_dir(&self.dir)
     }
+}
+
+/// `disable`: every file in `dir` goes (links themselves, never what they
+/// point at); the dir and any sub-dir stay. A dir that fails the AR-7 dir
+/// check is refused. Returns how many went.
+pub fn clear_dir(dir: &Path) -> Result<usize, String> {
+    if check_dir(dir)?.is_none() {
+        return Ok(0);
+    }
+    let mut n = 0;
+    for entry in std::fs::read_dir(dir).map_err(|e| bad(dir, e))? {
+        let path = entry.map_err(|e| bad(dir, e))?.path();
+        let md = std::fs::symlink_metadata(&path).map_err(|e| bad(&path, e))?;
+        if md.is_dir() && !crate::fsx::is_link(&md) {
+            continue;
+        }
+        std::fs::remove_file(&path).map_err(|e| bad(&path, e))?;
+        n += 1;
+    }
+    crate::fsx::sync_dir(dir).map_err(|e| bad(dir, e))?;
+    Ok(n)
 }
 
 fn to_json<T: Serialize>(v: &T) -> io::Result<Vec<u8>> {

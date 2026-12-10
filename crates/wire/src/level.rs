@@ -91,6 +91,16 @@ pub const MACHINE_ONLY: &[&str] = &[
 /// Hand-kept copy of every `OP_*` value in crates/ipc/src/msg.rs (wire does not depend on
 /// ipc). All are MachineOnly unless in [`REMOTE`]; `every_ipc_op_is_classified` keeps it complete.
 const IPC_OPS: &[&str] = &[
+    // Account rules (R3): local CLI only, never a remote Workspace device.
+    "account_rules.accept.begin",
+    "account_rules.accept.commit",
+    "account_rules.disable",
+    "account_rules.draft",
+    "account_rules.drafts",
+    "account_rules.enable",
+    "account_rules.probe",
+    "account_rules.status",
+    "account_rules.submit",
     "api.call",
     "api.list",
     "api.result",

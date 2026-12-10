@@ -10,8 +10,10 @@
 //! - [`service`] is the [`Rules`] service in `Ctx`: the hub link's outbox
 //!   (`rules_want`, signed `rules_ack`, CLI requests), the hub's messages
 //!   (`workspace.hub.rules`), policy reload, start-up and audit records.
+//! - [`ops`] is the CLI's control ops (`account_rules.*`).
 
 pub mod engine;
+pub mod ops;
 pub mod service;
 pub mod store;
 
