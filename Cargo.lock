@@ -2608,6 +2608,7 @@ dependencies = [
  "saiife-ipc",
  "saiife-keychain",
  "saiife-mcp",
+ "saiife-org",
  "saiife-policy",
  "saiife-shield",
  "saiife-system",
