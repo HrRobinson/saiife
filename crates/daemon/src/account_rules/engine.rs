@@ -155,6 +155,9 @@ pub fn reason_for(e: OrgError, head: &Statement, st: &Statement, now: u64) -> &'
         OrgError::Expired | OrgError::NotYetValid => "bad_window",
         OrgError::Malformed if !window_ok(st, now) => "bad_window",
         OrgError::Malformed => "bad_signature",
+        // Only `Head::pin` returns it, never `Chain::apply`: a local
+        // refusal that is never acked. Here anyway: a refusal.
+        OrgError::PinMismatch => "internal",
     }
 }
 
