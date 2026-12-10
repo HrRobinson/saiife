@@ -30,7 +30,7 @@ pub struct World {
     pub dir: tempfile::TempDir,
 }
 
-/// A host that holds exactly `n` default boxes (memory bound; 12 threads).
+/// A host that holds exactly `n` default boxes (memory bound).
 pub fn host(n: u32) -> HostFacts {
     HostFacts {
         mem_total_mib: 8192 + u64::from(n) * capacity::charge_mib(&Size::default()),

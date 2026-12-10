@@ -1,5 +1,5 @@
 //! A usability and correctness bench for saiife Data Shield stage 1 (never
-//! shipped). See `docs/superpowers/research/2026-11-18-shield-bench.md`.
+//! shipped).
 //!
 //! - [`gen`]: the deterministic synthetic company dataset (SQLite);
 //! - [`questions`]: about 200 coworker questions with reference queries;

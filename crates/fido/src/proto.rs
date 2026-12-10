@@ -264,7 +264,7 @@ mod tests {
                 rp_id: "saiife.local".into(),
                 challenge: [7; 32],
                 user_id: vec![9, 9],
-                user_name: "jonas".into(),
+                user_name: "alice".into(),
                 exclude: vec![vec![5]],
                 pin: pin("9876"),
             }),

@@ -108,7 +108,7 @@ jobs:
           SAIIFE_TEST_TMP: ${{ runner.temp }}/s
           TMPDIR: ${{ runner.temp }}
       # The Data Shield calculator box (plan 53): `calc-box` stays off in every
-      # release workflow until the owner's hardware smoke passes (D53-1), so
+      # release workflow until the hardware smoke passes (D53-1), so
       # only CI builds it. blind_calcbox boots saiife-fake-ch, whose guest is
       # the debug `saiife __calc-guest`.
       - name: calculator box (calc-box, fake VM)

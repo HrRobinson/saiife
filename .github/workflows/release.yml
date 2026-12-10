@@ -156,7 +156,7 @@ jobs:
       # (Linux key support comes from the packaged saiife-fido helper, plan 41, built by the fido-helper job),
       # and off for Windows, where raw HID access to a FIDO key needs an elevated shell (shared uid 0).
       # Written as darwin && flag || '': an '' in the middle of a && / || chain is falsy and would fall through to the flag.
-      # TODO(C19): add the daemon `boxes` feature here once launch checklist A5 (owner box smoke) and C16 are done.
+      # TODO(C19): add the daemon `boxes` feature here once the box smoke test and C16 are done.
       FEATURES: ${{ contains(matrix.target, 'apple-darwin') && '--features fido-hid' || '' }}
       LLVM_VERSION: 23.1.2
       LLVM_SHA256: 8fb91cdc44fcbbdcf6b3ffd0a1f9859abd14a3c3aae4423c2b6d4a4f90bf0095
