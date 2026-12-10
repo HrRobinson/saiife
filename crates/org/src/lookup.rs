@@ -5,6 +5,7 @@ use crate::error::OrgError;
 use crate::rp::{RP_APP, RP_CLI, RP_WEB};
 use crate::state::{Member, Role};
 use crate::verify::Head;
+use saiife_touch::app::uv_credible;
 use saiife_touch::Credential;
 
 /// `Ok` while the head's roster is current: `now` is not past `valid_until`
@@ -22,7 +23,9 @@ pub fn fresh(head: &Head, now: u64, max_age: u64) -> Result<(), OrgError> {
 /// The member and credential for `cred_id`, only when the member is an
 /// approver, admin or owner (a plain member never approves) and the
 /// credential's rp id is the app, CLI or Workspace one (never a hub
-/// sign-in passkey, `saiife.com`).
+/// sign-in passkey, `saiife.com`) and is `uv_credible`. An app key carries no
+/// verified evidence in a roster, so it never approves; app keys return with
+/// TR2a's machine-verified evidence.
 ///
 /// It does not decide where the approval was made: for classes with a quorum
 /// of 2 or more, only approvals made in installed binaries count (spec 7.2,
@@ -34,7 +37,11 @@ pub fn approver_for<'a>(head: &'a Head, cred_id: &[u8]) -> Option<(&'a Member, &
         }
         m.credentials
             .iter()
-            .find(|c| c.id == cred_id && matches!(c.rp_id.as_str(), RP_APP | RP_CLI | RP_WEB))
+            .find(|c| {
+                c.id == cred_id
+                    && matches!(c.rp_id.as_str(), RP_APP | RP_CLI | RP_WEB)
+                    && uv_credible(c)
+            })
             .map(|c| (m, c))
     })
 }
@@ -179,15 +186,21 @@ mod tests {
     fn hub_credential_never_approves() {
         assert!(approver_for(&apr_with_rp("saiife.com"), &[3]).is_none());
         assert!(approver_for(&apr_with_rp("example.com"), &[3]).is_none());
-        // App, CLI and Workspace credentials do approve (`via` is the caller's rule).
-        for rp in [
-            "app.saiife.local",
-            "org.saiife.local",
-            "workspace.saiife.com",
-        ] {
+        // An app credential carries no evidence in a roster (validate refuses
+        // `app_attest`), so it never approves until TR2a.
+        assert!(approver_for(&apr_with_rp("app.saiife.local"), &[3]).is_none());
+        // CLI and Workspace credentials do approve (`via` is the caller's rule).
+        for rp in ["org.saiife.local", "workspace.saiife.com"] {
             let h = apr_with_rp(rp);
             assert_eq!(approver_for(&h, &[3]).unwrap().0.id, "apr", "{rp}");
         }
+    }
+
+    #[test]
+    fn app_credential_never_approves_without_evidence() {
+        // No `app_attest`: the app credential is not uv_credible.
+        let h = apr_with_rp("app.saiife.local");
+        assert!(approver_for(&h, &[3]).is_none());
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::error::OrgError;
 use crate::rp::{RP_APP, RP_CLI, RP_WEB};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use saiife_touch::app::uv_credible;
 use saiife_touch::{CoseKey, Credential};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -67,10 +68,19 @@ impl OrgState {
     ///   anywhere in the org;
     /// - a `recovery_pub` that is not base64url of a 65-byte uncompressed
     ///   SEC1 point (`0x04` first);
+    /// - a credential that carries `app_attest` (a roster holds no declared
+    ///   attestation: an app key's evidence must be verified by each machine,
+    ///   never taken from a signed statement; until then app keys are in the
+    ///   roster but never sign or approve, see `saiife_touch::app::uv_credible`);
+    /// - a credential whose `owner_uid` is not 0 or whose `owner_sid` is set.
+    ///   `owner_uid` 0 is a placeholder with no meaning across machines, never
+    ///   "root": lookups ignore it, and nothing in this crate or its callers
+    ///   may map it to a local account;
     /// - a zero threshold, no owner, fewer grant-capable owners than
     ///   `root_threshold`, or fewer grant-capable admins and owners than
-    ///   `policy_threshold`. Grant-capable: holds an app or CLI credential,
-    ///   the only ones that may sign root and policy statements (spec 6.5),
+    ///   `policy_threshold`. Grant-capable: holds an app or CLI credential
+    ///   that is `uv_credible` (the only ones that may sign root and policy
+    ///   statements, spec 6.5; an app key without verified evidence never is),
     ///   so the org can't lock itself out.
     pub fn validate(&self) -> Result<(), OrgError> {
         if self.root_threshold == 0 || self.policy_threshold == 0 {
@@ -94,7 +104,7 @@ impl OrgState {
             let grant_capable = m
                 .credentials
                 .iter()
-                .any(|c| c.rp_id == RP_APP || c.rp_id == RP_CLI);
+                .any(|c| (c.rp_id == RP_APP || c.rp_id == RP_CLI) && uv_credible(c));
             if m.role == Role::Owner {
                 owners += 1;
                 root_signers += usize::from(grant_capable);
@@ -104,6 +114,9 @@ impl OrgState {
             }
             for c in &m.credentials {
                 if !matches!(c.rp_id.as_str(), RP_APP | RP_CLI | RP_WEB) {
+                    return Err(OrgError::Malformed);
+                }
+                if c.app_attest.is_some() || c.owner_uid != 0 || c.owner_sid.is_some() {
                     return Err(OrgError::Malformed);
                 }
                 if !creds.insert(c.id.as_slice()) || !public_keys.insert(key_id(&c.public_key)) {

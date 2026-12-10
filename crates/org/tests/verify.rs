@@ -8,7 +8,7 @@ use saiife_org::verify::{
 };
 use saiife_org::{Kind, Member, OrgError, OrgSig, OrgState, Role, SignedStatement, Statement};
 use saiife_touch::soft::SoftAuthenticator;
-use saiife_touch::{Credential, TouchError};
+use saiife_touch::{AppKeyAttestation, Credential, KeySecurity, TouchError};
 
 const NOW: u64 = 1_800_000_000;
 const WEEK: u64 = 7 * 86_400;
@@ -117,7 +117,7 @@ fn next(h: &Head, kind: Kind, state: OrgState) -> Statement {
     )
 }
 
-/// An org: owner o1 (cli), admin a1 (app + web), member m1 (cli).
+/// An org: owner o1 (cli), admin a1 (cli + web), member m1 (cli).
 struct Org {
     o1: Key,
     a1: Key,
@@ -127,7 +127,7 @@ struct Org {
 }
 
 fn org() -> Org {
-    let (o1, a1, a1_web, m1) = (key(RP_CLI), key(RP_APP), key(RP_WEB), key(RP_CLI));
+    let (o1, a1, a1_web, m1) = (key(RP_CLI), key(RP_CLI), key(RP_WEB), key(RP_CLI));
     let s = state(
         vec![
             member("o1", Role::Owner, &[&o1]),
@@ -170,7 +170,7 @@ fn with(s: &OrgState, m: Member) -> OrgState {
 
 #[test]
 fn genesis_ok() {
-    let o = key(RP_APP);
+    let o = key(RP_CLI);
     let m = key(RP_CLI);
     let s = state(
         vec![
@@ -261,7 +261,7 @@ fn genesis_needs_seq0_empty_prev_and_every_owner() {
 // ---- next: chain ----
 
 #[test]
-fn next_ok_admin_adds_member_via_app() {
+fn next_ok_admin_adds_member_via_cli() {
     let org = org();
     let n = key(RP_APP);
     let st = next(
@@ -323,7 +323,7 @@ fn lower_seq_is_chain() {
 
 #[test]
 fn same_owner_two_creds_counts_once() {
-    let (k1, k2, k3) = (key(RP_CLI), key(RP_APP), key(RP_CLI));
+    let (k1, k2, k3) = (key(RP_CLI), key(RP_CLI), key(RP_CLI));
     let s = state(
         vec![
             member("o1", Role::Owner, &[&k1, &k2]),
@@ -827,7 +827,7 @@ fn owners_with_only_web_creds_below_threshold_malformed() {
 
 #[test]
 fn policy_threshold_above_signers_malformed() {
-    // Grant-capable admins and owners: o1 (cli) and a1 (app).
+    // Grant-capable admins and owners: o1 (cli) and a1 (cli).
     let org = org();
     let mut s = org.head.statement.state.clone();
     s.policy_threshold = 3;
@@ -958,7 +958,7 @@ fn unknown_rp_id_is_touch_mismatch() {
 fn root_can_lower_policy_threshold_and_remove_admin() {
     // Grant-capable admins and owners: o1, a1, a2, and policy_threshold 3.
     let mut org = org();
-    let a2 = key(RP_APP);
+    let a2 = key(RP_CLI);
     let mut st = org.head.statement.clone();
     st.state = with(&st.state, member("a2", Role::Admin, &[&a2]));
     st.state.policy_threshold = 3;
@@ -1266,4 +1266,113 @@ fn policy_kind_lowering_threshold_needs_policy_threshold_admins() {
     )
     .unwrap();
     assert_eq!(h.statement.state.policy_threshold, 1);
+}
+
+// ---- app keys need evidence; roster owner fields pinned ----
+
+fn strongbox() -> AppKeyAttestation {
+    AppKeyAttestation {
+        security: KeySecurity::StrongBox,
+        user_auth: true,
+    }
+}
+
+#[test]
+fn app_attest_in_roster_refused() {
+    // A CLI owner credential that carries a declared attestation.
+    let mut o = key(RP_CLI);
+    o.cred.app_attest = Some(strongbox());
+    let s = state(vec![member("o", Role::Owner, &[&o])], 1);
+    let st = statement(0, "", Kind::Root, s, NOW + WEEK);
+    assert_eq!(
+        verify_genesis(&sign(st.clone(), &[("o", &o)]), NOW),
+        Err(OrgError::Malformed)
+    );
+    assert_eq!(
+        Head::pin(st.clone(), st.hash()).map(|_| ()),
+        Err(OrgError::Malformed)
+    );
+
+    // An app credential with the same declared attestation, added by a next.
+    let org = org();
+    let mut app = key(RP_APP);
+    app.cred.app_attest = Some(strongbox());
+    let st = next(
+        &org.head,
+        Kind::Roster,
+        with(
+            &org.head.statement.state,
+            member("n1", Role::Member, &[&app]),
+        ),
+    );
+    assert_eq!(
+        verify_next(&org.head, &sign(st, &[("a1", &org.a1)]), NOW),
+        Err(OrgError::Malformed)
+    );
+}
+
+#[test]
+fn app_cred_without_evidence_cannot_sign() {
+    let o1 = key(RP_CLI);
+    let app = key(RP_APP);
+    let n = key(RP_CLI);
+    let s = state(
+        vec![
+            member("o1", Role::Owner, &[&o1]),
+            member("a1", Role::Admin, &[&app]),
+        ],
+        1,
+    );
+    let head = head_of(statement(5, "sha256:prev", Kind::Roster, s, NOW + WEEK));
+    let st = next(
+        &head,
+        Kind::Roster,
+        with(&head.statement.state, member("n1", Role::Member, &[&n])),
+    );
+    assert_eq!(
+        verify_next(&head, &sign(st.clone(), &[("a1", &app)]), NOW),
+        Err(OrgError::Touch(TouchError::NotVerified))
+    );
+    // The owner's CLI key still signs it.
+    assert!(verify_next(&head, &sign(st, &[("o1", &o1)]), NOW).is_ok());
+}
+
+#[test]
+fn app_only_owner_is_not_grant_capable() {
+    let o = key(RP_APP);
+    let s = state(vec![member("o", Role::Owner, &[&o])], 1);
+    assert_eq!(s.validate(), Err(OrgError::Malformed));
+    let st = statement(0, "", Kind::Root, s, NOW + WEEK);
+    assert_eq!(
+        verify_genesis(&sign(st, &[("o", &o)]), NOW),
+        Err(OrgError::Malformed)
+    );
+}
+
+#[test]
+fn owner_uid_nonzero_in_roster_refused() {
+    let mut o = key(RP_CLI);
+    let s = state(vec![member("o", Role::Owner, &[&o])], 1);
+    assert_eq!(s.validate(), Ok(()));
+    o.cred.owner_uid = 1000;
+    let s = state(vec![member("o", Role::Owner, &[&o])], 1);
+    assert_eq!(s.validate(), Err(OrgError::Malformed));
+    let st = statement(0, "", Kind::Root, s, NOW + WEEK);
+    assert_eq!(
+        verify_genesis(&sign(st, &[("o", &o)]), NOW),
+        Err(OrgError::Malformed)
+    );
+}
+
+#[test]
+fn owner_sid_in_roster_refused() {
+    let mut o = key(RP_CLI);
+    o.cred.owner_sid = Some("S-1-5-18".into());
+    let s = state(vec![member("o", Role::Owner, &[&o])], 1);
+    assert_eq!(s.validate(), Err(OrgError::Malformed));
+    let st = statement(0, "", Kind::Root, s, NOW + WEEK);
+    assert_eq!(
+        verify_genesis(&sign(st, &[("o", &o)]), NOW),
+        Err(OrgError::Malformed)
+    );
 }

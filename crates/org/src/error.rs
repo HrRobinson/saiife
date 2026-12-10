@@ -3,7 +3,8 @@
 //! Which error a refusal gets, across the crate:
 //! - `Malformed`: the input can never be accepted, whatever head the
 //!   machine holds: `Statement::check` or `OrgState::validate` fails, the
-//!   validity window is inconsistent or out of bounds against `now`, a
+//!   roster carries a credential with `app_attest`, a nonzero `owner_uid` or
+//!   an `owner_sid`, the validity window is inconsistent or out of bounds against `now`, a
 //!   recovery's timing is off (delay too short, received too late), a
 //!   recovery keeps the old `recovery_pub`, or a second recovery arrives
 //!   while one is pending.
@@ -15,7 +16,8 @@
 //!   signature on the touch path, a touch on the recovery path, a bad
 //!   recovery signature) or the distinct signers do not reach the role and
 //!   count the diff needs.
-//! - `WebGrant`, `HubRp`, `Touch`: one signature's credential or touch.
+//! - `WebGrant`, `HubRp`, `Touch`: one signature's credential or touch (an
+//!   app credential is `Touch(NotVerified)`: no verified evidence).
 //! - `Expired`: past `valid_until` at verification, a stale head
 //!   (`lookup::fresh`), or a recovery that can never activate.
 //! - `NotYetValid`: reserved (rule `org_not_yet_valid`); nothing in this

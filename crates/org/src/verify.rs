@@ -14,7 +14,9 @@
 //!    `workspace.saiife.com` only
 //!    signs a `roster` statement that grants nothing (`WebGrant`; spec 6.5:
 //!    any root, policy or audit_key statement is app or CLI only), then the
-//!    touch itself with UV (`Touch`);
+//!    touch itself with UV (`Touch`); a credential that is not
+//!    `uv_credible` (every app key, as a roster carries no evidence) is
+//!    refused `Touch(NotVerified)` before the touch is checked;
 //! 4. distinct signers by role reach what the diff needs (`Threshold`);
 //! 5. freshness (`Expired`).
 //!
@@ -38,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+use saiife_touch::app::uv_credible;
 use saiife_touch::verify::verify_parts;
 use saiife_touch::{Assertion, TouchError};
 
@@ -112,7 +115,8 @@ fn check_window(st: &Statement, now: u64) -> Result<(), OrgError> {
 
 /// Verifies one touch against `roster`: the named member must hold the
 /// asserting credential there. `web_ok` says whether a `workspace.saiife.com`
-/// credential may sign this statement. Returns the member.
+/// credential may sign this statement. An app credential never signs (no
+/// verified evidence in a roster until TR2a). Returns the member.
 fn verify_touch<'a>(
     roster: &'a OrgState,
     member: &str,
@@ -136,6 +140,11 @@ fn verify_touch<'a>(
         RP_WEB if !web_ok => return Err(OrgError::WebGrant),
         RP_APP | RP_CLI | RP_WEB => {}
         _ => return Err(OrgError::Touch(TouchError::Mismatch)),
+    }
+    // An app key signs only with verified evidence a roster can't carry
+    // (`validate` refuses `app_attest`), so until TR2a none does.
+    if !uv_credible(cred) {
+        return Err(OrgError::Touch(TouchError::NotVerified));
     }
     verify_parts(cred, asr, &cred.rp_id, challenge, true)?;
     Ok(m)
