@@ -6364,6 +6364,17 @@ async fn probe(w: &World, link: &mut Link, page: &str) -> Value {
     p
 }
 
+/// The pin fingerprint of `a`'s head, as the admin reads it on a machine
+/// that already holds it.
+fn fp(a: &Acct) -> String {
+    saiife_org::pin::fingerprint(&a.chain, &a.head).unwrap()
+}
+
+/// `enable`'s arguments: the chain and the fingerprint of `a`'s head.
+fn enable_args(a: &Acct) -> Value {
+    json!({"chain": a.chain, "fingerprint": fp(a)})
+}
+
 fn refused_with(a: &Value, code: &str, text: &str) {
     assert_eq!(a["ok"], false, "{a}");
     assert_eq!(a["error"], code, "{a}");
@@ -6477,7 +6488,7 @@ async fn account_rules_drafts_and_submit_return_the_hub_answer() {
 #[tokio::test]
 async fn account_rules_enable_status_disable() {
     let (w, mut a, g, mut link) = unpinned_world().await;
-    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, json!({"chain": a.chain})).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     refused_with(&r, "bad_request", "probe first");
     // A file of the CLI's in the dir (Task 9's signer.json) is not the
     // daemon's: enable and disable leave it.
@@ -6492,16 +6503,16 @@ async fn account_rules_enable_status_disable() {
     let head = a.head.hash();
     // The config names another chain, then another head: refused.
     write_config(&w, &other, &head, "signed");
-    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, json!({"chain": a.chain})).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     refused_with(&r, "bad_request", "[account_rules] chain");
     write_config(&w, &a.chain, &other, "signed");
-    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, json!({"chain": a.chain})).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     refused_with(&r, "bad_request", "[account_rules] head");
     assert!(!rules_dir(&w).join("chain.json").exists());
     assert!(!w.ctx.account_rules.enabled());
 
     write_config(&w, &a.chain, &head, "signed");
-    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, json!({"chain": a.chain})).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(
         (&r["head"], &r["applied_seq"], &r["outcome"], &r["reason"]),
@@ -6534,7 +6545,7 @@ async fn account_rules_enable_status_disable() {
     let recs = rules_records(&w);
     assert_eq!(recs.last().unwrap()["action"], "enable", "{recs:?}");
     // A second enable: refused.
-    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, json!({"chain": a.chain})).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     refused_with(&r, "bad_request", "already enabled");
 
     let s = control(&w, OP_ACCOUNT_RULES_STATUS, json!({})).await;
@@ -6553,12 +6564,14 @@ async fn account_rules_enable_status_disable() {
                 "pending",
                 "loosen",
                 "last_rules_at",
-                "stale"
+                "stale",
+                "fingerprint"
             ]
         ),
         "{s}"
     );
     assert_eq!(s["enabled"], true);
+    assert_eq!(s["fingerprint"], json!(fp(&a)), "{s}");
     assert_eq!(s["chain"], json!(a.chain));
     assert_eq!((&s["head"], &s["applied_seq"]), (&json!(1), &json!(1)));
     assert_eq!(
@@ -6583,6 +6596,105 @@ async fn account_rules_enable_status_disable() {
     assert_eq!(rules_records(&w).last().unwrap()["action"], "disable");
     let s = control(&w, OP_ACCOUNT_RULES_STATUS, json!({})).await;
     assert_eq!((&s["enabled"], &s["head"]), (&json!(false), &Value::Null));
+    assert_eq!(s["fingerprint"], Value::Null, "{s}");
+}
+
+/// Nothing on disk, nothing enabled, no ack queued for the hub.
+async fn nothing_pinned(w: &World, link: &mut Link) {
+    assert!(!rules_dir(w).join("chain.json").exists());
+    assert!(!rules_dir(w).join("current.json").exists());
+    assert!(!rules_dir(w).join("state.json").exists());
+    assert!(!w.ctx.account_rules.enabled());
+    assert!(rules_out(link, &[19u8; 32]).await.is_empty());
+    assert!(rules_records(w).iter().all(|r| r["action"] != "enable"));
+}
+
+/// H1: `enable` without a typed fingerprint (none, empty, or not one) is
+/// `forbidden` with rule `org_pin_mismatch`, before anything is written.
+#[tokio::test]
+async fn account_rules_enable_without_fingerprint_refused() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    write_config(&w, &a.chain, &a.head.hash(), "signed");
+    probe(&w, &mut link, &a.page(&[g, s1], 1)).await;
+    for args in [
+        json!({"chain": a.chain}),
+        json!({"chain": a.chain, "fingerprint": null}),
+        json!({"chain": a.chain, "fingerprint": ""}),
+        json!({"chain": a.chain, "fingerprint": 7}),
+        json!({"chain": a.chain, "fingerprint": "not a fingerprint"}),
+    ] {
+        let r = control(&w, OP_ACCOUNT_RULES_ENABLE, args.clone()).await;
+        refused_with(&r, "forbidden", "fingerprint");
+        assert_eq!(r["rule"], "org_pin_mismatch", "{args} {r}");
+    }
+    nothing_pinned(&w, &mut link).await;
+}
+
+/// H1: a fingerprint that is not the verified head's (another version's,
+/// one character off, another chain's) is refused and nothing is pinned;
+/// the message names the head's seq to re-read.
+#[tokio::test]
+async fn account_rules_enable_with_wrong_fingerprint_refused_and_nothing_pinned() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let fp0 = fp(&a);
+    let s1 = a.next(Some(&timeout(Some(600))));
+    write_config(&w, &a.chain, &a.head.hash(), "signed");
+    probe(&w, &mut link, &a.page(&[g, s1], 1)).await;
+    let right = fp(&a);
+    let mut off: Vec<char> = right.chars().collect();
+    off[0] = if off[0] == 'a' { 'b' } else { 'a' };
+    let off: String = off.into_iter().collect();
+    let other =
+        saiife_org::pin::fingerprint(&format!("sha256:{}", "ab".repeat(32)), &a.head).unwrap();
+    for wrong in [fp0, off, other] {
+        let r = control(
+            &w,
+            OP_ACCOUNT_RULES_ENABLE,
+            json!({"chain": a.chain, "fingerprint": wrong}),
+        )
+        .await;
+        refused_with(&r, "forbidden", "re-read the fingerprint at seq 1");
+        assert_eq!(r["rule"], "org_pin_mismatch", "{r}");
+    }
+    nothing_pinned(&w, &mut link).await;
+}
+
+/// The right fingerprint (typed with spaces and capitals) pins the head;
+/// `status` then shows this machine's own fingerprint and seq.
+#[tokio::test]
+async fn account_rules_enable_with_fingerprint_pins() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    write_config(&w, &a.chain, &a.head.hash(), "signed");
+    probe(&w, &mut link, &a.page(&[g, s1], 1)).await;
+    let typed = fp(&a).to_uppercase().replace('-', " ");
+    let r = control(
+        &w,
+        OP_ACCOUNT_RULES_ENABLE,
+        json!({"chain": a.chain, "fingerprint": typed}),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!((&r["head"], &r["outcome"]), (&json!(1), &json!("applied")));
+    assert!(w.ctx.account_rules.enabled());
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    assert_eq!(store.chain.as_ref().unwrap().head.hash, a.head.hash());
+    let s = control(&w, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert_eq!(
+        (&s["fingerprint"], &s["head"]),
+        (&json!(fp(&a)), &json!(1)),
+        "{s}"
+    );
+    // A newer statement moves the head: the fingerprint follows it.
+    let s2 = a.next(Some(&timeout(Some(300))));
+    hub_says(&mut link, &a.page(&[s2], 2)).await;
+    let s = control(&w, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert_eq!(
+        (&s["fingerprint"], &s["head"]),
+        (&json!(fp(&a)), &json!(2)),
+        "{s}"
+    );
 }
 
 /// Review focus: a probed chain whose statement does not link to its
@@ -6596,7 +6708,7 @@ async fn account_rules_enable_refuses_a_broken_chain() {
     let unlinked = (sign_stmt(st.clone(), &a.soft), Some(b.clone()), None);
     write_config(&w, &a.chain, &st.hash(), "signed");
     probe(&w, &mut link, &a.page(&[g.clone(), unlinked], 1)).await;
-    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, json!({"chain": a.chain})).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     refused_with(&r, "bad_request", "does not link");
 
     let st = next_policy(&a.head, Some(bundle_sha256(&b)), now_secs());
@@ -6607,7 +6719,7 @@ async fn account_rules_enable_refuses_a_broken_chain() {
     );
     write_config(&w, &a.chain, &st.hash(), "signed");
     probe(&w, &mut link, &a.page(&[g.clone(), forged], 1)).await;
-    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, json!({"chain": a.chain})).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     refused_with(&r, "bad_request", "does not verify");
 
     // Statement 0 is another chain's genesis, under this chain's id.
@@ -6623,7 +6735,7 @@ async fn account_rules_enable_refuses_a_broken_chain() {
     write_config(&w, &a.chain, &g2.hash(), "signed");
     let foreign = (sign_stmt(g2, &other), None, None);
     probe(&w, &mut link, &a.page(&[foreign], 0)).await;
-    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, json!({"chain": a.chain})).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     refused_with(&r, "bad_request", "not the genesis");
 
     // A seq gap.
@@ -6631,7 +6743,7 @@ async fn account_rules_enable_refuses_a_broken_chain() {
     let s2 = a.next(Some(&timeout(Some(300))));
     write_config(&w, &a.chain, &a.head.hash(), "signed");
     probe(&w, &mut link, &a.page(&[g, s2], 2)).await;
-    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, json!({"chain": a.chain})).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     refused_with(&r, "bad_request", "has seq 2");
 
     assert!(!rules_dir(&w).join("chain.json").exists());
@@ -6672,7 +6784,7 @@ async fn account_rules_enable_refuses_a_recovery_in_its_delay() {
     write_config(&w, &a.chain, &st.hash(), "signed");
     let p = probe(&w, &mut link, &a.page(&[g, (rec, None, None)], 1)).await;
     assert_eq!(p["recoveries"], json!([1]), "{p}");
-    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, json!({"chain": a.chain})).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     refused_with(&r, "bad_request", "waiting out its delay");
     assert!(!rules_dir(&w).join("chain.json").exists());
     assert!(!w.ctx.account_rules.enabled());
@@ -6687,7 +6799,7 @@ async fn account_rules_accept_applies_pending_loosening() {
     let s1 = a.next(Some(&timeout(Some(600))));
     write_config(&w, &a.chain, &a.head.hash(), "local");
     probe(&w, &mut link, &a.page(&[g, s1], 1)).await;
-    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, json!({"chain": a.chain})).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     assert_eq!(r["outcome"], "applied", "{r}");
     let r = control(&w, OP_ACCOUNT_RULES_ACCEPT_BEGIN, json!({})).await;
     refused_with(&r, "bad_request", "no loosening items");

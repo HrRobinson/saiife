@@ -7,13 +7,21 @@
 //!   ([`Rules::ask`](super::Rules::ask)) and answer the hub's reply as JSON,
 //!   or `unavailable` ("try again") when none came in time. Nothing is
 //!   applied from them; a probe's `rules` answer is kept for `enable`.
-//! - `enable {chain}` pins the probed chain: every statement from the
-//!   genesis must verify (signatures, thresholds and kinds checked at each
-//!   statement's own `issued_at`: the acceptance window is for live
+//! - `enable {chain, fingerprint}` pins the probed chain: every statement
+//!   from the genesis must verify (signatures, thresholds and kinds checked
+//!   at each statement's own `issued_at`: the acceptance window is for live
 //!   statements, R-R8), link to its predecessor and hash to `chain` at
 //!   seq 0; the config's `[account_rules]` must name the same chain and
-//!   head. The head's rules are applied as a statement would be (Task 6,
-//!   from no applied rules), the policy reloads, the first ack is queued.
+//!   head; and the verified head must pass `Head::pin` on the fingerprint
+//!   the admin typed (read on a machine that already holds the head, never
+//!   from a page the hub serves; the short code is UX only). A missing or
+//!   wrong fingerprint is `forbidden`, rule `org_pin_mismatch`: a local
+//!   refusal, nothing written, nothing acked. The head's rules are applied
+//!   as a statement would be (Task 6, from no applied rules), the policy
+//!   reloads, the first ack is queued.
+//! - `status` also answers `fingerprint`: `pin::fingerprint` of this
+//!   machine's own verified head (seq `head`), what another machine's admin
+//!   types to enable.
 //! - `disable` removes the files (not the dir) and reloads the policy.
 //! - `accept.begin`/`accept.commit` take a local touch (class
 //!   `rules_loosen`) bound to the version and the sorted item hashes, store
@@ -32,6 +40,7 @@ use saiife_ipc::msg::{
 };
 use saiife_ipc::peer::PeerCred;
 use saiife_org::verify::{verify_genesis, verify_next, verify_recovery, Head};
+use saiife_org::{pin, OrgError};
 use saiife_org::{Chain, OrgSig, SignedStatement};
 use saiife_policy::account::{bundle_sha256, parse_canonical, Bundle, Item};
 use saiife_policy::{Loosen, SystemConfig};
@@ -341,6 +350,40 @@ pub fn verify_probe(items: &[RulesItem], chain: &str, now: u64) -> Result<Verifi
     })
 }
 
+/// `forbidden` with rule `org_pin_mismatch`: the typed fingerprint is
+/// missing or not the head's.
+fn pin_refused(id: u64, m: &str) -> Value {
+    let mut extra = Map::new();
+    extra.insert("rule".into(), OrgError::PinMismatch.rule().into());
+    err_with(id, ErrorCode::Forbidden, m, extra)
+}
+
+/// The verified `head`, pinned on the typed fingerprint (`Head::pin`):
+/// the answer to send when it does not pin.
+fn pin_check(id: u64, head: &Head, typed: &str, now: u64) -> Result<(), Value> {
+    let seq = head.statement.seq;
+    match Head::pin(head.statement.clone(), head.org_id.clone(), typed, now) {
+        Ok(h) if h.hash == head.hash => Ok(()),
+        Ok(_) => Err(err(id, ErrorCode::Internal, "the pinned head is another")),
+        Err(OrgError::PinMismatch) => Err(pin_refused(
+            id,
+            &format!(
+                "enable refused: the fingerprint is not this chain's at seq {seq}: re-read the fingerprint at seq {seq} (saiife account-rules status on a machine that already uses these rules, or the saiife app)"
+            ),
+        )),
+        Err(e) => {
+            let mut extra = Map::new();
+            extra.insert("rule".into(), e.rule().into());
+            Err(err_with(
+                id,
+                ErrorCode::BadRequest,
+                &format!("enable refused: the head at seq {seq} cannot be pinned ({e})"),
+                extra,
+            ))
+        }
+    }
+}
+
 fn rejected(reason: &'static str) -> Step {
     Step {
         reason: Some(reason),
@@ -362,6 +405,13 @@ async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
     let id = req.id;
     let Some(chain) = str_arg(req, "chain").filter(|c| is_chain_id(c)) else {
         return bad(id, "chain is sha256:<64 lowercase hex>");
+    };
+    // The typed fingerprint is the trust (H1): without one, nothing else.
+    let Some(typed) = str_arg(req, "fingerprint").filter(|f| pin::normalize(f).is_some()) else {
+        return pin_refused(
+            id,
+            "enable needs the chain's fingerprint, typed by the admin (20 letters and digits 2-7)",
+        );
     };
     let Some(probe) = ctx.account_rules.probe_of(&chain) else {
         return bad(
@@ -403,6 +453,9 @@ async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
                 cfg.head, head.statement.seq, head.hash
             ),
         );
+    }
+    if let Err(answer) = pin_check(id, &head, &typed, now) {
+        return answer;
     }
     let seq = head.statement.seq;
     let dir = loader.rules_dir();
@@ -621,10 +674,15 @@ async fn status(ctx: &Arc<Ctx>, id: u64) -> Value {
         cfg.map_or(Value::Null, |c| loosen_name(c.loosen)),
     );
     let (mut head, mut applied, mut outcome, mut reason) = (None, None, None, None);
-    let (mut pending, mut last) = (Vec::new(), None);
+    let (mut pending, mut last, mut fingerprint) = (Vec::new(), None, None);
     if let Some(e) = eg.as_ref() {
         let st = &e.store.state;
         head = Some(e.head_seq());
+        fingerprint = e
+            .store
+            .chain
+            .as_ref()
+            .and_then(|c| pin::fingerprint(&c.head.org_id, &c.head.statement).ok());
         applied = e.store.applied(&e.chain).ok().flatten().map(|(s, _)| s);
         if let Some(a) = &st.ack {
             outcome = Some(a.outcome.as_str());
@@ -650,6 +708,7 @@ async fn status(ctx: &Arc<Ctx>, id: u64) -> Value {
     m.insert("pending".into(), Value::Array(pending));
     m.insert("last_rules_at".into(), json!(last));
     m.insert("stale".into(), stale.into());
+    m.insert("fingerprint".into(), json!(fingerprint));
     ok(id, m)
 }
 

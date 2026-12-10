@@ -6,8 +6,14 @@
 //! - `create` enrols a key as the chain's signer, makes a recovery key whose
 //!   code is shown once, signs the genesis and sends it.
 //! - `enable` shows the chain the hub holds (verified here from its genesis,
-//!   and again by the daemon), asks for a typed `y`, writes `[account_rules]`
-//!   and pins it. `repin` does the same for another chain, after `disable`.
+//!   and again by the daemon) with its short code and signers (UX only),
+//!   then requires the chain's fingerprint, typed at the prompt or given
+//!   with `--fingerprint` (read with `status` on a machine that already
+//!   uses these rules, or in the saiife app; never from a web page), writes
+//!   `[account_rules]` and pins it. `repin` does the same for another chain,
+//!   after `disable`. `--yes` alone never pins.
+//! - `create` and `status` print `fingerprint: … @ seq N` of the machine's
+//!   own verified head.
 //! - `sign` shows what a draft changes (loosening first) and signs it.
 //! - `accept` takes a local touch for the loosening items that wait.
 //!
@@ -61,8 +67,14 @@ pub enum AccountRulesAction {
         /// How loosening rules apply here (default: signed; local on a locked host).
         #[arg(long, value_enum)]
         loosen: Option<LoosenArg>,
-        /// Do not ask; the chain shown is pinned.
-        #[arg(long)]
+        /// The chain's fingerprint (abcde-fghij-klmno-pqrst): run
+        /// `saiife account-rules status` on a machine that already uses
+        /// these rules, or read it in the saiife app. Never copy it from a
+        /// web page.
+        #[arg(long, value_name = "FINGERPRINT")]
+        fingerprint: Option<String>,
+        /// Do not ask for a y; needs --fingerprint.
+        #[arg(long, requires = "fingerprint")]
         yes: bool,
     },
     /// Pin this machine to the chain the hub holds now (a new or recovered
@@ -71,8 +83,14 @@ pub enum AccountRulesAction {
         /// How loosening rules apply here (default: signed; local on a locked host).
         #[arg(long, value_enum)]
         loosen: Option<LoosenArg>,
-        /// Do not ask; the chain shown is pinned.
-        #[arg(long)]
+        /// The chain's fingerprint (abcde-fghij-klmno-pqrst): run
+        /// `saiife account-rules status` on a machine that already uses
+        /// these rules, or read it in the saiife app. Never copy it from a
+        /// web page.
+        #[arg(long, value_name = "FINGERPRINT")]
+        fingerprint: Option<String>,
+        /// Do not ask for a y; needs --fingerprint.
+        #[arg(long, requires = "fingerprint")]
         yes: bool,
     },
     /// Show the pinned chain, its version and what waits.
@@ -101,6 +119,19 @@ pub enum AccountRulesAction {
         #[arg(long)]
         yes: bool,
     },
+}
+
+/// Where the admin reads the fingerprint (shown at the prompt).
+pub(crate) const FINGERPRINT_WHERE: &str = "On a machine that already uses these rules run `saiife account-rules status`, or read it in the saiife app. Never copy it from a web page.";
+
+/// `fingerprint: … @ seq N` from a `status` answer, when it names one.
+pub(crate) fn fingerprint_line(m: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let fp = m.get("fingerprint")?.as_str()?;
+    let seq = m.get("head")?.as_u64()?;
+    Some(format!(
+        "fingerprint: {} @ seq {seq}",
+        crate::text::sanitize(fp)
+    ))
 }
 
 #[cfg(not(unix))]
@@ -408,7 +439,7 @@ mod cmd {
     use saiife_org::personal::{genesis, next_policy, OWNER_ID};
     use saiife_org::rp::RP_CLI;
     use saiife_org::verify::{verify_genesis, verify_next, Head};
-    use saiife_org::{OrgSig, SignedStatement, Statement};
+    use saiife_org::{pin, OrgError, OrgSig, SignedStatement, Statement};
     use saiife_policy::account::{
         bundle_sha256, canonical_bytes, parse_bundle_value, parse_canonical, Bundle,
     };
@@ -419,8 +450,8 @@ mod cmd {
     use zeroize::Zeroizing;
 
     use super::{
-        base32, grouped, loosen_in, remove_account_rules, render, set_account_rules, short,
-        AccountRulesAction, LoosenArg,
+        base32, fingerprint_line, grouped, loosen_in, remove_account_rules, render,
+        set_account_rules, short, AccountRulesAction, LoosenArg, FINGERPRINT_WHERE,
     };
     use crate::approvals_cmd::client::{answer, call_raw, connect, finish, target, Stop};
     use crate::broker::Target;
@@ -438,8 +469,16 @@ mod cmd {
     pub fn run(config: Option<PathBuf>, action: AccountRulesAction) -> ExitCode {
         finish(target(config).and_then(|t| match action {
             AccountRulesAction::Create { label } => create(&t, &label),
-            AccountRulesAction::Enable { loosen, yes } => enable(&t, loosen, yes, false),
-            AccountRulesAction::Repin { loosen, yes } => enable(&t, loosen, yes, true),
+            AccountRulesAction::Enable {
+                loosen,
+                fingerprint,
+                yes,
+            } => enable(&t, loosen, fingerprint, yes, false),
+            AccountRulesAction::Repin {
+                loosen,
+                fingerprint,
+                yes,
+            } => enable(&t, loosen, fingerprint, yes, true),
             AccountRulesAction::Status { json } => status(&t, json),
             AccountRulesAction::Accept => accept(&t),
             AccountRulesAction::Sign { draft, file, yes } => sign(&t, draft, file, yes),
@@ -542,6 +581,54 @@ mod cmd {
         match line.trim().to_ascii_lowercase().as_str() {
             "y" | "yes" => Ok(()),
             _ => Err(refused("nothing changed")),
+        }
+    }
+
+    /// The chain's fingerprint: `--fingerprint`, else typed at a terminal
+    /// (that typing is the confirmation: `confirmed` true). A flag value
+    /// still needs the `y`, or `--yes`.
+    fn typed_fingerprint(flag: Option<String>, chain: &str) -> Result<(String, bool), Stop> {
+        if let Some(f) = flag {
+            return Ok((f, false));
+        }
+        let stdin = std::io::stdin();
+        if !stdin.is_terminal() {
+            return Err(refused(format!(
+                "this needs the chain's fingerprint: run it in a terminal, or add --fingerprint. {FINGERPRINT_WHERE}"
+            )));
+        }
+        eprintln!("saiife: {FINGERPRINT_WHERE}");
+        eprint!(
+            "Type the fingerprint of chain {} to pin this machine to it: ",
+            short(chain)
+        );
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        let _ = stdin.lock().read_line(&mut line);
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            return Err(refused("nothing changed"));
+        }
+        Ok((line, true))
+    }
+
+    /// `Head::pin` of the verified head on the typed fingerprint, before
+    /// anything changes here (the daemon checks it again).
+    fn check_fingerprint(head: &Head, typed: &str) -> Result<(), Stop> {
+        let seq = head.statement.seq;
+        match Head::pin(
+            head.statement.clone(),
+            head.org_id.clone(),
+            typed,
+            unix_now(),
+        ) {
+            Ok(_) => Ok(()),
+            Err(OrgError::PinMismatch) => Err(refused(format!(
+                "that is not this chain's fingerprint: re-read the fingerprint at seq {seq}. {FINGERPRINT_WHERE}"
+            ))),
+            Err(e) => Err(refused(format!(
+                "the chain's head at seq {seq} cannot be pinned ({e})"
+            ))),
         }
     }
 
@@ -726,6 +813,11 @@ mod cmd {
             ))
         })?;
         let chain = signed.statement.hash();
+        let fp = pin::fingerprint(&chain, &signed.statement).map_err(|e| {
+            refused(format!(
+                "the signed chain has no fingerprint ({e}); nothing was sent"
+            ))
+        })?;
         let sent = submit(t, &signed, None, None);
         if matches!(&sent, Ok(_) | Err(Stop::Unavailable(_))) {
             if let Err(e) = save_signer(t, &chain, &cred) {
@@ -734,6 +826,7 @@ mod cmd {
         }
         let show = |first: &str| {
             outln!("{first}");
+            outln!("fingerprint: {fp} @ seq 0");
             outln!("recovery code: {}", grouped(&rec.code));
             outln!("write this down; it is shown once");
         };
@@ -944,9 +1037,20 @@ mod cmd {
         )))
     }
 
-    fn enable(t: &Target, loosen: Option<LoosenArg>, yes: bool, repin: bool) -> Result<(), Stop> {
+    fn enable(
+        t: &Target,
+        loosen: Option<LoosenArg>,
+        fingerprint: Option<String>,
+        yes: bool,
+        repin: bool,
+    ) -> Result<(), Stop> {
         let verb = if repin { "repin" } else { "enable" };
         needs_root(t, verb)?;
+        if yes && fingerprint.is_none() {
+            return Err(refused(format!(
+                "--yes needs --fingerprint: the chain's fingerprint is what pins it. {FINGERPRINT_WHERE}"
+            )));
+        }
         let text = read_config(t.config())?;
         let st = op(t, OP_ACCOUNT_RULES_STATUS, json!({}))?;
         let on = st.get("enabled") == Some(&Value::Bool(true));
@@ -971,8 +1075,12 @@ mod cmd {
             .map(|l| l.name().to_string())
             .or_else(|| loosen_in(&new_text))
             .unwrap_or_else(|| if t.is_locked() { "local" } else { "signed" }.to_string());
+        let code = head
+            .statement
+            .short_code()
+            .unwrap_or_else(|_| "?".to_string());
         outln!(
-            "account rules chain {} at version {}",
+            "account rules chain {} at version {} (code {code}; the code does not pin it, the fingerprint does)",
             short(&chain),
             head.statement.seq
         );
@@ -993,13 +1101,17 @@ mod cmd {
                 "its current rules cannot apply here ({reason}): this machine keeps no account rules until a newer version"
             );
         }
-        confirm(
-            &format!(
-                "Pin this machine to chain {}? Its rules then apply here",
-                short(&chain)
-            ),
-            yes,
-        )?;
+        let (typed, confirmed) = typed_fingerprint(fingerprint, &chain)?;
+        check_fingerprint(head, &typed)?;
+        if !confirmed {
+            confirm(
+                &format!(
+                    "Pin this machine to chain {}? Its rules then apply here",
+                    short(&chain)
+                ),
+                yes,
+            )?;
+        }
         if repin && on {
             op(t, OP_ACCOUNT_RULES_DISABLE, json!({}))?;
         }
@@ -1008,7 +1120,11 @@ mod cmd {
             write_config(t.config(), &new_text)?;
         }
         reload(t)?;
-        let m = op(t, OP_ACCOUNT_RULES_ENABLE, json!({"chain": chain}))?;
+        let m = op(
+            t,
+            OP_ACCOUNT_RULES_ENABLE,
+            json!({"chain": chain, "fingerprint": typed}),
+        )?;
         let outcome = s(&m, "outcome");
         outln!(
             "pinned chain {} at version {}: {}",
@@ -1085,6 +1201,9 @@ mod cmd {
             if let Some(h) = num("head") {
                 let applied = num("applied_seq").map_or_else(|| "none".into(), |a| a.to_string());
                 outln!("version: {h} (rules applied from version {applied})");
+            }
+            if let Some(line) = fingerprint_line(&m) {
+                outln!("{line}");
             }
             if let Some(o) = m.get("outcome").and_then(Value::as_str) {
                 outln!("last outcome: {}", sanitize(o));
@@ -1412,6 +1531,31 @@ mod cmd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_rules_status_prints_fingerprint() {
+        let m = |v: serde_json::Value| v.as_object().unwrap().clone();
+        assert_eq!(
+            fingerprint_line(&m(serde_json::json!({
+                "enabled": true, "head": 4, "fingerprint": "abcde-fghij-klmno-pqrst"
+            })))
+            .as_deref(),
+            Some("fingerprint: abcde-fghij-klmno-pqrst @ seq 4")
+        );
+        // Off: no fingerprint, no line.
+        assert_eq!(
+            fingerprint_line(&m(serde_json::json!({
+                "enabled": false, "head": null, "fingerprint": null
+            }))),
+            None
+        );
+        // Daemon text is sanitized.
+        let line = fingerprint_line(&m(serde_json::json!({
+            "head": 1, "fingerprint": "abcde\u{1b}[2J"
+        })))
+        .unwrap();
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+    }
 
     #[test]
     fn account_rules_base32_round_trips() {

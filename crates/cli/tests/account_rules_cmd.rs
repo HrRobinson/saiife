@@ -46,6 +46,21 @@ fn account_rules_enable_loosen_takes_three_modes() {
     }
 }
 
+/// H1: `--yes` alone never pins a chain; the typed fingerprint does.
+#[test]
+fn account_rules_enable_yes_without_fingerprint_refuses() {
+    let env = Env::new(&[]);
+    for verb in ["enable", "repin"] {
+        let out = env.saiife(&["account-rules", verb, "--yes"]);
+        assert_eq!(code(&out), 2, "{verb}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--fingerprint"), "{verb}: {err}");
+    }
+    let out = env.saiife(&["account-rules", "enable", "--help"]);
+    let text = stdout(&out);
+    assert!(text.contains("--fingerprint"), "{text}");
+}
+
 #[cfg(all(unix, debug_assertions))]
 #[path = "common/approvals_world.rs"]
 mod approvals_world;
@@ -98,10 +113,10 @@ mod world {
         let w = rules_world(true);
         let before = fs::read(w.path().join("etc/config.toml")).unwrap();
         for verb in ["enable", "repin", "disable", "create"] {
-            let args: &[&str] = if verb == "create" {
-                &[verb]
-            } else {
-                &[verb, "--yes"]
+            let args: &[&str] = match verb {
+                "create" => &[verb],
+                "disable" => &[verb, "--yes"],
+                _ => &[verb, "--yes", "--fingerprint", "aaaaa-aaaaa-aaaaa-aaaaa"],
             };
             let o = rules(&w, args);
             assert_eq!(o.status.code(), Some(2), "{verb}: {}", all(&o));
