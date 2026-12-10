@@ -62,7 +62,7 @@ pub struct SystemConfig {
     /// `[[scope]] env`. Only `config.toml` may define them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub environments: BTreeMap<String, EnvironmentCfg>,
-    /// `[account_rules]` (account rules R2): the pinned rule chain. Only
+    /// `[account_rules]`: the pinned rule chain. Only
     /// `config.toml` may set it; left out of the hash while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_rules: Option<AccountRulesCfg>,
@@ -110,7 +110,7 @@ pub fn is_sha256_ref(v: &str) -> bool {
     })
 }
 
-/// How loosening items of a new statement are applied (AR-6).
+/// How loosening items of a new statement are applied.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Loosen {
@@ -127,7 +127,7 @@ pub struct AccountApplied {
     pub seq: u64,
     /// [`crate::account::bundle_sha256`] of the canonical bundle.
     pub sha256: String,
-    /// The account-origin `[guard] ask` entries merged (AR-4).
+    /// The account-origin `[guard] ask` entries merged.
     pub ask: Vec<String>,
 }
 

@@ -105,9 +105,9 @@ struct DropGuard {
     mcp: McpCfg,
 }
 
-/// The account rules dir, next to `config.toml` (AR-3).
+/// The account rules dir, next to `config.toml`.
 pub const ACCOUNT_RULES_DIR: &str = "account-rules";
-/// The applied account rules in [`ACCOUNT_RULES_DIR`] (AR-3).
+/// The applied account rules in [`ACCOUNT_RULES_DIR`].
 pub const CURRENT_FILE: &str = "current.json";
 
 /// Where the account rule layer comes from.
@@ -320,7 +320,7 @@ pub fn load_system_full(
         }
     }
 
-    // The account layer (account rules R2): after the local user packs, so
+    // The account layer: after the local user packs, so
     // its ask entries see them, before every check below.
     let account_dir = config_file
         .parent()
@@ -462,7 +462,7 @@ pub fn check_guard_ask(cfg: &SystemConfig, catalog: &[PackInfo]) -> Result<(), S
         return Ok(());
     }
     let (active, _) = crate::effective::active_packs(cfg, catalog, None);
-    // Account-origin entries never fail the policy (AR-4): the daemon's
+    // Account-origin entries never fail the policy: the daemon's
     // compile check refuses them when the bundle is applied.
     let account_ask = cfg.account.as_ref().map_or(&[][..], |a| a.ask.as_slice());
     for e in cfg.guard.ask.iter().filter(|e| !account_ask.contains(e)) {
@@ -1023,7 +1023,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The canonical `current.json` bytes: `{"bundle":<bundle>,"chain":…,"seq":N}`,
-/// `bundle` being canonical bundle bytes (AR-3).
+/// `bundle` being canonical bundle bytes.
 pub fn current_text(chain: &str, seq: u64, bundle: &[u8]) -> Vec<u8> {
     let mut out = b"{\"bundle\":".to_vec();
     out.extend_from_slice(bundle);
@@ -1035,10 +1035,10 @@ pub fn current_text(chain: &str, seq: u64, bundle: &[u8]) -> Vec<u8> {
 }
 
 /// The applied account rules in `dir` (`<config dir>/account-rules`): `None`
-/// when the dir or `current.json` is missing (an empty layer, AR-3), else the
+/// when the dir or `current.json` is missing (an empty layer), else the
 /// seq and the canonical bundle bytes (not yet checked as a bundle). A file
 /// not byte-identical to [`current_text`], or of another chain than `chain`,
-/// is an error. Unix (AR-7): the dir is no symlink and not group- or
+/// is an error. Unix: the dir is no symlink and not group- or
 /// world-writable; the file is regular (not followed), not group- or
 /// world-writable and owned by the dir's owner or root. The config dir above
 /// is checked by the loader.
@@ -1124,7 +1124,7 @@ fn not_writable_by_others(path: &Path, meta: &std::fs::Metadata) -> Result<(), P
     Ok(())
 }
 
-/// Unix (AR-7), when `account_dir` exists: the config dir holding it is
+/// Unix, when `account_dir` exists: the config dir holding it is
 /// owned by root or by the config file's owner and is not group- or
 /// world-writable.
 fn check_config_dir(config_file: &Path, account_dir: &Path) -> Result<(), PolicyError> {

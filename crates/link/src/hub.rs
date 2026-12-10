@@ -161,7 +161,7 @@
 //!   other shape (a float, a string, a missing or extra key) is dropped like
 //!   any message that names no session.
 //!
-//! Account rules (account rules R3, contract 2026-12-09 sections 2.2 to
+//! Account rules (contract 2026-12-09 sections 2.2 to
 //! 2.5; additive, still protocol v1: a hub that does not know them drops
 //! them, as they name no session). Link stays dumb: the daemon parses,
 //! verifies and signs.

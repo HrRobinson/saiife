@@ -1321,8 +1321,8 @@ async fn may_send_activity(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// with no batch. `rules` is the account rules' `[{id, msg}]`, for a peer
 /// that [`may_send_activity`] only, empty otherwise (a
 /// `rules_want`, a `rules_ack` signed under `RULES_ACK_DOMAIN` over `nonce`,
-/// the CLI's requests). Never recorded (the accept and the release request
-/// are).
+/// and the CLI's requests only for an admin's link). Never recorded (the
+/// accept and the release request are).
 async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
     if ctx.workspace.locked() {
@@ -1390,14 +1390,18 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         },
         None => Value::Null,
     };
-    // Account rules (R3): the want, the ack signed over this nonce, the
+    // Account rules: the want, the ack signed over this nonce, the
     // CLI's requests.
     let sign = |msg: &[u8]| ctx.workspace.sign(SignPurpose::RulesAck, msg).ok();
     // Only the link of a paired device's owner, as the activity batch: an
     // approver or another admin can neither read the CLI's requests nor
     // see (and so answer away) the ack.
+    // The CLI's requests (and so their answers) only over an admin's link:
+    // a non-admin device owner could otherwise forge the drafts, the
+    // submit result or the probe the admin is shown.
     let rules = if may_send_activity(ctx, conn).await {
-        let Some(rules) = ctx.account_rules.outbox(&nonce, &mid, &sign) else {
+        let requests = ctx.peer_is_admin(&conn.peer).await;
+        let Some(rules) = ctx.account_rules.outbox(&nonce, &mid, &sign, requests) else {
             return locked().answer(id);
         };
         rules
@@ -1486,7 +1490,8 @@ async fn hub_events(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
 /// `rules` page in consecutive chunks). Only a peer that
 /// [`may_send_activity`] (else `forbidden`, nothing changes); a text that is
 /// not exactly a contract shape is `bad_request` and nothing happens. Account rules that are off (and no
-/// CLI request waiting) ignore it, still `{}`.
+/// CLI request waiting) ignore it, still `{}`. It answers a waiting CLI
+/// request only over an admin's link (the only link that got the request).
 async fn hub_rules(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     if let Some(k) = req.args.keys().find(|k| k.as_str() != "msg") {
         return bad(format!("workspace.hub.rules does not take {k:?}")).answer(req.id);
@@ -1507,7 +1512,8 @@ async fn hub_rules(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let Some(m) = saiife_wire::rules::parse_hub_rules(text) else {
         return bad("msg is not an account-rules message of the contract").answer(req.id);
     };
-    ctx.account_rules.hub(ctx, m).await;
+    let admin = ctx.peer_is_admin(&conn.peer).await;
+    ctx.account_rules.hub(ctx, m, admin).await;
     ok(req.id, Map::new())
 }
 

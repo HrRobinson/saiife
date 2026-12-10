@@ -280,10 +280,12 @@ pub const OP_WORKSPACE_WAKE: &str = "workspace.wake";
 /// string}` with `msg` the whole `events` text to send (signed with
 /// `EVENTS_DOMAIN` over `events_msg(nonce, machine_id, items, from, to)`),
 /// or null; report the hub's answer with [`OP_WORKSPACE_HUB_EVENTS`].
-/// `rules` (account rules R3; absent or empty when there is nothing to
+/// `rules` (absent or empty when there is nothing to
 /// send) is a list of `{id: u64, msg: string}`, each `msg` a whole `rules_*`
 /// link text (contract 2026-12-09 sections 2.2-2.5) that link sends as is,
-/// once per id per connection. The same peers as a `hub_hello` sign. Never
+/// once per id per connection; only for a peer who owns an active paired
+/// device, and the CLI's `rules` requests (drafts, draft, submit, probe)
+/// only for an admin's link. The same peers as a `hub_hello` sign. Never
 /// recorded.
 pub const OP_WORKSPACE_HUB_OUTBOX: &str = "workspace.hub.outbox";
 /// link.sock only: the hub confirmed the release (`{"t":"released"}`).
@@ -298,13 +300,15 @@ pub const OP_WORKSPACE_HUB_RELEASED: &str = "workspace.hub.released";
 /// (else `forbidden`); an answer for another batch than the pending one is
 /// ignored.
 pub const OP_WORKSPACE_HUB_EVENTS: &str = "workspace.hub.events";
-/// link.sock only: an account-rules message from the hub (account rules
-/// R3: `t` one of `saiife_wire::rules::RULES_TYPES`), passed on by link as
+/// link.sock only: an account-rules message from the hub (`t` one of `saiife_wire::rules::RULES_TYPES`), passed on by link as
 /// is. `{msg: string}` (the whole hub text, at most 768 KiB so the request
 /// fits the frame cap: link splits a longer `rules` page into consecutive
 /// pages with the same `org`, `chain` and `head`) -> `{}`. Link checks only
 /// that `msg` is a JSON object with such a `t`; the daemon parses it
-/// strictly and drops what does not fit. Never recorded.
+/// strictly and drops what does not fit. Only from a peer who owns an
+/// active paired device (else `forbidden`); it answers a waiting CLI
+/// request only over an admin's link (the only link that got the
+/// request). Never recorded.
 pub const OP_WORKSPACE_HUB_RULES: &str = "workspace.hub.rules";
 /// Control socket: give up this machine's hub claim (`saiife workspace hub
 /// release`). `{}` -> `{released: bool}` once the hub confirmed it (true) or
@@ -442,7 +446,7 @@ pub const FD_OPS: &[&str] = &[
     OP_BLIND_DATA_STAGE,
     OP_BLIND_DATA_REFRESH,
 ];
-// Account rules (R3): control socket only, root and `[admin] groups` (the
+// Account rules: control socket only, root and `[admin] groups` (the
 // personal broker's own user); everyone else gets `forbidden`. The ops that
 // wait for the hub answer `unavailable` ("try again") after about 20 s.
 /// `{}` -> the hub's answer to `rules_want{chain: null, have: null}` (this
@@ -450,21 +454,26 @@ pub const FD_OPS: &[&str] = &[
 /// head|null, statements: [b64u], bundles: [b64u|null], refused:
 /// [null|reason], recoveries: [seq]}` (`recoveries`: the seqs of statements
 /// signed with the recovery key), or `{t: "rules_refused", op, reason, head}`. The daemon
-/// keeps the `rules` answer for [`OP_ACCOUNT_RULES_ENABLE`].
+/// keeps the `rules` answer for [`OP_ACCOUNT_RULES_ENABLE`]. The probe's
+/// `recoveries` are read from the hub's answer without verification: only
+/// `enable` verifies the chain.
 pub const OP_ACCOUNT_RULES_PROBE: &str = "account_rules.probe";
-/// `{chain}` -> `{chain, head, applied_seq, outcome, reason, pending_loosen,
-/// recoveries}`:
+/// `{chain, fingerprint}` -> `{chain, head, applied_seq, outcome, reason,
+/// pending_loosen, recoveries}`:
 /// pins the chain of the last probe (every statement verified from its
-/// genesis, the config's `[account_rules]` naming the same chain and head),
-/// applies its rules, queues the first ack. Recorded (`account_rules`,
-/// action `enable`).
+/// genesis, the config's `[account_rules]` naming the same chain and head,
+/// the verified head matching the typed `fingerprint`), applies its rules,
+/// queues the first ack. A missing or wrong fingerprint is `forbidden`, rule
+/// `org_pin_mismatch` (nothing written). Recorded (`account_rules`, action
+/// `enable`).
 pub const OP_ACCOUNT_RULES_ENABLE: &str = "account_rules.enable";
 /// `{}` -> `{removed: n, reload}`: the daemon's account rules files go (the
 /// dir and any other file in it stay) and the
 /// policy reloads without the account layer. Recorded (action `disable`).
 pub const OP_ACCOUNT_RULES_DISABLE: &str = "account_rules.disable";
 /// `{}` -> `{enabled, chain, head, applied_seq, outcome, reason, pending:
-/// [{kind, key}], loosen, last_rules_at, stale}`.
+/// [{kind, key}], loosen, last_rules_at, stale, fingerprint}` (`fingerprint`:
+/// the chain fingerprint of this machine's verified head, or null).
 pub const OP_ACCOUNT_RULES_STATUS: &str = "account_rules.status";
 /// `{}` -> `{touch: TouchRequest, expires_at, class: "rules_loosen", seq,
 /// count}`: a local touch accepting every pending loosening item of the

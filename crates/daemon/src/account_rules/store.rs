@@ -8,7 +8,7 @@
 //!   loosening items of the target not applied;
 //! - `state.json`: the org, the last `rules` answer time, the ack to send
 //!   and whether the hub confirmed it, the local accept grant;
-//! - `current.json`: the applied rules the loader reads (AR-3, written as
+//! - `current.json`: the applied rules the loader reads (written as
 //!   `saiife_policy::current_text`).
 //!
 //! Every write is a temp file in the same dir, fsync, rename, fsync of the
@@ -16,7 +16,7 @@
 //! files as the calling user, so the dir is 0755 and files 0644; on a
 //! personal host 0700 and 0600. Reads refuse symlinks, non-regular files,
 //! group- or world-writable files and files owned by neither root nor the
-//! dir's owner (AR-7).
+//! dir's owner.
 
 use super::engine::{Outcome, MAX_PENDING_LOOSEN};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -74,7 +74,7 @@ impl Ack {
     }
 }
 
-/// A local `accept` grant (AR-6): the target seq and the sorted hashes of
+/// A local `accept` grant: the target seq and the sorted hashes of
 /// the loosening items it accepts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,7 +135,7 @@ fn bad(path: &Path, why: impl std::fmt::Display) -> String {
 impl Store {
     /// Opens `dir` (missing: an empty store, made at the first write).
     /// `locked`: a locked host (0755/0644), else personal (0700/0600). Any
-    /// file present but unreadable, malformed, or unsafe (AR-7) is an
+    /// file present but unreadable, malformed, or unsafe is an
     /// error, and so is a `chain.json` failing `Chain::check_loaded`.
     pub fn open(dir: PathBuf, locked: bool) -> Result<Store, String> {
         let mut s = Store {
@@ -393,7 +393,7 @@ pub const OWN_FILES: &[&str] = &[
 
 /// Removes the daemon's own files ([`OWN_FILES`]) from `dir`, each by name
 /// (a link at such a name is removed itself, never followed); every other
-/// entry and the dir stay. A dir that fails the AR-7 dir check is refused.
+/// entry and the dir stay. A dir that fails the dir check is refused.
 /// Returns how many went.
 pub fn clear_dir(dir: &Path) -> Result<usize, String> {
     if check_dir(dir)?.is_none() {

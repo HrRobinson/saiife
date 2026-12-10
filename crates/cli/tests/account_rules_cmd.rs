@@ -1,4 +1,4 @@
-//! `saiife account-rules` (account rules R3): argument parsing, and the
+//! `saiife account-rules`: argument parsing, and the
 //! commands against the in-process daemon world of tests/approvals_cmd.rs
 //! (no hub: the ops that wait for one time out).
 
@@ -46,7 +46,7 @@ fn account_rules_enable_loosen_takes_three_modes() {
     }
 }
 
-/// H1: `--yes` alone never pins a chain; the typed fingerprint does.
+/// `--yes` alone never pins a chain; the typed fingerprint does.
 #[test]
 fn account_rules_enable_yes_without_fingerprint_refuses() {
     let env = Env::new(&[]);

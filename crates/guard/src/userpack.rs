@@ -18,7 +18,7 @@ use crate::profile::Profile;
 use crate::{AllowTrace, Decision};
 
 pub const USER_PREFIX: &str = "user.";
-/// Account packs (account rules R2): from the signed account bundle, loaded
+/// Account packs: from the signed account bundle, loaded
 /// like user packs. A local pack file cannot claim this prefix
 /// (`saiife-policy` reads only `user.*` there).
 pub const ACCT_PREFIX: &str = "acct.";

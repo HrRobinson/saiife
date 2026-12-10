@@ -879,7 +879,7 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
     // 3. The policy; an invalid one still lets the daemon accept audit.
     // The services are checked against the connector catalog as part of
     // the policy: a broken one makes the whole policy invalid.
-    // Account rules (R3), before the policy loads them: an unconfirmed
+    // Account rules, before the policy loads them: an unconfirmed
     // `current.json` goes back, and a target the applied rules lag is
     // applied again.
     let (account_engine, account_rules_unavailable) =
@@ -2309,10 +2309,10 @@ fn check_ask(
     })
 }
 
-/// Whether the account bundle `b` at `seq` would load and compile (account
-/// rules R3, the engine's compile check): the very load a reload does
+/// Whether the account bundle `b` at `seq` would load and compile (the
+/// engine's compile check): the very load a reload does
 /// ([`load_policy_with`] with `AccountSrc::Given`), then what the loader
-/// lets through for an account-origin entry, checked strictly (AR-4): every
+/// lets through for an account-origin entry, checked strictly: every
 /// pack the bundle turns on exists, every `ask` entry of an active pack
 /// names one of its rules, and all user and account packs compile as the
 /// guard compiles them (regexes, the 128-rule cap).

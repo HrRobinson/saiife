@@ -360,7 +360,7 @@ pub struct Ctx {
     pub forwarders: crate::forwarder::Forwarders,
     /// The activity batch the hub link sends next (plan T-R1).
     pub activity: Arc<crate::activity::Outbox>,
-    /// Account rules (R3): the hub link's `rules` outbox and the engine.
+    /// Account rules: the hub link's `rules` outbox and the engine.
     /// Off until the start (or `Rules::open`) installs a pinned chain.
     pub account_rules: Arc<crate::account_rules::Rules>,
     /// The approval request store (`<state>/approvals/`), or why it could
@@ -1431,7 +1431,7 @@ pub async fn dispatch_conn(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         | saiife_ipc::msg::OP_WORKSPACE_HUB_RELEASE => {
             Box::pin(crate::workspace_ops::handle(ctx, conn, req)).await
         }
-        // Account rules (R3): control socket, machine local only.
+        // Account rules: control socket, machine local only.
         op if saiife_ipc::msg::ACCOUNT_RULES_OPS.contains(&op) => {
             Box::pin(crate::account_rules::ops::handle(ctx, &conn.peer, req)).await
         }

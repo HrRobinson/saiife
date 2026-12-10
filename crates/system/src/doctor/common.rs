@@ -716,7 +716,7 @@ mod plan20_tests {
 }
 
 /// Account rules warn after this long without a `rules` answer from the hub
-/// (AR-11; the daemon's `status` says `stale` after the same time).
+/// (the daemon's `status` says `stale` after the same time).
 pub const ACCOUNT_RULES_STALE_AFTER: u64 = 7 * 86_400;
 /// The largest `state.json` doctor reads.
 const MAX_RULES_STATE: u64 = 1 << 20;

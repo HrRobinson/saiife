@@ -47,7 +47,7 @@ pub enum TouchClass {
     /// decision 2026-12-04). Only the remote paths use it: a local
     /// `saiife approvals approve` of the same request needs no touch.
     Ask,
-    /// Account rules (R3): accept the pending loosening items of an account
+    /// Account rules: accept the pending loosening items of an account
     /// rule set on this machine. Local only; never signable by the app.
     RulesLoosen,
 }

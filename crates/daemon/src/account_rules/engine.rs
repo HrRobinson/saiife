@@ -1,4 +1,4 @@
-//! The account rules pipeline (R3), pure: no files, no clock, no network.
+//! The account rules pipeline, pure: no files, no clock, no network.
 //!
 //! [`step`] takes one statement as the hub delivered it (§2.2: statement
 //! bytes, bundle bytes or null, the hub's content refusal or null) and
@@ -8,18 +8,18 @@
 //!    `serde_json::to_vec` writes for it (contract §2.3), else
 //!    `bad_signature`;
 //! 2. `Chain::tick`, then `Chain::apply`: any refusal leaves the head where it
-//!    is (AR-2) and maps to an ack reason ([`reason_for`]);
-//! 3. once the head advanced (R-R6): a hub-refused statement is
+//!    is and maps to an ack reason ([`reason_for`]);
+//! 3. once the head advanced: a hub-refused statement is
 //!    `hub_refused`; a statement that keeps the target's policy repeats the
 //!    current state; else the bundle must hash to `policy_sha256`
 //!    (`bundle_hash`), be canonical and valid (`bundle_invalid`) and not need
-//!    a newer saiife (`too_old`, AR-10);
-//! 4. classify it against the applied bundle on the local config (AR-5),
-//!    keep loosening items back unless the `loosen` mode lets them through
-//!    (AR-6), and compile the candidate (`compile_failed`).
+//!    a newer saiife (`too_old`);
+//! 4. classify it against the applied bundle on the local config,
+//!    keep loosening items back unless the `loosen` mode lets them through,
+//!    and compile the candidate (`compile_failed`).
 //!
 //! Refused content never changes the applied rules nor the target; applied
-//! rules never expire (R-R8).
+//! rules never expire.
 
 use saiife_org::verify::{MAX_SKEW, MAX_VALIDITY, RP_APP, RP_CLI};
 use saiife_org::{Applied, Chain, OrgError, OrgSig, OrgState, SignedStatement, Statement};
@@ -83,7 +83,7 @@ pub struct Input {
     /// Built-in default-on pack ids (plus `core.lock` on a locked host).
     pub default_on: BTreeSet<String>,
     /// A local `accept` grant: the target seq and the sorted hashes of the
-    /// loosening items it accepts (AR-6).
+    /// loosening items it accepts.
     pub accepted: Option<(u64, Vec<String>)>,
 }
 
@@ -162,7 +162,7 @@ pub fn reason_for(e: OrgError, head: &Statement, st: &Statement, now: u64) -> &'
 }
 
 /// Whether `s` carries a touch whose credential, in `roster`, is an app or
-/// CLI one (the verified touch `loosen = "signed"` needs, AR-6). Only
+/// CLI one (the verified touch `loosen = "signed"` needs). Only
 /// meaningful once `Chain::apply` verified every signature of `s`.
 pub fn has_app_cli_touch(roster: &OrgState, s: &SignedStatement) -> bool {
     s.sigs.iter().any(|sig| match sig {
@@ -210,8 +210,8 @@ pub fn current(inp: &Input, advanced: bool) -> Step {
 }
 
 /// Runs one statement through the pipeline (module doc). `compile` checks a
-/// candidate bundle at a seq the way a reload would (Task 7: the real load
-/// and guard compile with `AccountSrc::Given`).
+/// candidate bundle at a seq the way a reload would (the real load and
+/// guard compile with `AccountSrc::Given`).
 pub fn step(
     inp: &mut Input,
     stmt: &[u8],
@@ -269,7 +269,7 @@ pub fn step(
 }
 
 /// A newer statement changed the policy but its content was refused: the
-/// old target is superseded (AR-6, fail closed). The applied rules stay as
+/// old target is superseded (fail closed). The applied rules stay as
 /// they are and become the target at `seq`, so nothing of the old target is
 /// pending or acceptable any more (an old accept grant no longer matches).
 fn supersede(inp: &mut Input, seq: u64) {

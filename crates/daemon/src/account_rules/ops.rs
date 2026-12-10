@@ -1,4 +1,4 @@
-//! The account rules control ops (R3): what `saiife account-rules` asks the
+//! The account rules control ops: what `saiife account-rules` asks the
 //! daemon over the control socket. Every op is for root and `[admin] groups`
 //! (the personal broker's own user), the check `policy.reload` makes; anyone
 //! else gets `forbidden`.
@@ -10,14 +10,14 @@
 //! - `enable {chain, fingerprint}` pins the probed chain: every statement
 //!   from the genesis must verify (signatures, thresholds and kinds checked
 //!   at each statement's own `issued_at`: the acceptance window is for live
-//!   statements, R-R8), link to its predecessor and hash to `chain` at
+//!   statements), link to its predecessor and hash to `chain` at
 //!   seq 0; the config's `[account_rules]` must name the same chain and
 //!   head; and the verified head must pass `Head::pin` on the fingerprint
 //!   the admin typed (read on a machine that already holds the head, never
 //!   from a page the hub serves; the short code is UX only). A missing or
 //!   wrong fingerprint is `forbidden`, rule `org_pin_mismatch`: a local
 //!   refusal, nothing written, nothing acked. The head's rules are applied
-//!   as a statement would be (Task 6, from no applied rules), the policy
+//!   as a statement would be (from no applied rules), the policy
 //!   reloads, the first ack is queued.
 //! - `status` also answers `fingerprint`: `pin::fingerprint` of this
 //!   machine's own verified head (seq `head`), what another machine's admin
@@ -25,7 +25,7 @@
 //! - `disable` removes the files (not the dir) and reloads the policy.
 //! - `accept.begin`/`accept.commit` take a local touch (class
 //!   `rules_loosen`) bound to the version and the sorted item hashes, store
-//!   the grant (AR-6) and apply again.
+//!   the grant and apply again.
 
 use super::engine::{self, Input, Outcome, Step};
 use super::service::{apply_write, compile_failed, step_record, Engine, Loader, Probe, Wait};
@@ -56,12 +56,19 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// `status` says `stale` after this long without a `rules` answer (AR-11).
+/// `status` says `stale` after this long without a `rules` answer.
 pub const STALE_AFTER: u64 = 7 * 86_400;
+/// The answer of every op off Unix.
+pub const NOT_HERE: &str = "account rules run on Linux and macOS in this version";
 /// The touch class of a local accept.
 pub const ACCEPT_CLASS: TouchClass = TouchClass::RulesLoosen;
 
 pub async fn handle(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value {
+    // Off Unix the peer's uid never decides access and the dir checks are
+    // minimal: the ops stay off there in this version.
+    if cfg!(not(unix)) {
+        return err(req.id, ErrorCode::Unavailable, NOT_HERE);
+    }
     if !ctx.peer_is_admin(peer).await {
         return err(
             req.id,
@@ -246,7 +253,7 @@ fn loosen_name(l: Loosen) -> Value {
 #[derive(Debug)]
 pub struct Verified {
     pub chain: Chain,
-    /// The head carries a verified app or CLI touch (AR-6 `signed`).
+    /// The head carries a verified app or CLI touch (`signed`).
     pub touch: bool,
     /// The head's rules, or why there are none to apply (an ack reason).
     pub target: Result<Bundle, &'static str>,
@@ -406,7 +413,7 @@ async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
     let Some(chain) = str_arg(req, "chain").filter(|c| is_chain_id(c)) else {
         return bad(id, "chain is sha256:<64 lowercase hex>");
     };
-    // The typed fingerprint is the trust (H1): without one, nothing else.
+    // The typed fingerprint is the trust: without one, nothing else.
     let Some(typed) = str_arg(req, "fingerprint").filter(|f| pin::normalize(f).is_some()) else {
         return pin_refused(
             id,
@@ -516,7 +523,7 @@ async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
         }
     };
     if matches!(step.outcome, Outcome::Rejected | Outcome::TooOld) {
-        // Refused content is never the target (R-R6): nothing applied.
+        // Refused content is never the target: nothing applied.
         inp.target = Some((seq, Bundle::empty()));
     }
     let mut state = State {
@@ -621,8 +628,11 @@ async fn disable(ctx: &Arc<Ctx>, id: u64) -> Value {
     let removed = match removed {
         Ok(n) => n,
         Err(m) => {
-            // Nothing recorded: the files are still there (and the next
-            // start or reload opens them again).
+            // Nothing recorded: the files are still there, so the engine
+            // comes back from them (wants and tightenings go on).
+            if let Err(why) = rules.open_locked(ctx, &mut eg).await {
+                eprintln!("saiife: warning: account rules: {why}");
+            }
             return err(
                 id,
                 ErrorCode::Internal,

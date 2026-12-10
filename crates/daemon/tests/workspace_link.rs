@@ -5459,7 +5459,7 @@ async fn activity_batch_only_for_the_device_owner() {
     assert_eq!(w.ctx.activity.pending(), None);
 }
 
-// ---- account rules over the hub link (R3 Task 7) ----
+// ---- account rules over the hub link ----
 
 use saiife_daemon::account_rules::engine::{self as rules_engine, Input as RulesInput, Outcome};
 use saiife_daemon::account_rules::store::Store as RulesStore;
@@ -5907,7 +5907,7 @@ async fn hub_rules_is_strict_and_ignored_while_off() {
     assert!(rules_records(&w).is_empty());
 }
 
-/// Review focus 3 and the superseded grant: a partial apply with its
+/// A restart and the superseded grant: a partial apply with its
 /// loosening item pending survives a restart (want from the persisted head,
 /// the unanswered ack signed over the new nonce); a later refused policy
 /// supersedes that target on disk, so after another restart the old
@@ -6145,6 +6145,11 @@ async fn account_rules_bundles_that_do_not_compile_are_refused() {
             "case {i}"
         );
         assert_eq!(w.ctx.policy().hash, h1, "case {i}");
+        // The refused bundle is never the target: the applied rules are,
+        // at the new seq, with nothing pending.
+        let store = RulesStore::open(rules_dir(&w), false).unwrap();
+        assert_eq!(store.target, Some((seq, timeout(Some(600)))), "case {i}");
+        assert_eq!(store.pending, Some((seq, Vec::new())), "case {i}");
     }
     let mut fine = timeout(Some(600));
     fine.acct_packs.insert("acct.ok".into(), good);
@@ -6227,9 +6232,20 @@ async fn account_rules_start_restores_and_reapplies() {
     store
         .write_current(&a.chain, 2, &timeout(Some(60)))
         .unwrap();
-    w.ctx.account_rules.open(&w.ctx).await.unwrap();
+    let unconfirmed = std::fs::read(dir.join("current.json")).unwrap();
+    assert_ne!(unconfirmed, current);
+    // The start of a new daemon over the same files: no policy loaded yet,
+    // so the policy it ends with is the one the restored file gives (a
+    // reload of the same files gives the same hash).
+    let w2 = world_in(Some(w.state.clone())).await;
+    assert_eq!(w2.ctx.policy().hash, None);
+    w2.ctx.account_rules.open(&w2.ctx).await.unwrap();
     assert_eq!(std::fs::read(dir.join("current.json")).unwrap(), current);
     assert!(!dir.join("current.prev.json").exists());
+    let h2 = w2.ctx.policy().hash.clone();
+    assert!(h2.is_some());
+    assert_eq!(reload_hash(&w2).await, h2);
+    w.ctx.account_rules.open(&w.ctx).await.unwrap();
     assert_eq!(w.ctx.policy().hash, h1);
     // A crash after target.json but before current.json caught up.
     store.save_target(2, &timeout(Some(300))).unwrap();
@@ -6243,7 +6259,7 @@ async fn account_rules_start_restores_and_reapplies() {
     assert_ne!(w.ctx.policy().hash, h1);
 }
 
-/// Review minor (Task 7 re-review): a reload that fails after `open`
+/// A reload that fails after `open`
 /// re-applied a lagging target puts back `current.json`, `target.json` and
 /// `pending.json` as they were.
 #[tokio::test]
@@ -6256,6 +6272,7 @@ async fn account_rules_open_reload_failure_puts_the_files_back() {
     let mut store = RulesStore::open(dir.clone(), false).unwrap();
     let current = std::fs::read(dir.join("current.json")).unwrap();
     let pending = std::fs::read(dir.join("pending.json")).unwrap();
+    let state = std::fs::read(dir.join("state.json")).unwrap();
     // A target the applied rules lag (as a crash leaves it).
     store.save_target(2, &timeout(Some(300))).unwrap();
     let target = std::fs::read(dir.join("target.json")).unwrap();
@@ -6264,12 +6281,167 @@ async fn account_rules_open_reload_failure_puts_the_files_back() {
     assert_eq!(std::fs::read(dir.join("current.json")).unwrap(), current);
     assert_eq!(std::fs::read(dir.join("target.json")).unwrap(), target);
     assert_eq!(std::fs::read(dir.join("pending.json")).unwrap(), pending);
+    assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), state);
     assert!(!dir.join("current.prev.json").exists());
     assert_eq!(w.ctx.policy().hash, h1);
     assert!(w.ctx.account_rules.enabled());
 }
 
-// ---- account rules control ops (R3 Task 8) ----
+/// A bundle with an `acct.*` pack and an ask entry for its rule: the pack
+/// is a tightening item, the ask entry a loosening one.
+fn pack_and_ask() -> Bundle {
+    let mut b = Bundle::empty();
+    b.acct_packs
+        .insert("acct.ok".into(), acct_pack("acct.ok", 1, "^zz$"));
+    b.ask.insert("acct.ok/d0".into());
+    b
+}
+
+/// Start: a `current.json` missing while the target holds rules (a crash
+/// right after `enable` pinned a genesis that carries rules, before the
+/// first write) is lag: the rules are applied again and loaded.
+#[tokio::test]
+async fn account_rules_start_rewrites_a_missing_current() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world().await;
+    std::fs::set_permissions(&w.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let soft = SoftAuthenticator::new_es256();
+    let mut rpub = vec![7u8; 65];
+    rpub[0] = 0x04;
+    let bytes = canonical_bytes(&timeout(Some(600)));
+    let mut g = genesis(
+        RULES_ORG,
+        soft.credential(RP_CLI, 0, "k"),
+        b64::enc(&rpub),
+        now_secs(),
+    );
+    g.state.policy_sha256 = Some(bundle_sha256(&bytes));
+    let item = (sign_stmt(g.clone(), &soft), Some(bytes), None);
+    let a = Acct {
+        soft,
+        chain: g.hash(),
+        head: g,
+    };
+    let mut link = Link::open(&w).await;
+    pair_device(&w, &mut link).await;
+    write_config(&w, &a.chain, &a.head.hash(), "signed");
+    probe(&w, &mut link, &a.page(&[item], 0)).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    assert_eq!(
+        (&r["ok"], &r["applied_seq"], &r["outcome"]),
+        (&json!(true), &json!(0), &json!("applied")),
+        "{r}"
+    );
+    let dir = rules_dir(&w);
+    let current = std::fs::read(dir.join("current.json")).unwrap();
+    let h1 = w.ctx.policy().hash.clone();
+    assert!(h1.is_some());
+    std::fs::remove_file(dir.join("current.json")).unwrap();
+    let w2 = world_in(Some(w.state.clone())).await;
+    assert_eq!(w2.ctx.policy().hash, None);
+    w2.ctx.account_rules.open(&w2.ctx).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("current.json")).unwrap(), current);
+    // Reloaded after the write: the policy is the one of the files.
+    let h2 = w2.ctx.policy().hash.clone();
+    assert!(h2.is_some());
+    assert_eq!(reload_hash(&w2).await, h2);
+}
+
+/// `policy.reload` on `w`: the policy hash it answers.
+async fn reload_hash(w: &World) -> Option<String> {
+    let r = control(w, saiife_ipc::msg::OP_POLICY_RELOAD, json!({})).await;
+    assert_eq!(r["result"], "loaded", "{r}");
+    r["hash"].as_str().map(str::to_string)
+}
+
+/// Start: an applied seq newer than the target (a crash between a page's
+/// `current.json` and its `target.json`) is not lag: the newer rules stay.
+#[tokio::test]
+async fn account_rules_start_keeps_rules_newer_than_the_target() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    let s2 = a.next(Some(&timeout(Some(300))));
+    hub_says(&mut link, &a.page(&[s1, s2], 2)).await;
+    let dir = rules_dir(&w);
+    let current = std::fs::read(dir.join("current.json")).unwrap();
+    let mut store = RulesStore::open(dir.clone(), false).unwrap();
+    store.save_target(1, &timeout(Some(600))).unwrap();
+    let w2 = world_in(Some(w.state.clone())).await;
+    w2.ctx.account_rules.open(&w2.ctx).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("current.json")).unwrap(), current);
+    assert!(!dir.join("current.prev.json").exists());
+    assert_eq!(
+        RulesStore::open(dir, false).unwrap().target,
+        Some((1, timeout(Some(600))))
+    );
+}
+
+/// Start: loosening items a reapply holds back (no touch) make the owed
+/// ack `partial`, not the `applied` of the statement that set them.
+#[tokio::test]
+async fn account_rules_start_reapply_acks_what_it_held_back() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let s1 = a.next(Some(&pack_and_ask()));
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    let n = [31u8; 32];
+    let (_, ack) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    assert_eq!(
+        (&ack["seq"], &ack["outcome"]),
+        (&json!(1), &json!("applied"))
+    );
+    std::fs::remove_file(rules_dir(&w).join("current.json")).unwrap();
+    let w2 = world_in(Some(w.state.clone())).await;
+    w2.ctx.account_rules.open(&w2.ctx).await.unwrap();
+    let s = control(&w2, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert_eq!(s["outcome"], "partial", "{s}");
+    assert_eq!(s["pending"].as_array().unwrap().len(), 1, "{s}");
+    let mut link2 = Link::open(&w2).await;
+    let n = [32u8; 32];
+    let (_, ack) = the_ack(&w2, &rules_out(&mut link2, &n).await, &n, &[0u8; 32]);
+    assert_eq!(
+        (&ack["seq"], &ack["outcome"]),
+        (&json!(1), &json!("partial"))
+    );
+    assert!(ack["pending_loosen"].as_u64().unwrap() > 0, "{ack}");
+    let mut held = pack_and_ask();
+    held.ask.clear();
+    assert_eq!(
+        RulesStore::open(rules_dir(&w), false)
+            .unwrap()
+            .applied(&a.chain)
+            .unwrap(),
+        Some((1, held))
+    );
+}
+
+/// Another statement at the held head's seq (a fork) changes nothing: no
+/// ack, no state, no head, no record, the same policy.
+#[tokio::test]
+async fn account_rules_a_fork_at_the_head_changes_nothing() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let g = a.head.clone();
+    let s1 = a.next(Some(&timeout(Some(600))));
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    let n = [33u8; 32];
+    let (id, ack) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    let dir = rules_dir(&w);
+    let chain = std::fs::read(dir.join("chain.json")).unwrap();
+    let state = std::fs::read(dir.join("state.json")).unwrap();
+    let h1 = w.ctx.policy().hash.clone();
+    let recs = rules_records(&w).len();
+    let other = canonical_bytes(&timeout(Some(60)));
+    let st = next_policy(&g, Some(bundle_sha256(&other)), now_secs());
+    let fork = (sign_stmt(st, &a.soft), Some(other), None);
+    hub_says(&mut link, &a.page(&[fork], 1)).await;
+    let (id2, ack2) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    assert_eq!((id2, unsigned(&ack2)), (id, unsigned(&ack)));
+    assert_eq!(std::fs::read(dir.join("chain.json")).unwrap(), chain);
+    assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), state);
+    assert_eq!(w.ctx.policy().hash, h1);
+    assert_eq!(rules_records(&w).len(), recs);
+}
+
+// ---- account rules control ops ----
 
 use saiife_ipc::msg::{
     ACCOUNT_RULES_OPS, OP_ACCOUNT_RULES_ACCEPT_BEGIN, OP_ACCOUNT_RULES_ACCEPT_COMMIT,
@@ -6381,7 +6553,7 @@ fn refused_with(a: &Value, code: &str, text: &str) {
     assert!(a["message"].as_str().unwrap().contains(text), "{a}");
 }
 
-/// Review focus 4: another user than the personal broker's own, and on a
+/// Another user than the personal broker's own, and on a
 /// locked host a user who is neither root nor in `[admin] groups`, gets
 /// `forbidden` from every account-rules op.
 #[tokio::test]
@@ -6490,7 +6662,7 @@ async fn account_rules_enable_status_disable() {
     let (w, mut a, g, mut link) = unpinned_world().await;
     let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     refused_with(&r, "bad_request", "probe first");
-    // A file of the CLI's in the dir (Task 9's signer.json) is not the
+    // A file of the CLI's in the dir (signer.json) is not the
     // daemon's: enable and disable leave it.
     std::fs::create_dir(rules_dir(&w)).unwrap();
     std::fs::write(rules_dir(&w).join("signer.json"), b"{}").unwrap();
@@ -6609,7 +6781,7 @@ async fn nothing_pinned(w: &World, link: &mut Link) {
     assert!(rules_records(w).iter().all(|r| r["action"] != "enable"));
 }
 
-/// H1: `enable` without a typed fingerprint (none, empty, or not one) is
+/// `enable` without a typed fingerprint (none, empty, or not one) is
 /// `forbidden` with rule `org_pin_mismatch`, before anything is written.
 #[tokio::test]
 async fn account_rules_enable_without_fingerprint_refused() {
@@ -6631,7 +6803,7 @@ async fn account_rules_enable_without_fingerprint_refused() {
     nothing_pinned(&w, &mut link).await;
 }
 
-/// H1: a fingerprint that is not the verified head's (another version's,
+/// A fingerprint that is not the verified head's (another version's,
 /// one character off, another chain's) is refused and nothing is pinned;
 /// the message names the head's seq to re-read.
 #[tokio::test]
@@ -6697,7 +6869,7 @@ async fn account_rules_enable_with_fingerprint_pins() {
     );
 }
 
-/// Review focus: a probed chain whose statement does not link to its
+/// A probed chain whose statement does not link to its
 /// predecessor, or whose signature is not the chain's, is never pinned.
 #[tokio::test]
 async fn account_rules_enable_refuses_a_broken_chain() {
@@ -6899,5 +7071,140 @@ async fn account_rules_accept_applies_pending_loosening() {
     assert_eq!(
         store.applied(&a.chain).unwrap(),
         Some((5, timeout(Some(600))))
+    );
+}
+
+/// On a locked host the CLI's requests go only over an admin's link: a
+/// device owner who is not an admin never sees them in the outbox, and
+/// their link cannot answer them (the op still says "try again").
+#[tokio::test]
+async fn account_rules_cli_requests_only_over_an_admins_link() {
+    if me() == 0 {
+        return; // root is always an admin
+    }
+    let (w, mut link, _d, _) = paired_locked("version = 2\nlocked = true\n").await;
+    w.ctx
+        .account_rules
+        .set_request_wait(Duration::from_millis(400));
+    let root = PeerCred {
+        uid: 0,
+        gid: 0,
+        pid: std::process::id(),
+        sid: None,
+        group_sids: Vec::new(),
+    };
+    let req = Request {
+        id: 1,
+        op: OP_ACCOUNT_RULES_DRAFTS.into(),
+        args: Map::new(),
+    };
+    let ans = json!({"t": "rules_drafts", "chain": format!("sha256:{}", "ab".repeat(32)),
+        "drafts": []})
+    .to_string();
+    let mid = w.ctx.workspace.machine_id();
+    let hub = async {
+        let mut queued = false;
+        for _ in 0..20 {
+            let out = rules_out(&mut link, &[21u8; 32]).await;
+            assert!(out.iter().all(|(_, m)| m["t"] != "rules_drafts"), "{out:?}");
+            // What an admin's link would get: the request is queued.
+            let all = w
+                .ctx
+                .account_rules
+                .outbox(&[22u8; 32], &mid, &|_| Some([0u8; 64]), true)
+                .unwrap();
+            queued |= all
+                .iter()
+                .any(|r| r["msg"].as_str().unwrap().contains("rules_drafts"));
+            hub_says(&mut link, &ans).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        queued
+    };
+    let (a, queued) = tokio::join!(ops::dispatch(&w.ctx, &root, req), hub);
+    assert!(queued, "the request was queued");
+    refused_with(&a, "unavailable", "try again");
+}
+
+/// A `disable` whose files cannot be removed leaves account rules on, with
+/// the engine back from the files still there.
+#[tokio::test]
+async fn account_rules_disable_that_fails_keeps_the_engine() {
+    use std::os::unix::fs::PermissionsExt;
+    if me() == 0 {
+        return; // root removes files from a read-only dir
+    }
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    let dir = rules_dir(&w);
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let r = control(&w, OP_ACCOUNT_RULES_DISABLE, json!({})).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    assert_eq!(r["error"], "internal", "{r}");
+    assert!(w.ctx.account_rules.enabled());
+    let s = control(&w, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert_eq!(
+        (&s["enabled"], &s["head"]),
+        (&json!(true), &json!(1)),
+        "{s}"
+    );
+    assert!(dir.join("current.json").exists());
+    assert_eq!(
+        wants(&rules_out(&mut link, &[23u8; 32]).await),
+        [json!({"t": "rules_want", "chain": a.chain, "have": 1})]
+    );
+    assert!(rules_records(&w).iter().all(|r| r["action"] != "disable"));
+}
+
+/// A chain whose head is a recovery past its delay is pinned: `enable`
+/// names the recovery's seq, and so does its record.
+#[tokio::test]
+async fn account_rules_enable_takes_a_recovery_past_its_delay() {
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let rk =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let (w, mut a, g, mut link) = unpinned_world_with(b64::enc(rk.public_key().as_ref())).await;
+    let issued = now_secs() - saiife_org::RECOVERY_DELAY - 3600;
+    let mut st = a.head.clone();
+    st.seq = 1;
+    st.prev = a.head.hash();
+    st.kind = saiife_org::Kind::Root;
+    let mut next_pub = vec![9u8; 65];
+    next_pub[0] = 0x04;
+    st.state.recovery_pub = b64::enc(&next_pub);
+    st.issued_at = issued;
+    st.valid_from = issued + saiife_org::RECOVERY_DELAY;
+    st.valid_until = issued + saiife_org::RECOVERY_DELAY + 7 * 86_400;
+    let sig = rk.sign(&rng, &st.preimage().unwrap()).unwrap();
+    let rec = serde_json::to_vec(&SignedStatement {
+        statement: st.clone(),
+        sigs: vec![OrgSig::Recovery {
+            signature: sig.as_ref().to_vec(),
+        }],
+    })
+    .unwrap();
+    a.head = st.clone();
+    write_config(&w, &a.chain, &st.hash(), "signed");
+    let p = probe(&w, &mut link, &a.page(&[g, (rec, None, None)], 1)).await;
+    assert_eq!(p["recoveries"], json!([1]), "{p}");
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(
+        (&r["head"], &r["recoveries"]),
+        (&json!(1), &json!([1])),
+        "{r}"
+    );
+    assert!(w.ctx.account_rules.enabled());
+    let recs = rules_records(&w);
+    let last = recs.last().unwrap();
+    assert_eq!(
+        (&last["action"], &last["recoveries"]),
+        (&json!("enable"), &json!([1])),
+        "{last}"
     );
 }

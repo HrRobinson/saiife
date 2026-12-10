@@ -1,5 +1,5 @@
 //! `[account_rules]` and the account layer read from
-//! `<config dir>/account-rules/current.json` (account rules R2, AR-3, AR-4, AR-7).
+//! `<config dir>/account-rules/current.json`.
 
 use saiife_policy::account::{bundle_sha256, canonical_bytes, parse_bundle_value};
 use saiife_policy::{
@@ -447,7 +447,7 @@ fn off_source_ignores_layer() {
 #[test]
 fn check_guard_ask_skips_account_entries() {
     // The account asks for a rule core.git does not have: warned at apply
-    // time by the daemon, never a policy error here (AR-4).
+    // time by the daemon, never a policy error here.
     let b = bundle_with(&["core.git"], &["core.git/nope"]);
     let (_d, cfg) = etc(
         &format!("version = 2\n{}", section()),

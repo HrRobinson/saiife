@@ -306,7 +306,7 @@ fn box_land(rec: &Record, minute: u64) -> Mapped {
     ))
 }
 
-/// The activity kind of an `account_rules` record's `action` (AR-12);
+/// The activity kind of an `account_rules` record's `action`;
 /// `None` for one that is not an event (enable, disable, a hub refusal).
 fn rules_kind(action: Option<&str>) -> Option<&'static str> {
     match action? {

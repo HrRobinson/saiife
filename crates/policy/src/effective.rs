@@ -415,7 +415,7 @@ mod tests {
         );
     }
 
-    /// Account rules (R2): without `[account_rules]` and without an applied
+    /// Account rules: without `[account_rules]` and without an applied
     /// layer the hash is the pinned one above (taken before account rules
     /// existed); the section and the applied layer each change it.
     #[test]

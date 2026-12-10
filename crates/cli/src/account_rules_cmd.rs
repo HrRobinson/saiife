@@ -1,5 +1,5 @@
 //! `saiife account-rules create | enable | repin | status | accept | sign |
-//! disable` (account rules R3): the owner's personal rules chain from this
+//! disable`: the owner's personal rules chain from this
 //! machine. The daemon talks to the hub (`account_rules.*` control ops, for
 //! root and `[admin] groups`); this command holds the FIDO2 key.
 //!
@@ -32,7 +32,7 @@ use saiife_policy::account::{Bundle, Changes, Item, ItemKind};
 use saiife_policy::SameUser;
 use toml_edit::{value, DocumentMut, Item as TomlItem, Table};
 
-/// `[account_rules] loosen` (AR-6).
+/// `[account_rules] loosen`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum LoosenArg {
     /// Loosening signed with your key applies at once (personal default).
@@ -701,6 +701,11 @@ mod cmd {
         Ok((chain, v))
     }
 
+    /// Whether two verified probes end at the same head of the same chain.
+    fn same_head(a: &Head, b: &Head) -> bool {
+        a.org_id == b.org_id && a.hash == b.hash
+    }
+
     /// The signers a head lists: `label (rp)`.
     fn signers(head: &Head) -> Vec<String> {
         head.statement
@@ -715,7 +720,7 @@ mod cmd {
     // -------------------------------------------------------- create
 
     /// A fresh recovery key: its code (shown once, never stored) and its
-    /// public key for the genesis (AR-8).
+    /// public key for the genesis.
     pub(crate) struct Recovery {
         pub(crate) code: Zeroizing<String>,
         pub(crate) public: String,
@@ -1118,6 +1123,15 @@ mod cmd {
                 ),
                 yes,
             )?;
+        }
+        // The prompt may have waited long: probe again right before anything
+        // changes, so the daemon holds a fresh probe and the hub still serves
+        // the head the fingerprint was checked on (else nothing changes).
+        let (chain_now, v_now) = verified(&probe(t)?)?;
+        if chain_now != chain || !same_head(&v_now.chain.head, head) {
+            return Err(refused(
+                "the hub's rules chain moved while you confirmed; nothing was changed: run the command again",
+            ));
         }
         let disabled = repin && on;
         if disabled {
@@ -1553,6 +1567,32 @@ mod cmd {
             ];
             assert_eq!(effective(&items).ok(), Some(one));
             assert_eq!(effective(&items[..1]).ok(), Some(Bundle::empty()));
+        }
+
+        /// The probe right before a change must end at the head the
+        /// fingerprint was checked on: another hash or chain refuses.
+        #[test]
+        fn account_rules_same_head_needs_chain_and_hash() {
+            let mut pubkey = vec![7u8; 65];
+            pubkey[0] = 0x04;
+            let soft = saiife_touch::soft::SoftAuthenticator::new_es256();
+            let g = genesis(
+                "acct_0123456789abcdef0123456789abcdef",
+                soft.credential(RP_CLI, 0, "k"),
+                b64::enc(&pubkey),
+                1_800_000_000,
+            );
+            let s1 = next_policy(&g, None, 1_800_000_100);
+            let head = |org: &str, st: &Statement| Head {
+                org_id: org.to_string(),
+                statement: st.clone(),
+                hash: st.hash(),
+                renewed_at: 1_800_000_000,
+            };
+            let a = head(&g.hash(), &s1);
+            assert!(same_head(&a, &head(&g.hash(), &s1)));
+            assert!(!same_head(&a, &head(&g.hash(), &g)));
+            assert!(!same_head(&a, &head("sha256:other", &s1)));
         }
     }
 }

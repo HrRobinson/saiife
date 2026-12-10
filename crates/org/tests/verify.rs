@@ -1171,7 +1171,7 @@ fn pin_needs_the_fingerprint() {
     );
 }
 
-/// Review focus 1: a hub that serves a statement differing from the real
+/// A hub that serves a statement differing from the real
 /// head only in a free field (a member name) is refused, whatever its short
 /// code: the typed fingerprint was read from the real head. Pin never
 /// consults `short_code`.

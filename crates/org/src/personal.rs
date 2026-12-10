@@ -1,4 +1,4 @@
-//! Personal account-rule chains (R3): pure statement builders for a chain of
+//! Personal account-rule chains: pure statement builders for a chain of
 //! one owner. No signing, no verification: the caller gets a `Statement` to
 //! have signed, and `verify_genesis` / `Chain::apply` judge it as any other.
 

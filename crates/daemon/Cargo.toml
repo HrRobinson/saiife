@@ -35,7 +35,7 @@ saiife-boxes = { path = "../boxes" }
 saiife-boxproto = { path = "../boxproto" }
 saiife-ipc = { path = "../ipc" }
 saiife-policy = { path = "../policy" }
-# Account rules (R3): the personal chain the daemon verifies statements against.
+# Account rules: the personal chain the daemon verifies statements against.
 saiife-org = { path = "../org" }
 # Touch classes, action records and refusals (plan 26, Task 6).
 saiife-touch = { path = "../touch" }

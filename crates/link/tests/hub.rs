@@ -1437,7 +1437,7 @@ async fn no_events_without_a_paired_device() {
     assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
 }
 
-// ---- account rules (R3 Task 5) ----------------------------------------------------------
+// ---- account rules ----------------------------------------------------------
 
 /// A `link.sock` in a dir of its own that forwards each connection to
 /// `w`'s and keeps a copy of every byte link sent to the daemon.
@@ -1489,7 +1489,7 @@ fn find(hay: &[u8], needle: &str) -> Option<usize> {
 
 /// Every account-rules type from the hub reaches the daemon as
 /// `workspace.hub.rules`, whole and in order; an unknown `rules_*` type
-/// does not. Whatever the daemon answers (before Task 7: a refusal), the
+/// does not. Whatever the daemon answers (a refusal included), the
 /// link sends nothing back and stays up.
 #[tokio::test]
 async fn rules_text_is_passed_to_the_daemon() {

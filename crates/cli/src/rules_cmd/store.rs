@@ -34,6 +34,44 @@ pub fn packs_dir(t: &crate::broker::Target) -> PathBuf {
         .join(saiife_policy::USER_PACKS_DIR)
 }
 
+/// The `acct.*` pack texts of the account rules applied next to `config`
+/// (`account-rules/current.json`, read only while `[account_rules]` names a
+/// chain), as `(source, text)`: they share the user packs' rule cap, so a
+/// new or synced user pack is checked with them. A config that is not there
+/// has none; one that cannot be read, or an applied file that does not
+/// read, is an error (nothing is written then).
+pub fn account_packs(config: &Path) -> Result<Vec<(String, String)>, String> {
+    let text = match std::fs::read_to_string(config) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", config.display())),
+        Ok(t) => t,
+    };
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|e| format!("{}: {e}", config.display()))?;
+    let Some(chain) = table
+        .get("account_rules")
+        .and_then(|a| a.get("chain"))
+        .and_then(toml::Value::as_str)
+    else {
+        return Ok(Vec::new());
+    };
+    let dir = config
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(saiife_policy::ACCOUNT_RULES_DIR);
+    let Some((_, bytes)) =
+        saiife_policy::load::read_current(&dir, chain).map_err(|e| e.to_string())?
+    else {
+        return Ok(Vec::new());
+    };
+    let b = saiife_policy::account::parse_canonical(&bytes)
+        .map_err(|e| format!("account rules: {e}"))?;
+    Ok(b.acct_packs
+        .into_iter()
+        .map(|(id, text)| (format!("account-rules/current.json#{id}"), text))
+        .collect())
+}
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -461,6 +499,72 @@ mod tests {
     }
 
     const FILE: &str = "/saiife-test/project/CLAUDE.md";
+
+    /// A pack of `n` command rules with id `id`.
+    fn pack_of_rules(id: &str, n: usize) -> String {
+        let mut t = format!("[pack]\nid = \"{id}\"\ntriggers = [\"zz\"]\n");
+        for i in 0..n {
+            t.push_str(&format!(
+                "[[deny]]\nid = \"d{i}\"\npattern = '^zz{i}$'\nreason = \"r\"\n"
+            ));
+        }
+        t
+    }
+
+    /// The applied account packs share the user packs' rule cap: one more
+    /// local rule is over it only with them counted.
+    #[test]
+    fn account_packs_count_toward_the_rule_cap() {
+        use saiife_policy::account::{canonical_bytes, Bundle};
+        let base = std::env::var_os("SAIIFE_TEST_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::tempdir_in(base).unwrap();
+        let config = tmp.path().join("config.toml");
+        // No config, or no [account_rules]: none.
+        assert!(account_packs(&config).unwrap().is_empty());
+        let chain = format!("sha256:{}", "ab".repeat(32));
+        let mut b = Bundle::empty();
+        b.acct_packs
+            .insert("acct.big".into(), pack_of_rules("acct.big", 128));
+        let dir = tmp.path().join(saiife_policy::ACCOUNT_RULES_DIR);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("current.json"),
+            saiife_policy::current_text(&chain, 3, &canonical_bytes(&b)),
+        )
+        .unwrap();
+        std::fs::write(&config, "version = 2\n").unwrap();
+        assert!(account_packs(&config).unwrap().is_empty());
+        std::fs::write(
+            &config,
+            format!("version = 2\n\n[account_rules]\nchain = \"{chain}\"\n"),
+        )
+        .unwrap();
+        let acct = account_packs(&config).unwrap();
+        assert_eq!(acct.len(), 1);
+        let one = pack_of_rules("user.one", 1);
+        let local = UserSrc {
+            source: "user.one.toml",
+            text: &one,
+        };
+        assert!(load_user_packs(&[local], PathStyle::host(), Profile::Host).is_ok());
+        let mut srcs = vec![local];
+        srcs.extend(acct.iter().map(|(s, t)| UserSrc { source: s, text: t }));
+        let e = load_user_packs(&srcs, PathStyle::host(), Profile::Host).unwrap_err();
+        assert!(e.to_string().contains("the cap is 128"), "{e}");
+        // An applied file of another chain does not read: an error.
+        std::fs::write(
+            &config,
+            format!(
+                "version = 2\n\n[account_rules]\nchain = \"sha256:{}\"\n",
+                "cd".repeat(32)
+            ),
+        )
+        .unwrap();
+        assert!(account_packs(&config).is_err());
+    }
 
     #[test]
     fn render_round_trips_through_view() {

@@ -1,4 +1,4 @@
-//! The account rules service (R3): the [`engine`] and the [`store`] wired to
+//! The account rules service: the [`engine`] and the [`store`] wired to
 //! the hub link.
 //!
 //! - Outbox (`workspace.hub.outbox`, key `rules: [{id, msg}]`): while
@@ -18,7 +18,7 @@
 //!   `chain.json` last: a crash before `chain.json` means the hub delivers
 //!   the statement again. A reload that fails puts the old `current.json` and
 //!   the engine's applied rules back and acks `compile_failed`. One
-//!   `account_rules` audit record per statement (AR-12). `rules_ack_ok`
+//!   `account_rules` audit record per statement. `rules_ack_ok`
 //!   clears the ack; `rules_refused` is a warning and one record.
 //!   Everything is ignored unless account rules are on (or a CLI request
 //!   waits for that answer).
@@ -70,7 +70,7 @@ pub struct Probe {
     pub at: Instant,
 }
 
-/// What a CLI request (Task 8) waits for.
+/// What a CLI request waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
     /// A `rules` page or `rules_refused{op:"want"}` (a probe).
@@ -195,15 +195,24 @@ impl Engine {
 
     /// The engine input from the files, classified against `local`.
     pub(super) fn input(&self, local: SystemConfig, loosen: Loosen) -> Result<Input, String> {
+        let applied = self.store.applied(&self.chain)?;
+        self.input_with(applied, local, loosen)
+    }
+
+    /// [`Engine::input`] with the applied rules already read (`None`: no
+    /// `current.json`, so none applied).
+    fn input_with(
+        &self,
+        applied: Option<(u64, Bundle)>,
+        local: SystemConfig,
+        loosen: Loosen,
+    ) -> Result<Input, String> {
         let chain = self
             .store
             .chain
             .clone()
             .ok_or("account rules: chain.json is missing")?;
-        let (applied_seq, applied) = self
-            .store
-            .applied(&self.chain)?
-            .unwrap_or((0, Bundle::empty()));
+        let (applied_seq, applied) = applied.unwrap_or((0, Bundle::empty()));
         Ok(Input {
             chain,
             applied,
@@ -249,20 +258,23 @@ pub fn prepare(loader: Loader) -> Result<(Option<Engine>, bool), String> {
     prepare_keeping(loader).map(|(e, wrote, _)| (e, wrote))
 }
 
-/// `target.json` and `pending.json` as [`prepare`] found them.
+/// `target.json`, `pending.json` and `state.json` as [`prepare`] found
+/// them.
 type Before = (
     Option<(u64, Bundle)>,
     Option<(u64, Vec<saiife_policy::account::Item>)>,
+    super::store::State,
 );
 
-/// [`prepare`], also handing back what `target.json` and `pending.json`
-/// held before it rewrote them (so a failed reload can put them back).
+/// [`prepare`], also handing back what `target.json`, `pending.json` and
+/// `state.json` held before it rewrote them (so a failed reload can put
+/// them back).
 fn prepare_keeping(loader: Loader) -> Result<(Option<Engine>, bool, Before), String> {
     let Ok(local) = loader.local() else {
-        return Ok((None, false, (None, None)));
+        return Ok((None, false, (None, None, Default::default())));
     };
     let Some(cfg) = local.account_rules.clone() else {
-        return Ok((None, false, (None, None)));
+        return Ok((None, false, (None, None, Default::default())));
     };
     let store = Store::open(loader.rules_dir(), loader.mode == Mode::Locked)?;
     let restored = store.restore_backup()?;
@@ -272,7 +284,11 @@ fn prepare_keeping(loader: Loader) -> Result<(Option<Engine>, bool, Before), Str
              rules before it"
         );
     }
-    let before = (store.target.clone(), store.pending.clone());
+    let before = (
+        store.target.clone(),
+        store.pending.clone(),
+        store.state.clone(),
+    );
     let Some(chain) = store.chain.as_ref() else {
         return Ok((None, restored, before));
     };
@@ -287,14 +303,22 @@ fn prepare_keeping(loader: Loader) -> Result<(Option<Engine>, bool, Before), Str
         loader,
         store,
     };
-    let mut inp = e.input(local, cfg.loosen)?;
-    let lag = inp
-        .target
-        .as_ref()
-        .is_some_and(|(seq, _)| *seq != inp.applied_seq);
+    let applied = e.store.applied(&e.chain)?;
+    // The applied rules lag the target: no `current.json` while the target
+    // holds rules (a crash before the first write), or an older applied
+    // seq. An applied seq newer than the target only comes from a crash
+    // between a page's `current.json` and its `target.json`: the hub sends
+    // that statement again (`chain.json` is still behind), so it is not
+    // put back to the older target.
+    let lag = match (&applied, &e.store.target) {
+        (None, Some((_, t))) => *t != Bundle::empty(),
+        (Some((a, _)), Some((t, _))) => a < t,
+        _ => false,
+    };
     if !lag {
         return Ok((Some(e), restored, before));
     }
+    let mut inp = e.input_with(applied, local, cfg.loosen)?;
     let l = e.loader.clone();
     let step = engine::reapply(&mut inp, false, VERSION, &|b, s| l.compile(b, s));
     let Some((seq, b)) = &step.write else {
@@ -308,6 +332,21 @@ fn prepare_keeping(loader: Loader) -> Result<(Option<Engine>, bool, Before), Str
     if let Some((tseq, t)) = &inp.target {
         io(e.store.save_target(*tseq, t))?;
         io(e.store.save_pending(*tseq, &step.pending))?;
+    }
+    // The ack owed says what is applied now: loosening items held back by
+    // this reapply (no touch) make it `partial`.
+    let ack = Ack {
+        chain: e.chain.clone(),
+        seq: e.head_seq(),
+        outcome: step.outcome,
+        pending_loosen: step.pending_loosen(),
+        reason: step.reason.map(str::to_string),
+    };
+    if ack.valid() && e.store.state.ack.as_ref() != Some(&ack) {
+        let mut st = e.store.state.clone();
+        st.ack = Some(ack);
+        st.ack_ok = false;
+        io(e.store.save_state(&st))?;
     }
     Ok((Some(e), true, before))
 }
@@ -380,7 +419,7 @@ pub(super) fn compile_failed(advanced: bool) -> Step {
     }
 }
 
-/// The `account_rules` record of one processed statement (AR-12). The
+/// The `account_rules` record of one processed statement. The
 /// statement seq is `rules_seq` and the chain `rules_chain`: `seq` and
 /// `chain` are the audit chain's own keys.
 pub(super) fn step_record(ctx: &Ctx, chain: &str, seq: u64, step: &Step) -> Record {
@@ -565,6 +604,11 @@ impl Rules {
                     if let Err(x) = e.store.put_back(before.0, before.1) {
                         eprintln!("saiife: warning: account rules: {x}");
                     }
+                    if e.store.state != before.2 {
+                        if let Err(x) = e.store.save_state(&before.2) {
+                            eprintln!("saiife: warning: account rules: {x}");
+                        }
+                    }
                     let _ = crate::start::reload(ctx).await;
                 }
                 failed = Some(why);
@@ -662,8 +706,15 @@ impl Rules {
 
     /// The outbox's `rules`: `[{id, msg}]` for the connection of `nonce`.
     /// `sign` is the machine key under `RULES_ACK_DOMAIN`; `None` when it
-    /// cannot sign.
-    pub fn outbox(&self, nonce: &[u8], machine_id: &str, sign: Signer) -> Option<Vec<Value>> {
+    /// cannot sign. The CLI's requests go only when `requests` (the link of
+    /// an admin): another link never sees them, so it cannot answer them.
+    pub fn outbox(
+        &self,
+        nonce: &[u8],
+        machine_id: &str,
+        sign: Signer,
+        requests: bool,
+    ) -> Option<Vec<Value>> {
         let now = Instant::now();
         let mut g = self.lock();
         let new_conn = !g.recent.iter().any(|n| n == nonce);
@@ -716,15 +767,20 @@ impl Rules {
             }
         }
         g.requests.retain(|r| !r.tx.is_closed());
-        for r in &g.requests {
-            v.push(json!({"id": r.id, "msg": r.text}));
+        if requests {
+            for r in &g.requests {
+                v.push(json!({"id": r.id, "msg": r.text}));
+            }
         }
         Some(v)
     }
 
     /// A hub message of the account-rules family (`workspace.hub.rules`).
-    pub async fn hub(&self, ctx: &Arc<Ctx>, m: HubRules) {
-        let delivered = self.deliver(&m);
+    /// It answers a waiting CLI request only when `admin` (the link of an
+    /// admin, the only one that got the request): an answer over another
+    /// link is never handed to the CLI.
+    pub async fn hub(&self, ctx: &Arc<Ctx>, m: HubRules, admin: bool) {
+        let delivered = admin && self.deliver(&m);
         match m {
             HubRules::Rules {
                 org,
@@ -801,8 +857,9 @@ impl Rules {
 
     /// One `rules` page (or chunk) for the pinned chain. A page for another
     /// chain (or none) is dropped; statements at or below the held head are
-    /// skipped silently (re-delivery after a want, a push racing one, a
-    /// chunk sent again): nothing can be applied from them.
+    /// skipped (re-delivery after a want, a push racing one, a chunk sent
+    /// again): nothing can be applied from them. Another statement at the
+    /// head's seq (a fork) is warned about, still never acked.
     async fn page(
         &self,
         ctx: &Arc<Ctx>,
@@ -818,6 +875,18 @@ impl Rules {
             return;
         }
         let have = e.head_seq();
+        let head_hash = e.store.chain.as_ref().map(|c| c.head.hash.clone());
+        // Another statement at the held head's seq: a fork of the chain the
+        // hub should never serve. Warned about, never applied or acked.
+        if items.iter().any(|(s, _, _)| {
+            peek_seq(s) == Some(have)
+                && engine::parse_strict(s).map(|x| x.statement.hash()) != head_hash
+        }) {
+            eprintln!(
+                "saiife: warning: account rules: the hub sent another statement at seq {have} \
+                 (a fork); ignored"
+            );
+        }
         let sent = items.len();
         items.retain(|(s, _, _)| !peek_seq(s).is_some_and(|q| q <= have));
         if sent > 0 && items.is_empty() {
@@ -1007,34 +1076,34 @@ mod tests {
     #[test]
     fn nothing_while_off() {
         let r = Rules::default();
-        assert!(r.outbox(&[1; 32], MID, &sig).unwrap().is_empty());
+        assert!(r.outbox(&[1; 32], MID, &sig, true).unwrap().is_empty());
     }
 
     #[test]
     fn want_once_per_connection_and_again_when_due() {
         let r = Rules::default();
         on(&r, 4);
-        let a = r.outbox(&[1; 32], MID, &sig).unwrap();
+        let a = r.outbox(&[1; 32], MID, &sig, true).unwrap();
         assert_eq!(
             msgs(&a),
             [json!({"t": "rules_want", "chain": CHAIN, "have": 4})]
         );
         // The same connection: the same id (the link sends it once).
-        assert_eq!(ids(&r.outbox(&[1; 32], MID, &sig).unwrap()), ids(&a));
+        assert_eq!(ids(&r.outbox(&[1; 32], MID, &sig, true).unwrap()), ids(&a));
         // A new connection: a fresh id.
-        let b = r.outbox(&[2; 32], MID, &sig).unwrap();
+        let b = r.outbox(&[2; 32], MID, &sig, true).unwrap();
         assert_ne!(ids(&b), ids(&a));
         // Back to a recent connection: not new.
-        assert_eq!(ids(&r.outbox(&[1; 32], MID, &sig).unwrap()), ids(&b));
+        assert_eq!(ids(&r.outbox(&[1; 32], MID, &sig, true).unwrap()), ids(&b));
         // Answered: no want until due.
         r.lock().want = None;
-        assert!(r.outbox(&[1; 32], MID, &sig).unwrap().is_empty());
+        assert!(r.outbox(&[1; 32], MID, &sig, true).unwrap().is_empty());
         // Due at once: a fresh want every poll.
         let r = Rules::with_intervals(Duration::ZERO, ACK_EVERY);
         on(&r, 1);
-        let a = r.outbox(&[1; 32], MID, &sig).unwrap();
+        let a = r.outbox(&[1; 32], MID, &sig, true).unwrap();
         r.lock().want = None;
-        let b = r.outbox(&[1; 32], MID, &sig).unwrap();
+        let b = r.outbox(&[1; 32], MID, &sig, true).unwrap();
         assert_eq!(b.len(), 1);
         assert_ne!(ids(&a), ids(&b));
     }
@@ -1052,7 +1121,7 @@ mod tests {
             pending_loosen: 2,
             reason: None,
         });
-        let a = r.outbox(&[1; 32], MID, &sig).unwrap();
+        let a = r.outbox(&[1; 32], MID, &sig, true).unwrap();
         let m = msgs(&a);
         let ack = m.iter().position(|x| x["t"] == "rules_ack").unwrap();
         assert_eq!(
@@ -1062,27 +1131,29 @@ mod tests {
         );
         let id = a[ack]["id"].as_u64().unwrap();
         // Same connection, not due: same id.
-        let b = r.outbox(&[1; 32], MID, &sig).unwrap();
+        let b = r.outbox(&[1; 32], MID, &sig, true).unwrap();
         assert!(ids(&b).contains(&id));
         // A new connection: a fresh id.
-        let c = r.outbox(&[9; 32], MID, &sig).unwrap();
+        let c = r.outbox(&[9; 32], MID, &sig, true).unwrap();
         assert!(!ids(&c).contains(&id));
         assert!(msgs(&c).iter().any(|x| x["t"] == "rules_ack"));
         // Due every poll with a zero interval.
         let r2 = Rules::with_intervals(WANT_EVERY, Duration::ZERO);
         r2.lock().ack = r.lock().ack.clone();
-        let x = r2.outbox(&[1; 32], MID, &sig).unwrap();
-        let y = r2.outbox(&[1; 32], MID, &sig).unwrap();
+        let x = r2.outbox(&[1; 32], MID, &sig, true).unwrap();
+        let y = r2.outbox(&[1; 32], MID, &sig, true).unwrap();
         assert_ne!(ids(&x), ids(&y));
         // A key that cannot sign: the outbox fails.
-        assert!(r.outbox(&[1; 32], MID, &|_| None).is_none());
+        assert!(r.outbox(&[1; 32], MID, &|_| None, true).is_none());
     }
 
     #[tokio::test]
     async fn requests_wait_for_their_answer_or_their_caller() {
         let r = Rules::default();
         let mut rx = r.request(r#"{"t":"rules_drafts"}"#.into(), Wait::Drafts);
-        let o = r.outbox(&[1; 32], MID, &sig).unwrap();
+        // Not the link of an admin: the request is not in its outbox.
+        assert!(r.outbox(&[1; 32], MID, &sig, false).unwrap().is_empty());
+        let o = r.outbox(&[1; 32], MID, &sig, true).unwrap();
         assert_eq!(msgs(&o), [json!({"t": "rules_drafts"})]);
         // Another kind's answer, or a refusal of another op, is not it.
         let other = HubRules::Refused {
@@ -1098,15 +1169,15 @@ mod tests {
         };
         assert!(r.deliver(&ans));
         assert_eq!(rx.try_recv().unwrap(), ans);
-        assert!(r.outbox(&[1; 32], MID, &sig).unwrap().is_empty());
+        assert!(r.outbox(&[1; 32], MID, &sig, true).unwrap().is_empty());
         // A dropped answer: the request stays until its caller gives up.
         let rx = r.request(
             r#"{"t":"rules_want","chain":null,"have":null}"#.into(),
             Wait::Want,
         );
-        assert_eq!(r.outbox(&[2; 32], MID, &sig).unwrap().len(), 1);
+        assert_eq!(r.outbox(&[2; 32], MID, &sig, true).unwrap().len(), 1);
         drop(rx);
-        assert!(r.outbox(&[2; 32], MID, &sig).unwrap().is_empty());
+        assert!(r.outbox(&[2; 32], MID, &sig, true).unwrap().is_empty());
         // A refusal of its op answers it.
         let mut rx = r.request("{\"t\":\"rules_submit\"}".into(), Wait::Submit);
         let refused = HubRules::Refused {

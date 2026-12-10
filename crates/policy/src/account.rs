@@ -1,6 +1,6 @@
-//! The account rule bundle (contract §2.6, R-R1): the signed rule set as
+//! The account rule bundle (contract §2.6): the signed rule set as
 //! canonical JSON, its merge into the local config and the item-wise
-//! tighten/loosen classification (AR-5).
+//! tighten/loosen classification.
 //!
 //! The canonical form is byte-identical to the hub's `canonicalize`: five
 //! top-level keys, sorted keys, compact, serde_json string escaping.
@@ -320,7 +320,7 @@ pub fn bundle_sha256(bytes: &[u8]) -> String {
     format!("sha256:{}", hex(&Sha256::digest(bytes)))
 }
 
-/// True when `b.min_saiife` is newer than `version` (AR-10). An unparsable
+/// True when `b.min_saiife` is newer than `version`. An unparsable
 /// `version` counts as too old to be sure: fail closed.
 pub fn too_new(b: &Bundle, version: &str) -> bool {
     let mut it = version.split(|c: char| !c.is_ascii_digit());
@@ -423,7 +423,7 @@ fn eff_same_user(local: SameUser, account: Option<SameUser>) -> SameUser {
     }
 }
 
-/// Item-wise on the merged effective layer (AR-5). `local` must be the config
+/// Item-wise on the merged effective layer. `local` must be the config
 /// WITHOUT the account layer merged: a merged config would already hold the
 /// account's packs and shorter timeouts and hide the loosen items.
 /// `default_on` is the set of
@@ -540,7 +540,7 @@ pub struct Merged {
     pub account_ask: Vec<String>,
 }
 
-/// Merges `b` into `local` (AR-4): packs union, approval values the stricter,
+/// Merges `b` into `local`: packs union, approval values the stricter,
 /// acct packs as user packs, ask entries only for an active pack.
 /// `Err` only when an acct pack's header does not parse.
 pub fn merge_account(local: &mut SystemConfig, b: &Bundle) -> Result<Merged, String> {
