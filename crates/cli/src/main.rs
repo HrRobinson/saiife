@@ -27,6 +27,7 @@ use clap::{Parser, Subcommand};
 mod out;
 
 #[cfg(unix)]
+mod account_rules_cmd;
 mod activity_cfg;
 mod api_cmd;
 mod approvals_cmd;
@@ -434,6 +435,15 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<approvals_cmd::ApprovalsAction>,
     },
+    /// Locked mode and the personal broker (Linux, macOS): your account's signed rules chain:
+    /// create it, pin this machine to it, sign drafts, accept loosening, turn it off.
+    AccountRules {
+        /// The system config (default /etc/saiife/config.toml).
+        #[arg(long = "system-config", hide = true, global = true)]
+        system_config: Option<std::path::PathBuf>,
+        #[command(subcommand)]
+        action: account_rules_cmd::AccountRulesAction,
+    },
     /// Locked mode and the personal broker: enrol, list, remove and test the FIDO2 keys your touch approvals use.
     Touch {
         /// The system config (default /etc/saiife/config.toml).
@@ -584,6 +594,9 @@ fn windows_refusal(cmd: &Cmd) -> Option<&'static str> {
         Cmd::McpSpawn => Some(NO_GATEWAY),
         Cmd::BoxVmm { .. } => Some("saiife: __box-vmm: boxes need Linux or macOS"),
         Cmd::Guest { .. } => Some("saiife: __guest: runs inside a box VM"),
+        Cmd::AccountRules { .. } => {
+            Some("saiife: account-rules: this version runs on Linux and macOS")
+        }
         // `daemon --system` and `daemon --user` both run on Windows (plan 19b).
         Cmd::Daemon { .. } => None,
         // No wildcard: a new subcommand must be put on one side or the other here, or this
@@ -850,6 +863,13 @@ fn main() -> ExitCode {
     {
         return touch_cmd::run(system_config, action);
     }
+    if let Cmd::AccountRules {
+        system_config,
+        action,
+    } = cli.command
+    {
+        return account_rules_cmd::run(system_config, action);
+    }
     if let Cmd::Approve {
         system_config,
         id,
@@ -1011,6 +1031,7 @@ fn main() -> ExitCode {
         | Cmd::Workspace { .. }
         | Cmd::Approvals { .. }
         | Cmd::Touch { .. }
+        | Cmd::AccountRules { .. }
         | Cmd::Policy { .. }
         | Cmd::Env { .. }
         | Cmd::Box { .. }

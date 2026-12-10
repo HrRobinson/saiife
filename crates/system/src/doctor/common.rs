@@ -714,3 +714,165 @@ mod plan20_tests {
             .is_empty());
     }
 }
+
+/// Account rules warn after this long without a `rules` answer from the hub
+/// (AR-11; the daemon's `status` says `stale` after the same time).
+pub const ACCOUNT_RULES_STALE_AFTER: u64 = 7 * 86_400;
+/// The largest `state.json` doctor reads.
+const MAX_RULES_STATE: u64 = 1 << 20;
+
+/// `account_rules_stale`: whether the account rules heard from the hub in
+/// the last 7 days. Never a failure: the machine keeps its last rules.
+pub(super) fn account_rules_stale(ctx: &Ctx) -> Check {
+    let config = ctx.layout.at(crate::layout::CONFIG);
+    let enabled = match &ctx.config {
+        Ok(p) => Some(p.config.account_rules.is_some()),
+        Err(_) => None,
+    };
+    let state = config
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(saiife_policy::ACCOUNT_RULES_DIR)
+        .join("state.json");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let read = match enabled {
+        Some(true) => read_rules_state(&state),
+        _ => Ok(None),
+    };
+    stale_check(enabled, read, now)
+}
+
+/// `state.json`'s bytes; `None` when it does not exist.
+fn read_rules_state(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+        Ok(m) if !m.file_type().is_file() => {
+            Err(format!("{} is not a regular file", path.display()))
+        }
+        Ok(m) if m.len() > MAX_RULES_STATE => Err(format!("{} is too large", path.display())),
+        Ok(_) => std::fs::read(path)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display())),
+    }
+}
+
+/// The check for `enabled` (`[account_rules]` set; `None`: the config does
+/// not load), the daemon's `state.json` as read, at `now`.
+pub fn stale_check(
+    enabled: Option<bool>,
+    state: Result<Option<Vec<u8>>, String>,
+    now: u64,
+) -> Check {
+    const ID: &str = "account_rules_stale";
+    const TITLE: &str = "account rules";
+    let warn = |detail: String| Check::new(ID, Status::Warn, TITLE, detail);
+    match enabled {
+        None => {
+            return Check::new(
+                ID,
+                Status::Info,
+                TITLE,
+                "unknown: the system config does not load",
+            )
+        }
+        Some(false) => return Check::new(ID, Status::Info, TITLE, "off"),
+        Some(true) => {}
+    }
+    let bytes = match state {
+        Err(e) => return warn(format!("cannot read the account rules state: {e}")),
+        Ok(None) => {
+            return warn(
+                "[account_rules] is set but the daemon holds no account rules: saiife account-rules enable"
+                    .into(),
+            )
+        }
+        Ok(Some(b)) => b,
+    };
+    let last = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(v) => match v.get("last_rules_at") {
+            Some(Value::Number(n)) if n.as_u64().is_some() => n.as_u64(),
+            Some(Value::Null) | None => None,
+            Some(_) => return warn("the account rules state does not read".into()),
+        },
+        Err(_) => return warn("the account rules state does not read".into()),
+    };
+    match last {
+        None => warn(
+            "no rules answer from the hub yet; this machine keeps its last rules (is saiife workspace serve running?)"
+                .into(),
+        ),
+        Some(t) if now.saturating_sub(t) > ACCOUNT_RULES_STALE_AFTER => warn(format!(
+            "no rules answer from the hub for {} days; this machine keeps its last rules (is saiife workspace serve running?)",
+            now.saturating_sub(t) / 86_400
+        )),
+        Some(t) => Check::new(
+            ID,
+            Status::Pass,
+            TITLE,
+            format!(
+                "last rules answer {} hours ago",
+                now.saturating_sub(t) / 3_600
+            ),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn state(last: Option<u64>) -> Result<Option<Vec<u8>>, String> {
+        Ok(Some(
+            serde_json::json!({"org": null, "last_rules_at": last, "ack": null, "ack_ok": false, "accepted": null})
+                .to_string()
+                .into_bytes(),
+        ))
+    }
+
+    #[test]
+    fn doctor_account_rules_off_is_info() {
+        let c = stale_check(Some(false), Ok(None), NOW);
+        assert_eq!(
+            (c.id.as_str(), c.status),
+            ("account_rules_stale", Status::Info)
+        );
+        assert_eq!(stale_check(None, Ok(None), NOW).status, Status::Info);
+    }
+
+    #[test]
+    fn doctor_account_rules_stale_after_seven_days() {
+        let fresh = stale_check(Some(true), state(Some(NOW - 3_600)), NOW);
+        assert_eq!(fresh.status, Status::Pass, "{}", fresh.detail);
+        let edge = stale_check(
+            Some(true),
+            state(Some(NOW - ACCOUNT_RULES_STALE_AFTER)),
+            NOW,
+        );
+        assert_eq!(edge.status, Status::Pass, "{}", edge.detail);
+        let old = stale_check(Some(true), state(Some(NOW - 8 * 86_400)), NOW);
+        assert_eq!(old.status, Status::Warn);
+        assert!(old.detail.contains("8 days"), "{}", old.detail);
+        assert_eq!(
+            stale_check(Some(true), state(None), NOW).status,
+            Status::Warn
+        );
+    }
+
+    #[test]
+    fn doctor_account_rules_state_missing_or_bad_warns() {
+        assert_eq!(stale_check(Some(true), Ok(None), NOW).status, Status::Warn);
+        assert_eq!(
+            stale_check(Some(true), Ok(Some(b"{".to_vec())), NOW).status,
+            Status::Warn
+        );
+        assert_eq!(
+            stale_check(Some(true), Err("denied".into()), NOW).status,
+            Status::Warn
+        );
+    }
+}

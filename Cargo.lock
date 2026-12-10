@@ -2444,6 +2444,7 @@ dependencies = [
  "saiife-keychain",
  "saiife-link",
  "saiife-mcp",
+ "saiife-org",
  "saiife-policy",
  "saiife-shield",
  "saiife-system",
