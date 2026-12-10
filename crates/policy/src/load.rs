@@ -8,7 +8,8 @@ use crate::service::{
     AUTH_KINDS, AZURE_AUTHORITIES,
 };
 use crate::system::{
-    Example, Fail, McpCfg, Scope, SystemConfig, NO_APPROVERS_WARNING, RESERVED_SERVICES,
+    AccountApplied, Example, Fail, Loosen, McpCfg, Scope, SystemConfig, NO_APPROVERS_WARNING,
+    RESERVED_SERVICES,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -71,6 +72,7 @@ const CONFIG_ONLY: &[&str] = &[
     "doctor",
     "environments",
     "workspace",
+    "account_rules",
 ];
 const CONFIG_ONLY_GUARD: &[&str] = &["budget_ms", "fail"];
 
@@ -103,6 +105,24 @@ struct DropGuard {
     mcp: McpCfg,
 }
 
+/// The account rules dir, next to `config.toml` (AR-3).
+pub const ACCOUNT_RULES_DIR: &str = "account-rules";
+/// The applied account rules in [`ACCOUNT_RULES_DIR`] (AR-3).
+pub const CURRENT_FILE: &str = "current.json";
+
+/// Where the account rule layer comes from.
+#[derive(Debug, Clone, Copy)]
+pub enum AccountSrc<'a> {
+    /// `<config dir>/account-rules/current.json` when `[account_rules]` is
+    /// set; nothing otherwise.
+    Disk,
+    /// This canonical bundle at this seq instead of the file (a bundle about
+    /// to be applied); an error without `[account_rules]`.
+    Given { seq: u64, bundle: &'a [u8] },
+    /// No account layer (the local config alone).
+    Off,
+}
+
 /// Reads `config_file`, then `<its dir>/policy.d/*.toml` in name order.
 /// Only regular files are read (symlinks are refused), each at most 1 MiB.
 pub fn load_system(config_file: &Path) -> Result<LoadedPolicy, PolicyError> {
@@ -120,6 +140,17 @@ pub fn load_system_with(
     config_file: &Path,
     dropin_dir: &Path,
 ) -> Result<LoadedPolicy, PolicyError> {
+    load_system_full(config_file, dropin_dir, AccountSrc::Disk)
+}
+
+/// [`load_system_with`] with the account rule layer from `account`. The
+/// layer is merged after the local user packs and before the checks
+/// ([`crate::account::merge_account`]).
+pub fn load_system_full(
+    config_file: &Path,
+    dropin_dir: &Path,
+    account: AccountSrc,
+) -> Result<LoadedPolicy, PolicyError> {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
 
@@ -135,6 +166,16 @@ pub fn load_system_with(
             config_file,
             format!("version must be 2, found {}", cfg.version),
         ));
+    }
+    if let Some(ar) = &mut cfg.account_rules {
+        ar.validate().map_err(|why| invalid(config_file, why))?;
+        let loosen_set = table
+            .get("account_rules")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|t| t.contains_key("loosen"));
+        if !loosen_set && cfg.locked {
+            ar.loosen = Loosen::Local;
+        }
     }
 
     let config_name = config_file.display().to_string();
@@ -279,6 +320,51 @@ pub fn load_system_with(
         }
     }
 
+    // The account layer (account rules R2): after the local user packs, so
+    // its ask entries see them, before every check below.
+    let account_dir = config_file
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(ACCOUNT_RULES_DIR);
+    let chain = cfg.account_rules.as_ref().map(|a| a.chain.clone());
+    let layer = match (chain, account) {
+        (_, AccountSrc::Off) | (None, AccountSrc::Disk) => None,
+        (None, AccountSrc::Given { .. }) => {
+            return Err(invalid(
+                config_file,
+                "an account rule layer was given but [account_rules] is not set",
+            ))
+        }
+        (Some(chain), AccountSrc::Given { seq, bundle }) => Some((chain, seq, bundle.to_vec())),
+        (Some(chain), AccountSrc::Disk) => {
+            check_config_dir(config_file, &account_dir)?;
+            match read_current(&account_dir, &chain)? {
+                None => None,
+                Some((seq, bundle)) => {
+                    let text = current_text(&chain, seq, &bundle);
+                    files.push((
+                        account_dir.join(CURRENT_FILE).display().to_string(),
+                        hex(&Sha256::digest(&text)),
+                    ));
+                    Some((chain, seq, bundle))
+                }
+            }
+        }
+    };
+    if let Some((chain, seq, bundle)) = layer {
+        let path = account_dir.join(CURRENT_FILE);
+        let b =
+            crate::account::parse_canonical(&bundle).map_err(|e| invalid(&path, e.to_string()))?;
+        let merged = crate::account::merge_account(&mut cfg, &b).map_err(|e| invalid(&path, e))?;
+        warnings.extend(merged.warnings);
+        cfg.account = Some(AccountApplied {
+            chain,
+            seq,
+            sha256: crate::account::bundle_sha256(&bundle),
+            ask: merged.account_ask,
+        });
+    }
+
     validate_services(config_file, &cfg, &service_origin)?;
     validate_environments(config_file, &cfg, &service_origin)?;
     validate_mcp(config_file, &cfg, &mcp_origin)?;
@@ -369,13 +455,17 @@ pub fn split_ask(entry: &str) -> Option<(&str, &str)> {
 /// Every `[guard] ask` entry names a `[[deny]]` rule id ([`PackInfo`]
 /// `rules`) of a pack active under `cfg` (a default-on pack, `core.lock`
 /// when locked, or one in `[guard] packs`; project packs never count).
+/// Entries in `cfg.account.ask` (from the account layer) are skipped.
 /// `Err` names the first entry that does not: the policy is invalid.
 pub fn check_guard_ask(cfg: &SystemConfig, catalog: &[PackInfo]) -> Result<(), String> {
     if cfg.guard.ask.is_empty() {
         return Ok(());
     }
     let (active, _) = crate::effective::active_packs(cfg, catalog, None);
-    for e in &cfg.guard.ask {
+    // Account-origin entries never fail the policy (AR-4): the daemon's
+    // compile check refuses them when the bundle is applied.
+    let account_ask = cfg.account.as_ref().map_or(&[][..], |a| a.ask.as_slice());
+    for e in cfg.guard.ask.iter().filter(|e| !account_ask.contains(e)) {
         let Some((pack, rule)) = split_ask(e) else {
             return Err(format!("[guard] ask entry {e:?} is not <pack>/<rule>"));
         };
@@ -881,6 +971,11 @@ pub(crate) fn read_policy_file(
 /// cannot hang the load); anything the handle does not show as a regular
 /// file of at most 1 MiB is refused before it is read.
 pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>, PolicyError> {
+    read_regular_meta(path).map(|(bytes, _)| bytes)
+}
+
+/// [`read_regular`] plus the metadata of the handle it read.
+fn read_regular_meta(path: &Path) -> Result<(Vec<u8>, std::fs::Metadata), PolicyError> {
     let io = |source| PolicyError::Io {
         path: path.to_path_buf(),
         source,
@@ -920,7 +1015,150 @@ pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>, PolicyError> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(too_big());
     }
-    Ok(bytes)
+    Ok((bytes, meta))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The canonical `current.json` bytes: `{"bundle":<bundle>,"chain":…,"seq":N}`,
+/// `bundle` being canonical bundle bytes (AR-3).
+pub fn current_text(chain: &str, seq: u64, bundle: &[u8]) -> Vec<u8> {
+    let mut out = b"{\"bundle\":".to_vec();
+    out.extend_from_slice(bundle);
+    out.extend_from_slice(b",\"chain\":");
+    // A &str always serializes.
+    out.extend_from_slice(serde_json::to_string(chain).unwrap_or_default().as_bytes());
+    out.extend_from_slice(format!(",\"seq\":{seq}}}").as_bytes());
+    out
+}
+
+/// The applied account rules in `dir` (`<config dir>/account-rules`): `None`
+/// when the dir or `current.json` is missing (an empty layer, AR-3), else the
+/// seq and the canonical bundle bytes (not yet checked as a bundle). A file
+/// not byte-identical to [`current_text`], or of another chain than `chain`,
+/// is an error. Unix (AR-7): the dir is no symlink and not group- or
+/// world-writable; the file is regular (not followed), not group- or
+/// world-writable and owned by the dir's owner or root. The config dir above
+/// is checked by the loader.
+pub fn read_current(dir: &Path, chain: &str) -> Result<Option<(u64, Vec<u8>)>, PolicyError> {
+    let dir_meta = match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(PolicyError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })
+        }
+        Ok(m) => m,
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(invalid(dir, "is a symlink (not followed)"));
+    }
+    if !dir_meta.is_dir() {
+        return Err(invalid(dir, "is not a directory"));
+    }
+    not_writable_by_others(dir, &dir_meta)?;
+    let path = dir.join(CURRENT_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => {}
+    }
+    let (bytes, meta) = read_regular_meta(&path)?;
+    not_writable_by_others(&path, &meta)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != 0 && meta.uid() != dir_meta.uid() {
+            return Err(invalid(
+                &path,
+                format!(
+                    "owned by uid {}, not by root or the owner of {}",
+                    meta.uid(),
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    let bad = |detail: &str| invalid(&path, detail.to_string());
+    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| bad("not valid JSON"))?;
+    let shape = || bad("must be {\"bundle\":{…},\"chain\":\"sha256:…\",\"seq\":N}");
+    let obj = v.as_object().filter(|o| o.len() == 3).ok_or_else(shape)?;
+    let got = obj
+        .get("chain")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(shape)?;
+    let seq = obj
+        .get("seq")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(shape)?;
+    let bundle = obj
+        .get("bundle")
+        .filter(|b| b.is_object())
+        .ok_or_else(shape)?;
+    if got != chain {
+        return Err(invalid(
+            &path,
+            format!("chain {got} is not the configured chain {chain}"),
+        ));
+    }
+    let bundle = crate::effective::canonical_json(bundle).into_bytes();
+    if current_text(chain, seq, &bundle) != bytes {
+        return Err(bad("not in canonical form"));
+    }
+    Ok(Some((seq, bundle)))
+}
+
+/// Unix: `meta` (of `path`) has no group or world write bit.
+fn not_writable_by_others(path: &Path, meta: &std::fs::Metadata) -> Result<(), PolicyError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err(invalid(path, "is group- or world-writable"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, meta);
+    Ok(())
+}
+
+/// Unix (AR-7), when `account_dir` exists: the config dir holding it is
+/// owned by root or by the config file's owner and is not group- or
+/// world-writable.
+fn check_config_dir(config_file: &Path, account_dir: &Path) -> Result<(), PolicyError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(account_dir).is_err() {
+            return Ok(());
+        }
+        let parent = match account_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let io = |path: &Path, source| PolicyError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let pm = std::fs::metadata(parent).map_err(|e| io(parent, e))?;
+        let cm = std::fs::symlink_metadata(config_file).map_err(|e| io(config_file, e))?;
+        if pm.uid() != 0 && pm.uid() != cm.uid() {
+            return Err(invalid(
+                parent,
+                format!(
+                    "owned by uid {}, not by root or the owner of {}",
+                    pm.uid(),
+                    config_file.display()
+                ),
+            ));
+        }
+        not_writable_by_others(parent, &pm)?;
+    }
+    #[cfg(not(unix))]
+    let _ = (config_file, account_dir);
+    Ok(())
 }
 
 // The `run_allow` entries here are POSIX paths; see the comment on the test.

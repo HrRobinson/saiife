@@ -66,7 +66,8 @@ pub fn active_packs(
     (packs, warnings)
 }
 
-/// `{"saiife_policy":1,"system":…,"packs":[{"id","version"}],"project":…|null,"env":…|null}`.
+/// `{"saiife_policy":1,"system":…,"packs":[{"id","version"}],"project":…|null,"env":…|null}`,
+/// plus `"account":{"chain","seq","sha256"}` when an account layer is applied.
 /// Durations in `system` are whole seconds; `project` leaves out the notes.
 /// With an environment, `cfg` is the config it was applied to
 /// ([`crate::environment::apply`]) and `env` names it, so each environment
@@ -89,13 +90,21 @@ pub fn effective_policy(
             None => json!({"id": p.id, "version": p.version}),
         })
         .collect();
-    json!({
+    let mut v = json!({
         "saiife_policy": 1,
         "system": system,
         "packs": packs,
         "project": project,
         "env": env,
-    })
+    });
+    // Only with an applied account layer: without one the hash is as before.
+    if let (Some(a), Some(obj)) = (&cfg.account, v.as_object_mut()) {
+        obj.insert(
+            "account".into(),
+            json!({"chain": a.chain, "seq": a.seq, "sha256": a.sha256}),
+        );
+    }
+    v
 }
 
 /// Compact JSON with object keys sorted recursively by byte order. Sorting is
@@ -404,6 +413,47 @@ mod tests {
             hash_of(&cfg("version = 2\n"), &catalog(), None),
             "sha256:d66a7aa520da98b434365e024fe87635ee9dd59f791cf19b629da2b08dc22371"
         );
+    }
+
+    /// Account rules (R2): without `[account_rules]` and without an applied
+    /// layer the hash is the pinned one above (taken before account rules
+    /// existed); the section and the applied layer each change it.
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the golden hash is of a Linux host's policy"
+    )]
+    fn policy_hash_unchanged_without_account_rules() {
+        let c = cfg(CFG_A);
+        assert!(c.account_rules.is_none() && c.account.is_none());
+        assert_eq!(
+            hash_of(&c, &catalog(), None),
+            "sha256:d99cd4f512bde96e024c8aa1b3692fcbcd6bd0215cabf6481e823f2a3e070631"
+        );
+        let (packs, _) = active_packs(&c, &catalog(), None);
+        let v = effective_policy(&c, &packs, None, None);
+        assert!(v.get("account").is_none());
+        assert!(v["system"].get("account_rules").is_none());
+
+        let chain = format!("sha256:{}", "a".repeat(64));
+        let with = cfg(&format!(
+            "{CFG_A}[account_rules]\nchain = \"{chain}\"\nhead = \"{chain}\"\n"
+        ));
+        let h_with = hash_of(&with, &catalog(), None);
+        assert_ne!(h_with, hash_of(&c, &catalog(), None));
+        let mut applied = with.clone();
+        applied.account = Some(crate::system::AccountApplied {
+            chain: chain.clone(),
+            seq: 3,
+            sha256: format!("sha256:{}", "c".repeat(64)),
+            ask: vec!["core.git/x".into()],
+        });
+        let v = effective_policy(&applied, &packs, None, None);
+        assert_eq!(
+            v["account"],
+            json!({"chain": chain, "seq": 3, "sha256": format!("sha256:{}", "c".repeat(64))})
+        );
+        assert_ne!(hash_of(&applied, &catalog(), None), h_with);
     }
 
     fn user_pack(id: &str, text: &str, ask: &[&str]) -> crate::userpacks::UserPackFile {
