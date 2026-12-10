@@ -1318,7 +1318,8 @@ async fn may_send_activity(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// peer gets the claims of offers its own user began. `events` is the
 /// pending activity batch (`{id, msg}`, `msg` the whole signed `events`
 /// text), only for a peer that [`may_send_activity`]; null otherwise or
-/// with no batch. `rules` is the account rules' `[{id, msg}]` (a
+/// with no batch. `rules` is the account rules' `[{id, msg}]`, for a peer
+/// that [`may_send_activity`] only, empty otherwise (a
 /// `rules_want`, a `rules_ack` signed under `RULES_ACK_DOMAIN` over `nonce`,
 /// the CLI's requests). Never recorded (the accept and the release request
 /// are).
@@ -1392,8 +1393,16 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     // Account rules (R3): the want, the ack signed over this nonce, the
     // CLI's requests.
     let sign = |msg: &[u8]| ctx.workspace.sign(SignPurpose::RulesAck, msg).ok();
-    let Some(rules) = ctx.account_rules.outbox(&nonce, &mid, &sign) else {
-        return locked().answer(id);
+    // Only the link of a paired device's owner, as the activity batch: an
+    // approver or another admin can neither read the CLI's requests nor
+    // see (and so answer away) the ack.
+    let rules = if may_send_activity(ctx, conn).await {
+        let Some(rules) = ctx.account_rules.outbox(&nonce, &mid, &sign) else {
+            return locked().answer(id);
+        };
+        rules
+    } else {
+        Vec::new()
     };
     let mut m = Map::new();
     m.insert("claims".into(), Value::Array(claims));
@@ -1475,8 +1484,8 @@ async fn hub_events(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
 /// `workspace.hub.rules {msg}` -> `{}`: a hub text of the account-rules
 /// family (`saiife_wire::rules::RULES_TYPES`), as the link got it (a long
 /// `rules` page in consecutive chunks). Only a peer that
-/// [`may_hold_hub_link`]; a text that is not exactly a contract shape is
-/// `bad_request` and nothing happens. Account rules that are off (and no
+/// [`may_send_activity`] (else `forbidden`, nothing changes); a text that is
+/// not exactly a contract shape is `bad_request` and nothing happens. Account rules that are off (and no
 /// CLI request waiting) ignore it, still `{}`.
 async fn hub_rules(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     if let Some(k) = req.args.keys().find(|k| k.as_str() != "msg") {
@@ -1485,10 +1494,13 @@ async fn hub_rules(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let Some(text) = req.args.get("msg").and_then(Value::as_str) else {
         return bad("msg is the hub's text").answer(req.id);
     };
-    if !may_hold_hub_link(ctx, conn).await {
+    // As `workspace.hub.events`: only the owner of a paired device. An
+    // approver or another admin could otherwise clear or replace the ack,
+    // spend statements or answer the CLI's requests (fail closed).
+    if !may_send_activity(ctx, conn).await {
         return forbidden(
             "no_active_device",
-            "only the hub link passes the hub's account-rules messages",
+            "only the link of a paired device's owner passes the hub's account-rules messages",
         )
         .answer(req.id);
     }

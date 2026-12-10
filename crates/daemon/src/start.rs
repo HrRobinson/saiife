@@ -897,6 +897,11 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
             }
         };
     let loaded = load_policy(mode, &config, directory.as_ref(), &catalog, pcfg.as_ref());
+    // The policy loaded what `prepare` wrote: its backup goes (else the
+    // next start puts the rules before it back).
+    if let (Ok(_), Some(e)) = (&loaded, &account_engine) {
+        e.confirm_current();
+    }
     let (mut daemon_cfg, mut audit_cfg, policy, policy_err) = match &loaded {
         Ok((l, _, state)) => (
             l.config.daemon.clone(),

@@ -33,7 +33,6 @@ use super::store::{Ack, Store};
 use crate::ops::{Ctx, Mode, VERSION};
 use crate::personal::PersonalCfg;
 use saiife_audit::Record;
-use saiife_org::SignedStatement;
 use saiife_policy::account::Bundle;
 use saiife_policy::effective::LOCK_PACK;
 use saiife_policy::{AccountSrc, Loosen, PackInfo, SystemConfig, ACCOUNT_RULES_DIR};
@@ -202,6 +201,16 @@ impl Engine {
         })
     }
 
+    /// The policy loaded the `current.json` [`prepare`] wrote: its backup
+    /// goes.
+    pub fn confirm_current(&self) {
+        if self.store.dir().join(super::store::BACKUP_FILE).exists() {
+            if let Err(e) = self.store.drop_backup() {
+                eprintln!("saiife: warning: account rules: {e}");
+            }
+        }
+    }
+
     /// The ack still owed to the hub.
     fn open_ack(&self) -> Option<Ack> {
         let s = &self.store.state;
@@ -224,14 +233,15 @@ pub fn prepare(loader: Loader) -> Result<(Option<Engine>, bool), String> {
         return Ok((None, false));
     };
     let store = Store::open(loader.rules_dir(), loader.mode == Mode::Locked)?;
-    if store.restore_backup()? {
+    let restored = store.restore_backup()?;
+    if restored {
         eprintln!(
             "saiife: warning: account rules: an unconfirmed current.json was put back to the \
              rules before it"
         );
     }
     let Some(chain) = store.chain.as_ref() else {
-        return Ok((None, false));
+        return Ok((None, restored));
     };
     if chain.head.org_id != cfg.chain {
         return Err(format!(
@@ -250,14 +260,17 @@ pub fn prepare(loader: Loader) -> Result<(Option<Engine>, bool), String> {
         .as_ref()
         .is_some_and(|(seq, _)| *seq != inp.applied_seq);
     if !lag {
-        return Ok((Some(e), false));
+        return Ok((Some(e), restored));
     }
     let l = e.loader.clone();
     let step = engine::reapply(&mut inp, false, VERSION, &|b, s| l.compile(b, s));
     let Some((seq, b)) = &step.write else {
-        return Ok((Some(e), false));
+        return Ok((Some(e), restored));
     };
     let io = |r: std::io::Result<()>| r.map_err(|x| format!("account rules: {x}"));
+    // Kept until the policy loaded it ([`Engine::confirm_current`]); a
+    // start that dies first puts it back next time.
+    e.store.backup_current()?;
     io(e.store.write_current(&e.chain, *seq, b))?;
     if let Some((tseq, t)) = &inp.target {
         io(e.store.save_target(*tseq, t))?;
@@ -287,6 +300,9 @@ struct Out {
     want_at: Option<Instant>,
     ack_id: Option<u64>,
     ack_at: Option<Instant>,
+    /// `ack` went out in an outbox answer at least once: only then can a
+    /// `rules_ack_ok` answer it.
+    ack_given: bool,
     requests: Vec<Request>,
     /// The last `rules_refused` recorded: (op, reason).
     last_refused: Option<(String, String)>,
@@ -299,6 +315,8 @@ pub struct Rules {
     next: AtomicU64,
     want_every: Duration,
     ack_every: Duration,
+    /// Test seam: the next policy reload after a write counts as failed.
+    reload_fault: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Rules {
@@ -312,13 +330,6 @@ impl Default for Rules {
 fn peek_seq(stmt: &[u8]) -> Option<u64> {
     let v: Value = serde_json::from_slice(stmt).ok()?;
     v.get("statement")?.get("seq")?.as_u64()
-}
-
-/// `stmt` is the held head itself (a page overlapping what was applied).
-fn is_head(chain: &saiife_org::Chain, stmt: &[u8]) -> bool {
-    serde_json::from_slice::<SignedStatement>(stmt).is_ok_and(|s| {
-        s.statement.seq == chain.head.statement.seq && s.statement.hash() == chain.head.hash
-    })
 }
 
 fn compile_failed(advanced: bool) -> Step {
@@ -362,6 +373,7 @@ fn step_record(ctx: &Ctx, chain: &str, seq: u64, step: &Step) -> Record {
 /// a failed reload the old `current.json` is back (and loaded again).
 async fn apply_write(
     ctx: &Arc<Ctx>,
+    fault: bool,
     store: &Store,
     chain: &str,
     seq: u64,
@@ -377,7 +389,11 @@ async fn apply_write(
     store
         .write_current(chain, seq, b)
         .map_err(|e| restore(format!("cannot write current.json: {e}")))?;
-    match crate::start::reload(ctx).await {
+    let reloaded = match crate::start::reload(ctx).await {
+        Ok(()) if fault => Err("test fault: the reload counts as failed".to_string()),
+        r => r,
+    };
+    match reloaded {
         Ok(()) => {
             if let Err(e) = store.drop_backup() {
                 eprintln!("saiife: warning: account rules: {e}");
@@ -401,7 +417,15 @@ impl Rules {
             next: AtomicU64::new(crate::activity::id_base()),
             want_every,
             ack_every,
+            reload_fault: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Test seam: the policy reload after the next `current.json` write
+    /// counts as failed (the rollback path).
+    #[doc(hidden)]
+    pub fn fail_next_reload(&self) {
+        self.reload_fault.store(true, Ordering::SeqCst);
     }
 
     fn next_id(&self) -> u64 {
@@ -433,6 +457,7 @@ impl Rules {
                 g.want_at = Some(now);
                 g.ack_id = ack.as_ref().map(|_| self.next_id());
                 g.ack_at = Some(now);
+                g.ack_given = false;
                 g.ack = ack;
             }
             None => {
@@ -453,7 +478,19 @@ impl Rules {
             .await
             .map_err(|e| format!("account rules: {e}"))??;
         if wrote {
-            crate::start::reload(ctx).await?;
+            if let Err(why) = crate::start::reload(ctx).await {
+                // Back to the rules before, as a failed page write does.
+                if let Some(e) = &e {
+                    if let Err(x) = e.store.restore_backup() {
+                        eprintln!("saiife: warning: account rules: {x}");
+                    }
+                    let _ = crate::start::reload(ctx).await;
+                }
+                return Err(why);
+            }
+        }
+        if let Some(e) = &e {
+            e.confirm_current();
         }
         self.install(e).await;
         Ok(())
@@ -545,6 +582,7 @@ impl Rules {
                     let text = ack_text(&a.chain, a.seq, outcome, a.pending_loosen, reason, &sig);
                     if let (Some(id), Ok(t)) = (g.ack_id, text) {
                         v.push(json!({"id": id, "msg": t}));
+                        g.ack_given = true;
                     }
                 }
                 Err(e) => eprintln!("saiife: warning: account rules: ack not sent: {e}"),
@@ -562,10 +600,13 @@ impl Rules {
         let delivered = self.deliver(&m);
         match m {
             HubRules::Rules {
-                org, head, items, ..
+                org,
+                chain,
+                head,
+                items,
             } => {
                 if self.enabled() {
-                    self.page(ctx, org, head, items).await;
+                    self.page(ctx, org, chain, head, items).await;
                 }
             }
             HubRules::AckOk { chain, seq } => self.ack_ok(&chain, seq).await,
@@ -579,13 +620,18 @@ impl Rules {
         }
     }
 
+    /// The hub confirmed the ack for (chain, seq): it clears the open ack
+    /// only when that is the one pending and it already went out (an
+    /// answer to an earlier ack at the same seq does not clear a newer one
+    /// the hub has not seen).
     async fn ack_ok(&self, chain: &str, seq: u64) {
         {
             let mut g = self.lock();
-            if !g
-                .ack
-                .as_ref()
-                .is_some_and(|a| a.chain == chain && a.seq == seq)
+            if !g.ack_given
+                || !g
+                    .ack
+                    .as_ref()
+                    .is_some_and(|a| a.chain == chain && a.seq == seq)
             {
                 return;
             }
@@ -626,10 +672,30 @@ impl Rules {
         }
     }
 
-    /// One `rules` page (or chunk) for the pinned chain.
-    async fn page(&self, ctx: &Arc<Ctx>, org: String, head: Option<u64>, items: Vec<RulesItem>) {
+    /// One `rules` page (or chunk) for the pinned chain. A page for another
+    /// chain (or none) is dropped; statements at or below the held head are
+    /// skipped silently (re-delivery after a want, a push racing one, a
+    /// chunk sent again): nothing can be applied from them.
+    async fn page(
+        &self,
+        ctx: &Arc<Ctx>,
+        org: String,
+        chain: Option<String>,
+        head: Option<u64>,
+        mut items: Vec<RulesItem>,
+    ) {
         let mut eg = self.engine.lock().await;
         let Some(e) = eg.as_mut() else { return };
+        if chain.as_deref() != Some(e.chain.as_str()) {
+            eprintln!("saiife: warning: account rules: a page for another chain was dropped");
+            return;
+        }
+        let have = e.head_seq();
+        let sent = items.len();
+        items.retain(|(s, _, _)| !peek_seq(s).is_some_and(|q| q <= have));
+        if sent > 0 && items.is_empty() {
+            return;
+        }
         let l = e.loader.clone();
         let local = match tokio::task::spawn_blocking(move || l.local()).await {
             Ok(Ok(c)) => c,
@@ -651,7 +717,6 @@ impl Rules {
         let mut state = e.store.state.clone();
         state.org = Some(org);
         state.last_rules_at = Some(now);
-        let have = e.head_seq();
         // The hub answered (or pushed): the want is done.
         self.lock().want = None;
         let first = items.first().and_then(|(s, _, _)| peek_seq(s));
@@ -682,10 +747,10 @@ impl Rules {
         let mut last_ack = None;
         let mut whole = true;
         for (stmt, bundle, refused) in items {
-            if is_head(&inp.chain, &stmt) {
+            let seq_hint = peek_seq(&stmt);
+            if seq_hint.is_some_and(|q| q <= inp.chain.head.statement.seq) {
                 continue;
             }
-            let seq_hint = peek_seq(&stmt);
             let before = (inp.applied.clone(), inp.applied_seq);
             let l = e.loader.clone();
             let mut moved = inp.clone();
@@ -709,7 +774,8 @@ impl Rules {
             inp = back;
             let head_now = inp.chain.head.statement.seq;
             if let Some((seq, b)) = step.write.clone() {
-                if let Err(why) = apply_write(ctx, &e.store, &e.chain, seq, &b).await {
+                let fault = self.reload_fault.swap(false, Ordering::SeqCst);
+                if let Err(why) = apply_write(ctx, fault, &e.store, &e.chain, seq, &b).await {
                     eprintln!(
                         "saiife: warning: account rules: seq {head_now} not applied, the policy \
                          reload failed: {why}"
@@ -770,6 +836,7 @@ impl Rules {
                 g.ack = Some(a);
                 g.ack_id = Some(self.next_id());
                 g.ack_at = Some(Instant::now());
+                g.ack_given = false;
             }
         }
         if whole && head.is_some_and(|h| h > have) {
