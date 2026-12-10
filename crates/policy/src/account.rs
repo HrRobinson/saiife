@@ -349,7 +349,22 @@ pub enum ItemKind {
 }
 
 impl ItemKind {
-    fn name(self) -> &'static str {
+    /// Every kind, in order.
+    pub const ALL: [ItemKind; 10] = [
+        ItemKind::PackOn,
+        ItemKind::PackOff,
+        ItemKind::AcctAdd,
+        ItemKind::AcctRemove,
+        ItemKind::AcctChange,
+        ItemKind::AskAdd,
+        ItemKind::AskRemove,
+        ItemKind::Timeout,
+        ItemKind::GrantTtl,
+        ItemKind::SameUser,
+    ];
+
+    /// The kind's name, as [`Item::hash`] uses it.
+    pub fn name(self) -> &'static str {
         match self {
             ItemKind::PackOn => "pack_on",
             ItemKind::PackOff => "pack_off",
@@ -362,6 +377,11 @@ impl ItemKind {
             ItemKind::GrantTtl => "grant_ttl",
             ItemKind::SameUser => "same_user",
         }
+    }
+
+    /// The kind named `name` ([`ItemKind::name`]).
+    pub fn from_name(name: &str) -> Option<ItemKind> {
+        ItemKind::ALL.into_iter().find(|k| k.name() == name)
     }
 }
 

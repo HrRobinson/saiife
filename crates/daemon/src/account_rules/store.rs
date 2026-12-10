@@ -18,22 +18,26 @@
 //! group- or world-writable files and files owned by neither root nor the
 //! dir's owner (AR-7).
 
-use super::engine::Outcome;
+use super::engine::{Outcome, MAX_PENDING_LOOSEN};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use saiife_org::Chain;
 use saiife_policy::account::{canonical_bytes, parse_canonical, Bundle, Item, ItemKind};
 use saiife_policy::{current_text, read_current, CURRENT_FILE};
+use saiife_wire::events::RULES_REASONS;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const CHAIN_FILE: &str = "chain.json";
 pub const TARGET_FILE: &str = "target.json";
 pub const PENDING_FILE: &str = "pending.json";
 pub const STATE_FILE: &str = "state.json";
+/// Makes each temp file name unique within the process.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// The largest file the store reads.
 const MAX_FILE_BYTES: u64 = 4 << 20;
 
@@ -46,6 +50,23 @@ pub struct Ack {
     pub outcome: Outcome,
     pub pending_loosen: u32,
     pub reason: Option<String>,
+}
+
+impl Ack {
+    /// The contract's outcome rules (§2.4): `applied` ⇒ no pending, no
+    /// reason; `partial` ⇒ 1..=10 000 pending, no reason; `rejected` ⇒ a
+    /// RULES_REASONS reason, no pending; `too_old` ⇒ `min_saiife`, no
+    /// pending.
+    pub fn valid(&self) -> bool {
+        let max = u32::try_from(MAX_PENDING_LOOSEN).unwrap_or(u32::MAX);
+        match (self.outcome, self.reason.as_deref()) {
+            (Outcome::Applied, None) => self.pending_loosen == 0,
+            (Outcome::Partial, None) => (1..=max).contains(&self.pending_loosen),
+            (Outcome::Rejected, Some(r)) => self.pending_loosen == 0 && RULES_REASONS.contains(&r),
+            (Outcome::TooOld, Some("min_saiife")) => self.pending_loosen == 0,
+            _ => false,
+        }
+    }
 }
 
 /// A local `accept` grant (AR-6): the target seq and the sorted hashes of
@@ -89,28 +110,6 @@ struct PendingItem {
     kind: String,
     key: String,
     hash: String,
-}
-
-const KINDS: [(ItemKind, &str); 10] = [
-    (ItemKind::PackOn, "pack_on"),
-    (ItemKind::PackOff, "pack_off"),
-    (ItemKind::AcctAdd, "acct_add"),
-    (ItemKind::AcctRemove, "acct_remove"),
-    (ItemKind::AcctChange, "acct_change"),
-    (ItemKind::AskAdd, "ask_add"),
-    (ItemKind::AskRemove, "ask_remove"),
-    (ItemKind::Timeout, "timeout"),
-    (ItemKind::GrantTtl, "grant_ttl"),
-    (ItemKind::SameUser, "same_user"),
-];
-
-/// The wire name of an item kind (the one `Item::hash` uses).
-pub fn kind_name(k: ItemKind) -> &'static str {
-    KINDS.iter().find(|(x, _)| *x == k).map_or("", |(_, n)| *n)
-}
-
-fn kind_of(name: &str) -> Option<ItemKind> {
-    KINDS.iter().find(|(_, n)| *n == name).map(|(k, _)| *k)
 }
 
 /// The account rules dir and what it held when opened.
@@ -171,7 +170,8 @@ impl Store {
             let mut items = Vec::with_capacity(p.items.len());
             for it in p.items {
                 let item = Item {
-                    kind: kind_of(&it.kind).ok_or_else(|| bad(&path, "unknown item kind"))?,
+                    kind: ItemKind::from_name(&it.kind)
+                        .ok_or_else(|| bad(&path, "unknown item kind"))?,
                     key: it.key,
                 };
                 if item.hash() != it.hash {
@@ -183,6 +183,11 @@ impl Store {
         }
         if let Some(b) = read(STATE_FILE)? {
             s.state = parse_json(&s.dir.join(STATE_FILE), &b)?;
+            // Never sign an ack the contract forbids (§2.4): drop it.
+            if s.state.ack.as_ref().is_some_and(|a| !a.valid()) {
+                s.state.ack = None;
+                s.state.ack_ok = false;
+            }
         }
         Ok(s)
     }
@@ -225,7 +230,7 @@ impl Store {
             items: items
                 .iter()
                 .map(|i| PendingItem {
-                    kind: kind_name(i.kind).to_string(),
+                    kind: i.kind.name().to_string(),
                     key: i.key.clone(),
                     hash: i.hash(),
                 })
@@ -262,14 +267,26 @@ impl Store {
     fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         let (dir_mode, file_mode) = self.modes();
         make_dir(&self.dir, dir_mode)?;
-        let tmp = self.dir.join(format!(".{name}.tmp"));
-        match std::fs::symlink_metadata(&tmp) {
-            Ok(_) => std::fs::remove_file(&tmp)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        // Unique per writer: `create_new` never takes over another's file
+        // (a name left by an earlier process with the same pid is skipped).
+        let (tmp, mut f) = {
+            let mut tries = 0;
+            loop {
+                let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp = self
+                    .dir
+                    .join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+                match new_file(&tmp, file_mode) {
+                    Ok(f) => break (tmp, f),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 16 => {
+                        tries += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        // Only our own temp file is ever removed.
         let staged = (|| {
-            let mut f = new_file(&tmp, file_mode)?;
             f.write_all(bytes)?;
             f.sync_all()?;
             drop(f);
@@ -541,6 +558,56 @@ mod tests {
                 assert_eq!(mode(&dir.join(&n)), f, "{n}");
             }
         }
+    }
+
+    #[test]
+    fn invalid_ack_is_dropped_on_load() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("account-rules");
+        let mut s = Store::open(dir.clone(), false).unwrap();
+        let ack = |outcome, pending_loosen, reason: Option<&str>| Ack {
+            chain: "sha256:x".into(),
+            seq: 1,
+            outcome,
+            pending_loosen,
+            reason: reason.map(str::to_string),
+        };
+        let cases = [
+            (ack(Outcome::Applied, 0, None), true),
+            (ack(Outcome::Applied, 1, None), false),
+            (ack(Outcome::Partial, 0, None), false),
+            (ack(Outcome::Partial, 10_001, None), false),
+            (ack(Outcome::Partial, 2, Some("threshold")), false),
+            (ack(Outcome::Rejected, 0, Some("bad_seq")), true),
+            (ack(Outcome::Rejected, 0, Some("nonsense")), false),
+            (ack(Outcome::Rejected, 0, None), false),
+            (ack(Outcome::TooOld, 0, Some("min_saiife")), true),
+            (ack(Outcome::TooOld, 0, Some("bad_seq")), false),
+        ];
+        for (a, ok) in cases {
+            s.save_state(&State {
+                ack: Some(a.clone()),
+                ack_ok: true,
+                ..State::default()
+            })
+            .unwrap();
+            let r = Store::open(dir.clone(), false).unwrap();
+            assert_eq!(r.state.ack.is_some(), ok, "{a:?}");
+            assert_eq!(r.state.ack_ok, ok, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn stale_temp_name_is_skipped_not_removed() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("account-rules");
+        let mut s = Store::open(dir.clone(), false).unwrap();
+        s.save_state(&State::default()).unwrap();
+        let n = TMP_COUNTER.load(Ordering::Relaxed);
+        let other = dir.join(format!(".{STATE_FILE}.{}.{n}.tmp", std::process::id()));
+        std::fs::write(&other, b"theirs").unwrap();
+        s.save_state(&State::default()).unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"theirs");
     }
 
     #[test]

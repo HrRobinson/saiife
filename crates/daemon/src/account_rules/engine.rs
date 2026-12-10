@@ -59,8 +59,9 @@ impl Outcome {
 /// The engine's state. The caller loads it from the store, runs [`step`] on
 /// each statement and persists every part of it afterwards: `chain` always
 /// (a `tick` may have activated a recovery even when the statement was
-/// refused), `applied`/`applied_seq`/`target` when [`Step::write`] is set
-/// (and only once `current.json` is written and the reload succeeded).
+/// refused) and `target` always (a refused policy change supersedes it),
+/// `applied`/`applied_seq` when [`Step::write`] is set (and only once
+/// `current.json` is written and the reload succeeded).
 #[derive(Debug, Clone)]
 pub struct Input {
     pub chain: Chain,
@@ -69,7 +70,10 @@ pub struct Input {
     /// The seq of the statement whose target `applied` was built from.
     pub applied_seq: u64,
     /// The latest verified, not refused policy and its seq (`None`: none
-    /// yet; a null `policy_sha256` is `Bundle::empty()`).
+    /// yet; a null `policy_sha256` is `Bundle::empty()`). After a statement
+    /// that changed the policy but was refused, the applied bundle at that
+    /// statement's seq (the old target is superseded). Persist it after
+    /// every step.
     pub target: Option<(u64, Bundle)>,
     pub loosen: Loosen,
     /// The local config WITHOUT the account layer (loaded with
@@ -227,26 +231,46 @@ pub fn step(
         Ok(Applied::PendingRecovery) => return current(inp, false),
         Ok(Applied::Advanced | Applied::RecoveryCancelled | Applied::RecoveryActivated) => {}
     }
+    let policy = st.state.policy_sha256.as_deref();
+    let changed = !same_policy(policy, &target_of(inp).1);
     if refused.is_some() {
+        if changed {
+            supersede(inp, st.seq);
+        }
         return reject(true, "hub_refused");
     }
-    let policy = st.state.policy_sha256.as_deref();
-    if same_policy(policy, &target_of(inp).1) {
+    if !changed {
         return current(inp, true);
     }
     let target = match policy {
         None => Bundle::empty(),
         Some(h) => {
             let Some(bytes) = bundle.filter(|b| bundle_sha256(b) == h) else {
+                supersede(inp, st.seq);
                 return reject(true, "bundle_hash");
             };
             match parse_canonical(bytes) {
                 Ok(b) => b,
-                Err(_) => return reject(true, "bundle_invalid"),
+                Err(_) => {
+                    supersede(inp, st.seq);
+                    return reject(true, "bundle_invalid");
+                }
             }
         }
     };
-    adopt(inp, st.seq, target, touch, true, version, compile)
+    let out = adopt(inp, st.seq, target, touch, true, version, compile);
+    if out.write.is_none() {
+        supersede(inp, st.seq);
+    }
+    out
+}
+
+/// A newer statement changed the policy but its content was refused: the
+/// old target is superseded (AR-6, fail closed). The applied rules stay as
+/// they are and become the target at `seq`, so nothing of the old target is
+/// pending or acceptable any more (an old accept grant no longer matches).
+fn supersede(inp: &mut Input, seq: u64) {
+    inp.target = Some((seq, inp.applied.clone()));
 }
 
 /// Re-runs the current target (after a local `accept`, or at `enable` with a
@@ -259,6 +283,11 @@ pub fn reapply(
     compile: &dyn Fn(&Bundle, u64) -> Result<(), String>,
 ) -> Step {
     let (seq, target) = target_of(inp);
+    let c = classify(&inp.local, &inp.default_on, &inp.applied, &target);
+    if c.tighten.is_empty() && c.loosen.is_empty() {
+        // Nothing to apply (a superseded target among others): no write.
+        return current(inp, false);
+    }
     adopt(inp, seq, target, touch, false, version, compile)
 }
 
@@ -306,7 +335,9 @@ fn adopt(
         c.loosen.clone()
     };
     let candidate = partial(&inp.applied, &target, &pending);
-    if compile(&candidate, seq).is_err() {
+    // Held-back items plus the target can break the bundle limits; the
+    // loader would then refuse `current.json`.
+    if parse_canonical(&canonical_bytes(&candidate)).is_err() || compile(&candidate, seq).is_err() {
         return reject(advanced, "compile_failed");
     }
     inp.applied = candidate.clone();
@@ -608,7 +639,8 @@ mod tests {
         assert_rejected(&s, true, "bundle_hash");
         assert_eq!(head_seq(&inp), 1);
         assert_eq!(inp.applied, Bundle::empty());
-        assert_eq!(inp.target, None);
+        // Superseded: the applied rules are the target at the refusing seq.
+        assert_eq!(inp.target, Some((1, Bundle::empty())));
         // No bundle at all is the same refusal.
         let mut p = policy(&inp, &soft, Some(&loose()), NOW + 30);
         p.bundle = None;
@@ -623,7 +655,8 @@ mod tests {
         assert_rejected(&s, true, "hub_refused");
         assert_eq!(head_seq(&inp), 1);
         assert_eq!(inp.applied, Bundle::empty());
-        assert_eq!(inp.target, None);
+        // Superseded: the applied rules are the target at the refusing seq.
+        assert_eq!(inp.target, Some((1, Bundle::empty())));
         let p2 = policy(&inp, &soft, Some(&tight()), NOW + 30);
         let s = run(&mut inp, &p2, None, NOW + 40);
         assert_eq!(s.outcome, Outcome::Applied);
@@ -671,7 +704,8 @@ mod tests {
         assert_eq!(seen.take(), Some((tight(), 1)));
         assert_eq!(head_seq(&inp), 1);
         assert_eq!(inp.applied, Bundle::empty());
-        assert_eq!(inp.target, None);
+        // Superseded: the applied rules are the target at the refusing seq.
+        assert_eq!(inp.target, Some((1, Bundle::empty())));
     }
 
     #[test]
@@ -685,7 +719,8 @@ mod tests {
         assert_eq!((s.outcome, s.reason), (Outcome::TooOld, Some("min_saiife")));
         assert_eq!(s.write, None);
         assert_eq!(inp.applied, Bundle::empty());
-        assert_eq!(inp.target, None);
+        // Superseded: the applied rules are the target at the refusing seq.
+        assert_eq!(inp.target, Some((1, Bundle::empty())));
     }
 
     #[test]
@@ -816,6 +851,111 @@ mod tests {
         // The pack stays on until accepted.
         assert_eq!(s.write, Some((2, tight())));
         assert_eq!(inp.target, Some((2, Bundle::empty())));
+    }
+
+    #[test]
+    fn refused_newer_policy_kills_old_grant() {
+        // Every content refusal of a changed policy supersedes T1.
+        type Spoil = fn(&mut Stmt) -> Option<&'static str>;
+        let cases: [(&str, Spoil); 4] = [
+            ("hub_refused", |_| Some("pro_required")),
+            ("bundle_hash", |p| {
+                p.bundle = Some(canonical_bytes(&tight()));
+                None
+            }),
+            ("compile_failed", |_| None),
+            ("min_saiife", |_| None),
+        ];
+        for (reason, spoil) in cases {
+            let (soft, mut inp) = setup(Loosen::Local);
+            let p = policy(&inp, &soft, Some(&loose()), NOW + 10);
+            assert_eq!(run(&mut inp, &p, None, NOW + 20).outcome, Outcome::Partial);
+            let mut t2 = bundle(&["cloud.aws"], &[]);
+            if reason == "min_saiife" {
+                t2.min_saiife = "9999.0.0".into();
+            }
+            let mut p2 = policy(&inp, &soft, Some(&t2), NOW + 30);
+            let refused = spoil(&mut p2);
+            let fail = |_: &Bundle, _: u64| -> Result<(), String> { Err("no".into()) };
+            let compile: &dyn Fn(&Bundle, u64) -> Result<(), String> = if reason == "compile_failed"
+            {
+                &fail
+            } else {
+                &ok
+            };
+            let s = step(
+                &mut inp,
+                &p2.stmt,
+                p2.bundle.as_deref(),
+                refused,
+                NOW + 40,
+                VERSION,
+                compile,
+            );
+            assert_eq!(s.reason, Some(reason));
+            assert!(s.advanced);
+            assert_eq!(inp.applied, tight(), "{reason}");
+            // T1's grant applies nothing now.
+            inp.accepted = Some((1, vec![ask_item().hash()]));
+            let s = reapply(&mut inp, false, VERSION, &ok);
+            assert_eq!(s.write, None, "{reason}");
+            assert!(s.pending.is_empty(), "{reason}");
+            assert_eq!(inp.applied, tight(), "{reason}");
+            assert!(current(&inp, false).pending.is_empty(), "{reason}");
+        }
+    }
+
+    #[test]
+    fn hub_refused_unchanged_policy_keeps_grant() {
+        let (soft, mut inp) = setup(Loosen::Local);
+        let p = policy(&inp, &soft, Some(&loose()), NOW + 10);
+        assert_eq!(run(&mut inp, &p, None, NOW + 20).outcome, Outcome::Partial);
+        let head = &inp.chain.head.statement;
+        let mut st = next_policy(head, head.state.policy_sha256.clone(), NOW + 30);
+        st.kind = Kind::Roster;
+        let r = Stmt {
+            stmt: sign(st, &soft),
+            bundle: None,
+        };
+        assert_rejected(
+            &run(&mut inp, &r, Some("pro_required"), NOW + 40),
+            true,
+            "hub_refused",
+        );
+        inp.accepted = Some((1, vec![ask_item().hash()]));
+        let s = reapply(&mut inp, false, VERSION, &ok);
+        assert_eq!(s.outcome, Outcome::Applied);
+        assert_eq!(inp.applied, loose());
+    }
+
+    #[test]
+    fn candidate_over_limits_is_compile_failed() {
+        let (soft, mut inp) = setup(Loosen::Local);
+        let names = |p: &str| (0..64).map(|i| format!("core.{p}{i}")).collect::<Vec<_>>();
+        let (a, b) = (names("a"), names("b"));
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        let b: Vec<&str> = b.iter().map(String::as_str).collect();
+        inp.applied = bundle(&a, &[]);
+        inp.target = Some((0, inp.applied.clone()));
+        // 64 new packs on, 64 old packs off held back: 128 packs.
+        let p = policy(&inp, &soft, Some(&bundle(&b, &[])), NOW + 10);
+        let called = std::cell::Cell::new(false);
+        let compile = |_: &Bundle, _: u64| -> Result<(), String> {
+            called.set(true);
+            Ok(())
+        };
+        let s = step(
+            &mut inp,
+            &p.stmt,
+            p.bundle.as_deref(),
+            None,
+            NOW + 20,
+            VERSION,
+            &compile,
+        );
+        assert_rejected(&s, true, "compile_failed");
+        assert!(!called.get());
+        assert_eq!(inp.applied, bundle(&a, &[]));
     }
 
     #[test]
