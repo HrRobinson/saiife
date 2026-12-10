@@ -70,7 +70,7 @@ pub fn read_user_packs(
             ));
         }
         let sha256 = files.last().map(|f| f.1.clone()).unwrap_or_default();
-        let pack = parse_header(&path, text, sha256)?;
+        let pack = parse_header(&path, text, sha256, valid_user_pack_id, "user")?;
         if let Some(first) = out.iter().find(|p| p.id == pack.id) {
             return Err(invalid(
                 &path,
@@ -82,7 +82,15 @@ pub fn read_user_packs(
     Ok(out)
 }
 
-fn parse_header(path: &Path, text: String, sha256: String) -> Result<UserPackFile, PolicyError> {
+/// `id_ok` is the id rule of the pack's origin (`user.` or `acct.`); `prefix`
+/// names it in the error.
+pub(crate) fn parse_header(
+    path: &Path,
+    text: String,
+    sha256: String,
+    id_ok: fn(&str) -> bool,
+    prefix: &str,
+) -> Result<UserPackFile, PolicyError> {
     let bad = |detail: String| invalid(path, detail);
     let table: toml::Table = toml::from_str(&text).map_err(|e| PolicyError::Parse {
         path: path.to_path_buf(),
@@ -93,9 +101,9 @@ fn parse_header(path: &Path, text: String, sha256: String) -> Result<UserPackFil
         Some(toml::Value::String(s)) => s.clone(),
         _ => return Err(bad("[pack] id must be a string".into())),
     };
-    if !valid_user_pack_id(&id) {
+    if !id_ok(&id) {
         return Err(bad(format!(
-            "pack id {id:?} must be user.<1-48 of a-z 0-9 ->, not starting with -"
+            "pack id {id:?} must be {prefix}.<1-48 of a-z 0-9 ->, not starting with -"
         )));
     }
     let version = match header.and_then(|h| h.get("version")) {

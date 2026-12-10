@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod account;
 pub mod blind;
 pub mod capability;
 pub mod decide;
