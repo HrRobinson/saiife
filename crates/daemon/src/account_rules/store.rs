@@ -380,22 +380,33 @@ impl Store {
     }
 }
 
-/// `disable`: every file in `dir` goes (links themselves, never what they
-/// point at); the dir and any sub-dir stay. A dir that fails the AR-7 dir
-/// check is refused. Returns how many went.
+/// The daemon's own files in the account rules dir: what `enable` and
+/// `disable` remove. Anything else there (the CLI's `signer.json`) stays.
+pub const OWN_FILES: &[&str] = &[
+    CURRENT_FILE,
+    BACKUP_FILE,
+    CHAIN_FILE,
+    TARGET_FILE,
+    PENDING_FILE,
+    STATE_FILE,
+];
+
+/// Removes the daemon's own files ([`OWN_FILES`]) from `dir`, each by name
+/// (a link at such a name is removed itself, never followed); every other
+/// entry and the dir stay. A dir that fails the AR-7 dir check is refused.
+/// Returns how many went.
 pub fn clear_dir(dir: &Path) -> Result<usize, String> {
     if check_dir(dir)?.is_none() {
         return Ok(0);
     }
     let mut n = 0;
-    for entry in std::fs::read_dir(dir).map_err(|e| bad(dir, e))? {
-        let path = entry.map_err(|e| bad(dir, e))?.path();
-        let md = std::fs::symlink_metadata(&path).map_err(|e| bad(&path, e))?;
-        if md.is_dir() && !crate::fsx::is_link(&md) {
-            continue;
+    for name in OWN_FILES {
+        let path = dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => n += 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(bad(&path, e)),
         }
-        std::fs::remove_file(&path).map_err(|e| bad(&path, e))?;
-        n += 1;
     }
     crate::fsx::sync_dir(dir).map_err(|e| bad(dir, e))?;
     Ok(n)

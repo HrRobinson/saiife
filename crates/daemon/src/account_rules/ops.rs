@@ -204,7 +204,11 @@ async fn probe(ctx: &Arc<Ctx>, id: u64) -> Value {
             at: std::time::Instant::now(),
         });
     }
-    ok(id, hub_json(&m))
+    let mut a = hub_json(&m);
+    if let HubRules::Rules { items, .. } = &m {
+        a.insert("recoveries".into(), json!(recovery_seqs(items)));
+    }
+    ok(id, a)
 }
 
 /// The local config (no account layer) and its `[account_rules]`.
@@ -237,6 +241,20 @@ pub struct Verified {
     pub touch: bool,
     /// The head's rules, or why there are none to apply (an ack reason).
     pub target: Result<Bundle, &'static str>,
+    /// The seqs of the recovery statements in the chain (shown before the
+    /// admin confirms: the roster was replaced there).
+    pub recoveries: Vec<u64>,
+}
+
+/// The seqs of the statements in `items` that carry a recovery signature
+/// (read only: unparsable statements are skipped; `enable` verifies).
+pub fn recovery_seqs(items: &[RulesItem]) -> Vec<u64> {
+    items
+        .iter()
+        .filter_map(|i| engine::parse_strict(&i.0))
+        .filter(|s| s.sigs.iter().any(|x| matches!(x, OrgSig::Recovery { .. })))
+        .map(|s| s.statement.seq)
+        .collect()
 }
 
 /// Verifies `items` (a probe's statements from seq 0) as chain `chain`:
@@ -251,6 +269,7 @@ pub fn verify_probe(items: &[RulesItem], chain: &str, now: u64) -> Result<Verifi
     }
     let mut head: Option<Head> = None;
     let mut touch = false;
+    let mut recoveries = Vec::new();
     for (i, (bytes, _, _)) in items.iter().enumerate() {
         let s: SignedStatement = engine::parse_strict(bytes)
             .ok_or_else(|| format!("statement {i} is not a signed statement"))?;
@@ -280,6 +299,7 @@ pub fn verify_probe(items: &[RulesItem], chain: &str, now: u64) -> Result<Verifi
                 }
                 let recovery = s.sigs.iter().any(|x| matches!(x, OrgSig::Recovery { .. }));
                 let next = if recovery {
+                    recoveries.push(i as u64);
                     if i + 1 == items.len() && s.statement.valid_from > now {
                         return Err(format!(
                             "statement {i} is a recovery still waiting out its delay"
@@ -317,6 +337,7 @@ pub fn verify_probe(items: &[RulesItem], chain: &str, now: u64) -> Result<Verifi
         chain: Chain::new(head),
         touch,
         target,
+        recoveries,
     })
 }
 
@@ -373,6 +394,7 @@ async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
         Err(e) => return err(id, ErrorCode::Internal, &e.to_string()),
     };
     let head = v.chain.head.clone();
+    let v_recoveries = v.recoveries.clone();
     if cfg.head != head.hash {
         return bad(
             id,
@@ -385,8 +407,8 @@ async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
     let seq = head.statement.seq;
     let dir = loader.rules_dir();
     let locked = loader.mode == Mode::Locked;
-    // What a crashed enable or an old chain left: a pinned chain stays
-    // until `disable`; anything else goes.
+    // What a crashed enable left: a pinned chain stays until `disable`;
+    // the daemon's other files go (the CLI's own files stay).
     let d2 = dir.clone();
     let cleared = tokio::task::spawn_blocking(move || {
         let s = Store::open(d2.clone(), locked)?;
@@ -440,35 +462,23 @@ async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
             s
         }
     };
-    let mut reloaded = false;
-    if let Some((wseq, b)) = step.write.clone() {
-        match apply_write(ctx, false, &store, &chain, wseq, &b).await {
-            Ok(()) => reloaded = true,
-            Err(why) => {
-                eprintln!(
-                    "saiife: warning: account rules: enable: the policy reload failed: {why}"
-                );
-                step = compile_failed(false);
-            }
-        }
-    }
     if matches!(step.outcome, Outcome::Rejected | Outcome::TooOld) {
         // Refused content is never the target (R-R6): nothing applied.
         inp.target = Some((seq, Bundle::empty()));
     }
-    if !reloaded && had_current {
-        if let Err(why) = crate::start::reload(ctx).await {
-            eprintln!("saiife: warning: account rules: enable: the policy reload failed: {why}");
-        }
-    }
-    let ack = ack_of(&chain, seq, &step);
-    let state = State {
+    let mut state = State {
         org: Some(probe.org.clone()),
         last_rules_at: Some(ctx.workspace.now()),
-        ack: ack.valid().then(|| ack.clone()),
+        ack: None,
         ack_ok: false,
         accepted: None,
     };
+    let ack = ack_of(&chain, seq, &step);
+    state.ack = ack.valid().then_some(ack);
+    // Everything but `current.json` first, `chain.json` last of them: a
+    // crash before `current.json` leaves a pinned chain whose target the
+    // applied rules lag, which the next start applies (`prepare`), never
+    // account rules in force with no engine.
     let saved = (|| {
         if let Some((tseq, t)) = &inp.target {
             store.save_target(*tseq, t)?;
@@ -480,12 +490,42 @@ async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
     if let Err(e) = saved {
         // Half an enable is no enable: the files go again.
         let _ = clear_dir(store.dir());
-        let _ = crate::start::reload(ctx).await;
+        if had_current {
+            let _ = crate::start::reload(ctx).await;
+        }
         return err(
             id,
             ErrorCode::Internal,
             &format!("cannot save the account rules: {e}"),
         );
+    }
+    // `current.json` last (kept backed up until the reload confirms it).
+    let mut reloaded = false;
+    if let Some((wseq, b)) = step.write.clone() {
+        match apply_write(ctx, false, &store, &chain, wseq, &b).await {
+            Ok(()) => reloaded = true,
+            Err(why) => {
+                eprintln!(
+                    "saiife: warning: account rules: enable: the policy reload failed: {why}"
+                );
+                step = compile_failed(false);
+                let ack = ack_of(&chain, seq, &step);
+                state.ack = ack.valid().then_some(ack);
+                let undone = (|| {
+                    store.save_target(seq, &Bundle::empty())?;
+                    store.save_pending(seq, &[])?;
+                    store.save_state(&state)
+                })();
+                if let Err(e) = undone {
+                    eprintln!("saiife: warning: account rules: cannot save the account rules: {e}");
+                }
+            }
+        }
+    }
+    if !reloaded && had_current {
+        if let Err(why) = crate::start::reload(ctx).await {
+            eprintln!("saiife: warning: account rules: enable: the policy reload failed: {why}");
+        }
     }
     let applied_seq = store.applied(&chain).ok().flatten().map(|(s, _)| s);
     rules.set(
@@ -499,6 +539,7 @@ async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
     drop(eg);
     let mut r = step_record(ctx, &chain, seq, &step);
     r.extra.insert("action".into(), "enable".into());
+    r.extra.insert("recoveries".into(), json!(v_recoveries));
     if let Err(e) = ctx.writer.append(r).await {
         eprintln!("saiife: warning: cannot write the account rules record: {e}");
     }
@@ -509,6 +550,7 @@ async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
     m.insert("outcome".into(), step.outcome.as_str().into());
     m.insert("reason".into(), json!(step.reason));
     m.insert("pending_loosen".into(), step.pending_loosen().into());
+    m.insert("recoveries".into(), json!(v_recoveries));
     ok(id, m)
 }
 
@@ -523,6 +565,18 @@ async fn disable(ctx: &Arc<Ctx>, id: u64) -> Value {
     let removed = tokio::task::spawn_blocking(move || clear_dir(&dir))
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
+    let removed = match removed {
+        Ok(n) => n,
+        Err(m) => {
+            // Nothing recorded: the files are still there (and the next
+            // start or reload opens them again).
+            return err(
+                id,
+                ErrorCode::Internal,
+                &format!("cannot remove the account rules files: {m}"),
+            );
+        }
+    };
     let reload = crate::start::reload(ctx).await;
     drop(eg);
     let mut r = ctx.record("account_rules", "account rules disabled");
@@ -533,16 +587,6 @@ async fn disable(ctx: &Arc<Ctx>, id: u64) -> Value {
     if let Err(e) = ctx.writer.append(r).await {
         eprintln!("saiife: warning: cannot write the account rules record: {e}");
     }
-    let removed = match removed {
-        Ok(n) => n,
-        Err(m) => {
-            return err(
-                id,
-                ErrorCode::Internal,
-                &format!("cannot remove the account rules files: {m}"),
-            )
-        }
-    };
     let mut m = Map::new();
     m.insert("removed".into(), removed.into());
     match reload {
@@ -682,7 +726,7 @@ async fn accept_begin(ctx: &Arc<Ctx>, peer: &PeerCred, id: u64) -> Value {
     let issued = tokio::task::spawn_blocking(move || {
         let t = &c.touch;
         let i = t.issue(
-            IssueKey::RulesLoosen(seq),
+            IssueKey::RulesLoosen(seq, uid),
             uid,
             ACCEPT_CLASS,
             s.clone(),
@@ -750,7 +794,7 @@ async fn accept_commit(ctx: &Arc<Ctx>, peer: &PeerCred, req: &Request) -> Value 
         let t = &c.touch;
         let instance = t.instance_id();
         let (_, rec) = t.consume(
-            &IssueKey::RulesLoosen(seq),
+            &IssueKey::RulesLoosen(seq, uid),
             uid,
             |i| ActionRecord {
                 instance_id: instance,

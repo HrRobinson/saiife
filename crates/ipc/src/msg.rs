@@ -448,16 +448,19 @@ pub const FD_OPS: &[&str] = &[
 /// `{}` -> the hub's answer to `rules_want{chain: null, have: null}` (this
 /// machine's owner's chain from its genesis): `{t: "rules", org, chain|null,
 /// head|null, statements: [b64u], bundles: [b64u|null], refused:
-/// [null|reason]}`, or `{t: "rules_refused", op, reason, head}`. The daemon
+/// [null|reason], recoveries: [seq]}` (`recoveries`: the seqs of statements
+/// signed with the recovery key), or `{t: "rules_refused", op, reason, head}`. The daemon
 /// keeps the `rules` answer for [`OP_ACCOUNT_RULES_ENABLE`].
 pub const OP_ACCOUNT_RULES_PROBE: &str = "account_rules.probe";
-/// `{chain}` -> `{chain, head, applied_seq, outcome, reason, pending_loosen}`:
+/// `{chain}` -> `{chain, head, applied_seq, outcome, reason, pending_loosen,
+/// recoveries}`:
 /// pins the chain of the last probe (every statement verified from its
 /// genesis, the config's `[account_rules]` naming the same chain and head),
 /// applies its rules, queues the first ack. Recorded (`account_rules`,
 /// action `enable`).
 pub const OP_ACCOUNT_RULES_ENABLE: &str = "account_rules.enable";
-/// `{}` -> `{removed: n}`: the account rules files go (the dir stays) and the
+/// `{}` -> `{removed: n, reload}`: the daemon's account rules files go (the
+/// dir and any other file in it stay) and the
 /// policy reloads without the account layer. Recorded (action `disable`).
 pub const OP_ACCOUNT_RULES_DISABLE: &str = "account_rules.disable";
 /// `{}` -> `{enabled, chain, head, applied_seq, outcome, reason, pending:

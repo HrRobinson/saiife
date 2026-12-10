@@ -536,9 +536,19 @@ impl Rules {
         eg: &mut Option<Engine>,
     ) -> Result<(), String> {
         let loader = Loader::of(ctx);
-        let (mut e, wrote, before) = tokio::task::spawn_blocking(move || prepare_keeping(loader))
+        let prepared = tokio::task::spawn_blocking(move || prepare_keeping(loader))
             .await
-            .map_err(|e| format!("account rules: {e}"))??;
+            .map_err(|e| format!("account rules: {e}"))
+            .and_then(|r| r);
+        let (mut e, wrote, before) = match prepared {
+            Ok(p) => p,
+            Err(why) => {
+                // Fail closed: no engine keeps serving a chain the files or
+                // the config no longer back.
+                self.set(eg, None);
+                return Err(why);
+            }
+        };
         let mut failed = None;
         if wrote {
             let fault = self.reload_fault.swap(false, Ordering::SeqCst);
