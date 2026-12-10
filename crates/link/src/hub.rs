@@ -171,8 +171,14 @@
 //!   most [`RULES_MAX_BYTES`]: passed to the daemon as is
 //!   (`workspace.hub.rules {msg}`), in order, never blocking the
 //!   connection (at most [`RULES_QUEUE`] waiting; more are dropped with a
-//!   warning). Link checks nothing else; any other `rules_*` type, or a
-//!   longer text, is dropped like any message that names no session.
+//!   warning; each call bounded by [`RULES_CALL_TIMEOUT`]). Link checks
+//!   nothing else; any other `rules_*` type, or a longer text, is dropped
+//!   like any message that names no session. A text over
+//!   [`RULES_CHUNK_BYTES`] would not fit one daemon request: a `rules` page
+//!   is split into several `rules` texts with the same `org`, `chain` and
+//!   `head` and consecutive slices of `statements`, `bundles` and
+//!   `refused` (their strings copied unchanged); any other type is dropped
+//!   with a warning.
 //! - link → hub: the outbox poll hands over `rules: [{id, msg}]`; each
 //!   `msg` (an object whose `t` starts with `rules_`, e.g. a signed
 //!   `rules_ack` or `rules_want`) is sent as is (never re-serialised), once
@@ -235,10 +241,18 @@ pub const OUTBOX_POLL: Duration = Duration::from_secs(2);
 pub const RELEASED_MSG: &str = r#"{"t":"released"}"#;
 /// `events_later`'s `after`, in seconds (contract 2026-12-09 §1.2).
 const EVENTS_LATER_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
-/// The longest account-rules text from the hub passed to the daemon.
-pub const RULES_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// The longest account-rules text from the hub (contract 2026-12-09
+/// section 2.2 page cap).
+pub const RULES_MAX_BYTES: usize = 1_048_576;
+/// The longest account-rules text link hands the daemon in one call: well
+/// under the IPC request cap (`saiife_ipc::frame::MAX_FRAME`, the whole
+/// request with the text escaped again inside it). A longer `rules` page is
+/// split into several; any other longer text is dropped.
+pub const RULES_CHUNK_BYTES: usize = 768 * 1024;
 /// Account-rules texts from the hub waiting for the daemon.
 pub const RULES_QUEUE: usize = 16;
+/// The longest one `workspace.hub.rules` call may take.
+pub const RULES_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// A write to the hub that takes longer drops the connection.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Answers of all sessions waiting to be written.
@@ -319,6 +333,7 @@ impl Default for HubOpts {
             wake_poll: WAKE_POLL,
             wake_interval: WAKE_INTERVAL,
             outbox_poll: OUTBOX_POLL,
+            rules_call_timeout: RULES_CALL_TIMEOUT,
         }
     }
 }
@@ -763,7 +778,11 @@ async fn serve(
     let events_sent: Arc<Mutex<Option<(u64, u64)>>> = Arc::new(Mutex::new(None));
     // Account-rules texts for the daemon, in order, without blocking.
     let (rules_tx, rules_rx) = mpsc::channel::<String>(RULES_QUEUE);
-    let _rules = AbortOnDrop(tokio::spawn(pass_rules(daemon.clone(), rules_rx)));
+    let _rules = AbortOnDrop(tokio::spawn(pass_rules(
+        daemon.clone(),
+        rules_rx,
+        opts.rules_call_timeout,
+    )));
     let _outbox = AbortOnDrop(tokio::spawn(poll_outbox(
         daemon.clone(),
         nonce,
@@ -872,12 +891,7 @@ async fn serve(
                     Ok(())
                 }
                 Ok(HubMsg::Rules(text)) => {
-                    if rules_tx.try_send(text).is_err() {
-                        eprintln!(
-                            "saiife: warning: workspace hub: an account-rules message was \
-                             dropped (the daemon is behind)"
-                        );
-                    }
+                    queue_rules(&rules_tx, text);
                     Ok(())
                 }
                 Err(Some(s)) => {
@@ -995,21 +1009,109 @@ fn report_events(daemon: &Daemon, batch: u64, key: &'static str, n: u64) {
     });
 }
 
+/// Queues a hub account-rules text for [`pass_rules`] without waiting;
+/// `false` (and a warning) when the queue is full and the text is dropped.
+fn queue_rules(tx: &mpsc::Sender<String>, text: String) -> bool {
+    if tx.try_send(text).is_err() {
+        eprintln!(
+            "saiife: warning: workspace hub: an account-rules message was dropped (the \
+             daemon is behind)"
+        );
+        return false;
+    }
+    true
+}
+
 /// Passes the hub's account-rules texts to the daemon one at a time, in
-/// the order they came (`workspace.hub.rules {msg}`). A refusal (an older
-/// daemon, a malformed message) is one warning; nothing is retried.
-async fn pass_rules(daemon: Daemon, mut rx: mpsc::Receiver<String>) {
+/// the order they came (`workspace.hub.rules {msg}`), each text as
+/// [`rules_daemon_texts`] gives it and each call bounded by `timeout`. A
+/// refusal (an older daemon, a malformed message) is one warning; a
+/// timeout is one warning and ends that text (its later chunks are not
+/// sent); nothing is retried.
+async fn pass_rules(daemon: Daemon, mut rx: mpsc::Receiver<String>, timeout: Duration) {
     while let Some(text) = rx.recv().await {
-        let mut a = Map::new();
-        a.insert("msg".into(), text.into());
-        if let Err(e) = daemon.call(OP_WORKSPACE_HUB_RULES, a).await {
+        for chunk in rules_daemon_texts(text) {
+            let mut a = Map::new();
+            a.insert("msg".into(), chunk.into());
+            let r = tokio::time::timeout(timeout, daemon.call(OP_WORKSPACE_HUB_RULES, a)).await;
+            let (why, stop) = match r {
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => (daemon_err(e), false),
+                Err(_) => ("the daemon did not answer in time".to_string(), true),
+            };
             eprintln!(
                 "saiife: warning: workspace hub: an account-rules message could not be \
-                 passed to the daemon: {}",
-                daemon_err(e)
+                 passed to the daemon: {why}"
             );
+            // A call still running may yet land: do not race it with the
+            // next chunk. A refusal is the daemon's (it parses strictly).
+            if stop {
+                break;
+            }
         }
     }
+}
+
+/// The texts one hub account-rules text goes to the daemon as. Up to
+/// [`RULES_CHUNK_BYTES`]: the text itself, verbatim. Longer: a `rules`
+/// page is split into pages with the same other keys and consecutive
+/// slices of `statements`, `bundles` and `refused`, in order, each at most
+/// [`RULES_CHUNK_BYTES`] (a single item always fits: a statement of at
+/// most 128 KiB and a bundle of at most 256 KiB are under 520 KiB as
+/// b64u); a page whose arrays are not three of the same length is passed
+/// as is (the daemon refuses it). Any other longer type: nothing (a
+/// warning).
+fn rules_daemon_texts(text: String) -> Vec<String> {
+    if text.len() <= RULES_CHUNK_BYTES {
+        return vec![text];
+    }
+    let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&text) else {
+        return vec![text];
+    };
+    if m.get("t").and_then(Value::as_str) != Some("rules") {
+        eprintln!(
+            "saiife: warning: workspace hub: an account-rules message over {RULES_CHUNK_BYTES} \
+             bytes was dropped"
+        );
+        return Vec::new();
+    }
+    const ARRAYS: [&str; 3] = ["statements", "bundles", "refused"];
+    let arrays: Vec<&Vec<Value>> = ARRAYS
+        .iter()
+        .filter_map(|k| m.get(*k).and_then(Value::as_array))
+        .collect();
+    let n = arrays.first().map_or(0, |a| a.len());
+    if arrays.len() != ARRAYS.len() || arrays.iter().any(|a| a.len() != n) || n < 2 {
+        return vec![text];
+    }
+    // The page with empty arrays, then each item's serialized size (its
+    // three values plus three separating commas, an upper bound).
+    let page = |from: usize, to: usize| -> String {
+        let mut p = m.clone();
+        for (k, a) in ARRAYS.iter().zip(&arrays) {
+            p.insert((*k).to_string(), Value::Array(a[from..to].to_vec()));
+        }
+        Value::Object(p).to_string()
+    };
+    let base = page(0, 0).len();
+    let size = |i: usize| -> usize {
+        arrays
+            .iter()
+            .map(|a| a[i].to_string().len() + 1)
+            .sum::<usize>()
+    };
+    let mut out = Vec::new();
+    let (mut from, mut len) = (0, base);
+    for i in 0..n {
+        let s = size(i);
+        if i > from && len + s > RULES_CHUNK_BYTES {
+            out.push(page(from, i));
+            (from, len) = (i, base);
+        }
+        len += s;
+    }
+    out.push(page(from, n));
+    out
 }
 
 /// What the outbox poller shares with its connection: the id of the
@@ -1622,6 +1724,119 @@ mod tests {
         ] {
             assert!(matches!(parse_hub(bad), Err(None)), "{bad}");
         }
+    }
+
+    /// A `rules` page of `items` (statement bytes, bundle bytes or none),
+    /// its strings b64u, compact and in contract key order.
+    fn rules_page(items: &[(usize, Option<usize>)]) -> String {
+        let st: Vec<Value> = items
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _))| b64::enc(&vec![i as u8; *n]).into())
+            .collect();
+        let bu: Vec<Value> = items
+            .iter()
+            .enumerate()
+            .map(|(i, (_, b))| b.map_or(Value::Null, |n| b64::enc(&vec![!(i as u8); n]).into()))
+            .collect();
+        let re = vec![Value::Null; items.len()];
+        format!(
+            r#"{{"t":"rules","org":"acct_{}","chain":"sha256:{}","head":7,"statements":{},"bundles":{},"refused":{}}}"#,
+            "a".repeat(32),
+            "b".repeat(64),
+            Value::Array(st),
+            Value::Array(bu),
+            Value::Array(re)
+        )
+    }
+
+    #[test]
+    fn oversize_rules_pages_are_split_under_the_chunk_cap() {
+        use saiife_wire::rules::{parse_hub_rules, HubRules};
+        // Contract-maximal: three bundles near the 256 KiB cap and their
+        // statements, plus small statement-only items, just under 1 MiB.
+        let mut items = vec![(10_000, Some(245_000)); 3];
+        items.extend([(2_000, None); 4]);
+        let page = rules_page(&items);
+        assert!(page.len() > RULES_CHUNK_BYTES, "{}", page.len());
+        assert!(page.len() <= RULES_MAX_BYTES, "{}", page.len());
+        assert!(matches!(parse_hub(&page), Ok(HubMsg::Rules(_))));
+        let chunks = rules_daemon_texts(page.clone());
+        assert!(chunks.len() >= 2, "{} chunks", chunks.len());
+        let whole = parse_hub_rules(&page).expect("the page parses");
+        let HubRules::Rules {
+            org, chain, head, ..
+        } = whole.clone()
+        else {
+            panic!("not a rules page");
+        };
+        let mut joined = Vec::new();
+        let orig: Value = serde_json::from_str(&page).unwrap();
+        let mut arrays: [Vec<Value>; 3] = Default::default();
+        for c in &chunks {
+            assert!(c.len() <= RULES_CHUNK_BYTES, "{}", c.len());
+            let Some(HubRules::Rules {
+                org: o,
+                chain: ch,
+                head: h,
+                items,
+            }) = parse_hub_rules(c)
+            else {
+                panic!("a chunk does not parse");
+            };
+            assert_eq!((&o, &ch, &h), (&org, &chain, &head));
+            assert!(!items.is_empty());
+            joined.extend(items);
+            // The strings are copied unchanged.
+            let v: Value = serde_json::from_str(c).unwrap();
+            for (k, a) in ["statements", "bundles", "refused"].iter().zip(&mut arrays) {
+                a.extend(v[*k].as_array().unwrap().iter().cloned());
+            }
+        }
+        let HubRules::Rules { items: all, .. } = whole else {
+            unreachable!()
+        };
+        assert_eq!(joined, all);
+        for (k, a) in ["statements", "bundles", "refused"].iter().zip(&arrays) {
+            assert_eq!(orig[*k].as_array().unwrap(), a, "{k}");
+        }
+    }
+
+    #[test]
+    fn small_and_odd_rules_texts_go_as_they_are() {
+        // Small: verbatim, never re-serialised.
+        let small = r#"{"t":"rules",  "org":"x","statements":[ ],"bundles":[],"refused":[]}"#;
+        assert_eq!(
+            rules_daemon_texts(small.to_string()),
+            vec![small.to_string()]
+        );
+        let page = rules_page(&[(10_000, Some(200_000)), (1_000, None)]);
+        assert!(page.len() <= RULES_CHUNK_BYTES);
+        assert_eq!(rules_daemon_texts(page.clone()), vec![page]);
+        // Oversize, but not a page that can be split: passed as is.
+        let big = "a".repeat(RULES_CHUNK_BYTES);
+        for odd in [
+            format!(r#"{{"t":"rules","statements":["{big}"],"bundles":[],"refused":[]}}"#),
+            format!(r#"{{"t":"rules","statements":"{big}","bundles":[],"refused":[]}}"#),
+            format!(r#"{{"t":"rules","statements":["{big}"],"bundles":[null],"refused":[null]}}"#),
+        ] {
+            assert_eq!(rules_daemon_texts(odd.clone()), vec![odd]);
+        }
+        // Another type over the chunk cap: dropped.
+        let drafts = format!(r#"{{"t":"rules_drafts","drafts":["{big}"]}}"#);
+        assert!(rules_daemon_texts(drafts).is_empty());
+    }
+
+    #[test]
+    fn a_full_rules_queue_drops_and_later_texts_still_flow() {
+        let (tx, mut rx) = mpsc::channel::<String>(1);
+        assert!(queue_rules(&tx, "a".into()));
+        // Full: dropped with a warning, no panic, no wait.
+        assert!(!queue_rules(&tx, "b".into()));
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("a"));
+        assert!(queue_rules(&tx, "c".into()));
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("c"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

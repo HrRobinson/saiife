@@ -1534,3 +1534,115 @@ async fn rules_text_is_passed_to_the_daemon() {
     assert_eq!(find(&got, "zqdropped"), None);
     assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
 }
+
+/// A daemon call that hangs does not stall later account-rules messages:
+/// each call is bounded by `rules_call_timeout` and the next one starts.
+#[tokio::test]
+async fn a_hung_rules_call_does_not_stall_the_next() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let w = world().await;
+    // A `link.sock` in front of the daemon that holds every
+    // `workspace.hub.rules` request unanswered (and counts them).
+    let dir = common::scratch();
+    let l = tokio::net::UnixListener::bind(dir.path().join(LINK_SOCKET_NAME)).unwrap();
+    let real = w.run.join(LINK_SOCKET_NAME);
+    let held = Arc::new(AtomicUsize::new(0));
+    let n = Arc::clone(&held);
+    tokio::spawn(async move {
+        while let Ok((a, _)) = l.accept().await {
+            let real = real.clone();
+            let n = Arc::clone(&n);
+            tokio::spawn(async move {
+                let Ok(b) = tokio::net::UnixStream::connect(&real).await else {
+                    return;
+                };
+                let (mut ar, mut aw) = a.into_split();
+                let (mut br, mut bw) = b.into_split();
+                let up = async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(k) = ar.read(&mut buf).await {
+                        if k == 0 {
+                            break;
+                        }
+                        if find(&buf[..k], "workspace.hub.rules").is_some() {
+                            n.fetch_add(1, Ordering::SeqCst);
+                            // Hold it: keep the socket, never answer.
+                            std::future::pending::<()>().await;
+                        }
+                        if bw.write_all(&buf[..k]).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let down = async move {
+                    let _ = tokio::io::copy(&mut br, &mut aw).await;
+                };
+                tokio::join!(up, down);
+            });
+        }
+    });
+    let ca = ca();
+    let mut hub = FakeHub::start(&ca).await;
+    let opts = HubOpts {
+        rules_call_timeout: Duration::from_millis(100),
+        ..HubOpts::default()
+    };
+    let daemon = Daemon::new(dir.path().to_path_buf(), me());
+    tokio::spawn(hub::run(hub.config(&ca.roots, opts), daemon));
+    let mut c = hub.next().await;
+    for i in 0..3 {
+        c.send(json!({"t": "rules_ack_ok", "mark": i})).await;
+    }
+    // Without the bound the second call would wait for the first one's
+    // 10 s call deadline.
+    let start = Instant::now();
+    while held.load(Ordering::SeqCst) < 3 {
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "stalled after {} calls",
+            held.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    quiet_for(&mut c, Duration::from_millis(200)).await;
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// A contract-maximal `rules` page (just under 1 MiB) reaches the daemon
+/// as several `workspace.hub.rules` calls, each under the IPC request cap,
+/// carrying every statement and bundle string unchanged.
+#[tokio::test]
+async fn a_maximal_rules_page_reaches_the_daemon_in_chunks() {
+    let w = world().await;
+    let (sock, seen) = recording_link_sock(&w).await;
+    let ca = ca();
+    let mut hub = FakeHub::start(&ca).await;
+    let daemon = Daemon::new(sock.path().to_path_buf(), me());
+    tokio::spawn(hub::run(hub.config(&ca.roots, HubOpts::default()), daemon));
+    let mut c = hub.next().await;
+    let st: Vec<String> = (0..3u8).map(|i| b64::enc(&vec![i; 10_000])).collect();
+    let bu: Vec<String> = (0..3u8).map(|i| b64::enc(&vec![!i; 245_000])).collect();
+    let page = json!({
+        "t": "rules", "org": format!("acct_{}", "a".repeat(32)),
+        "chain": format!("sha256:{}", "b".repeat(64)), "head": 7,
+        "statements": st, "bundles": bu, "refused": [null, null, null],
+    });
+    let text = page.to_string();
+    assert!(text.len() > hub::RULES_CHUNK_BYTES && text.len() <= hub::RULES_MAX_BYTES);
+    c.send(page).await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let got = seen.lock().unwrap().clone();
+        let calls = got
+            .windows("workspace.hub.rules".len())
+            .filter(|x| *x == b"workspace.hub.rules")
+            .count();
+        if calls >= 2 && st.iter().chain(&bu).all(|s| find(&got, s).is_some()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{calls} rules calls");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    quiet_for(&mut c, Duration::from_millis(200)).await;
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}

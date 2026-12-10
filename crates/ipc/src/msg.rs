@@ -300,9 +300,11 @@ pub const OP_WORKSPACE_HUB_RELEASED: &str = "workspace.hub.released";
 pub const OP_WORKSPACE_HUB_EVENTS: &str = "workspace.hub.events";
 /// link.sock only: an account-rules message from the hub (account rules
 /// R3: `t` one of `saiife_wire::rules::RULES_TYPES`), passed on by link as
-/// is. `{msg: string}` (the whole hub text, at most 2 MiB) -> `{}`. Link
-/// checks only that `msg` is a JSON object with such a `t`; the daemon
-/// parses it strictly and drops what does not fit. Never recorded.
+/// is. `{msg: string}` (the whole hub text, at most 768 KiB so the request
+/// fits the frame cap: link splits a longer `rules` page into consecutive
+/// pages with the same `org`, `chain` and `head`) -> `{}`. Link checks only
+/// that `msg` is a JSON object with such a `t`; the daemon parses it
+/// strictly and drops what does not fit. Never recorded.
 pub const OP_WORKSPACE_HUB_RULES: &str = "workspace.hub.rules";
 /// Control socket: give up this machine's hub claim (`saiife workspace hub
 /// release`). `{}` -> `{released: bool}` once the hub confirmed it (true) or
