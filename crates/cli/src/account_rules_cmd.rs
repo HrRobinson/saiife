@@ -271,11 +271,14 @@ pub(crate) fn loosen_in(text: &str) -> Option<String> {
 }
 
 /// The first six hex digits of a `sha256:` id (the chain's short code).
+/// Only ASCII hex digits are kept: whatever text a chain id carries is
+/// never printed through here.
 pub(crate) fn short(id: &str) -> String {
     id.strip_prefix("sha256:")
         .unwrap_or(id)
         .chars()
         .take(6)
+        .filter(char::is_ascii_hexdigit)
         .collect()
 }
 
@@ -689,8 +692,12 @@ mod cmd {
         let chain = p.chain.clone().ok_or_else(|| {
             refused("your account has no rules chain yet: saiife account-rules create")
         })?;
-        let v = verify_probe(&p.items, &chain, unix_now())
-            .map_err(|m| refused(format!("the hub's rules chain does not verify: {m}")))?;
+        let v = verify_probe(&p.items, &chain, unix_now()).map_err(|m| {
+            refused(format!(
+                "the hub's rules chain does not verify: {}",
+                sanitize(&m)
+            ))
+        })?;
         Ok((chain, v))
     }
 
@@ -1112,19 +1119,41 @@ mod cmd {
                 yes,
             )?;
         }
-        if repin && on {
+        let disabled = repin && on;
+        if disabled {
             op(t, OP_ACCOUNT_RULES_DISABLE, json!({}))?;
         }
-        prepare_dir(t)?;
-        if new_text != text {
-            write_config(t.config(), &new_text)?;
-        }
-        reload(t)?;
-        let m = op(
-            t,
-            OP_ACCOUNT_RULES_ENABLE,
-            json!({"chain": chain, "fingerprint": typed}),
-        )?;
+        let mut written = false;
+        let done = (|| {
+            prepare_dir(t)?;
+            if new_text != text {
+                write_config(t.config(), &new_text)?;
+                written = true;
+            }
+            reload(t)?;
+            op(
+                t,
+                OP_ACCOUNT_RULES_ENABLE,
+                json!({"chain": chain, "fingerprint": typed}),
+            )
+        })();
+        let m = match done {
+            Ok(m) => m,
+            Err(e) => {
+                if disabled {
+                    eprintln!(
+                        "saiife: account rules are off on this machine now: run saiife account-rules repin again"
+                    );
+                }
+                if written || new_text == text {
+                    eprintln!(
+                        "saiife: the config pins chain {} ([account_rules]): run saiife account-rules {verb} again, or saiife account-rules disable to undo it",
+                        short(&chain)
+                    );
+                }
+                return Err(e);
+            }
+        };
         let outcome = s(&m, "outcome");
         outln!(
             "pinned chain {} at version {}: {}",
@@ -1636,6 +1665,9 @@ mod tests {
     #[test]
     fn account_rules_short_code_is_six_hex() {
         assert_eq!(short(CHAIN), "2a1b70");
+        // Anything but hex digits is dropped, never printed.
+        assert_eq!(short("sha256:\u{1b}[2Jab"), "2ab");
+        assert_eq!(short("\u{202e}abc"), "abc");
     }
 
     fn bundle() -> Bundle {
