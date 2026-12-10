@@ -14,6 +14,7 @@ bytes = "=1.12.1"
 saiife-ipc = { path = "../crates/ipc" }
 saiife-broker = { path = "../crates/broker" }
 saiife-daemon = { path = "../crates/daemon" }
+saiife-org = { path = "../crates/org" }
 saiife-wire = { path = "../crates/wire", features = ["fake"] }
 saiife-touch = { path = "../crates/touch" }
 saiife-policy = { path = "../crates/policy" }
@@ -149,6 +150,13 @@ bench = false
 [[bin]]
 name = "shield_sql"
 path = "fuzz_targets/shield_sql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "org_statement"
+path = "fuzz_targets/org_statement.rs"
 test = false
 doc = false
 bench = false

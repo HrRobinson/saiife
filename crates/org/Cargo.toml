@@ -1,0 +1,24 @@
+[package]
+name = "saiife-org"
+description = "saiife Team org statements: signed roster, thresholds and challenge bytes (pure, sans-IO)."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "saiife_org"
+path = "src/lib.rs"
+
+[dependencies]
+ring = "=0.17.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+saiife-touch = { path = "../touch" }
+base64 = "=0.23.1"
+
+[dev-dependencies]
+saiife-touch = { path = "../touch", features = ["soft"] }
+
+[lints]
+workspace = true

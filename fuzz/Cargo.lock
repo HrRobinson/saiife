@@ -1708,6 +1708,7 @@ dependencies = [
  "saiife-guard",
  "saiife-ipc",
  "saiife-mcp",
+ "saiife-org",
  "saiife-policy",
  "saiife-shield",
  "saiife-touch",
@@ -1763,6 +1764,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "saiife-org"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "ring",
+ "saiife-touch",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
