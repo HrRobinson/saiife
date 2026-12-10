@@ -220,6 +220,10 @@ enum Cmd {
         /// Show the rules of this pack.
         #[arg(value_name = "ID")]
         id: Option<String>,
+        /// Print the built-in catalog as JSON (id, default_on, rule ids,
+        /// summary), for account rules.
+        #[arg(long, conflicts_with = "id")]
+        json: bool,
     },
     /// Show the audit log: every allowed, blocked and fail-open decision.
     #[command(args_conflicts_with_subcommands = true)]
@@ -1042,7 +1046,8 @@ fn main() -> ExitCode {
             setup_cmd::run(&packs, args, root, judge_of(engine()))
         }
         Cmd::Status { root } => status_cmd::run(&packs, root),
-        Cmd::Packs { id } => packs_cmd::run(
+        Cmd::Packs { json: true, .. } => packs_cmd::run_json(&packs),
+        Cmd::Packs { id, json: false } => packs_cmd::run(
             &packs,
             &user,
             &project_cfg,
