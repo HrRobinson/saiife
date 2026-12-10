@@ -667,6 +667,37 @@ fn loosen_without_grant_is_ignored() {
     );
 }
 
+/// Plan 51 T1 (R51-1): a dataset's `keys` reach `Schema.row_keys`, sorted
+/// and without duplicates.
+#[test]
+fn row_keys_reach_schema() {
+    let text = format!(
+        "{}\n",
+        policy_text(&[]).replacen(
+            "[[blind.dataset]]\n",
+            "[[blind.dataset]]\nkeys = [{ table = \"payments\", column = \"id\" }, \
+             { table = \"invoices\", column = \"id\" }, \
+             { table = \"invoices\", column = \"id\" }]\n",
+            1
+        )
+    );
+    let cfg: saiife_policy::SystemConfig = toml::from_str(&text).unwrap();
+    assert_eq!(cfg.blind.dataset[0].keys.len(), 3);
+    let t = scratch();
+    let m = manifest_of(t.path());
+    let (s, _) = data::effective_schema(&cfg.blind.dataset[0], &m, &Classes::default(), &[]);
+    let got: Vec<(&str, &str)> = s
+        .row_keys
+        .iter()
+        .map(|k| (k.table.as_str(), k.column.as_str()))
+        .collect();
+    assert_eq!(got, [("invoices", "id"), ("payments", "id")]);
+    // No keys: none.
+    let cfg: saiife_policy::SystemConfig = toml::from_str(&policy_text(&[])).unwrap();
+    let (s, _) = data::effective_schema(&cfg.blind.dataset[0], &m, &Classes::default(), &[]);
+    assert!(s.row_keys.is_empty());
+}
+
 /// A manifest of the fixture built straight with the shield (no daemon).
 fn manifest_of(root: &Path) -> saiife_shield::dataset::Manifest {
     let csv = root.join("csv");
@@ -1471,6 +1502,7 @@ fn totals_job(m: &saiife_shield::dataset::Manifest) -> saiife_shield::calc_proto
         checks: vec![],
         params: vec![],
         caps: saiife_shield::calc::Caps::default(),
+        mask_identifiers: false,
     }
 }
 
@@ -1490,9 +1522,10 @@ async fn ask_keeps_its_snapshot_across_a_swap() {
     build_live(&f, &[]).await;
     // The ask begins: its snapshot is fixed now.
     let snap = data::live_snapshot(&f.ctx, &crm()).unwrap();
-    let before = calc::run(&f.ctx, &*snap, totals_job(&snap.manifest))
+    let before = calc::run(&f.ctx, &crm(), &*snap, totals_job(&snap.manifest), None)
         .await
-        .unwrap();
+        .unwrap()
+        .answer;
     let Outcome::Ran { result: old, .. } = calc::outcome(&before) else {
         panic!("{before:?}");
     };
@@ -1508,17 +1541,19 @@ async fn ask_keeps_its_snapshot_across_a_swap() {
         "the old build is unlinked"
     );
     // The ask's method runs after the swap: the old data, not a mismatch.
-    let after = calc::run(&f.ctx, &*snap, totals_job(&snap.manifest))
+    let after = calc::run(&f.ctx, &crm(), &*snap, totals_job(&snap.manifest), None)
         .await
-        .unwrap();
+        .unwrap()
+        .answer;
     let Outcome::Ran { result, .. } = calc::outcome(&after) else {
         panic!("{after:?}");
     };
     assert_eq!(result.rows, old.rows);
     // A new ask reads the new data.
-    let fresh = calc::run(&f.ctx, &*now, totals_job(&now.manifest))
+    let fresh = calc::run(&f.ctx, &crm(), &*now, totals_job(&now.manifest), None)
         .await
-        .unwrap();
+        .unwrap()
+        .answer;
     let Outcome::Ran { result, .. } = calc::outcome(&fresh) else {
         panic!("{fresh:?}");
     };
@@ -1657,4 +1692,68 @@ async fn pg_silent_server_times_out() {
     .unwrap_err();
     std::env::remove_var(pg::TIMEOUT_MS_SEAM);
     assert_eq!(e, format!("table customers: {}", pg::NO_ANSWER));
+}
+
+// ---------------------------------------------- source fingerprints (B1) --
+
+fn sha256_of(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(b);
+    format!(
+        "sha256:{}",
+        d.iter().map(|x| format!("{x:02x}")).collect::<String>()
+    )
+}
+
+async fn stage_csv(f: &Fx, file: &Path, file_name: &str) -> Value {
+    call(
+        f,
+        OP_BLIND_DATA_STAGE,
+        json!({"dataset": "crm", "kind": "csv", "file_name": file_name}),
+        vec![fd_of(file)],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn source_fingerprint_recorded_for_csv() {
+    let t = scratch();
+    let f = fx(t.path());
+    let bytes = b"name,email\r\nAda Example,ada@example.invalid\r\nBo Test,bo@example.invalid\r\n";
+    let p = t.path().join("people.csv");
+    std::fs::write(&p, bytes).unwrap();
+    ok(&stage_csv(&f, &p, "people.csv").await);
+    assert_eq!(
+        data::source_fingerprints(&f.ctx, &crm()),
+        vec![("people.csv".to_string(), sha256_of(bytes))]
+    );
+    let src = f.ctx.blind.dataset_dir(&crm()).root.join("source.json");
+    assert_eq!(
+        std::fs::metadata(src).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[tokio::test]
+async fn no_fingerprint_before_stage() {
+    let t = scratch();
+    let f = fx(t.path());
+    assert!(data::source_fingerprints(&f.ctx, &crm()).is_empty());
+}
+
+#[tokio::test]
+async fn restage_replaces_the_fingerprint() {
+    let t = scratch();
+    let f = fx(t.path());
+    let one = b"name,email\nAda Example,ada@example.invalid\n";
+    let two = b"name,email\nBo Test,bo@example.invalid\nCy Test,cy@example.invalid\n";
+    let (p1, p2) = (t.path().join("a.csv"), t.path().join("b.csv"));
+    std::fs::write(&p1, one).unwrap();
+    std::fs::write(&p2, two).unwrap();
+    ok(&stage_csv(&f, &p1, "a.csv").await);
+    ok(&stage_csv(&f, &p2, "b.csv").await);
+    assert_eq!(
+        data::source_fingerprints(&f.ctx, &crm()),
+        vec![("b.csv".to_string(), sha256_of(two))]
+    );
 }

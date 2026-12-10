@@ -4,6 +4,7 @@
 // request, and the private key is generated non-extractable.
 import { b64u, unb64u, deviceIdOf, Client } from "./wire.js";
 import { ACTIONS, outcome } from "./actions.js";
+import { t } from "./i18n.js";
 
 export const PAIR_PROOF_DOMAIN = "saiife-pair-v1\n";
 export const SHORT_CODE_DOMAIN = "saiife-pair-code-v1\n";
@@ -11,7 +12,12 @@ export const PASSKEY_CHALLENGE_DOMAIN = "saiife-pair-passkey-v1\n";
 export const PASSKEY_DOMAIN = "saiife-pair-passkey-v1 sig\n";
 export const NO_TOUCHES = "Touches are not available on this browser: approvals stay on the machine";
 export const MAX_LABEL_CHARS = 40;
+// The English default label; defaultLabel() is the active locale's
+// (pair.defaultLabel: showable charset only, it becomes the passkey label).
 export const DEFAULT_LABEL = "Browser on this machine";
+export function defaultLabel() {
+  return t("pair.defaultLabel");
+}
 export const CODES_DIFFER = "Codes differ: do not confirm on the machine";
 export const POLL_MS = 2000;
 // The offer lives 300 s from `pair begin` (wire OFFER_TTL_SECS); waiting a

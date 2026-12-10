@@ -1,31 +1,42 @@
 // Pure helpers for the Approve inbox and Spawn screens. No DOM.
 import { ago, visible } from "./format.js";
+import { t } from "./i18n.js";
 
 export const MAX_TASK_BYTES = 8192;
 export const MAX_REPO_CHARS = 200;
 
-const CLASSES = {
-  land: "Land into repo",
-  push_protected: "Push to protected branch",
-  deploy: "Deploy",
-  "secret:sensitive": "Use a sensitive secret",
-  "egress:external": "Reach the outside network",
-  touch_enrol: "Add a passkey",
-  touch_remove: "Remove a passkey",
-  touch_test: "Test a passkey",
-  steer: "Steer a box",
-};
+// The touch classes with words (inbox.class.<class> in the catalogs): every
+// TouchClass::name() in crates/touch/src/action.rs.
+const CLASSES = new Set([
+  "land",
+  "push_protected",
+  "deploy",
+  "secret:sensitive",
+  "egress:external",
+  "touch_enrol",
+  "touch_remove",
+  "touch_test",
+  "steer",
+  "blind:release",
+  "blind:reveal",
+  "blind:keys",
+  "blind:loosen",
+  "blind:approve",
+  "blind:name",
+  "blind:show",
+  "ask",
+]);
 
 // A touch class as words; an unknown class is shown as it came (the view escapes it).
 export function className(c) {
-  return typeof c === "string" && Object.hasOwn(CLASSES, c) ? CLASSES[c] : String(c);
+  return typeof c === "string" && CLASSES.has(c) ? t(`inbox.class.${c}`) : String(c);
 }
 
 // Time left until expires_at (unix seconds) at `now`.
 export function timeLeft(expiresAt, now) {
   const left = Number(expiresAt) - now;
-  if (!Number.isFinite(left) || left <= 0) return { expired: true, text: "expired" };
-  return { expired: false, text: `${ago(left)} left` };
+  if (!Number.isFinite(left) || left <= 0) return { expired: true, text: t("inbox.expired") };
+  return { expired: false, text: t("inbox.left", { time: ago(left) }) };
 }
 
 export function byteLength(s) {
@@ -34,32 +45,33 @@ export function byteLength(s) {
 
 export function taskCounter(s) {
   const n = byteLength(s);
-  return { text: `${n} / ${MAX_TASK_BYTES} bytes`, over: n > MAX_TASK_BYTES };
+  return { text: t("common.byteCount", { n, max: MAX_TASK_BYTES }), over: n > MAX_TASK_BYTES };
 }
 
 // -> a message, or null when fine.
 export function checkRepo(s) {
   const n = Array.from(String(s)).length;
-  if (n === 0) return "Enter a repo name.";
-  if (n > MAX_REPO_CHARS) return `The repo name is at most ${MAX_REPO_CHARS} characters.`;
+  if (n === 0) return t("spawn.repoEmpty");
+  if (n > MAX_REPO_CHARS) return t("spawn.repoTooLong", { max: MAX_REPO_CHARS });
   return null;
 }
 
 export function checkTask(s) {
-  if (String(s) === "") return "Describe the task.";
-  if (byteLength(s) > MAX_TASK_BYTES) return `The task is at most ${MAX_TASK_BYTES} bytes.`;
+  if (String(s) === "") return t("spawn.taskEmpty");
+  if (byteLength(s) > MAX_TASK_BYTES) return t("spawn.taskTooLong", { max: MAX_TASK_BYTES });
   return null;
 }
 
-export function templateLabel(t) {
-  return visible(t.name) + (t.beta === true ? " (beta)" : "");
+export function templateLabel(tpl) {
+  const name = visible(tpl.name);
+  return tpl.beta === true ? t("spawn.withBeta", { name }) : name;
 }
 
-export function credentialLabel(t) {
-  const c = t && t.credential;
-  if (!c || c === "gateway") return "key stays on this computer";
-  if (c === "in_box") return "credential inside box (weaker)";
-  return "credential mode unknown";
+export function credentialLabel(tpl) {
+  const c = tpl && tpl.credential;
+  if (!c || c === "gateway") return t("spawn.credGateway");
+  if (c === "in_box") return t("spawn.credInBox");
+  return t("spawn.credUnknown");
 }
 
 export function noticeText(t) {

@@ -27,18 +27,19 @@ use super::{keys, private_dir, write_private, Blind, DatasetState, LiveHandles, 
 use crate::ops::{Conn, Ctx};
 use saiife_ipc::msg::ErrorCode;
 use saiife_ipc::peer::PeerCred;
-use saiife_policy::blind::{BlindDataset, BlindSource};
+use saiife_policy::blind::{BlindDataset, BlindSource, CalcMode};
 use saiife_shield::dataset::{
     finish, load_manifest, propose, stage_snapshot, DatasetDir, Manifest, Proposal,
     MANIFEST_VERSION,
 };
 use saiife_shield::index::{read_allow, KnownIndex, ALLOW_FILE};
+use saiife_shield::lang::NumberLocale;
 use saiife_shield::lexicon::Lexicon;
 use saiife_shield::methods::MethodStore;
 use saiife_shield::ner::{DetectError, NameDetector, SpanLabel};
 use saiife_shield::public::{PublicValues, NO_IDENTIFIER};
 use saiife_shield::schema::{
-    rows_band, ColType, ColumnClass, ColumnInfo, DatasetName, EntitySpec, KeyJoin, Schema,
+    rows_band, ColType, ColumnClass, ColumnInfo, DatasetName, EntitySpec, KeyJoin, RowKey, Schema,
     TableInfo,
 };
 use saiife_shield::source::{CsvSource, RowSource, SqliteSource, XlsxSource, MAX_FILE_BYTES};
@@ -47,7 +48,7 @@ use saiife_shield::ShieldError;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -223,11 +224,22 @@ fn schema_for(
         .collect();
     joins.sort();
     joins.dedup();
+    let mut row_keys: Vec<RowKey> = cfg
+        .keys
+        .iter()
+        .map(|k| RowKey {
+            table: k.table.clone(),
+            column: k.column.clone(),
+        })
+        .collect();
+    row_keys.sort();
+    row_keys.dedup();
     let schema = Schema {
         dataset: name.clone(),
         tables,
         entities,
         joins,
+        row_keys,
     };
     (schema, warnings, applied)
 }
@@ -394,6 +406,14 @@ pub async fn revoke(
     Ok(Value::Object(a))
 }
 
+/// Plan 49 R49-5: the dataset's `number_locale` in the policy in force
+/// (`"da"`/`"en"`, validated at load); absent or unknown is `None` (the
+/// user is asked). The user's remembered locale comes first (plan 49 T9).
+pub(crate) fn number_locale(ctx: &Ctx, name: &DatasetName) -> Option<NumberLocale> {
+    let (cfg, _) = policy_dataset(ctx, name)?;
+    NumberLocale::parse(cfg.number_locale.as_deref()?)
+}
+
 /// The dataset in the policy in force, and its `k`.
 fn policy_dataset(ctx: &Ctx, name: &DatasetName) -> Option<(BlindDataset, u32)> {
     let p = ctx.policy();
@@ -524,6 +544,53 @@ fn copy_import(dir: &DatasetDir, mut file: File) -> io::Result<(ImportCopy, Path
     }
     out.sync_all()?;
     Ok((guard, p))
+}
+
+/// The file of one staged source: its base name and the `sha256:<hex>` of
+/// its raw bytes as received (B1; read by the pseudo feature).
+const SOURCE_FILE: &str = "source.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SourceFingerprint {
+    name: String,
+    sha256: String,
+}
+
+/// The `sha256:<hex>` of a file source's bytes, read before any
+/// conversion; the file is rewound. None: not seekable or unreadable.
+fn fingerprint_of(file: &mut File) -> Option<String> {
+    file.rewind().ok()?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_FILE_BYTES {
+            file.rewind().ok()?;
+            return None;
+        }
+        ctx.update(&buf[..n]);
+    }
+    file.rewind().ok()?;
+    Some(format!(
+        "sha256:{}",
+        crate::api_ops::hex(ctx.finish().as_ref())
+    ))
+}
+
+/// The base name and `sha256:<hex>` of the file source each staged build of
+/// `name` came from. Empty: none recorded (a Postgres source, or nothing
+/// staged) or unreadable.
+pub fn source_fingerprints(ctx: &Ctx, name: &DatasetName) -> Vec<(String, String)> {
+    let dir = ctx.blind.dataset_dir(name);
+    match read_small::<SourceFingerprint>(&dir.root.join(SOURCE_FILE)) {
+        Ok(Some(f)) => vec![(f.name, f.sha256)],
+        _ => Vec::new(),
+    }
 }
 
 /// The source as rows (on the blocking build thread), and the SQLite copy
@@ -1257,6 +1324,18 @@ async fn run_stage(
         private_dir(&dir.root).map_err(|e| unavailable(format!("the dataset dir: {e}")))?;
         remove_entry(&dir.root.join(STAGED_FILE))
             .map_err(|e| unavailable(format!("could not clear {STAGED_FILE}: {e}")))?;
+        remove_entry(&dir.root.join(SOURCE_FILE))
+            .map_err(|e| unavailable(format!("could not clear {SOURCE_FILE}: {e}")))?;
+        let mut input = input;
+        let fp = match &mut input {
+            Input::File { file, name, .. } => {
+                fingerprint_of(file).map(|sha256| SourceFingerprint {
+                    name: name.clone(),
+                    sha256,
+                })
+            }
+            Input::Pg(_) => None,
+        };
         let (mut src, copy) = open_input(&dir, input)?;
         let info = stage_snapshot(&dir, src.as_mut(), &mut |p| blind.progress(&name, p))
             .map_err(|e| shield_refusal(&e));
@@ -1277,6 +1356,10 @@ async fn run_stage(
         };
         write_private(&dir.root.join(STAGED_FILE), &json_bytes(&staged))
             .map_err(|e| unavailable(format!("could not write {STAGED_FILE}: {e}")))?;
+        if let Some(fp) = fp {
+            write_private(&dir.root.join(SOURCE_FILE), &json_bytes(&fp))
+                .map_err(|e| unavailable(format!("could not write {SOURCE_FILE}: {e}")))?;
+        }
         let props = propose(&info.path, k).map_err(|e| shield_refusal(&e))?;
         let tables: Vec<Value> = info
             .tables
@@ -1441,6 +1524,15 @@ pub async fn refresh(
         first: !guard.had_live(),
         started,
     };
+    // Plan 53 T4: a dataset with a running box gets one for the new build,
+    // unless `[blind.calc] mode` is "process" (a leftover box warms none).
+    let warm = super::calc::calc_mode(ctx) != CalcMode::Process
+        && ctx
+            .blind
+            .calcboxes
+            .status()
+            .iter()
+            .any(|b| b.dataset == name.as_str() && b.state == "running");
     let task_ctx = Arc::clone(ctx);
     let h = tokio::spawn(async move {
         let ctx = task_ctx;
@@ -1464,12 +1556,28 @@ pub async fn refresh(
             ctx.blind.set_build_error(&name, Some(r.text.clone()));
         }
         let why = end_build(guard, &name, res).err().map(|r| r.text);
+        if warm && why.is_none() {
+            prewarm(&ctx, &name);
+        }
         ctx.blind.set_build_error(&name, why);
     });
     ctx.blind.track_build(h);
     let mut a = Map::new();
     a.insert("started".into(), Value::Bool(true));
     Ok(Value::Object(a))
+}
+
+/// Starts the calculator box of `name`'s live build in the background
+/// (plan 53 T4): never awaited; a failure leaves only the box records.
+fn prewarm(ctx: &Arc<Ctx>, name: &DatasetName) {
+    let Ok(snap) = live_snapshot(ctx, name) else {
+        return;
+    };
+    let ctx = Arc::clone(ctx);
+    tokio::spawn(async move {
+        let boxes = &ctx.blind.calcboxes;
+        boxes.prewarm(&ctx, &snap.dataset, snap.held()).await;
+    });
 }
 
 /// The snapshot from `input`, then the build (blocking).
@@ -1579,16 +1687,20 @@ pub(crate) async fn rm_as(
     )));
     keys::shred(ctx, &name).map_err(|e| e.refusal(&name))?;
     let root = dir.root.clone();
-    tokio::task::spawn_blocking(move || {
+    let removed = tokio::task::spawn_blocking(move || {
         remove_entry(&root)?;
         match root.parent() {
             Some(p) => crate::fsx::sync_dir(p),
             None => Ok(()),
         }
     })
-    .await
-    .map_err(join_err)?
-    .map_err(|e| unavailable(format!("could not remove {name}: {e}")))?;
+    .await;
+    // Plan 53 T4: the calculator boxes stop and their data images go
+    // before the answer, whether or not the dir went.
+    ctx.blind.calcboxes.forget(ctx, &name).await;
+    removed
+        .map_err(join_err)?
+        .map_err(|e| unavailable(format!("could not remove {name}: {e}")))?;
     guard.done(DatasetState::Absent);
     ctx.blind.set_build_error(&name, None);
     a.insert("removed".into(), Value::Bool(true));

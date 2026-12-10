@@ -101,3 +101,47 @@ fn packs_lists_user_packs() {
     assert!(text.contains("  deny   ^deploy-prod"), "{text}");
     assert!(text.contains("never deploy prod"), "{text}");
 }
+
+/// `test`, `explain` and `packs` read the project's packs the same way: a pack
+/// that `.saiife/config.toml` turns on judges in `test` and `explain` too.
+#[test]
+fn test_and_explain_use_the_project_packs() {
+    let env = Env::new(&[]);
+    let cmd = "psql -c 'DROP TABLE users'";
+    assert_eq!(code(&env.saiife(&["test", cmd])), 0);
+    env.write(
+        ".saiife/config.toml",
+        "version = 1\npacks = [\"db.postgres\"]\n",
+    );
+    let out = env.saiife(&["test", cmd]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let out = env.saiife(&["explain", cmd]);
+    assert!(stdout(&out).contains("db.postgres"), "{}", stdout(&out));
+    // The packs table agrees.
+    let out = env.saiife(&["packs"]);
+    let text = stdout(&out);
+    let pg = text
+        .lines()
+        .find(|l| l.starts_with("db.postgres "))
+        .unwrap();
+    assert!(pg.contains(" off     on "), "{pg}");
+}
+
+/// An unknown pack in the project config is warned about once, by each command.
+#[test]
+fn project_pack_warning_is_shown_once() {
+    let env = Env::new(&[]);
+    env.write(
+        ".saiife/config.toml",
+        "version = 1\npacks = [\"db.oracle\"]\n",
+    );
+    for args in [&["test", "ls"][..], &["packs"][..]] {
+        let out = env.saiife(args);
+        let err = stderr(&out);
+        assert_eq!(
+            err.matches("unknown pack \"db.oracle\"").count(),
+            1,
+            "{args:?}: {err}"
+        );
+    }
+}

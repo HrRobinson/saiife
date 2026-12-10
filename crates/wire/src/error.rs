@@ -68,7 +68,7 @@ impl fmt::Display for WireError {
             Self::UnknownAction(a) => write!(f, "unknown action {a:?}"),
             Self::MachineOnly(a) => write!(f, "{a} can only be done on the machine"),
             Self::PairExpired => f.write_str(
-                "this pairing code has expired or was used; run saiife workspace pair again",
+                "this pairing code has expired or was used; run saiife workspace pair --local or --hosted again",
             ),
             Self::PairProof => f.write_str("the pairing proof does not match"),
             Self::PairFull => f.write_str("too many open pairing codes; wait for one to expire"),

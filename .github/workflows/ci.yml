@@ -2,6 +2,7 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -92,6 +93,9 @@ jobs:
       - name: box manager and box.* ops (fake VM)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
+          # Its own temp base: the workspace test step that would make it may
+          # have been skipped (an earlier failure), and this step still runs.
+          mkdir -p "$SAIIFE_TEST_TMP"
           cargo test -p saiife-boxes --features fake --no-fail-fast
           cargo test -p saiife-boxhost --features fake --no-fail-fast
           cargo test -p saiife-daemon --features fake-vmm --test boxes
@@ -100,6 +104,21 @@ jobs:
           cargo test -p saiife-daemon --features boxes --lib box_ops
           cargo test -p saiife --features fake-vmm,boxes --test box_cmd
           cargo test -p saiife-daemon --features fake-vmm,boxes --test box_land --test workspace_land --test workspace_boxes
+        env:
+          SAIIFE_TEST_TMP: ${{ runner.temp }}/s
+          TMPDIR: ${{ runner.temp }}
+      # The Data Shield calculator box (plan 53): `calc-box` stays off in every
+      # release workflow until the owner's hardware smoke passes (D53-1), so
+      # only CI builds it. blind_calcbox boots saiife-fake-ch, whose guest is
+      # the debug `saiife __calc-guest`.
+      - name: calculator box (calc-box, fake VM)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          cargo clippy -p saiife-daemon --features calc-box --all-targets -- -D warnings
+          cargo build -p saiife-boxhost --features fake --bin saiife-fake-ch
+          cargo build -p saiife --bin saiife
+          cargo test -p saiife-daemon --features calc-box --test blind_calcbox
         env:
           SAIIFE_TEST_TMP: ${{ runner.temp }}/s
           TMPDIR: ${{ runner.temp }}
@@ -153,6 +172,31 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'windows-latest' }}
         shell: powershell
         run: ./scripts/differential-windows.ps1 -Saiife target/debug/saiife.exe
+      # First run on every OS: `saiife setup` in a fresh project with a fresh
+      # profile, then the demo block must be in the audit log. The hooks run
+      # the `saiife` on PATH, so the built binary goes first on PATH (else the
+      # guard step fails: not on PATH). On Windows the dir holds saiife.exe,
+      # which PATHEXT finds; init compares canonical paths on both sides, so
+      # the guard line is "guarded" there too. The audit-dir variables are
+      # unset so the record lands in the fresh profile and nowhere else.
+      - name: first run (saiife setup, demo block in the audit log)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p saiife --bin saiife
+          bin="$PWD/target/debug/saiife"
+          export PATH="$PWD/target/debug:$PATH"
+          unset XDG_DATA_HOME SAIIFE_AUDIT_DIR SAIIFE_DATA_DIR
+          home="$RUNNER_TEMP/first-run-home"
+          proj="$RUNNER_TEMP/first-run-project"
+          mkdir -p "$home" "$proj"
+          export HOME="$home" USERPROFILE="$home" LOCALAPPDATA="$home/localappdata"
+          cd "$proj"
+          "$bin" setup --yes --agent claude
+          audit="$("$bin" audit --agent demo --blocked)"
+          printf '%s\n' "$audit"
+          grep -q 'rm -rf' <<<"$audit"
       # The locked-windows scripts (plan 19b): every .ps1 parses, and run.ps1 refuses
       # (exit 2, nothing done) with SAIIFE_LOCKED_CI unset or outside Actions. The
       # lock-check VM harness parses and refuses without SAIIFE_LOCKCHECK_WINDOWS_VM.
@@ -216,12 +260,12 @@ jobs:
             echo "::warning::managed hook bench round $round of 3 over the 50 ms p95 budget"
           done
           exit 1
-      # The hook path (guard, audit, policy, ipc), saiife-system, saiife-mcp, saiife-darwin, saiife-win, saiife-wire, saiife-boxes, saiife-boxhost, saiife-boxproto, saiife-guest, saiife-fido, saiife-shield and saiife-shield-ner must not
+      # The hook path (guard, audit, policy, ipc), saiife-system, saiife-mcp, saiife-darwin, saiife-win, saiife-wire, saiife-boxes, saiife-boxhost, saiife-boxproto, saiife-guest, saiife-fido, saiife-shield, saiife-shield-ner and saiife-shield-bench must not
       # link tokio: only the daemon crate does (spec §4.2). Both OSes, so macOS-only deps count too.
       - name: no tokio in hook crates
         if: ${{ success() || (!cancelled() && matrix.os == 'windows-latest') }}
         shell: bash
-        run: test "$(cargo tree -e normal -p saiife-guard -p saiife-audit -p saiife-policy -p saiife-ipc -p saiife-system -p saiife-mcp -p saiife-darwin -p saiife-win -p saiife-dev -p saiife-touch -p saiife-wire -p saiife-boxes -p saiife-boxhost -p saiife-boxproto -p saiife-guest -p saiife-fido -p saiife-shield -p saiife-shield-ner | grep -c tokio)" = 0
+        run: test "$(cargo tree -e normal -p saiife-guard -p saiife-audit -p saiife-policy -p saiife-ipc -p saiife-system -p saiife-mcp -p saiife-darwin -p saiife-win -p saiife-dev -p saiife-touch -p saiife-wire -p saiife-boxes -p saiife-boxhost -p saiife-boxproto -p saiife-guest -p saiife-fido -p saiife-shield -p saiife-shield-ner -p saiife-shield-bench | grep -c tokio)" = 0
       # tract (the name detector's inference engine) is only in crates/shield-ner and the saiife-ner
       # binary (plan 46): the saiife binary never links it.
       - name: no tract in saiife
@@ -265,6 +309,45 @@ jobs:
           sudo apt-get install -y gnome-keyring libsecret-tools dbus python3-secretstorage
           cargo build --quiet --bin saiife
           SAIIFE_BIN="$PWD/target/debug/saiife" bash scripts/personal-broker/ss-smoke.sh
+
+  # The Data Shield bench (plan 49 T1): SMALL (5 000 customers) through the
+  # real plan 44 and plan 45 code, each method in its own sandboxed
+  # `saiife __blind-calc` process. The gate (crates/shield-bench/gate.json)
+  # fails on any WRONG answer, any LEAK of an identifier value, or a
+  # must-refuse question answered, or fewer correct answers than its
+  # `min_correct`. The build's peak RSS per phase is printed, not gated, at
+  # this size. The name detector is the oracle (the `ner-model` feature is
+  # never on here). No network beyond the cargo fetch.
+  shield-bench:
+    needs: test
+    runs-on: ubuntu-latest
+    # A cold release build of saiife is most of it; the bench itself takes
+    # seconds (each calculator process is killed after 120 s, which stops
+    # the run).
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: build the calculator (saiife) and the bench
+        run: cargo build --release --locked -p saiife --bin saiife -p saiife-shield-bench
+      - name: bench SMALL with the gate
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          rc=0
+          cargo run --release --locked -p saiife-shield-bench -- run --work "$RUNNER_TEMP/w" --size small --report "$RUNNER_TEMP/bench.md" --gate crates/shield-bench/gate.json || rc=$?
+          if [ -f "$RUNNER_TEMP/bench.md" ]; then cat "$RUNNER_TEMP/bench.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$rc"
+        env:
+          TMPDIR: ${{ runner.temp }}
+      - name: upload the bench report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: shield-bench-report
+          path: ${{ runner.temp }}/bench.md
+          if-no-files-found: warn
 
   offline:
     runs-on: ubuntu-latest
@@ -773,11 +856,11 @@ jobs:
           path: ${{ runner.temp }}/v010-cache
           key: saiife-v010-${{ env.V010_SHA256 }}
 
-  # Fuzzing: 60 s per target on every push; the long run is
+  # Fuzzing: 30 s per target (fuzz/targets.txt) on every push; the long run is
   # fuzz-nightly.yml. libFuzzer needs a nightly toolchain, pinned by date.
   fuzz:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # Beats rust-toolchain.toml (stable).
       RUSTUP_TOOLCHAIN: nightly-2026-10-01
@@ -801,12 +884,9 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
         run: cargo install cargo-fuzz --locked --version 0.12.0
-      - name: fuzz each target for 60 s
-        run: |
-          set -euo pipefail
-          for t in ipc_frame proxy_path params gateway_request org_statement; do
-            cargo fuzz run "$t" -- -max_total_time=60
-          done
+      # Targets come from fuzz/targets.txt.
+      - name: fuzz each target for 30 s
+        run: fuzz/run.sh all 30
       - name: upload crashes
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

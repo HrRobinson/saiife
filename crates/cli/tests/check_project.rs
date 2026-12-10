@@ -749,8 +749,11 @@ fn dev_ask_rule_denies_with_note() {
     let (code, err) = personal_check(&env, "deploy-prod --now");
     assert_eq!(code, 2, "{err}");
     assert!(
-        err.trim_end()
-            .ends_with("(needs approval; approvals need locked mode)"),
+        // No personal broker config yet (it never ran): not parked, and
+        // the deny says how to get approvals (first-run phase 2).
+        err.trim_end().ends_with(
+            "(needs approval; not parked: start the personal broker once: saiife daemon --user)"
+        ),
         "{err}"
     );
 }

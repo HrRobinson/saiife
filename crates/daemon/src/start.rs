@@ -1069,6 +1069,13 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
     if let Some(why) = &grants_unreadable {
         eprintln!("saiife: warning: {why}: approved commands need approval again");
     }
+    // The MCP tool pins; an unusable file withholds every gateway tool (and
+    // a `mcp_pins_unavailable` record).
+    let (mcp_pins, mcp_pins_unavailable) =
+        crate::mcp_pins::Pins::open(crate::mcp_pins::path_in(&state_dir));
+    if let Some(why) = &mcp_pins_unavailable {
+        eprintln!("saiife: warning: {why}: every MCP gateway tool is withheld");
+    }
     // The touch devices; an unusable directory or file is no devices (every
     // touch is refused) and a `touch_unreadable` record.
     let (touch, touch_unreadable) = crate::touch::TouchState::open(&state_dir);
@@ -1165,6 +1172,7 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
         grants,
         touch,
         mcp,
+        mcp_pins: Arc::new(mcp_pins),
         refuse_own_uid_peers: mode == Mode::Locked
             && !crate::mcp_gateway::own_uid_peers_allowed()
             && !test_pipe_in_use,
@@ -1184,6 +1192,9 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
     // Data Shield (plan 47): the datasets built before this start, opened
     // again (keys from the vault; a locked vault leaves them unavailable).
     // Plan 48 C2: in the background; they show `opening` until then.
+    // Calculator box dirs a crash left (plan 53): no box runs yet.
+    #[cfg(target_os = "linux")]
+    ctx.blind.calcboxes.sweep(&ctx);
     #[cfg(target_os = "linux")]
     drop(crate::blind::data::reopen_all(&ctx));
     // Data Shield retention (R47-9 outbox, R47-2 retired keys), off this
@@ -1237,6 +1248,7 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
         ("lockdown_unreadable", lockdown_unreadable),
         ("grants_unreadable", grants_unreadable),
         ("touch_unreadable", touch_unreadable),
+        ("mcp_pins_unavailable", mcp_pins_unavailable),
     ]
     .into_iter()
     .filter_map(|(e, r)| Some((e, r?, serde_json::Map::new())))
@@ -2138,6 +2150,9 @@ async fn serve(
     // The forwarders stop first: the stop record waits for the next start
     // (the cursors are on disk).
     ctx.forwarders.stop_all().await;
+    // Every calculator box stops and its data image is removed (plan 53).
+    #[cfg(target_os = "linux")]
+    ctx.blind.calcboxes.stop_all().await;
     unix_gateway.stop().await;
     if let Some(t) = gateway_tcp {
         t.abort();

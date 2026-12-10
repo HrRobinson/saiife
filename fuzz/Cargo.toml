@@ -15,8 +15,22 @@ saiife-ipc = { path = "../crates/ipc" }
 saiife-broker = { path = "../crates/broker" }
 saiife-daemon = { path = "../crates/daemon" }
 saiife-org = { path = "../crates/org" }
+saiife-wire = { path = "../crates/wire", features = ["fake"] }
 saiife-touch = { path = "../crates/touch" }
-serde_json = "=1.0.154"
+saiife-policy = { path = "../crates/policy" }
+saiife-audit = { path = "../crates/audit" }
+saiife-boxproto = { path = "../crates/boxproto" }
+saiife-mcp = { path = "../crates/mcp" }
+saiife-guard = { path = "../crates/guard" }
+saiife-shield = { path = "../crates/shield" }
+serde_json = "=1.0.157"
+toml = "=0.8.23"
+# wire_seal: MachineHandshake::new takes a ring SecureRandom (already in the tree via saiife-wire).
+ring = "=0.17.14"
+# boxproto_delta: content hashes for seeds the fuzzer mutates.
+sha2 = "=0.10.9"
+# box_connect: egress::allowed takes saiife_boxes::template::EgressRule.
+saiife-boxes = { path = "../crates/boxes" }
 
 # Its own project: not part of the workspace (the root Cargo.toml excludes it).
 [workspace]
@@ -45,6 +59,97 @@ bench = false
 [[bin]]
 name = "gateway_request"
 path = "fuzz_targets/gateway_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_frame"
+path = "fuzz_targets/wire_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_seal"
+path = "fuzz_targets/wire_seal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_pair"
+path = "fuzz_targets/wire_pair.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_strict"
+path = "fuzz_targets/json_strict.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "touch_assertion"
+path = "fuzz_targets/touch_assertion.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_project"
+path = "fuzz_targets/policy_project.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit_record"
+path = "fuzz_targets/audit_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "boxproto_delta"
+path = "fuzz_targets/boxproto_delta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_decode"
+path = "fuzz_targets/mcp_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "box_connect"
+path = "fuzz_targets/box_connect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "broker_masker"
+path = "fuzz_targets/broker_masker.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "guard_eval"
+path = "fuzz_targets/guard_eval.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shield_sql"
+path = "fuzz_targets/shield_sql.rs"
 test = false
 doc = false
 bench = false

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use saiife_boxes::template::{AgentKind, ImageRef, Size};
-use saiife_boxes::vmm::{VmHandle, VmSpec, VmStatus, Vmm, VmmError};
+use saiife_boxes::vmm::{DataDisk, VmHandle, VmSpec, VmStatus, Vmm, VmmError};
 use saiife_boxhost::launch::{
     argv, read_spec, Boot, ChildLauncher, FakeUnitBus, Launcher, UnitLauncher,
 };
@@ -18,7 +18,8 @@ use saiife_boxhost::pins::sha256_file;
 use saiife_boxhost::tools::Tools;
 use saiife_boxhost::vmm::{
     missing_agent, ChVmm, ChVmmInit, ImageResolver, ResolvedImage, StopTimes, VmHooks,
-    STALE_CLAUDE_IMAGE,
+    CALC_NO_SNAPSHOT, DATA_DISK_CHANGED, NOT_SHIELD_IMAGE, SHIELD_IMAGE_FOR_AGENT,
+    STALE_CLAUDE_IMAGE, UNTRUSTED_CALC_IMAGE,
 };
 use saiife_wire::source::BoxId;
 use std::os::unix::fs::OpenOptionsExt;
@@ -70,6 +71,29 @@ impl VmHooks for Rec {
     }
 }
 
+/// Writes an executable script without this process ever holding it open
+/// for writing. The tests run in parallel threads, and each spawns
+/// children: a child forked while a script was open for writing here
+/// keeps that descriptor until its own exec, and running the script in
+/// that window fails with ETXTBSY ("Text file busy", seen in CI from
+/// `create`'s qemu-img). A `sh` child writes it instead, and has exited
+/// (so closed it) before anything runs it.
+fn write_executable(path: &Path, body: &str) {
+    use std::io::Write;
+    let mut sh = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    sh.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+    assert!(
+        sh.wait().unwrap().success(),
+        "cannot write {}",
+        path.display()
+    );
+}
+
 struct World {
     root: PathBuf,
     /// The daemon's record dirs (R37): `VmSpec.dir` is `<records>/<id>`.
@@ -101,8 +125,7 @@ impl World {
             "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\" >> '{}/t/qemu-argv'; prev=$last; last=$a; done\necho qcow > \"$prev\"\n",
             root.display()
         );
-        std::fs::write(&qemu, script).unwrap();
-        std::fs::set_permissions(&qemu, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&qemu, &script);
         let q = qemu.clone();
         let tools = Tools::system(&root.join("v")).with_env(&move |k: &str| {
             (k == "SAIIFE_TOOL_QEMU_IMG").then(|| q.clone().into_os_string())
@@ -123,6 +146,8 @@ impl World {
                 fw: root.join("v/CLOUDHV.fd"),
             },
             agents: vec!["claude-code".into()],
+            shield_calc: false,
+            calc_key: None,
         };
         World {
             records: root.join("r"),
@@ -320,6 +345,7 @@ impl World {
             image: ImageRef::Default,
             agent: AgentKind::ClaudeCode,
             dir,
+            data: None,
         }
     }
 
@@ -501,6 +527,7 @@ fn boot_refuses_missing_agent() {
             image: ImageRef::Default,
             agent,
             dir: dir.clone(),
+            data: None,
         };
         let e = failed(v.create(&spec));
         assert_eq!(e, missing_agent(&format!("base-{HEX}"), agent));
@@ -549,6 +576,7 @@ fn create_refuses_claude_on_a_stale_image() {
         image: ImageRef::Default,
         agent: AgentKind::ClaudeCode,
         dir: dir.clone(),
+        data: None,
     };
     let e = failed(v.create(&spec));
     assert_eq!(
@@ -2232,4 +2260,278 @@ fn unit_boot_starts_the_recorded_tier_unit() {
         ..h
     };
     assert!(failed(v.boot(&small)).contains("no size tier"));
+}
+
+// ---- plan 52 T1: the calculator VM ----
+
+impl World {
+    /// A world whose image is a calculator image: `shield-calc`, no agents.
+    fn shield() -> World {
+        let mut w = World::new();
+        w.image.shield_calc = true;
+        w.image.calc_key = Some("0123456789abcdef".into());
+        w.image.agents.clear();
+        w
+    }
+
+    /// A calculator spec for `id`: `data.img` holds `bytes`, in the
+    /// runtime dir, as the daemon puts it before `create`.
+    fn data_spec(&self, id: &str, bytes: &[u8]) -> VmSpec {
+        let mut s = self.spec(id);
+        let p = self.paths(id).data_disk();
+        std::fs::write(&p, bytes).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        s.data = Some(DataDisk {
+            sha256: sha256_file(&p).unwrap(),
+            path: p,
+        });
+        s
+    }
+}
+
+#[test]
+fn create_refuses_agent_image_for_data_vm() {
+    let w = World::new(); // claude-code image, no shield-calc
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    assert_eq!(failed(v.create(&s)), NOT_SHIELD_IMAGE);
+    assert_eq!(
+        NOT_SHIELD_IMAGE,
+        "this image is not a Data Shield calculator image (it lacks shield-calc)"
+    );
+}
+
+#[test]
+fn create_refuses_shield_image_for_agent() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.spec("b1");
+    assert_eq!(failed(v.create(&s)), SHIELD_IMAGE_FOR_AGENT);
+    assert_eq!(
+        SHIELD_IMAGE_FOR_AGENT,
+        "a Data Shield calculator image cannot run a coding agent"
+    );
+}
+
+#[test]
+fn data_vm_skips_agent_check() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    let data: serde_json::Value = serde_json::from_str(&h.data).unwrap();
+    assert_eq!(data["data_sha256"], s.data.unwrap().sha256);
+    assert_eq!(data["repo"], false);
+}
+
+/// M2: a `shield-calc` image no resolver verified (no `calc_key`) boots
+/// no calculator VM, at create and again at boot.
+#[test]
+fn unverified_shield_image_is_refused() {
+    let mut w = World::shield();
+    w.image.calc_key = None;
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    assert_eq!(failed(v.create(&s)), UNTRUSTED_CALC_IMAGE);
+    assert!(!w.paths("c1").dir.join("fake-ch.argv").exists());
+    // made while verified, booted after the image stopped verifying
+    let mut w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c2", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    w.image.calc_key = None;
+    let (v2, _l2) = w.vmm(&[]);
+    assert_eq!(failed(v2.boot(&h)), UNTRUSTED_CALC_IMAGE);
+    assert!(!w.paths("c2").dir.join("fake-ch.argv").exists());
+}
+
+/// Low (PR #54): a locked calculator VM's runtime dir is sticky (3770), so
+/// the VMM group cannot swap the daemon's `data.img` between the check and
+/// the VMM's open; agent boxes keep 2770.
+#[test]
+fn locked_calc_runtime_dir_is_sticky() {
+    let mut w = World::shield();
+    w.layout.locked = true;
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    assert_eq!(mode_of(&w.paths("c1").dir), 0o3770);
+}
+
+/// The sticky bit guards only a file the VMM group does not own or write:
+/// locked, a `data.img` that is group- or world-writable (or not the
+/// daemon's own) is refused (at create here; boot compares the identity,
+/// whose ctime a chmod moves).
+#[test]
+fn locked_calc_refuses_a_writable_data_disk() {
+    let mut w = World::shield();
+    w.layout.locked = true;
+    let (v, _l) = w.vmm(&[]);
+    for (id, mode) in [("c1", 0o660), ("c2", 0o646)] {
+        let s = w.data_spec(id, b"snapshot");
+        let p = w.paths(id).data_disk();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(failed(v.create(&s)), DATA_DISK_CHANGED, "{mode:o}");
+        assert!(!w.paths(id).dir.join("fake-ch.argv").exists());
+    }
+}
+
+#[test]
+fn create_refuses_a_wrong_data_sha_or_path() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let mut s = w.data_spec("c1", b"snapshot");
+    s.data.as_mut().unwrap().sha256 = HEX.into();
+    assert_eq!(failed(v.create(&s)), DATA_DISK_CHANGED);
+    let mut s = w.data_spec("c2", b"snapshot");
+    s.data.as_mut().unwrap().path = w.root.join("i/base");
+    assert!(failed(v.create(&s)).contains("data.img"));
+}
+
+/// The calculator unit is tier m: in locked mode a bigger calculator VM is
+/// refused before any VMM starts; agent boxes are unchanged.
+#[test]
+fn locked_calc_vm_is_capped_at_tier_m() {
+    let mut w = World::shield();
+    w.layout.locked = true;
+    let (v, _l) = w.vmm(&[]);
+    // tier m itself is accepted
+    let mut s = w.data_spec("c1", b"snapshot");
+    s.size.vcpus = 2;
+    s.size.mem_mib = 4096;
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    for (id, vcpus, mem) in [("c2", 4, 4096), ("c3", 2, 8192)] {
+        let mut s = w.data_spec(id, b"snapshot");
+        s.size.vcpus = vcpus;
+        s.size.mem_mib = mem;
+        let m = failed(v.create(&s));
+        assert!(m.contains("capped at tier m"), "{m}");
+        assert!(!w.paths(id).dir.join("fake-ch.argv").exists());
+    }
+    // personal mode has no unit and no cap
+    let mut w = World::shield();
+    w.layout.locked = false;
+    let (v, _l) = w.vmm(&[]);
+    let mut s = w.data_spec("c4", b"snapshot");
+    s.size.vcpus = 4;
+    s.size.mem_mib = 8192;
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+}
+
+#[test]
+fn boot_attaches_the_data_disk_read_only() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    v.boot(&h).unwrap();
+    let argv = std::fs::read_to_string(w.paths("c1").dir.join("fake-ch.argv")).unwrap();
+    assert!(
+        argv.contains("data.img,image_type=raw,readonly=on"),
+        "{argv}"
+    );
+    assert!(!argv.contains("repo.img"), "{argv}");
+    w.halt(&v, &h);
+}
+
+#[test]
+fn boot_refuses_changed_data_disk() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    // a longer file, and the same length: both are a different disk
+    for bytes in [&b"snapshot, and more"[..], &b"snapsh0t"[..]] {
+        std::fs::write(w.paths("c1").data_disk(), bytes).unwrap();
+        assert_eq!(failed(v.boot(&h)), DATA_DISK_CHANGED);
+        assert!(!w.paths("c1").dir.join("fake-ch.argv").exists());
+    }
+    // same-size rewrite with the original mtime put back: ctime still moved
+    let p = w.paths("c1").data_disk();
+    let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+    std::fs::write(&p, b"snapsh0t").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(failed(v.boot(&h)), DATA_DISK_CHANGED);
+    assert!(!w.paths("c1").dir.join("fake-ch.argv").exists());
+    // a handle without the identity fails closed
+    let mut old = h.clone();
+    let mut d: serde_json::Value = serde_json::from_str(&old.data).unwrap();
+    d.as_object_mut().unwrap().remove("data_stat");
+    old.data = d.to_string();
+    assert_eq!(failed(v.boot(&old)), DATA_DISK_CHANGED);
+    // swapped for another file with the same bytes (a new inode)
+    std::fs::remove_file(&p).unwrap();
+    std::fs::write(&p, b"snapshot").unwrap();
+    assert_eq!(failed(v.boot(&h)), DATA_DISK_CHANGED);
+    assert!(!w.paths("c1").dir.join("fake-ch.argv").exists());
+    assert!(w.events().iter().all(|e| !e.contains("before")));
+}
+
+#[test]
+fn boot_refuses_data_disk_symlink() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    let p = w.paths("c1").data_disk();
+    let other = w.root.join("i/other");
+    std::fs::write(&other, b"snapshot").unwrap();
+    std::fs::remove_file(&p).unwrap();
+    std::os::unix::fs::symlink(&other, &p).unwrap();
+    assert!(v.boot(&h).is_err());
+    assert!(!w.paths("c1").dir.join("fake-ch.argv").exists());
+    // a missing disk is refused too
+    std::fs::remove_file(&p).unwrap();
+    assert!(v.boot(&h).is_err());
+}
+
+#[test]
+fn data_vm_binds_no_listener() {
+    let w = World::shield();
+    let l = w.launcher(&[]);
+    let v = w.vmm_with(Arc::clone(&l), vec![w.hook("h", false)]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    v.boot(&h).unwrap();
+    assert!(
+        w.events().iter().all(|e| !e.contains("before")),
+        "{:?}",
+        w.events()
+    );
+    let ports = std::fs::read_dir(w.paths("c1").dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("vsock.sock_"))
+        .count();
+    assert_eq!(ports, 0);
+    w.halt(&v, &h);
+}
+
+#[test]
+fn calculator_vm_is_never_snapshotted() {
+    let w = World::shield();
+    let (v, _l) = w.vmm(&[]);
+    let s = w.data_spec("c1", b"snapshot");
+    let h = v.create(&s).unwrap();
+    w.track(&v, &h);
+    v.boot(&h).unwrap();
+    v.pause(&h).unwrap();
+    assert_eq!(failed(v.snapshot(&h, &w.dest("c1"))), CALC_NO_SNAPSHOT);
+    assert!(!w.marker("c1").exists());
+    assert!(!w.snap("c1").exists());
+    w.halt(&v, &h);
 }

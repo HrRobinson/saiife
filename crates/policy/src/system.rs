@@ -155,7 +155,10 @@ pub struct McpCfg {
 #[serde(default, deny_unknown_fields)]
 pub struct AuditCfg {
     pub dir: PathBuf,
-    pub retention_months: u32,
+    /// Not supported: [`AuditCfg::validate`] refuses it. Kept as a field so that a
+    /// config setting it gets that plain message, not "unknown field".
+    #[serde(serialize_with = "retention_as_before")]
+    pub retention_months: Option<u32>,
     pub checkpoint_every: u64,
     #[serde(with = "crate::duration::as_secs")]
     pub checkpoint_interval: Duration,
@@ -174,7 +177,7 @@ impl Default for AuditCfg {
             } else {
                 "/var/log/saiife/audit"
             }),
-            retention_months: 24,
+            retention_months: None,
             checkpoint_every: 1000,
             checkpoint_interval: Duration::from_secs(15 * 60),
             min_free_mb: 512,
@@ -308,13 +311,29 @@ pub fn command_target_problem(windows: bool) -> Option<&'static str> {
 /// What a platform refuses in a syslog address: Windows has no local syslog socket.
 pub fn syslog_address_problem(address: &str, windows: bool) -> Option<&'static str> {
     (windows && address.starts_with("unix:")).then_some(
-        "syslog to a local socket is not available on Windows; use a udp, tcp or tls target",
+        "syslog to a local socket is not available on Windows; use a tls://host:port target",
     )
 }
+
+/// `retention_months` as the effective policy has always shown it: unset is the old
+/// default 24, so the policy hash of every config that loads stays the same.
+fn retention_as_before<S: serde::Serializer>(v: &Option<u32>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_u32(v.unwrap_or(24))
+}
+
+/// Why `[audit] retention_months` is refused. Deleting old month files would cut the
+/// start of the hash chain, and `saiife audit verify` would then report the log as
+/// broken, so saiife keeps every month file.
+pub const RETENTION_REFUSED: &str = "[audit] retention_months is not supported: saiife keeps \
+     every audit month file, because deleting old ones would break saiife audit verify; \
+     remove the line";
 
 impl AuditCfg {
     /// The checks a parse cannot make; `Err` names the target.
     pub fn validate(&self) -> Result<(), String> {
+        if self.retention_months.is_some() {
+            return Err(RETENTION_REFUSED.into());
+        }
         for (name, t) in &self.forward {
             let bad = |why: &str| Err(format!("[audit.forward.{name}]: {why}"));
             if name.is_empty()
@@ -977,6 +996,16 @@ mod tests {
         }
     }
 
+    /// Retention is not built: deleting month files would break `saiife audit verify`, so
+    /// the key is refused at load instead of being silently ignored.
+    #[test]
+    fn retention_months_is_refused() {
+        let e = fwd_valid("[audit]\nretention_months = 24\n").unwrap_err();
+        assert!(e.starts_with("[audit] retention_months"), "{e}");
+        assert!(e.contains("not supported"), "{e}");
+        assert!(fwd_valid("[audit]\nmin_free_mb = 1\n").is_ok());
+    }
+
     #[test]
     fn command_target_refused_on_windows() {
         assert!(command_target_problem(true).is_some());
@@ -988,7 +1017,7 @@ mod tests {
         assert_eq!(
             syslog_address_problem("unix:/dev/log", true),
             Some(
-                "syslog to a local socket is not available on Windows; use a udp, tcp or tls target"
+                "syslog to a local socket is not available on Windows; use a tls://host:port target"
             )
         );
         assert_eq!(syslog_address_problem("tls://log.test:6514", true), None);

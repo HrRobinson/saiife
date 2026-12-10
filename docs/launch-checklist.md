@@ -13,8 +13,7 @@ How to read an item: **action** (~minutes). The *Do* line gives the command or c
 1. **Release signing route.** Choose between Apple Developer ID plus Azure Artifact Signing (Azure needs an EU *organisation*), an OV certificate on a cloud HSM, or Linux first.
    *Recommendation:* launch Linux first, with GPG-signed packages. Join the Apple Developer Program now, because iOS needs it too. Sign for Windows once a company exists. Unblocks C20–C26.
    *From:* `OWNER-TODO.md` (plan 19 section, in the folder above the repos) and [plan 19a](https://github.com/HrRobinson/saiife/blob/main/docs/superpowers/plans/2026-10-30-plan-19a-windows-dev-mode.md).
-2. **Subscription logins in boxes** (`SUBSCRIPTION_LOGIN_CLEARED`). Read Anthropic's current terms on using a Claude subscription through a local proxy.
-   *Recommendation:* launch with API keys only and keep the flag off. Codex and Gemini are API-key only anyway.
+2. ~~**Subscription logins in boxes**~~ **Decided 2026-12-03: boxes use API keys, by design.** It is not a pending terms question: `SUBSCRIPTION_LOGIN_CLEARED` stays off. The planned alternative is a local LLM, hosted on the machine or in a VM depending on how many cores it has (not built yet: box model routes have fixed cloud upstreams today).
    *From:* [saiife #46](https://github.com/HrRobinson/saiife/pull/46) and [box-smoke 50-claude.sh](https://github.com/HrRobinson/saiife/blob/main/scripts/box-smoke.d/50-claude.sh).
 3. **Should the hub go live before saiife-cloud is wired?** `CLOUD_ADMIN_API_URL` is still empty on purpose.
    *Recommendation:* yes, for login and the Pro relay only. First ask Claude to confirm that those paths never call the cloud control plane. Unblocks B1 onward.
@@ -25,7 +24,7 @@ How to read an item: **action** (~minutes). The *Do* line gives the command or c
    *Recommendation:* keep it root-only (`sudo saiife blind …`), document it, and revisit with the Team plan. Do A13 first.
    *From:* [saiife #49](https://github.com/HrRobinson/saiife/pull/49).
 
-Already decided (no action): the 14-day trial is full Pro and starts only from the button (2026-11-30). The free tier limits are accepted (2026-11-30). The RUSTSEC-2026-0620 ignore is time-boxed (2026-11-30). The Linux key route is the helper binary (2026-11-11). Data Shield rulings D1–D12 and D50/D51 are approved (2026-11-18 to 11-20).
+Already decided (no action): the 14-day trial is full Pro and starts only from the button (2026-11-30). The free tier limits are accepted (2026-11-30). The RUSTSEC-2026-0620 ignore is time-boxed (2026-11-30). The Linux key route is the helper binary (2026-11-11). Data Shield rulings D1–D12 and D50/D51 are approved (2026-11-18 to 11-20). Boxes use API keys by design, with a local LLM as the planned option (decision 2, 2026-12-03).
 
 ---
 
@@ -294,9 +293,8 @@ Hub first (B1–B12), then saiife.com (B13–B21). The hub's staging `base_domai
 - [ ] **C16. Decide the `box-model` alias: drop it or keep it** (~2 min). Recommendation: drop it, since no users exist yet.
   From: [docs/boxes-models.md, "Before release"](https://github.com/HrRobinson/saiife/blob/main/docs/boxes-models.md#before-release-todo).
   Unblocks: C19.
-- [ ] **C17. Do the subscription terms check (decision 2)** (~20 min). Only if the terms allow it, flip `SUBSCRIPTION_LOGIN_CLEARED` in a local build and run box-smoke with `SAIIFE_BOX_SMOKE_SUBSCRIPTION=1`.
+- [x] **C17. Subscription terms check: not needed** (decision 2 decided 2026-12-03: API keys by design). `SUBSCRIPTION_LOGIN_CLEARED` stays off.
   From: [#46](https://github.com/HrRobinson/saiife/pull/46).
-  Unblocks: subscription logins (optional at launch).
 - [ ] **C18. Confirm the ScandiNER license** (~15 min).
   Do: read the model's license on Hugging Face. It must allow your use and redistribution of the pins.
   From: [#49](https://github.com/HrRobinson/saiife/pull/49).

@@ -1,0 +1,20 @@
+# Fuzz targets: `<name> <group>`. CI smoke-runs all of them; the nightly
+# job runs group a on even days of the year and group b on odd days.
+ipc_frame        a
+proxy_path       b
+params           a
+gateway_request  b
+wire_frame       a
+wire_seal        b
+wire_pair        a
+json_strict      b
+touch_assertion  a
+policy_project   b
+audit_record     a
+boxproto_delta   b
+mcp_decode       a
+box_connect      b
+broker_masker    a
+guard_eval       b
+shield_sql       a
+org_statement    b

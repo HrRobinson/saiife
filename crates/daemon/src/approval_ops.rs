@@ -220,6 +220,7 @@ pub(crate) async fn create(ctx: &Arc<Ctx>, p: &PendingCall, agent: &str) -> Resu
             headers: p.headers.clone(),
             env: p.stored.env.clone(),
             env_base: p.stored.env_recorded && p.stored.env.is_none(),
+            target: p.target.clone(),
             faithful,
         },
     };
@@ -273,6 +274,7 @@ pub(crate) async fn create_mcp(
             headers: Vec::new(),
             env: p.stored.env.clone(),
             env_base: p.stored.env_recorded && p.stored.env.is_none(),
+            target: None,
             // Step 9 refused a tool name or arguments masking would change
             // (`masked_content`); the project must be unchanged too.
             // A cut display is still compared whole by its SHA-256.
@@ -549,8 +551,13 @@ async fn show(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value {
 /// `v` (the [`item`] or [`brief`] of `r`) with `touch_class` the class a
 /// decision needs now (D8), not only the stored one: `approval.list` and
 /// `approval.show` agree.
-fn with_effective_class(ctx: &Ctx, r: &ApprovalRequest, mut v: Value) -> Value {
-    if let (Some(c), Some(o)) = (effective_class(ctx, r), v.as_object_mut()) {
+fn with_effective_class(ctx: &Ctx, r: &ApprovalRequest, v: Value) -> Value {
+    with_class(effective_class(ctx, r), v)
+}
+
+/// `v` with `touch_class`, when there is a class.
+fn with_class(class: Option<TouchClass>, mut v: Value) -> Value {
+    if let (Some(c), Some(o)) = (class, v.as_object_mut()) {
         o.insert("touch_class".into(), c.name().into());
     }
     v
@@ -571,6 +578,19 @@ pub(crate) fn effective_class(ctx: &Ctx, r: &ApprovalRequest) -> Option<TouchCla
         ApprovalType::Command | ApprovalType::Mcp => None,
     };
     TouchClass::stronger(stored, now)
+}
+
+/// The touch class a REMOTE approval of `r` needs (the phone app or the
+/// browser Workspace): its [`effective_class`], else [`TouchClass::Ask`]
+/// for a plain `ask` connector request (owner decision 2026-12-04), so a
+/// remote approval always has a verified touch. Command and MCP requests
+/// get no fallback. Local decisions and views keep `effective_class`: a
+/// local `saiife approvals approve` of a plain ask needs no touch.
+pub(crate) fn remote_class(ctx: &Ctx, r: &ApprovalRequest) -> Option<TouchClass> {
+    effective_class(ctx, r).or(match r.kind {
+        ApprovalType::Connector => Some(TouchClass::Ask),
+        ApprovalType::Command | ApprovalType::Mcp => None,
+    })
 }
 
 /// The class name of connector request `r` under the current policy.
@@ -877,6 +897,9 @@ async fn apply_decision(
     };
     let action = if approve { "approved" } else { "rejected" };
     let mut rec = decided_record(ctx, &r, action, by);
+    if approve && evidence.is_none() && ctx.mode == crate::ops::Mode::Personal {
+        rec.extra.insert("assurance".into(), WORKFLOW_AID.into());
+    }
     if let Some(w) = workspace {
         rec.extra.insert("workspace".into(), w);
     }
@@ -1031,7 +1054,8 @@ pub(crate) enum ApprovalLookup {
 
 /// `approval.list` from the Workspace: the pending requests the device
 /// owner may decide, each masked and cut short as `approval.list` gives
-/// them, plus `touch_class` (D8). A non-approver gets none; an unavailable
+/// them, plus `touch_class`: the class a remote approval needs
+/// ([`remote_class`], so a plain ask says `ask`). A non-approver gets none; an unavailable
 /// store is `unavailable`.
 pub(crate) async fn list_remote(
     ctx: &Arc<Ctx>,
@@ -1057,7 +1081,7 @@ pub(crate) async fn list_remote(
     Ok(items
         .iter()
         .filter(|r| owner_may_decide(ctx, &owner, owner_user, r).is_ok())
-        .map(|r| with_effective_class(ctx, r, brief(r)))
+        .map(|r| with_class(remote_class(ctx, r), brief(r)))
         .collect())
 }
 
@@ -1676,6 +1700,7 @@ async fn command_create(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value 
     if ctx.approvals.is_err() {
         return unavailable(id, ctx);
     }
+    let touch_class = personal_command_class(ctx, peer).await.map(str::to_string);
     let new = NewRequest {
         uid: peer.uid,
         sid: peer.sid.clone(),
@@ -1692,7 +1717,7 @@ async fn command_create(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value 
         grant_key: Some(crate::grants::hex(&f.key(peer))),
         scope: Some(f.key_project.clone()),
         ask_rule: f.ask(),
-        touch_class: None,
+        touch_class,
         send: SendDisplay::default(),
     };
     match store_new(ctx, new, None, sys.approval.timeout).await {
@@ -1718,6 +1743,33 @@ async fn command_create(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value 
         }
     }
 }
+
+/// The touch class a personal broker's command request needs (first-run
+/// phase 2): a touch on the own user's enrolled key (`egress:external`: no
+/// PIN; the command reaches the real system) when one is enrolled, else
+/// none, and then its approval is a workflow aid, not a boundary
+/// ([`WORKFLOW_AID`]). A touch store that cannot be read, or a lookup that
+/// fails, counts as a key: the touch is required and the approval is
+/// refused visibly, never let through without one (fail closed). Locked
+/// mode: none (its approvers re-authenticate).
+async fn personal_command_class(ctx: &Arc<Ctx>, peer: &PeerCred) -> Option<&'static str> {
+    if ctx.mode != crate::ops::Mode::Personal {
+        return None;
+    }
+    let c = Arc::clone(ctx);
+    let uid = peer.uid;
+    let enrolled = tokio::task::spawn_blocking(move || {
+        c.touch.is_unreadable() || !c.touch.credentials_of(uid).is_empty()
+    })
+    .await
+    // Cannot tell: ask for the touch (an approval then needs one).
+    .unwrap_or(true);
+    enrolled.then_some(TouchClass::EgressExternal.name())
+}
+
+/// What a personal broker's approval without a touch is, on its record and
+/// on the approve screen: any program running as the user could approve.
+pub const WORKFLOW_AID: &str = "workflow aid, not a boundary";
 
 /// Keep the grant of approved command request `r` for `[approval]
 /// grant_ttl`, then move it to `sent` (its record says so). A grant that
@@ -1928,6 +1980,58 @@ async fn finish(ctx: &Arc<Ctx>, r: &ApprovalRequest, to: State, result: Option<V
     }
 }
 
+/// The sealed call `stored` is the one request `r`'s approver signed
+/// (WYSIWYS): the same uid and service, the body hash the touch's action
+/// record bound (`body_sha256`) and the target it showed. The send then
+/// sends only bytes that hash to it, only to that target
+/// (`pipeline::send_approved`), so a body or target changed after the
+/// approval is refused, never sent.
+fn stored_matches(
+    r: &ApprovalRequest,
+    stored: &StoredCall,
+) -> Result<(), (&'static str, &'static str)> {
+    if stored.uid != r.uid {
+        return Err((
+            "stored_request_invalid",
+            "the stored request is another uid's",
+        ));
+    }
+    if r.service.as_deref() != Some(stored.service.as_str()) {
+        return Err((
+            "stored_request_invalid",
+            "the stored request is another service's",
+        ));
+    }
+    if stored.body_sha256 != r.body_sha256 {
+        return Err((
+            "body_changed",
+            "the stored body is not the one the approver was shown",
+        ));
+    }
+    // A display the approver read as the request itself is the sealed
+    // call's: operation, params, headers, project and environment.
+    if r.display_faithful
+        && (r.operation.as_deref() != Some(stored.operation.as_str())
+            || r.params != stored.params
+            || r.headers != stored.headers
+            || r.project != stored.project
+            || r.env != stored.env)
+    {
+        return Err((
+            "stored_request_invalid",
+            "the stored request is not the one the approver was shown",
+        ));
+    }
+    // A shown target is the sealed one; the send then goes only there.
+    if r.target.is_some() && stored.target != r.target {
+        return Err((
+            "target_changed",
+            "the stored target is not the one the approver was shown",
+        ));
+    }
+    Ok(())
+}
+
 /// Send approved request `r` (spec §6.10.1 step 4): only the sealed stored
 /// request, under the policy in force now (decision 2). A stop waits for
 /// it like any connector call.
@@ -1973,14 +2077,8 @@ pub(crate) async fn send(ctx: Arc<Ctx>, r: ApprovalRequest, by: u32) {
         .await;
     };
     drop(exact);
-    if stored.uid != r.uid {
-        return fail(
-            &ctx,
-            &r,
-            "stored_request_invalid",
-            "the stored request is another uid's",
-        )
-        .await;
+    if let Err((rule, why)) = stored_matches(&r, &stored) {
+        return fail(&ctx, &r, rule, why).await;
     }
     let (g, env_name, groups) = match send_env(
         &ctx,
@@ -2495,9 +2593,86 @@ mod tests {
             body_sha256: body_sha256.map(str::to_string),
             amount: None,
             headers: vec![],
+            target: None,
             touch_class: None,
             stored,
         }
+    }
+
+    /// WYSIWYS at send: the sealed call is sent only when its body hash is
+    /// the one the approval's action record bound (and its uid and
+    /// service are the request's). A body changed after the touch is
+    /// refused as `body_changed`.
+    #[test]
+    fn send_binds_the_signed_body_hash() {
+        let sha = "ab".repeat(32);
+        let p = pending(Some("{}"), Some(&sha));
+        let mut r: ApprovalRequest = serde_json::from_value(json!({
+            "id": 1, "created": "c", "expires": "e", "uid": 1000, "user": "u",
+            "session": null, "agent": "a", "project": "/p", "type": "connector",
+            "service": "s3_ask", "operation": "s3.put_object", "capability": null,
+            "params": {}, "input": null, "grant_key": null, "state": "approved",
+            "request_sealed": null, "decided_by": null, "note": null,
+            "body_display": "{}", "body_sha256": sha,
+        }))
+        .unwrap();
+        assert_eq!(stored_matches(&r, &p.stored), Ok(()));
+        // The touch signed this hash (its action record's `body_sha256`).
+        let rec = crate::approvals::action_record(
+            &r,
+            saiife_touch::TouchClass::Deploy,
+            [0; 16],
+            [0; 32],
+            0,
+        );
+        assert_eq!(rec.fields["body_sha256"], sha);
+        // A changed body: the sealed call's hash differs from the signed one.
+        let mut changed = p.stored.clone();
+        changed.body_sha256 = Some("cd".repeat(32));
+        assert_eq!(stored_matches(&r, &changed).unwrap_err().0, "body_changed");
+        changed.body_sha256 = None;
+        assert_eq!(stored_matches(&r, &changed).unwrap_err().0, "body_changed");
+        let mut other = p.stored.clone();
+        other.service = "other".into();
+        assert_eq!(
+            stored_matches(&r, &other).unwrap_err().0,
+            "stored_request_invalid"
+        );
+        other = p.stored.clone();
+        other.uid = 1001;
+        assert_eq!(
+            stored_matches(&r, &other).unwrap_err().0,
+            "stored_request_invalid"
+        );
+        // A faithful display is the sealed call itself.
+        r.display_faithful = true;
+        r.params = p.stored.params.clone();
+        assert_eq!(stored_matches(&r, &p.stored), Ok(()));
+        let mut edited = p.stored.clone();
+        edited.params.insert("key".into(), "other.png".into());
+        assert_eq!(
+            stored_matches(&r, &edited).unwrap_err().0,
+            "stored_request_invalid"
+        );
+        edited = p.stored.clone();
+        edited.headers.push(("x-a".into(), "1".into()));
+        assert_eq!(
+            stored_matches(&r, &edited).unwrap_err().0,
+            "stored_request_invalid"
+        );
+        // The shown target is the sealed one.
+        let t = "PUT https://reports.s3.eu-west-1.amazonaws.com/{key}";
+        r.target = Some(t.into());
+        let mut sealed = p.stored.clone();
+        sealed.target = Some(t.into());
+        assert_eq!(stored_matches(&r, &sealed), Ok(()));
+        sealed.target = Some("PUT https://evil.example/{key}".into());
+        assert_eq!(stored_matches(&r, &sealed).unwrap_err().0, "target_changed");
+        sealed.target = None;
+        assert_eq!(stored_matches(&r, &sealed).unwrap_err().0, "target_changed");
+        r.target = None;
+        r.body_sha256 = None;
+        assert_eq!(stored_matches(&r, &p.stored).unwrap_err().0, "body_changed");
     }
 
     /// The stored class is the stronger of the broker's and the daemon's;
@@ -3054,6 +3229,7 @@ pub(crate) mod touch_tests {
             body_sha256: None,
             amount: None,
             headers: vec![],
+            target: None,
             // The daemon classifies alone here (the broker's class is
             // tested in `connector_create_sets_the_class`).
             touch_class: None,
@@ -3566,6 +3742,61 @@ pub(crate) mod touch_tests {
         assert!(rec[0].get("touch").is_none(), "{}", rec[0]);
     }
 
+    /// Owner decision 2026-12-04: a remote approval of a plain ask needs a
+    /// touch of class `ask`, but a local `saiife approvals approve` stays
+    /// touch-free: no touch is begun, none is asked for, none is recorded.
+    #[tokio::test]
+    async fn local_approve_of_a_plain_ask_needs_no_touch() {
+        let w = personal(MARKED);
+        let rid = ask(&w, "a", "objects:read").await;
+        let r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(
+            remote_class(&w.ctx, &r),
+            Some(saiife_touch::TouchClass::Ask)
+        );
+        let v = begin(&w.ctx, OWN, rid).await;
+        assert_eq!(v["error"], "bad_request", "{v}");
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["state"], "approved", "{v}");
+        let rec = approval_records(&w, rid, "approved");
+        assert_eq!(rec.len(), 1);
+        assert!(rec[0].get("touch").is_none(), "{}", rec[0]);
+    }
+
+    /// `effective_class` (the local list, show and decision) is unchanged
+    /// for a plain ask: none. Only `remote_class` falls back to `ask`, and
+    /// only for a connector request; a marked class always wins.
+    #[tokio::test]
+    async fn effective_class_of_a_plain_ask_is_unchanged() {
+        use saiife_touch::TouchClass as C;
+        let w = personal(MARKED);
+        let rid = ask(&w, "a", "objects:read").await;
+        let mut r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(effective_class(&w.ctx, &r), None);
+        let s = op(&w.ctx, OWN, OP_APPROVAL_SHOW, json!({"request": rid})).await;
+        assert!(s["item"].get("touch_class").is_none(), "{s}");
+        let l = op(&w.ctx, OWN, OP_APPROVAL_LIST, json!({})).await;
+        let it = l["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == rid)
+            .unwrap()
+            .clone();
+        assert!(it.get("touch_class").is_none(), "{l}");
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
+        // A marked request keeps its class remotely too.
+        let marked = ask(&w, "b", "objects:write").await;
+        let m = w.ctx.approvals.as_ref().unwrap().get(marked).unwrap();
+        assert_eq!(remote_class(&w.ctx, &m), Some(C::Deploy));
+        // Commands and MCP calls are not connector asks: no fallback.
+        r.kind = ApprovalType::Command;
+        assert_eq!(remote_class(&w.ctx, &r), None);
+        r.kind = ApprovalType::Mcp;
+        assert_eq!(remote_class(&w.ctx, &r), None);
+    }
+
     /// A stored class this version cannot read is the strictest, never none.
     #[tokio::test]
     async fn unreadable_stored_class_is_deploy() {
@@ -3713,6 +3944,8 @@ pub(crate) mod touch_tests {
             state: saiife_wire::device::DeviceState::Active,
             added_at: 0,
             touch_credentials: Vec::new(),
+            read_key: None,
+            touch_key: None,
         }
     }
 
@@ -3838,5 +4071,89 @@ pub(crate) mod touch_tests {
         let mut w = remote("deny");
         Arc::get_mut(&mut w.ctx).unwrap().approvals = Err("gone".into());
         assert!(list_remote(&w.ctx, 4545, "carl").await.is_err());
+    }
+
+    /// A personal broker policy that asks for `core.git/force-push`.
+    const ASK_FORCE_PUSH: &str = "version = 2\n[guard]\nask = [\"core.git/force-push\"]\n";
+
+    /// `approval.create` by `OWN` for `git push --force origin main` in
+    /// `/w/sub` (project root `/w`), as the developer hook sends it.
+    async fn create_command(w: &World) -> u64 {
+        use sha2::Digest;
+        let cmd = "git push --force origin main";
+        let raw: [u8; 32] = sha2::Sha256::digest(cmd.as_bytes()).into();
+        let v = op(
+            &w.ctx,
+            OWN,
+            OP_APPROVAL_CREATE,
+            json!({
+                "rec": {"agent": "claude", "project": "/w/sub", "tool": "Bash",
+                        "input": cmd, "pack": "core.git", "rule_id": "force-push"},
+                "raw_sha256": crate::grants::hex(&raw),
+                "project": "/w",
+            }),
+        )
+        .await;
+        assert_eq!(v["ok"], true, "{v}");
+        v["request"].as_u64().unwrap()
+    }
+
+    /// First-run phase 2: with a key enrolled, a personal command request
+    /// needs a touch on it (no PIN); the touch approves it.
+    #[tokio::test]
+    async fn personal_command_with_key_needs_touch() {
+        let w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(r.touch_class.as_deref(), Some("egress:external"));
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(refused_rule(&v), "touch_unavailable");
+        assert_eq!(state(&w, rid), State::Pending);
+        let tr = treq(&begin(&w.ctx, OWN, rid).await);
+        assert!(!tr.uv);
+        let asr = w.soft.request(&tr).unwrap();
+        let v = decide_with(&w.ctx, OWN, rid, "approve", Some(&asr)).await;
+        assert_eq!(v["ok"], true, "{v}");
+        let rec = approval_records(&w, rid, "approved").remove(0);
+        assert!(rec.get("assurance").is_none(), "{rec}");
+    }
+
+    /// Without a key the approval goes through and its record says it is a
+    /// workflow aid, not a boundary. Locked mode never gets the label.
+    #[tokio::test]
+    async fn personal_approval_without_touch_is_labelled() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_command(&w).await;
+        let r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(r.touch_class, None);
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(v["ok"], true, "{v}");
+        let rec = approval_records(&w, rid, "approved").remove(0);
+        assert_eq!(rec["assurance"], WORKFLOW_AID, "{rec}");
+        // A rejection lets nothing through: no label.
+        let rid = create_command(&w).await;
+        decide_with(&w.ctx, OWN, rid, "reject", None).await;
+        let rec = approval_records(&w, rid, "rejected").remove(0);
+        assert!(rec.get("assurance").is_none(), "{rec}");
+    }
+
+    /// An unreadable touch store is never "no key": the personal command
+    /// request needs the touch, and an approval without one is refused.
+    #[tokio::test]
+    async fn personal_unreadable_touch_store_requires_the_touch() {
+        let mut w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let td = tempfile::tempdir().unwrap();
+        let _ = crate::touch::TouchState::open(td.path());
+        std::fs::write(td.path().join("state/touch/credentials.json"), "{").unwrap();
+        let (bad, why) = crate::touch::TouchState::open(td.path());
+        assert!(why.is_some() && bad.is_unreadable());
+        Arc::get_mut(&mut w.ctx).unwrap().touch = Arc::new(bad);
+        let rid = create_command(&w).await;
+        let r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(r.touch_class.as_deref(), Some("egress:external"));
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(refused_rule(&v), "touch_unavailable");
+        assert_eq!(state(&w, rid), State::Pending);
+        assert!(approval_records(&w, rid, "approved").is_empty());
     }
 }

@@ -4,14 +4,39 @@
 //! 0") and the planner's self-checks. Error classes only: no rusqlite error
 //! text is ever kept (it can quote data).
 //!
+//! Plan 49 R49-4: a method with a `LIMIT` N is fetched with N + 1 (the
+//! literal or the bound row count, rewritten in the AST for the fetch
+//! only); the extra row is dropped before anything reads the result, and
+//! `total_rows` counts with N. When the extra row equals row N on every
+//! `ORDER BY` output, [`ResultSet::tie_at_cut`] says so and the answer gets
+//! [`tie_note`].
+//!
+//! Plan 50 R50-4: before the method runs, each of [`Validated::scalars`]
+//! runs on its own (the scalar null guard, under the same caps and step
+//! budget). A scalar that is NULL (an aggregate over no rows) is
+//! `empty_result` with no `empty_for`, never a comparison that silently
+//! counts 0. Checks run through the same path, so they get the guard too.
+//! `[NOT] EXISTS` and the `LEFT JOIN … IS NULL` anti-join need nothing of
+//! their own here: they run as the method's SQL, and the snapshot's FK
+//! indexes ([`crate::dataset::snapshot_index_columns`]) make each probe a
+//! `SEARCH`.
+//!
+//! Plan 49 R49-2: a phrase parameter binds as [`like_contains`] (`%…%`,
+//! its `\`, `%` and `_` escaped) into the validator's `LIKE :pN ESCAPE
+//! '\'`.
+//!
 //! `PRAGMA hard_heap_limit` is process-wide in SQLite: the calculator process
 //! runs one job.
 
-use crate::schema::{rows_band, Bound, Param};
-use crate::sql::{split_placeholder, EntityFilter, ErrorClass, Suffix, Validated, ValidatedCheck};
+use crate::schema::{rows_band, Bound, Lang, Param};
+use crate::sql::{
+    limit_value, split_placeholder, Balance, EntityFilter, ErrorClass, ScalarSub, Suffix,
+    Validated, ValidatedCheck,
+};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, ErrorCode, Statement};
 use serde::{Deserialize, Serialize};
+use sqlparser::ast::{Expr, LimitClause, Value as SqlValue};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -55,6 +80,29 @@ pub struct ResultSet {
     pub ms: u64,
     /// `rows_band` of the total.
     pub row_band: String,
+    /// R49-4: the method's `LIMIT` cut the list at row `n` (1-based, the
+    /// last row kept) and the next row ties with it on every `ORDER BY`
+    /// output. `None` when no such cut happened (no `LIMIT`, fewer rows, a
+    /// cut by the list cap, or no tie).
+    #[serde(default)]
+    pub tie_at_cut: Option<u64>,
+}
+
+/// R49-4, verbatim: the note after a checked answer whose list the
+/// method's `LIMIT` cut between two tied rows; `<n>` is the row number.
+pub const TIE_NOTE_EN: &str =
+    "(the next row ties with row <n>; the method's order cut the list here)";
+pub const TIE_NOTE_DA: &str =
+    "(næste række står lige med række <n>; metodens rækkefølge skar listen her)";
+
+/// The tie note for `r` in `lang`, or `None` when the cut has no tie.
+pub fn tie_note(r: &ResultSet, lang: Lang) -> Option<String> {
+    let n = r.tie_at_cut?;
+    let t = match lang {
+        Lang::En => TIE_NOTE_EN,
+        Lang::Da => TIE_NOTE_DA,
+    };
+    Some(t.replace("<n>", &n.to_string()))
 }
 
 /// A refusal. `empty_for` names the entity parameter for `empty_for_key`
@@ -238,13 +286,29 @@ fn run_one(
     for f in &v.entity_filters {
         existence_check(conn, f, v.count_only, ctx)?;
     }
+    // R50-4: a scalar over no rows (NULL) refuses before the method runs.
+    for s in &v.scalars {
+        scalar_guard(conn, s, ctx)?;
+    }
+    // R51-4: a NULL amount in a balance's columns is "unknown", never 0.
+    if let Some(b) = &v.balance {
+        balance_guard(conn, b, ctx)?;
+    }
     let started = Instant::now();
-    let mut stmt = conn.prepare(&v.sql).map_err(|e| ctx.map_err(&e))?;
+    // R49-4: N + 1 for the fetch only; `v.sql` (with N) is the count's.
+    let limit = limit_value(v, ctx.params).map_err(|e| class(e.class))?;
+    let fetch_sql = match limit {
+        Some(n) => fetch_one_more(v, n)?,
+        None => v.sql.clone(),
+    };
+    let mut stmt = conn.prepare(&fetch_sql).map_err(|e| ctx.map_err(&e))?;
     bind_all(&mut stmt, ctx.params)?;
     let columns: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
     let ncols = columns.len();
     let mut rows: Vec<Vec<CellValue>> = Vec::new();
     let mut truncated = false;
+    // The row after the method's N: read for the tie check, never kept.
+    let mut extra: Option<Vec<CellValue>> = None;
     {
         let mut q = stmt.raw_query();
         loop {
@@ -253,28 +317,30 @@ fn run_one(
                 Ok(None) => break,
                 Err(e) => return Err(ctx.map_err(&e)),
             };
+            if limit.is_some_and(|n| rows.len() as u64 >= n) {
+                extra = Some(read_row(row, ncols, ctx)?);
+                break;
+            }
             if rows.len() >= caps.list_cap as usize {
                 truncated = true;
                 break;
             }
-            let mut cells = Vec::with_capacity(ncols);
-            for i in 0..ncols {
-                let c = match row.get_ref(i).map_err(|e| ctx.map_err(&e))? {
-                    ValueRef::Null => CellValue::Null,
-                    ValueRef::Integer(n) => CellValue::Int(n),
-                    ValueRef::Real(r) => CellValue::Real(r),
-                    ValueRef::Text(t) => match std::str::from_utf8(t) {
-                        Ok(s) => CellValue::Text(s.to_string()),
-                        Err(_) => return Err(class(ErrorClass::RuntimeError)),
-                    },
-                    ValueRef::Blob(_) => return Err(class(ErrorClass::RuntimeError)),
-                };
-                cells.push(c);
-            }
-            rows.push(cells);
+            rows.push(read_row(row, ncols, ctx)?);
         }
     }
     drop(stmt);
+    let tie_at_cut = match (&extra, rows.last()) {
+        (Some(x), Some(last))
+            if !v.order_outputs.is_empty()
+                && v.order_outputs
+                    .iter()
+                    .all(|&i| x.get(i).is_some() && x.get(i) == last.get(i)) =>
+        {
+            Some(rows.len() as u64)
+        }
+        _ => None,
+    };
+    drop(extra);
     let total_rows = if truncated {
         let sql = format!("SELECT COUNT(*) FROM ({})", v.sql);
         let mut st = conn.prepare(&sql).map_err(|e| ctx.map_err(&e))?;
@@ -308,7 +374,99 @@ fn run_one(
         total_rows,
         ms: started.elapsed().as_millis() as u64,
         row_band: band,
+        tie_at_cut,
     })
+}
+
+/// One result row as cells.
+fn read_row(
+    row: &rusqlite::Row<'_>,
+    ncols: usize,
+    ctx: &Ctx<'_>,
+) -> Result<Vec<CellValue>, CalcFailure> {
+    let mut cells = Vec::with_capacity(ncols);
+    for i in 0..ncols {
+        let c = match row.get_ref(i).map_err(|e| ctx.map_err(&e))? {
+            ValueRef::Null => CellValue::Null,
+            ValueRef::Integer(n) => CellValue::Int(n),
+            ValueRef::Real(r) => CellValue::Real(r),
+            ValueRef::Text(t) => match std::str::from_utf8(t) {
+                Ok(s) => CellValue::Text(s.to_string()),
+                Err(_) => return Err(class(ErrorClass::RuntimeError)),
+            },
+            ValueRef::Blob(_) => return Err(class(ErrorClass::RuntimeError)),
+        };
+        cells.push(c);
+    }
+    Ok(cells)
+}
+
+/// R49-4: the method's SQL with its outermost `LIMIT` set to `n + 1`
+/// literally, rendered from the validated AST (never from text). A method
+/// whose AST has no such `LIMIT` is a `runtime_error`.
+fn fetch_one_more(v: &Validated, n: u64) -> Result<String, CalcFailure> {
+    let mut q = v.ast.clone();
+    let Some(LimitClause::LimitOffset {
+        limit: Some(e),
+        offset: None,
+        ..
+    }) = &mut q.limit_clause
+    else {
+        return Err(class(ErrorClass::RuntimeError));
+    };
+    let m = n
+        .checked_add(1)
+        .ok_or_else(|| class(ErrorClass::RuntimeError))?;
+    *e = Expr::value(SqlValue::Number(m.to_string(), false));
+    Ok(q.to_string())
+}
+
+/// R50-4: runs one scalar sub-query on its own, under the same caps (the
+/// progress handler is the connection's). Its standalone SQL may carry the
+/// method's whole `WITH`, so every placeholder in it is bound, also one that
+/// only a CTE the scalar does not read uses. One row with one cell, or a
+/// `runtime_error`; a NULL cell (an aggregate over no rows) is
+/// `empty_result` with no `empty_for`: the comparison would be NULL and the
+/// method would print a silent 0. A `COUNT` is never NULL.
+fn scalar_guard(conn: &Connection, s: &ScalarSub, ctx: &Ctx<'_>) -> Result<(), CalcFailure> {
+    let mut stmt = conn.prepare(&s.sql).map_err(|e| ctx.map_err(&e))?;
+    if stmt.column_count() != 1 {
+        return Err(class(ErrorClass::RuntimeError));
+    }
+    bind_all(&mut stmt, ctx.params)?;
+    let mut q = stmt.raw_query();
+    let null = match q.next() {
+        Ok(Some(r)) => matches!(r.get_ref(0).map_err(|e| ctx.map_err(&e))?, ValueRef::Null),
+        Ok(None) => return Err(class(ErrorClass::RuntimeError)),
+        Err(e) => return Err(ctx.map_err(&e)),
+    };
+    match q.next() {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(class(ErrorClass::RuntimeError)),
+        Err(e) => return Err(ctx.map_err(&e)),
+    }
+    if null {
+        return Err(class(ErrorClass::EmptyResult));
+    }
+    Ok(())
+}
+
+/// R51-4: saiife's own two NULL guards of a balance, built by the validator
+/// from the schema (no parameters), run under the connection's caps. Any row
+/// means a NULL amount in the parent's or the child's summed column: the
+/// balance would treat it as "paid 0", so the method is `check_failed` with
+/// no `empty_for`. Over-strict by design (any NULL in the column refuses).
+fn balance_guard(conn: &Connection, b: &Balance, ctx: &Ctx<'_>) -> Result<(), CalcFailure> {
+    for sql in &b.guards {
+        let mut stmt = conn.prepare(sql).map_err(|e| ctx.map_err(&e))?;
+        let mut q = stmt.raw_query();
+        match q.next() {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(class(ErrorClass::CheckFailed)),
+            Err(e) => return Err(ctx.map_err(&e)),
+        }
+    }
+    Ok(())
 }
 
 fn quote(id: &str) -> String {
@@ -353,6 +511,23 @@ fn single_key(params: &[Param], name: &str) -> Result<i64, CalcFailure> {
     }
 }
 
+/// R49-2: the `LIKE` pattern of a phrase: `%` + the phrase with each `\`,
+/// `%` and `_` escaped by `\` + `%` (the validator renders `ESCAPE '\'`),
+/// so the user's wildcards match literally. Case: SQLite's `LIKE` folds
+/// a–z only (the preview says so).
+pub fn like_contains(phrase: &str) -> String {
+    let mut out = String::with_capacity(phrase.len() + 2);
+    out.push('%');
+    for c in phrase.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
 fn bound_value(b: &Bound, sfx: Suffix) -> Option<Value> {
     Some(match (b, sfx) {
         (Bound::Keys(k), Suffix::None) if k.len() == 1 => Value::Integer(k[0]),
@@ -361,6 +536,7 @@ fn bound_value(b: &Bound, sfx: Suffix) -> Option<Value> {
         }
         (Bound::Integer(i), Suffix::None) => Value::Integer(*i),
         (Bound::Date(s) | Bound::Text(s), Suffix::None) => Value::Text(s.clone()),
+        (Bound::Phrase(s), Suffix::None) => Value::Text(like_contains(s)),
         (Bound::DateRange(from, _), Suffix::From) => Value::Text(from.clone()),
         (Bound::DateRange(_, to), Suffix::To) => Value::Text(to.clone()),
         _ => return None,

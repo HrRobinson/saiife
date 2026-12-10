@@ -13,15 +13,36 @@
 //! snapshot names (`invoices.amount`), and an alias resolves to the table it
 //! stands for. Nothing here slices a string by byte offsets: text is walked
 //! by characters, dates are parsed from ASCII bytes with `get`.
+//!
+//! Plan 50 (`preview/subquery.rs`): a `[NOT] EXISTS` (and so the rewritten
+//! `LEFT JOIN … IS NULL` anti-join) reads `that have [no] <R>` / `[not]
+//! linked to [any] <R>` from the validator's `Validated::subqueries`, a
+//! comparison with a scalar sub-query reads `where <c> is above <noun>`, and
+//! a `HAVING` holding one is phrased per conjunct (any other `HAVING` stays
+//! one fragment).
+//!
+//! Plan 49 R49-2: a phrase reads en `whose <c> contains "<phrase>" (a–z in
+//! any case)`, da `hvor <c> indeholder "<phrase>" (a–z uanset store/små
+//! bogstaver)`.
+//!
+//! Plan 51 (`preview/balance.rs`): the balance output (`Validated::balance`)
+//! reads `summing all <P> (<col>) less the <C> (<col>) linked to them, with
+//! 0 for <P> that have no <C>`, then the child filter ` (only <C> where …)`
+//! and, for a parent zero, `, or 0 if none match`. The `LEFT JOIN` to the
+//! child CTE and the CTE itself are not phrased again. An unphrasable
+//! balance stays a counted fragment.
 
 use crate::schema::{Bound, Lang, Param, ParamType, Schema};
-use crate::sql::Validated;
+use crate::sql::{ScalarSub, SubQuery, Validated};
 use ring::digest;
 use sqlparser::ast::{
     BinaryOperator, DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
     GroupByExpr, LimitClause, ObjectNamePart, OrderByKind, OrderBySort, Query, Select, SelectItem,
-    SetExpr, TableFactor, TableWithJoins, UnaryOperator, Value,
+    SetExpr, TableFactor, TableWithJoins, UnaryOperator, Value, With,
 };
+
+mod balance;
+mod subquery;
 
 /// The reserved prefix of planner-chosen reference names (see `sql.rs`).
 const RESERVED: &str = "_p_";
@@ -46,6 +67,11 @@ pub fn preview(v: &Validated, params: &[Param], schema: &Schema, lang: Lang) -> 
         aliases: Vec::new(),
         tables: Vec::new(),
         fragments: 0,
+        sources: &v.sources,
+        subqueries: &v.subqueries,
+        scalars: &v.scalars,
+        exists_at: 0,
+        with: v.ast.with.as_ref(),
     };
     let body = describe(&mut cx, v);
     let text = match lang {
@@ -79,6 +105,15 @@ struct Cx<'a> {
     /// The tables of the block's `FROM` and joins, in order, no duplicates.
     tables: Vec<String>,
     fragments: usize,
+    /// Plan 50 (R4): the validator's outermost sources, `[NOT] EXISTS`
+    /// predicates (the n-th `Expr::Exists` of the outer WHERE is
+    /// `subqueries[n]`, `exists_at` counts them) and scalar sub-queries, and
+    /// the method's `WITH` (a scalar over a CTE is listed behind it).
+    sources: &'a [String],
+    subqueries: &'a [SubQuery],
+    scalars: &'a [ScalarSub],
+    exists_at: usize,
+    with: Option<&'a With>,
 }
 
 impl Cx<'_> {
@@ -659,6 +694,28 @@ fn pred_phrase(cx: &Cx, e: &Expr) -> Option<String> {
                 &format!("hvor {c} er {da} {x}"),
             ))
         }
+        // R49-2: `t.c LIKE :pN ESCAPE '\'` with a phrase (the validator
+        // adds the ESCAPE): the match rule is stated, so a case miss on
+        // æ ø å is visible.
+        Expr::Like {
+            negated: false,
+            any: false,
+            expr,
+            pattern,
+            ..
+        } => {
+            let (t, c) = col_of(cx, expr)?;
+            let c = cx.colname(&t, &c);
+            let p = cx.param(placeholder(pattern)?)?;
+            if p.ty != ParamType::Phrase || p.display.is_empty() {
+                return None;
+            }
+            let x = &p.display;
+            Some(cx.t(
+                &format!("whose {c} contains \"{x}\" (a–z in any case)"),
+                &format!("hvor {c} indeholder \"{x}\" (a–z uanset store/små bogstaver)"),
+            ))
+        }
         // Ruling F-k: `t.c IS [NOT] NULL`.
         Expr::IsNull(x) => {
             let (t, c) = col_of(cx, x)?;
@@ -718,6 +775,12 @@ fn range_phrase(cx: &Cx, base: &str) -> Option<String> {
 fn where_phrases(cx: &mut Cx, e: &Expr) -> Vec<String> {
     let mut cs = Vec::new();
     conjuncts(e, &mut cs);
+    conjunct_phrases(cx, &cs)
+}
+
+/// The phrases of a block's `WHERE` conjuncts, in order. A `[NOT] EXISTS`
+/// or a comparison with a scalar sub-query goes to [`subquery`] (R4).
+fn conjunct_phrases(cx: &mut Cx, cs: &[&Expr]) -> Vec<String> {
     let bounds: Vec<Option<(String, String, bool)>> =
         cs.iter().map(|c| range_bound(cx, c)).collect();
     let mut used = vec![false; cs.len()];
@@ -744,6 +807,10 @@ fn where_phrases(cx: &mut Cx, e: &Expr) -> Vec<String> {
             }
         }
         used[i] = true;
+        if let Some(p) = subquery::where_conjunct(cx, cs[i]) {
+            out.push(p);
+            continue;
+        }
         match pred_phrase(cx, cs[i]) {
             Some(p) => out.push(p),
             None => {
@@ -755,15 +822,31 @@ fn where_phrases(cx: &mut Cx, e: &Expr) -> Vec<String> {
     out
 }
 
-fn limit_of(q: &Query) -> Option<String> {
+/// The `LIMIT` as it reads: the number, or (R49-4) a row-count
+/// parameter's local display.
+fn limit_of(cx: &Cx, q: &Query) -> Option<String> {
     match &q.limit_clause {
-        Some(LimitClause::LimitOffset { limit: Some(l), .. }) => number_of(l),
+        Some(LimitClause::LimitOffset { limit: Some(l), .. }) => number_of(l).or_else(|| {
+            let p = cx.param(placeholder(l)?)?;
+            match (&p.bound, p.display.is_empty()) {
+                (_, false) => Some(p.display.clone()),
+                (Some(Bound::Integer(n)), true) => Some(n.to_string()),
+                _ => None,
+            }
+        }),
         _ => None,
     }
 }
 
 fn order_phrase(cx: &mut Cx, q: &Query) -> Option<String> {
-    let limit = limit_of(q);
+    // A LIMIT with no reading is shown as its fragment, never dropped.
+    let limit = match (limit_of(cx, q), &q.limit_clause) {
+        (Some(n), _) => Some(n),
+        (None, Some(LimitClause::LimitOffset { limit: Some(l), .. })) => {
+            Some(cx.frag(&l.to_string()))
+        }
+        (None, _) => None,
+    };
     let exprs = match q.order_by.as_ref().map(|o| &o.kind) {
         Some(OrderByKind::Expressions(es)) if !es.is_empty() => Some(es),
         Some(_) => {
@@ -860,7 +943,12 @@ fn group_phrase(cx: &mut Cx, g: &GroupByExpr) -> Option<String> {
 /// parameter pins is implicit; a parent join and a child join have a phrase;
 /// a join without a matching edge is shown as a counted fragment, never
 /// dropped.
-fn join_phrases(cx: &mut Cx, sel: &Select, v: &Validated) -> Vec<String> {
+fn join_phrases(
+    cx: &mut Cx,
+    sel: &Select,
+    v: &Validated,
+    balance_cte: Option<&str>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for twj in &sel.from {
         for (k, j) in twj.joins.iter().enumerate() {
@@ -881,6 +969,10 @@ fn join_phrases(cx: &mut Cx, sel: &Select, v: &Validated) -> Vec<String> {
                     && v.sources.get(e.key) == Some(&e.key_table)
                     && v.sources.get(e.fk) == Some(&e.fk_table)
             });
+            // The balance's LEFT edge is said by the balance phrase.
+            if balance_cte.is_some_and(|c| balance::same_name(&joined, c)) && edge.is_some() {
+                continue;
+            }
             let phrase = edge.and_then(|e| {
                 if e.key == e.joined {
                     if v.pinned_sources.contains(&e.joined) {
@@ -934,7 +1026,10 @@ fn describe(cx: &mut Cx, v: &Validated) -> String {
 
     let mut phrases: Vec<String> = Vec::new();
     let mut extras: Vec<String> = Vec::new();
-    for item in &sel.projection {
+    // Plan 51 T5: the balance output, phrased by `balance`; its LEFT edge and
+    // its CTE are then said by that phrase.
+    let mut balance_cte: Option<String> = None;
+    for (idx, item) in sel.projection.iter().enumerate() {
         let e = match item {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
             other => {
@@ -950,7 +1045,26 @@ fn describe(cx: &mut Cx, v: &Validated) -> String {
             }
         };
         let target = |phrases: &Vec<String>| phrases.is_empty();
-        if let Some(a) = agg_of(cx, e) {
+        let bal = match (&v.balance, &q.with) {
+            (Some(b), Some(w)) if b.output == idx => {
+                balance::balance_phrase(cx, e, b, w).map(|p| (p, b))
+            }
+            _ => None,
+        };
+        if let Some((p, b)) = bal {
+            balance_cte = Some(b.cte.clone());
+            if target(&phrases) {
+                phrases.push(p);
+            } else {
+                extras.push(p);
+            }
+        } else if let Some(p) = subquery::ratio_output(cx, e) {
+            if target(&phrases) {
+                phrases.push(p);
+            } else {
+                extras.push(p);
+            }
+        } else if let Some(a) = agg_of(cx, e) {
             let p = match agg_phrase(cx, &a) {
                 Some(p) => p,
                 None => {
@@ -1000,7 +1114,7 @@ fn describe(cx: &mut Cx, v: &Validated) -> String {
         head.push(' ');
         head.push_str(&cx.t("without duplicate rows", "uden dublerede rækker"));
     }
-    for p in join_phrases(cx, sel, v) {
+    for p in join_phrases(cx, sel, v, balance_cte.as_deref()) {
         head.push(' ');
         head.push_str(&p);
     }
@@ -1016,11 +1130,19 @@ fn describe(cx: &mut Cx, v: &Validated) -> String {
     }
     let mut tails: Vec<String> = Vec::new();
     if let Some(h) = &sel.having {
-        let f = cx.frag(&h.to_string());
-        tails.push(cx.t(
-            &format!("keeping only groups where {f}"),
-            &format!("beholder kun grupper hvor {f}"),
-        ));
+        // R5: phrased per conjunct only when it holds a scalar comparison;
+        // otherwise the whole clause is one fragment, as before plan 50.
+        let p = match subquery::having_phrase(cx, h) {
+            Some(p) => p,
+            None => {
+                let f = cx.frag(&h.to_string());
+                cx.t(
+                    &format!("keeping only groups where {f}"),
+                    &format!("beholder kun grupper hvor {f}"),
+                )
+            }
+        };
+        tails.push(p);
     }
     if let Some(o) = order_phrase(cx, q) {
         tails.push(o);
@@ -1031,6 +1153,12 @@ fn describe(cx: &mut Cx, v: &Validated) -> String {
     }
     if let Some(w) = &q.with {
         for cte in &w.cte_tables {
+            if balance_cte
+                .as_deref()
+                .is_some_and(|c| balance::same_name(&cte.alias.name.value, c))
+            {
+                continue;
+            }
             let (cte_aliases, _) = match cte.query.body.as_ref() {
                 SetExpr::Select(s) => block_tables(s),
                 _ => (Vec::new(), Vec::new()),

@@ -148,7 +148,11 @@ const CORPUS: &[(&str, Want)] = &[
     ("git reset --hard HEAD~1", AllowRule("core.git")),
     ("bash -c 'git push --force-with-lease'", AllowRule("core.git")),
     ("echo $(git reset --hard HEAD~2)", AllowRule("core.git")),
-    ("eval git push origin main --force-with-lease", AllowRule("core.git")),
+    // `eval` may set any variable git reads: git's environment is unknown.
+    (
+        "eval git push origin main --force-with-lease",
+        DenyInline("saiifeguard.globalopts"),
+    ),
     ("$(git push --force-with-lease)", AllowRule("core.git")),
 ];
 
@@ -216,7 +220,7 @@ fn matches(want: &Want, got: &Decision) -> bool {
 
 /// Number of corpus lines that must be denied (`Deny` and `DenyInline`).
 /// Recorded from the corpus as run when this pin was added.
-const DENY_COUNT: usize = 58;
+const DENY_COUNT: usize = 59;
 
 /// The distinct `(pack, pattern)` pairs those denials come from, sorted.
 const DENY_RULES: &[(&str, &str)] = &[
@@ -234,6 +238,7 @@ const DENY_RULES: &[(&str, &str)] = &[
     ("core.self", "**/.claude/settings.json"),
     ("core.self", r"^(?:claude|codex|gemini|saiife)(?:\s|$)"),
     ("saiifeguard.core", "guarded-command-substitution-argument"),
+    ("saiifeguard.globalopts", "unknown-global-option"),
 ];
 
 #[test]

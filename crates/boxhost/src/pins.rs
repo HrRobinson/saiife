@@ -20,7 +20,12 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Lowercase hex SHA-256 of a file, read in 1 MiB pieces.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut f = std::fs::File::open(path)?;
+    sha256_fd(&std::fs::File::open(path)?)
+}
+
+/// Lowercase hex SHA-256 of an open file, from its current offset.
+pub fn sha256_fd(f: &std::fs::File) -> io::Result<String> {
+    let mut f = f;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = vec![0u8; 1 << 20];
     loop {

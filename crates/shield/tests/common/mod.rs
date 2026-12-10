@@ -86,6 +86,7 @@ pub fn schema() -> Schema {
             },
         ],
         joins: vec![],
+        row_keys: vec![],
     }
 }
 
@@ -111,6 +112,7 @@ pub fn entity_named(name: &str, key: i64) -> Param {
         },
         bound: Some(Bound::Keys(vec![key])),
         display: format!("Customer #{key}"),
+        role: None,
     }
 }
 
@@ -160,6 +162,28 @@ pub fn fixture() -> Connection {
         .unwrap();
     }
     db
+}
+
+/// Plan 51: `fixture()` plus payments `(2,1,1,40)`, `(3,1,1,60)` (two on
+/// open invoice 1), `(4,1,2,25)`, and customer 4 whose one invoice is paid.
+pub fn balance_fixture() -> Connection {
+    let db = fixture();
+    db.execute_batch(
+        "INSERT INTO payments VALUES (2,1,1,40,'2026-03-11'),(3,1,1,60,'2026-03-12'),\
+         (4,1,2,25,'2026-03-13');\
+         INSERT INTO customers VALUES (4,'Alt','Betalt','Odense',1,'a');\
+         INSERT INTO invoices VALUES (6,4,80,'paid','2026-03-08',0);\
+         INSERT INTO payments VALUES (5,4,6,80,'2026-03-14');",
+    )
+    .unwrap();
+    db
+}
+
+/// Plan 50 T4: one open invoice (id 9999, 40.00) with a NULL `customer_id`:
+/// it belongs to no customer. Only the plan 50 tests add it.
+pub fn add_orphan_invoice(db: &Connection) {
+    db.execute_batch("INSERT INTO invoices VALUES (9999, NULL, 40, 'open', '2026-03-08', 0);")
+        .unwrap();
 }
 
 /// `n` invoices spread over `n / 4` customers, for the cap tests.

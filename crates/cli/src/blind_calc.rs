@@ -59,7 +59,7 @@ use saiife_shield::calc_proto::{
     PANIC_JOB_VERSION, PROBE_JOB_VERSION,
 };
 use saiife_shield::snapshot;
-use saiife_shield::sql::{validate, validate_check, ErrorClass};
+use saiife_shield::sql::{validate_check, validate_opts, ErrorClass, ValidateOpts};
 use saiife_system::sandbox::{
     apply_rlimits, confine_helper, Confinement, Profile, Rlimits, SandboxError,
 };
@@ -136,6 +136,10 @@ fn info(c: Confinement) -> ConfinementInfo {
     }
 }
 
+// `CalcAnswer` is the calculator's one answer frame (a refusal or the
+// result): it is returned once per process, so its size does not matter
+// (plan 49 T7 grew `ResultSet` by `tie_at_cut`).
+#[allow(clippy::result_large_err)]
 fn answer(input: &mut dyn std::io::Read) -> CalcAnswer {
     let Ok(job) = read_frame::<CalcJob>(input, MAX_JOB_BYTES) else {
         return runtime_error(None);
@@ -188,6 +192,10 @@ fn guarded(conf: ConfinementInfo, f: impl FnOnce() -> Result<ResultSet, CalcAnsw
 }
 
 /// The confined part: open, check the hash, re-validate, run.
+// `CalcAnswer` is the calculator's one answer frame (a refusal or the
+// result): it is returned once per process, so its size does not matter
+// (plan 49 T7 grew `ResultSet` by `tie_at_cut`).
+#[allow(clippy::result_large_err)]
 fn run_job(job: &CalcJob, conf: ConfinementInfo) -> Result<ResultSet, CalcAnswer> {
     let conf = Some(conf);
     // Plan 47 carry 5 (plan 45 M4): the hash and SQLite's reads are of one
@@ -207,7 +215,13 @@ fn run_job(job: &CalcJob, conf: ConfinementInfo) -> Result<ResultSet, CalcAnswer
         Err(_) => return Err(runtime_error(conf)),
     }
     let method_err = |e: saiife_shield::sql::MethodError| refuse(e.class.as_str(), conf);
-    let v = validate(&job.method, &job.schema, &job.public, &job.params).map_err(method_err)?;
+    // Plan 49 R49-6: masked only when the job says so (the caller's strict
+    // validation came first); the result goes back to the caller's filler.
+    let opts = ValidateOpts {
+        mask_identifiers: job.mask_identifiers,
+    };
+    let v = validate_opts(&job.method, &job.schema, &job.public, &job.params, opts)
+        .map_err(method_err)?;
     let checks = job
         .checks
         .iter()
@@ -347,6 +361,7 @@ mod probe {
             ms: 0,
             row_band: String::new(),
             rows,
+            tie_at_cut: None,
         }
     }
 }

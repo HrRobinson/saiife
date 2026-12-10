@@ -29,12 +29,12 @@ use std::time::{Duration, Instant};
 
 const M_BAL: &str = "SELECT SUM(i.amount) AS owed, COUNT(*) AS n FROM invoices i \
     JOIN customers c ON c.id = i.customer_id WHERE c.id = :p1";
-const T_BAL: &str = "{param(p1)} owes {money(owed, NOK)} across {int(n)} invoices.";
+const T_BAL: &str = "{param(p1)} owes {money(owed)} across {int(n)} invoices.";
 
 const Q_SOREN: &str = "What is the balance of Søren Østergård?";
 const Q_ANNA: &str = "What is the balance of Anna Berg?";
-const SOREN_ANSWER: &str = "Søren Østergård owes 600.00 NOK across 3 invoices.";
-const ANNA_ANSWER: &str = "Anna Berg owes 1,500.50 NOK across 2 invoices.";
+const SOREN_ANSWER: &str = "Søren Østergård owes 600.00 across 3 invoices.";
+const ANNA_ANSWER: &str = "Anna Berg owes 1,500.50 across 2 invoices.";
 /// R48-3.
 const NEEDS_ANSWER: &str =
     "the method preview needs an answer: run saiife blind ask in a terminal, or pass --yes";
@@ -50,11 +50,20 @@ fn balance() -> String {
 
 /// The `crm` dataset (with `email`: its column, Identifier-class).
 fn dataset_policy(extra: &str, email: bool) -> String {
-    let email = if email {
-        "\"customers.email\" = { class = \"identifier\" }\n"
+    dataset_policy_with(extra, email, false)
+}
+
+/// [`dataset_policy`]; with `issued`, invoices have an `issued` date
+/// (Quasi-class).
+fn dataset_policy_with(extra: &str, email: bool, issued: bool) -> String {
+    let mut email = if email {
+        "\"customers.email\" = { class = \"identifier\" }\n".to_string()
     } else {
-        ""
+        String::new()
     };
+    if issued {
+        email.push_str("\"invoices.issued\" = { class = \"quasi\" }\n");
+    }
     format!(
         "[[blind.dataset]]\nname = \"crm\"\n\
          source = {{ kind = \"sqlite\", file_name = \"crm.sqlite\" }}\n{extra}\n\
@@ -85,6 +94,13 @@ struct Opts {
     dropin: Option<bool>,
     /// customers have an `email` column.
     email: bool,
+    /// More `PER` phrases for the fake name detector, one per line.
+    phrases: &'static str,
+    /// invoices have an `issued` date (plan 49: the period prompt).
+    issued: bool,
+    /// Four more customers, Mia, Mika, Mila and Mira Quistrup (ids 124 to
+    /// 127), each one letter from "Mija Quistrup" (plan 49: `more`).
+    quist: bool,
 }
 
 struct Fx {
@@ -110,11 +126,19 @@ fn fx_with(replies: &[String], extra: &str) -> Fx {
 fn fx_opts(replies: &[String], extra: &str, o: Opts) -> Fx {
     let mut b = TestBroker::prepare();
     let pins = seams(&mut b, replies);
+    if !o.phrases.is_empty() {
+        let p = b.path().join("ner/phrases.txt");
+        let mut all = fs::read_to_string(&p).unwrap();
+        for l in o.phrases.lines() {
+            all.push_str(&format!("PER\t{l}\n"));
+        }
+        fs::write(&p, all).unwrap();
+    }
     match o.dropin {
         None => b.write_config(&format!(
             "{}{}",
             ner_policy(&pins),
-            dataset_policy(extra, o.email)
+            dataset_policy_with(extra, o.email, o.issued)
         )),
         Some(marker) => {
             b.write_config(&ner_policy(&pins));
@@ -126,14 +150,18 @@ fn fx_opts(replies: &[String], extra: &str, o: Opts) -> Fx {
                 "# my own crm policy"
             };
             let p = dir.join("blind-crm.toml");
-            fs::write(&p, format!("{head}\n{}", dataset_policy(extra, o.email))).unwrap();
+            fs::write(
+                &p,
+                format!("{head}\n{}", dataset_policy_with(extra, o.email, o.issued)),
+            )
+            .unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
         }
     }
     b.spawn_and_wait();
     let f = Fx { b };
     f.wait_ner_ready();
-    f.load_crm(o.email);
+    f.load_crm(o);
     f
 }
 
@@ -159,9 +187,10 @@ impl Fx {
     }
 
     /// Stage (the file passed as a descriptor) and commit `crm`.
-    fn load_crm(&self, email: bool) {
+    fn load_crm(&self, o: Opts) {
         let db = self.b.path().join("crm.sqlite");
-        fixture_sqlite(&db, email);
+        fixture_sqlite(&db, o.email);
+        extend_fixture(&db, o);
         let file = fs::File::open(&db).unwrap();
         let mut c = self.b.client();
         let args = json!({"dataset": "crm", "kind": "sqlite", "file_name": "crm.sqlite"});
@@ -230,6 +259,49 @@ impl Fx {
     }
 }
 
+/// The plan 49 additions to the shared fixture (here only: the other
+/// tests rely on its 123 customers).
+fn extend_fixture(db: &Path, o: Opts) {
+    let c = rusqlite::Connection::open(db).unwrap();
+    if o.issued {
+        // Dates from 2024-01-01 over about three years.
+        c.execute_batch(
+            "ALTER TABLE invoices ADD COLUMN issued TEXT;
+             UPDATE invoices SET issued = date('2024-01-01', '+' || ((id * 7) % 1100) || ' days');",
+        )
+        .unwrap();
+    }
+    if o.quist {
+        assert!(!o.email, "the Quistrup rows have no email");
+        for (i, (first, city)) in [
+            ("Mia", "Ribe"),
+            ("Mika", "Skagen"),
+            ("Mila", "Tønder"),
+            ("Mira", "Ærøskøbing"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = 124 + i as i64;
+            c.execute(
+                "INSERT INTO customers VALUES (?1, ?2, 'Quistrup', ?3)",
+                rusqlite::params![id, first, city],
+            )
+            .unwrap();
+            let cols = if o.issued {
+                "(customer_id, amount, status, issued) VALUES (?1, ?2, 'open', '2025-05-05')"
+            } else {
+                "(customer_id, amount, status) VALUES (?1, ?2, 'open')"
+            };
+            c.execute(
+                &format!("INSERT INTO invoices {cols}"),
+                rusqlite::params![id, 7000.0 + 100.0 * i as f64],
+            )
+            .unwrap();
+        }
+    }
+}
+
 fn text(o: &Output) -> (String, String) {
     (
         String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -261,8 +333,10 @@ fn ask_pick_preview_answer() {
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines[0], ANNA_ANSWER, "{out}");
     assert!(lines[1].starts_with("── method: "), "{out}");
+    // R53-8: the footer names the calculator (the labelled process here).
     assert_eq!(
-        lines[2], "── exact · new method · 0 personal values sent · 2/2 numbers checked",
+        lines[2],
+        format!("── exact · new method · 0 personal values sent · 2/2 numbers checked · {WEAKER}"),
         "{out}"
     );
     // Personal mode: the own user approves, so the hint is shown.
@@ -370,6 +444,16 @@ fn status_prints_weaker_label() {
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["calculator"]["label"], WEAKER);
     assert_eq!(v["datasets"][0]["name"], "crm");
+    // plan 53: mode "auto" with no calculator image (or no `calc-box`
+    // build): the weaker line says why no box runs
+    assert_eq!(v["calculator"]["mode"], "auto");
+    assert_eq!(v["calculator"]["box"], "unavailable");
+    assert_eq!(v["calculator"]["boxes"], json!([]));
+    let why = v["calculator"]["reason"].as_str().unwrap();
+    assert!(
+        out.contains(&format!("  ! no calculator box: {why}")),
+        "{out}"
+    );
 }
 
 #[test]
@@ -832,6 +916,8 @@ fn data_class_tighten_writes_policy() {
         Opts {
             dropin: Some(true),
             email: false,
+            phrases: "",
+            ..Opts::default()
         },
     );
     let o = f.blind(
@@ -892,6 +978,8 @@ fn data_class_restores_on_bad_reload() {
         Opts {
             dropin: Some(true),
             email: false,
+            phrases: "",
+            ..Opts::default()
         },
     );
     let before = fs::read(dropin(&f)).unwrap();
@@ -924,6 +1012,8 @@ fn data_class_loosen_bad_reload_withdraws_the_grant() {
         Opts {
             dropin: Some(true),
             email: false,
+            phrases: "",
+            ..Opts::default()
         },
     );
     let before = fs::read(dropin(&f)).unwrap();
@@ -977,6 +1067,8 @@ fn data_class_loosen_needs_touch() {
         Opts {
             dropin: Some(true),
             email: false,
+            phrases: "",
+            ..Opts::default()
         },
     );
     let before = fs::read(dropin(&f)).unwrap();
@@ -1032,6 +1124,8 @@ fn data_class_public_refused_for_email() {
         Opts {
             dropin: Some(true),
             email: true,
+            phrases: "",
+            ..Opts::default()
         },
     );
     let key = enrol(&f, "k1");
@@ -1065,6 +1159,8 @@ fn policy_file_marker_protects_hand_written() {
         Opts {
             dropin: Some(false),
             email: false,
+            phrases: "",
+            ..Opts::default()
         },
     );
     let before = fs::read(dropin(&f)).unwrap();
@@ -1231,4 +1327,537 @@ fn data_class_on_a_locked_host_needs_root_before_the_touch() {
     );
     assert!(!err.contains("touch your key"), "{err}");
     assert_eq!(fs::read_to_string(&file).unwrap(), body);
+}
+
+// ---- plan 49 T9b: the new prompts and the number-locale preference ----
+
+/// Two customers are one letter from "Emia Jensen": Emil and Emma Jensen.
+const Q_EMIA: &str = "What is the balance of Emia Jensen?";
+const M_OVER: &str = "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > :p1";
+const T_OVER: &str = "{int(n)} invoices are over {param(p1)}.";
+const Q_OVER: &str = "How many invoices are over 10.000?";
+
+fn over() -> String {
+    json!({"method": M_OVER, "template": T_OVER, "intent": "counts"}).to_string()
+}
+
+fn fx_emia(replies: &[String]) -> Fx {
+    fx_opts(
+        replies,
+        "",
+        Opts {
+            phrases: "Emia Jensen",
+            ..Opts::default()
+        },
+    )
+}
+
+#[test]
+fn ask_did_you_mean_pick_2() {
+    let f = fx_emia(&[balance()]);
+    let o = f.blind(&["ask", Q_EMIA], "2\ny\n", true);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    // R49-1: the list on stderr, labels as a pick list's.
+    assert!(
+        err.contains("No customer named \"Emia Jensen\". Did you mean:\n"),
+        "{err}"
+    );
+    assert!(err.contains("  1) Emil Jensen, Leeds\n"), "{err}");
+    assert!(err.contains("  2) Emma Jensen, Aalborg\n"), "{err}");
+    assert!(!err.contains("more names are as close"), "{err}");
+    assert!(err.contains("Which one? (Enter for none) "), "{err}");
+    assert!(err.contains("Run it? (Y/n) "), "{err}");
+    // Emma Jensen (customer 14): 24.00 and 34.00.
+    let first = out.lines().next().unwrap_or_default();
+    assert!(first.ends_with("owes 58.00 across 2 invoices."), "{out}");
+    assert_eq!(f.outbox().len(), 1);
+}
+
+#[test]
+fn no_terminal_refuses_new_prompts() {
+    let f = fx_emia(&[balance()]);
+    let tail = "choosing one needs a terminal: run saiife blind ask in a terminal";
+    for (q, lang, said, hidden) in [
+        (
+            Q_EMIA,
+            None,
+            "no customer named \"Emia Jensen\" (2 close matches): ".to_string(),
+            vec!["Emil", "Emma", "Leeds", "Aalborg"],
+        ),
+        (
+            Q_OVER,
+            None,
+            "\"10.000\" can be read two ways: ".to_string(),
+            vec!["10,000"],
+        ),
+        (
+            "How many invoices are between 1 and 2 million?",
+            Some("en"),
+            "\"1 and 2 million\" can be read two ways: ".to_string(),
+            vec!["1,000,000", "2,000,000"],
+        ),
+        (
+            "What is the invoice total in Q3?",
+            Some("en"),
+            "\"Q3\" has no year: ".to_string(),
+            vec!["(the last finished one)"],
+        ),
+        (
+            "Show the first 3 invoices of Søren Østergård.",
+            Some("en"),
+            "\"the first 3\" needs an order (".to_string(),
+            vec!["First by what?"],
+        ),
+    ] {
+        let mut args = vec!["ask", "--yes"];
+        if let Some(l) = lang {
+            args.extend(["--lang", l]);
+        }
+        args.push(q);
+        let o = f.blind(&args, "", false);
+        let (out, err) = text(&o);
+        assert_eq!(code(&o), 2, "{q}: {out}\n{err}");
+        assert!(err.starts_with(&format!("saiife: {said}")), "{q}: {err}");
+        assert!(err.trim_end().ends_with(tail), "{q}: {err}");
+        for h in hidden {
+            assert!(
+                !err.contains(h) && !out.contains(h),
+                "{q}: {h} shown: {err}"
+            );
+        }
+        assert!(out.is_empty(), "{q}: {out}");
+    }
+    // R48-3: nothing was sent.
+    assert!(f.outbox().is_empty());
+}
+
+#[test]
+fn prefs_number_locale_set_and_unset() {
+    use std::os::unix::fs::MetadataExt;
+    let f = fx(&[over()]);
+    let uid = fs::metadata(f.b.path()).unwrap().uid();
+    let file = f.b.state_dir().join(format!("blind/prefs/{uid}.json"));
+    let read = || -> Value { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
+    let o = f.blind(&["prefs", "number-locale", "crm", "en"], "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert_eq!(
+        out.trim_end(),
+        "crm: numbers like 10.000 and 10,000 are read as en from now on"
+    );
+    assert_eq!(read(), json!({"crm": "en"}));
+    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+    // `en`: `10.000` is ten, with no prompt (here no terminal either).
+    let o = f.blind(&["ask", "--yes", Q_OVER], "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert!(
+        out.lines()
+            .next()
+            .unwrap_or_default()
+            .ends_with("invoices are over 10."),
+        "{out}"
+    );
+    // Unset: asked again (and refused without a terminal).
+    let o = f.blind(&["prefs", "number-locale", "crm", "unset"], "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert_eq!(
+        out.trim_end(),
+        "crm: numbers like 10.000 and 10,000 are asked about again"
+    );
+    assert_eq!(read(), json!({}));
+    let o = f.blind(&["ask", "--yes", Q_OVER], "", false);
+    let (_, err) = text(&o);
+    assert_eq!(code(&o), 2, "{err}");
+    assert!(err.contains("can be read two ways"), "{err}");
+    // Anything else is refused here, before the daemon.
+    let o = f.blind(&["prefs", "number-locale", "crm", "de"], "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 2, "{out}\n{err}");
+    assert_eq!(
+        err.trim_end(),
+        "saiife: the number locale must be da, en or unset"
+    );
+    assert_eq!(read(), json!({}));
+}
+
+// ---- plan 49 T9b review I1/I2: the interactive answers, end to end ----
+
+const M_BETWEEN: &str =
+    "SELECT COUNT(*) AS n FROM invoices i WHERE i.amount > :p1 AND i.amount < :p2";
+const T_BETWEEN: &str = "{int(n)} invoices are between {param(p1)} and {param(p2)}.";
+const Q_MIJA: &str = "What is the balance of Mija Quistrup?";
+
+fn between() -> String {
+    json!({"method": M_BETWEEN, "template": T_BETWEEN, "intent": "counts"}).to_string()
+}
+
+fn period_total() -> String {
+    let m = "SELECT SUM(i.amount) AS total FROM invoices i \
+             WHERE i.issued >= :p1_from AND i.issued < :p1_to";
+    let t = "The invoices of {param(p1)} total {money(total)}.";
+    json!({"method": m, "template": t, "intent": "sums the invoices of the period"}).to_string()
+}
+
+fn fx_issued(replies: &[String]) -> Fx {
+    fx_opts(
+        replies,
+        "",
+        Opts {
+            issued: true,
+            ..Opts::default()
+        },
+    )
+}
+
+/// The prefs file of the test's user.
+fn prefs_file(f: &Fx) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let uid = fs::metadata(f.b.path()).unwrap().uid();
+    f.b.state_dir().join(format!("blind/prefs/{uid}.json"))
+}
+
+#[test]
+fn ask_number_reading_remembered() {
+    let f = fx(&[over(), over()]);
+    // Reading 1 (10,000), remember it, run it.
+    let o = f.blind(&["ask", Q_OVER], "1\ny\ny\n", true);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert!(
+        err.contains("\"10.000\" can be read two ways: 1) 10,000  2) 10. Which one? "),
+        "{err}"
+    );
+    assert!(
+        err.contains("Read numbers like this from now on in crm? (y/N) "),
+        "{err}"
+    );
+    assert!(
+        out.lines()
+            .next()
+            .unwrap_or_default()
+            .ends_with("invoices are over 10,000."),
+        "{out}"
+    );
+    // R49-5: the yes reached the daemon: `.` groups, so `da`.
+    let saved: Value = serde_json::from_slice(&fs::read(prefs_file(&f)).unwrap()).unwrap();
+    assert_eq!(saved, json!({"crm": "da"}));
+    // The next ask reads `10.000` with it: no prompt, no terminal needed.
+    let o = f.blind(&["ask", "--yes", Q_OVER], "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert!(!err.contains("can be read two ways"), "{err}");
+    assert!(
+        out.lines()
+            .next()
+            .unwrap_or_default()
+            .ends_with("invoices are over 10,000."),
+        "{out}"
+    );
+}
+
+#[test]
+fn ask_number_reading_not_remembered() {
+    let f = fx(&[over()]);
+    // Reading 2 (10), no to remember: nothing is stored.
+    let o = f.blind(&["ask", Q_OVER], "2\nn\ny\n", true);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert!(
+        out.lines()
+            .next()
+            .unwrap_or_default()
+            .ends_with("invoices are over 10."),
+        "{out}"
+    );
+    assert!(!prefs_file(&f).exists());
+}
+
+#[test]
+fn ask_did_you_mean_single_yes() {
+    let f = fx_opts(
+        &[balance()],
+        "",
+        Opts {
+            phrases: "Søren Østergåd",
+            ..Opts::default()
+        },
+    );
+    let o = f.blind(
+        &["ask", "What is the balance of Søren Østergåd?"],
+        "y\ny\n",
+        true,
+    );
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    // Plan 48's (y/N) for one suggestion; the yes binds it (number 1).
+    assert!(
+        err.contains(
+            "No customer named \"Søren Østergåd\". Did you mean Søren Østergård, København? (y/N) "
+        ),
+        "{err}"
+    );
+    // R48-2b: the answer names the customer by the user's own words; the
+    // amounts are Søren Østergård's (customer 1).
+    assert_eq!(
+        out.lines().next().unwrap_or_default(),
+        "Søren Østergåd owes 600.00 across 3 invoices.",
+        "{out}"
+    );
+    assert_eq!(f.outbox().len(), 1);
+}
+
+#[test]
+fn ask_did_you_mean_more_line() {
+    let f = fx_opts(
+        &[balance()],
+        "",
+        Opts {
+            phrases: "Mija Quistrup",
+            quist: true,
+            ..Opts::default()
+        },
+    );
+    // R49-1: four names are as close; three are listed, then the cue.
+    let o = f.blind(&["ask", Q_MIJA], "3\ny\n", true);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert!(
+        err.contains("No customer named \"Mija Quistrup\". Did you mean:\n"),
+        "{err}"
+    );
+    let listed = err
+        .lines()
+        .filter(|l| l.starts_with("  ") && l.contains(") ") && l.contains(" Quistrup, "))
+        .count();
+    assert_eq!(listed, 3, "{err}");
+    assert!(
+        err.contains("(more names are as close; type the name in full)\n"),
+        "{err}"
+    );
+    assert!(err.contains("Which one? (Enter for none) "), "{err}");
+    // The third listed one is bound, and only it.
+    let third = err
+        .lines()
+        .find_map(|l| l.strip_prefix("  3) "))
+        .unwrap_or_else(|| panic!("{err}"))
+        .to_string();
+    let amount = match third.split(", ").next().unwrap_or_default() {
+        "Mia Quistrup" => "7,000.00",
+        "Mika Quistrup" => "7,100.00",
+        "Mila Quistrup" => "7,200.00",
+        "Mira Quistrup" => "7,300.00",
+        other => panic!("{other}: {err}"),
+    };
+    let first = out.lines().next().unwrap_or_default();
+    assert!(
+        first.ends_with(&format!("owes {amount} across 1 invoices.")),
+        "{third}: {out}"
+    );
+    assert_eq!(f.outbox().len(), 1);
+    // No terminal: refused with the count only.
+    let o = f.blind(&["ask", "--yes", Q_MIJA], "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 2, "{out}\n{err}");
+    assert!(
+        err.starts_with("saiife: no customer named \"Mija Quistrup\" (3 close matches): "),
+        "{err}"
+    );
+    for h in ["Mia ", "Mika", "Mila", "Mira", "Ribe", "Skagen", "Tønder"] {
+        assert!(!err.contains(h) && !out.contains(h), "{h} shown: {err}");
+    }
+    assert_eq!(f.outbox().len(), 1);
+}
+
+/// The default year the period prompt offers for `Q3`.
+fn offered_year(err: &str) -> u64 {
+    let rest = err
+        .split("\"Q3\" has no year. Q3 ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no period prompt: {err}"));
+    rest[..4].parse().unwrap_or_else(|_| panic!("{err}"))
+}
+
+#[test]
+fn ask_period_year_enter_takes_default() {
+    let f = fx_issued(&[period_total(), period_total()]);
+    let q = "What is the invoice total in Q3?";
+    // R49-3: Enter takes the year the prompt shows.
+    let o = f.blind(&["ask", "--lang", "en", q], "\ny\n", true);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    let y = offered_year(&err);
+    assert!(
+        err.contains(&format!(
+            "\"Q3\" has no year. Q3 {y} (the last finished one)? (Y/n, or type a year) "
+        )),
+        "{err}"
+    );
+    let first = out.lines().next().unwrap_or_default();
+    assert!(
+        first.starts_with(&format!("The invoices of Q3 {y} total ")),
+        "{out}"
+    );
+    // A typed year is that year.
+    let o = f.blind(&["ask", "--lang", "en", q], "2025\ny\n", true);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    let first = out.lines().next().unwrap_or_default();
+    assert!(first.starts_with("The invoices of Q3 2025 total "), "{out}");
+    assert_eq!(f.outbox().len(), 2);
+}
+
+#[test]
+fn ask_period_year_n_refuses() {
+    let f = fx_issued(&[period_total()]);
+    let o = f.blind(
+        &["ask", "--lang", "en", "What is the invoice total in Q3?"],
+        "n\n",
+        true,
+    );
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 2, "{out}\n{err}");
+    // The refusal is printed like every refused step: head, then reason.
+    assert!(out.starts_with("refused, nothing sent\n"), "{out}");
+    assert!(out.contains("no year given"), "{out}");
+    assert!(f.outbox().is_empty());
+}
+
+#[test]
+fn ask_scale_reading_pick_2() {
+    let f = fx(&[between()]);
+    let o = f.blind(
+        &[
+            "ask",
+            "--lang",
+            "en",
+            "How many invoices are between 1 and 2 million?",
+        ],
+        "2\ny\n",
+        true,
+    );
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert!(
+        err.contains(
+            "\"1 and 2 million\": 1) 1,000,000 to 2,000,000  2) 1 to 2,000,000. Which one? "
+        ),
+        "{err}"
+    );
+    let first = out.lines().next().unwrap_or_default();
+    assert!(
+        first.ends_with("invoices are between 1 and 2,000,000."),
+        "{out}"
+    );
+    assert_eq!(f.outbox().len(), 1);
+}
+
+#[test]
+fn ask_row_order_pick() {
+    let m = "SELECT i.amount AS amount FROM invoices i JOIN customers c \
+             ON c.id = i.customer_id WHERE c.id = :p2 ORDER BY i.amount DESC LIMIT :p1";
+    let r = json!({"method": m, "template": "{list(amount)}", "intent": "lists the invoices"});
+    let f = fx(&[r.to_string()]);
+    let o = f.blind(
+        &[
+            "ask",
+            "--lang",
+            "en",
+            "Show the first 3 invoices of Søren Østergård.",
+        ],
+        "1\ny\n",
+        true,
+    );
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    // O-2: asked, not refused; the one choice is the amount column.
+    assert!(
+        err.contains("\"the first 3\" needs an order. First by what?\n  1) amount\n"),
+        "{err}"
+    );
+    assert!(err.contains("Which one? (Enter for none) "), "{err}");
+    assert!(!out.trim().is_empty(), "{out}");
+    assert_eq!(f.outbox().len(), 1);
+}
+
+// ---- plan 49 T10: the touch-gated reveal ----
+
+#[test]
+fn cli_reveal() {
+    let m = "SELECT c.email AS email FROM customers c WHERE c.id = :p1";
+    let r = json!({"method": m, "template": "{list(email)}", "intent": "shows the email"});
+    let f = fx_opts(
+        &[r.to_string(), balance()],
+        "",
+        Opts {
+            email: true,
+            ..Opts::default()
+        },
+    );
+    let key = enrol(&f, "k1");
+    let email = "p1@mail.example";
+    let o = f.blind(&["ask", "--yes", Q_SOREN], "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert_eq!(out.lines().next(), Some("- [hidden A]"), "{out}");
+    assert!(!out.contains("p1@") && !err.contains("p1@"), "{out}\n{err}");
+    // The hint, once, with the ask id.
+    let hint = "show a hidden value: saiife blind reveal ";
+    assert_eq!(err.matches(hint).count(), 1, "{err}");
+    let id = err
+        .split(hint)
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+        .unwrap()
+        .to_string();
+    assert!(
+        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("{hint}{id} <letter> (one touch per value)\n")),
+        "{err}"
+    );
+    // One touch: the value, on stdout only.
+    let o = f.blind_key(&["reveal", &id, "a"], "", false, Some(&key));
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert_eq!(out, format!("{email}\n"));
+    assert!(
+        err.contains(
+            "saiife: touch your key to show hidden value A (customers.email) from your answer in crm (code "
+        ),
+        "{err}"
+    );
+    assert!(!err.contains(email), "{err}");
+    // Recorded without the value; the outbox never had it.
+    let o = f.blind(&["audit", "--json"], "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert!(out.contains("blind_reveal"), "{out}");
+    assert!(!out.contains(email), "{out}");
+    assert!(f.outbox().iter().all(|e| !e.to_string().contains(email)));
+    // A label of another shape is refused here; an unknown one by the
+    // daemon (nothing to reveal), with no touch.
+    let o = f.blind_key(&["reveal", &id, "[hidden A]"], "", false, Some(&key));
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 2, "{out}\n{err}");
+    assert_eq!(
+        err.trim_end(),
+        "saiife: the label is the letter of a hidden value, like A"
+    );
+    let o = f.blind_key(&["reveal", &id, "B"], "", false, Some(&key));
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 2, "{out}\n{err}");
+    assert!(err.contains("nothing to reveal"), "{err}");
+    assert!(!err.contains("touch your key"), "{err}");
+    assert!(out.is_empty(), "{out}");
+    // An answer with nothing hidden prints no hint.
+    let o = f.blind(&["ask", "--yes", Q_SOREN], "", false);
+    let (out, err) = text(&o);
+    assert_eq!(code(&o), 0, "{out}\n{err}");
+    assert_eq!(out.lines().next(), Some(SOREN_ANSWER), "{out}");
+    assert!(!err.contains(hint), "{err}");
 }

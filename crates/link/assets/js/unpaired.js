@@ -5,6 +5,7 @@
 import * as keystore from "./keystore.js";
 import { outcome } from "./actions.js";
 
+// English source texts; the pair screen shows pair.unpaired / pair.again.
 export const UNPAIRED = "This browser is no longer paired.";
 export const PAIR_AGAIN = "To pair it again, run saiife workspace pair --local on the machine and open the link it prints.";
 

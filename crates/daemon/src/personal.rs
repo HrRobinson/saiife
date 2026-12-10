@@ -524,7 +524,7 @@ secret = "mail"
         assert_eq!(cfg.audit.dir, pcfg().audit_dir);
 
         let (mut cfg, raw) = parse(
-            "version = 2\n[daemon]\nsocket_dir = \"/srv/x\"\n[admin]\ngroups = [\"wheel\"]\n[audit]\ndir = \"/srv/audit\"\nretention_months = 3\n",
+            "version = 2\n[daemon]\nsocket_dir = \"/srv/x\"\n[admin]\ngroups = [\"wheel\"]\n[audit]\ndir = \"/srv/audit\"\ncheckpoint_every = 3\n",
         );
         let w = apply(&mut cfg, &raw, &pcfg(), &dir());
         assert_eq!(w.len(), 3, "{w:?}");
@@ -535,10 +535,10 @@ secret = "mail"
         assert_eq!(cfg.audit.dir, pcfg().audit_dir);
         assert!(cfg.admin.groups.is_empty());
         // Other [audit] keys are kept, and alone they warn about nothing.
-        assert_eq!(cfg.audit.retention_months, 3);
-        let (mut cfg, raw) = parse("version = 2\n[audit]\nretention_months = 3\n");
+        assert_eq!(cfg.audit.checkpoint_every, 3);
+        let (mut cfg, raw) = parse("version = 2\n[audit]\ncheckpoint_every = 3\n");
         assert!(apply(&mut cfg, &raw, &pcfg(), &dir()).is_empty());
-        assert_eq!(cfg.audit.retention_months, 3);
+        assert_eq!(cfg.audit.checkpoint_every, 3);
     }
 
     #[test]

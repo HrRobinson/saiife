@@ -41,7 +41,7 @@ impl fmt::Display for TouchError {
             Self::Malformed => "the touch data is malformed",
             Self::NotPresent => "the device reported no touch",
             Self::NotVerified => {
-                "this needs user verification on the device (its PIN or fingerprint)"
+                "this needs user verification on the device (biometric or device PIN)"
             }
         })
     }
@@ -92,7 +92,7 @@ mod tests {
             (
                 NotVerified,
                 "touch_failed",
-                "this needs user verification on the device (its PIN or fingerprint)",
+                "this needs user verification on the device (biometric or device PIN)",
             ),
         ];
         for (e, rule, text) in rows {

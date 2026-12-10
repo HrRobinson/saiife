@@ -154,12 +154,17 @@ pub fn run(
                 Err(code) => return code,
             };
             let audit = audit;
+            let park_config =
+                system_config.map_or_else(crate::broker::system_config, Path::to_path_buf);
+            let park = |c: &crate::dev_park::Call| crate::dev_park::park(c, &park_config);
             // Built inside `decide`'s unwind guard: a panic while reading
             // the project config, building the engine or hashing the policy
             // fails open too.
-            decide(&audit, &command, fail, |c| {
+            decide_asked(&audit, &command, fail, &park, |c| {
                 let (engine, _) = active_engine(&audit, cli_packs, &user, profile);
-                user.note_ask(&engine, engine.evaluate_call(c, dialects))
+                let d = engine.evaluate_call(c, dialects);
+                let hit = ask_hit(&engine, (c, dialects), &d, &user.ask, dev_ask);
+                (d, hit)
             })
         }
         Plan::Files(call) => {
@@ -168,9 +173,11 @@ pub fn run(
                 Err(code) => return code,
             };
             let audit = audit;
-            decide(&audit, &call.input(), fail, |_| {
+            decide_asked(&audit, &call.input(), fail, &|_| Err(String::new()), |_| {
                 let (engine, vars) = active_engine(&audit, cli_packs, &user, profile);
-                user.note_ask(&engine, eval::judge_files(&engine, &vars, &call))
+                let d = eval::judge_files(&engine, &vars, &call);
+                let hit = files_ask_note(&engine, &d, &user.ask);
+                (d, hit)
             })
         }
         // A write (an apply_patch without file headers, an Edit without a
@@ -287,9 +294,82 @@ pub(crate) fn agent_from_args(args: &[String]) -> Option<&str> {
     })
 }
 
-/// Appended to the reason of a deny by an `ask = true` user rule: the
-/// developer hook has no approvals, so it can only deny and say why.
-const ASK_NOTE: &str = " (needs approval; approvals need locked mode)";
+/// Why an `ask = true` user rule's deny was not parked when the developer
+/// config does not exist yet: the personal broker never ran.
+const NOT_SET_UP: &str = "not parked: start the personal broker once: saiife daemon --user";
+/// Why an ask rule's deny of a file call was not parked.
+const ONLY_SHELL: &str = "only shell commands can be approved";
+/// Why an ask rule's deny was not parked when the record would not show the
+/// exact command: what an approver saw would not be what runs.
+const CANNOT_APPROVE: &str = "cannot be approved: the command contains masked or overlong content";
+/// The answer when this user already has the most pending requests.
+const TOO_MANY_PENDING: &str =
+    "Too many pending approval requests (20); ask an approver to decide the open ones.";
+
+/// What the hook does with a deny by an ask rule (first-run phase 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AskHit {
+    /// The rule is in the developer `[guard] ask` and only ask rules deny
+    /// the command: park it with the personal broker.
+    Park { rule_id: String },
+    /// An ask rule denied, but the call cannot be parked: the deny says why.
+    Note(String),
+}
+
+/// The developer `[guard] ask`, read only for a deny. An error is warned
+/// about; the deny then stands as a plain deny.
+fn dev_ask() -> Result<Vec<String>, String> {
+    let Some(config) = crate::dev_ask::config_path() else {
+        return Ok(Vec::new());
+    };
+    let r = crate::dev_ask::load(&config);
+    if let Err(e) = &r {
+        warn(&format!(
+            "developer [guard] ask not used ({}); the deny stands",
+            crate::text::sanitize(e)
+        ));
+    }
+    r
+}
+
+/// The ask step for `d`, a decision on the shell `command`: `None` unless an
+/// ask rule denied it. `user_ask`: the user packs' `ask = true` rules;
+/// `dev`: the developer `[guard] ask`, read only when a rule with an id
+/// denied. A compound command another rule denies too is a plain deny, as
+/// in locked mode (`eval::askable`).
+fn ask_hit(
+    engine: &Engine,
+    (command, dialects): (&str, saiifeguard::payload::Dialects),
+    d: &Decision,
+    user_ask: &[String],
+    dev: impl FnOnce() -> Result<Vec<String>, String>,
+) -> Option<AskHit> {
+    let Decision::Deny { pack, pattern, .. } = d else {
+        return None;
+    };
+    let id = engine.rule_id(pack, pattern)?;
+    let key = format!("{pack}/{id}");
+    match dev() {
+        Ok(list) if list.contains(&key) => {
+            eval::askable(engine, command, dialects, pack, id, &list).then(|| AskHit::Park {
+                rule_id: id.to_string(),
+            })
+        }
+        Ok(_) if user_ask.contains(&key) => Some(AskHit::Note(NOT_SET_UP.into())),
+        _ => None,
+    }
+}
+
+/// A file call denied by an `ask = true` user rule: said, never parked.
+fn files_ask_note(engine: &Engine, d: &Decision, user_ask: &[String]) -> Option<AskHit> {
+    let Decision::Deny { pack, pattern, .. } = d else {
+        return None;
+    };
+    let id = engine.rule_id(pack, pattern)?;
+    user_ask
+        .contains(&format!("{pack}/{id}"))
+        .then(|| AskHit::Note(ONLY_SHELL.into()))
+}
 
 /// The developer's own user packs (`<broker config dir>/policy.d/packs`),
 /// compiled for one profile.
@@ -321,29 +401,6 @@ impl DevUser {
             files: files.into_iter().map(|f| (f.id, f.sha256)).collect(),
             ask,
         })
-    }
-
-    /// `d` with the approval note on its reason when an `ask` rule denied.
-    fn note_ask(&self, engine: &Engine, d: Decision) -> Decision {
-        match d {
-            Decision::Deny {
-                pack,
-                pattern,
-                reason,
-                via_inline,
-            } if engine
-                .rule_id(&pack, &pattern)
-                .is_some_and(|id| self.ask.contains(&format!("{pack}/{id}"))) =>
-            {
-                Decision::Deny {
-                    reason: format!("{reason}{ASK_NOTE}"),
-                    pack,
-                    pattern,
-                    via_inline,
-                }
-            }
-            other => other,
-        }
     }
 }
 
@@ -513,17 +570,36 @@ fn unusable(fail: Fail, audit: &Audit, input: &str, e: &PayloadError) -> ExitCod
 
 /// Judge `command` with `evaluate`, audit the decision and answer the hook.
 /// Split out so the crash path can be tested with a panicking evaluator.
+#[cfg(test)]
 fn decide(
     audit: &Audit,
     command: &str,
     fail: Fail,
     evaluate: impl FnOnce(&str) -> Decision,
 ) -> ExitCode {
+    decide_asked(audit, command, fail, &|_| Err(String::new()), |c| {
+        (evaluate(c), None)
+    })
+}
+
+/// How a call is parked with the personal broker ([`crate::dev_park::park`];
+/// a fake in tests).
+type Park<'a> = dyn Fn(&crate::dev_park::Call) -> Result<crate::dev_park::Parked, String> + 'a;
+
+/// [`decide`], where `evaluate` also says what to do with an ask rule's
+/// deny ([`AskHit`]); `park` parks one.
+fn decide_asked(
+    audit: &Audit,
+    command: &str,
+    fail: Fail,
+    park: &Park,
+    evaluate: impl FnOnce(&str) -> (Decision, Option<AskHit>),
+) -> ExitCode {
     let hook_exit = fail.hook_exit;
     // A panicking engine must not turn into a non-zero exit the agent may
     // read as "block" or as a hook error: fail open, and say so in the log.
     // (Release keeps the default panic=unwind, so this is reachable.)
-    let decision = match std::panic::catch_unwind(AssertUnwindSafe(|| evaluate(command))) {
+    let (decision, hit) = match std::panic::catch_unwind(AssertUnwindSafe(|| evaluate(command))) {
         Ok(d) => d,
         Err(_) => {
             return fail.unjudged(
@@ -534,6 +610,24 @@ fn decide(
             )
         }
     };
+    if let (
+        Decision::Deny {
+            pack,
+            pattern,
+            reason,
+            via_inline,
+        },
+        Some(hit),
+    ) = (&decision, hit)
+    {
+        let deny = AskDeny {
+            pack,
+            pattern,
+            reason,
+            via_inline: via_inline.as_deref(),
+        };
+        return asked(audit, command, hook_exit, deny, hit, park);
+    }
     match &decision {
         Decision::Deny {
             pack,
@@ -583,15 +677,108 @@ fn decide(
                 .as_deref()
                 .map(|i| format!(" (inline: {i})"))
                 .unwrap_or_default();
-            let msg = format!("BLOCKED by {pack}: {reason}{where_}");
-            if hook_exit {
-                warn(&msg);
-                ExitCode::from(2)
-            } else {
-                emit_deny(&msg)
-            }
+            deny_out(hook_exit, &format!("BLOCKED by {pack}: {reason}{where_}"))
         }
         Decision::Allow { .. } => allow(),
+    }
+}
+
+/// Deny with `msg`: exit 2 and stderr (`--hook-exit`), else the JSON deny.
+fn deny_out(hook_exit: bool, msg: &str) -> ExitCode {
+    if hook_exit {
+        warn(msg);
+        ExitCode::from(2)
+    } else {
+        emit_deny(msg)
+    }
+}
+
+/// The deny an ask rule made.
+struct AskDeny<'a> {
+    pack: &'a String,
+    pattern: &'a String,
+    reason: &'a str,
+    via_inline: Option<&'a str>,
+}
+
+/// Whether the record shows `command` whole: nothing masked, nothing cut.
+fn shown_whole(command: &str) -> bool {
+    command.chars().count() <= saiife_audit::record::MAX_INPUT_CHARS
+        && saiife_audit::mask::mask(command) == command
+}
+
+/// An ask rule's deny (first-run phase 2): parked with the personal broker
+/// when `hit` says so and the command is shown whole; a grant allows it
+/// once (record `approved`), a new request denies naming it (record `ask`).
+/// Anything else is the plain deny, saying why it was not parked (fail
+/// closed: no allow without a grant).
+fn asked(
+    audit: &Audit,
+    command: &str,
+    hook_exit: bool,
+    d: AskDeny,
+    hit: AskHit,
+    park: &Park,
+) -> ExitCode {
+    let rule = Some((d.pack, d.pattern));
+    let plain = |note: &str| {
+        let reason = format!("{} (needs approval; {note})", d.reason);
+        audit.write(command, DecisionKind::Deny, rule, Some(&reason));
+        let where_ = d
+            .via_inline
+            .map(|i| format!(" (inline: {i})"))
+            .unwrap_or_default();
+        deny_out(
+            hook_exit,
+            &format!("BLOCKED by {}: {reason}{where_}", d.pack),
+        )
+    };
+    let rule_id = match hit {
+        AskHit::Note(n) => return plain(&n),
+        AskHit::Park { rule_id } => rule_id,
+    };
+    if !shown_whole(command) {
+        return plain(CANNOT_APPROVE);
+    }
+    let cwd = match &audit.ctx.cwd {
+        Some(c) => PathBuf::from(c),
+        None => std::env::current_dir().unwrap_or_default(),
+    };
+    let call = crate::dev_park::Call {
+        agent: &audit.agent,
+        tool: audit.ctx.tool.as_deref().unwrap_or("unknown"),
+        input: command,
+        session: audit.ctx.session.as_deref(),
+        pack: d.pack,
+        rule_id: &rule_id,
+        cwd: &cwd,
+    };
+    let parked = std::panic::catch_unwind(AssertUnwindSafe(|| park(&call)))
+        .unwrap_or_else(|_| Err("saiife crashed".into()));
+    use crate::dev_park::Parked;
+    match parked {
+        Ok(Parked::Granted(n)) => {
+            let reason = format!("approved: request #{n}");
+            audit.write(command, DecisionKind::Approved, rule, Some(&reason));
+            allow()
+        }
+        Ok(Parked::Pending(n)) => {
+            let reason = format!("needs approval: request #{n}");
+            audit.write(command, DecisionKind::Ask, rule, Some(&reason));
+            // Said to the agent: it must not be told how to approve.
+            deny_out(
+                hook_exit,
+                &format!(
+                    "Needs approval: request #{n}. Run the same command again after it is approved."
+                ),
+            )
+        }
+        Ok(Parked::TooMany) => {
+            audit.write(command, DecisionKind::Deny, rule, Some(TOO_MANY_PENDING));
+            deny_out(hook_exit, TOO_MANY_PENDING)
+        }
+        Err(why) if why.is_empty() => plain("not parked"),
+        Err(why) => plain(&format!("not parked: {why}")),
     }
 }
 
@@ -1170,7 +1357,8 @@ reason = "drops the thing"
     }
 
     /// A user pack is judged after the built-ins, and an `ask` rule's deny
-    /// carries the approval note.
+    /// is parked when the developer `[guard] ask` lists it, noted when the
+    /// developer config does not exist yet, plain otherwise.
     #[test]
     fn user_pack_denies_and_ask_rule_is_noted() {
         let text = "[pack]\nid = \"user.t\"\ntriggers = [\"zz\"]\n[[deny]]\nid = \"plain\"\npattern = '^zz plain'\nreason = \"r1\"\n[[deny]]\nid = \"asked\"\npattern = '^zz asked'\nreason = \"r2\"\nask = true\n";
@@ -1192,14 +1380,126 @@ reason = "drops the thing"
         let cwd = p.path().to_str().unwrap();
         let cat = Catalog::from_sources(&[]);
         let a = engine_for(&cat, &[], Some(cwd), &user, Profile::Host);
-        let reason = |cmd: &str| match user.note_ask(&a.engine, a.engine.evaluate(cmd)) {
-            Decision::Deny { reason, .. } => reason,
-            other => panic!("{other:?}"),
+        let posix = saiifeguard::payload::Dialects::One(saiifeguard::wintable::Dialect::Posix);
+        let hit = |cmd: &str, dev: Vec<String>| {
+            let d = a.engine.evaluate(cmd);
+            assert!(d.is_deny(), "{cmd}");
+            ask_hit(&a.engine, (cmd, posix), &d, &user.ask, || Ok(dev))
         };
-        assert_eq!(reason("zz plain"), "r1");
+        assert_eq!(hit("zz plain", vec![]), None);
         assert_eq!(
-            reason("zz asked"),
-            "r2 (needs approval; approvals need locked mode)"
+            hit("zz asked", vec![]),
+            Some(AskHit::Note(NOT_SET_UP.into()))
         );
+        assert_eq!(
+            hit("zz asked", vec!["user.t/asked".into()]),
+            Some(AskHit::Park {
+                rule_id: "asked".into()
+            })
+        );
+        // Another rule denies the same line too: a plain deny.
+        assert_eq!(hit("zz asked; zz plain", vec!["user.t/asked".into()]), None);
+        // A developer config that does not load: a plain deny.
+        let d = a.engine.evaluate("zz asked");
+        assert_eq!(
+            ask_hit(
+                &a.engine,
+                ("zz asked", posix),
+                &d,
+                &[],
+                || Err("bad".into())
+            ),
+            None
+        );
+    }
+
+    fn deny() -> (String, String) {
+        ("user.t".to_string(), "^zz".to_string())
+    }
+
+    /// `asked` with `park` answering `answer`: exit code, the records after
+    /// genesis, and how often `park` ran.
+    fn run_asked(
+        command: &str,
+        hit: AskHit,
+        answer: Result<crate::dev_park::Parked, String>,
+    ) -> (ExitCode, Vec<Record>, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = audit_in(dir.path());
+        let calls = std::cell::Cell::new(0);
+        let park = |c: &crate::dev_park::Call| {
+            calls.set(calls.get() + 1);
+            assert_eq!(c.input, command);
+            assert_eq!(c.pack, "user.t");
+            answer.clone()
+        };
+        let (pack, pattern) = deny();
+        let d = AskDeny {
+            pack: &pack,
+            pattern: &pattern,
+            reason: "r",
+            via_inline: None,
+        };
+        let code = asked(&audit, command, true, d, hit, &park);
+        let recs = store::read_all(dir.path()).records;
+        (code, recs[1..].to_vec(), calls.get())
+    }
+
+    fn park_hit() -> AskHit {
+        AskHit::Park {
+            rule_id: "asked".into(),
+        }
+    }
+
+    #[test]
+    fn a_grant_allows_once_and_is_recorded_approved() {
+        use crate::dev_park::Parked;
+        let (code, recs, calls) = run_asked("zz asked", park_hit(), Ok(Parked::Granted(7)));
+        assert_eq!((code, calls), (ExitCode::SUCCESS, 1));
+        assert_eq!(recs[0].decision, DecisionKind::Approved);
+        assert_eq!(recs[0].reason.as_deref(), Some("approved: request #7"));
+        let (code, recs, _) = run_asked("zz asked", park_hit(), Ok(Parked::Pending(8)));
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(recs[0].decision, DecisionKind::Ask);
+        assert_eq!(
+            recs[0].reason.as_deref(),
+            Some("needs approval: request #8")
+        );
+        let (code, recs, _) = run_asked("zz asked", park_hit(), Ok(Parked::TooMany));
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(recs[0].decision, DecisionKind::Deny);
+    }
+
+    /// No broker, a broker error, a crash, masked or cut input: the plain
+    /// deny, never an allow.
+    #[test]
+    fn every_park_failure_is_a_plain_deny() {
+        let (code, recs, calls) = run_asked("zz asked", park_hit(), Err("broker down".into()));
+        assert_eq!((code, calls), (ExitCode::from(2), 1));
+        assert_eq!(recs[0].decision, DecisionKind::Deny);
+        assert_eq!(
+            recs[0].reason.as_deref(),
+            Some("r (needs approval; not parked: broker down)")
+        );
+        // Masked (a token-shaped value) or overlong: never sent to the broker.
+        let secret = format!(
+            "zz asked {}",
+            concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789")
+        );
+        let long = format!("zz asked {}", "x".repeat(5000));
+        for cmd in [secret.as_str(), long.as_str()] {
+            let (code, recs, calls) =
+                run_asked(cmd, park_hit(), Ok(crate::dev_park::Parked::Granted(1)));
+            assert_eq!((code, calls), (ExitCode::from(2), 0), "{cmd}");
+            assert_eq!(recs[0].decision, DecisionKind::Deny);
+            assert!(recs[0].reason.as_deref().unwrap().contains(CANNOT_APPROVE));
+        }
+        // A note is never parked.
+        let (code, _, calls) = run_asked(
+            "zz asked",
+            AskHit::Note(NOT_SET_UP.into()),
+            Ok(crate::dev_park::Parked::Granted(1)),
+        );
+        assert_eq!((code, calls), (ExitCode::from(2), 0));
     }
 }

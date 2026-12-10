@@ -41,9 +41,14 @@ pub enum SecretAction {
     },
     /// Replace the value of a secret (its kind and services stay).
     Rotate {
+        /// The secret's name.
         name: String,
+        /// Read the new value from this file (in the secret kind's format, as
+        /// for `secret add`).
         #[arg(long, value_name = "PATH", conflicts_with = "from_env")]
         from_file: Option<PathBuf>,
+        /// Read the new value from this environment variable (kinds with one
+        /// value only).
         #[arg(long, value_name = "VAR")]
         from_env: Option<String>,
     },

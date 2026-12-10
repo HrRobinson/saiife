@@ -68,6 +68,7 @@ mod tests {
             sign_count: 0,
             created: "2026-12-03".into(),
             aaguid: "00".into(),
+            app_attest: None,
         }
     }
 

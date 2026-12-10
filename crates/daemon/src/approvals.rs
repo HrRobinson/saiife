@@ -154,6 +154,12 @@ pub struct Request {
     /// environment), as recorded at the ask: shown as `env base`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub env_base: bool,
+    /// Where a connector request goes (`saiife_broker::pipeline::target_of`:
+    /// `{METHOD} {base_url}{path}` with the real host, or `mail <id>`).
+    /// Absent for an mcp or command request, one whose target masking
+    /// would change, and one stored before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     /// Masking changed nothing the approver is shown of this request (its
     /// operation, params, headers, body and project): the display is the
     /// request itself. Only such requests are ever deduped (decision 8).
@@ -238,6 +244,8 @@ pub struct SendDisplay {
     pub env: Option<String>,
     /// [`Request::env_base`].
     pub env_base: bool,
+    /// [`Request::target`].
+    pub target: Option<String>,
     /// [`Request::display_faithful`]: set by the caller only when every
     /// masked display field equals its raw value.
     pub faithful: bool,
@@ -447,6 +455,29 @@ pub fn action_record(
             for (k, v) in &r.params {
                 f.insert(format!("param.{k}"), v.clone());
             }
+            if let Some(t) = &r.target {
+                f.insert("target".into(), t.clone());
+            }
+            // A connector request always has its target (`mail <id>` for
+            // mail) unless masking changed it or it was stored before
+            // targets existed: then it is shown in part.
+            let mut whole =
+                r.display_faithful && (r.kind == ApprovalType::Mcp || r.target.is_some());
+            for (k, v) in &r.headers {
+                let key = format!("header.{}", k.to_ascii_lowercase());
+                // A repeated header cannot be one field: shown in part.
+                whole &= f.insert(key, v.clone()).is_none();
+            }
+            whole &= send_body_fields(r, &mut f);
+            f.insert(
+                saiife_touch::SHOWN.into(),
+                if whole {
+                    saiife_touch::SHOWN_ALL
+                } else {
+                    saiife_touch::SHOWN_PART
+                }
+                .into(),
+            );
         }
         ApprovalType::Command => {
             let opt = [
@@ -459,6 +490,9 @@ pub fn action_record(
                     f.insert(k.into(), v.clone());
                 }
             }
+            // The input is the exact command (its hash is checked when the
+            // request is made) and every field is whole (M4: an allowlist).
+            f.insert(saiife_touch::SHOWN.into(), saiife_touch::SHOWN_ALL.into());
         }
     }
     saiife_touch::ActionRecord {
@@ -469,6 +503,33 @@ pub fn action_record(
         fields: f,
         nonce,
         expires_at,
+    }
+}
+
+/// The longest body summary an action record carries, in characters.
+pub const BODY_SUMMARY_MAX: usize = 200;
+
+/// The body fields of `r`'s action record (WYSIWYS): `body`, the masked
+/// body whole, when it is not cut and is a showable text (at most 512
+/// characters); otherwise `body_summary`, a showable cut of it. The
+/// `body_sha256` of the exact bytes is bound beside either. Whether the
+/// fields show the whole body: a summary, or a hash with no display, does
+/// not, so the app may not sign it (it sends the approver to the web or
+/// the machine).
+fn send_body_fields(r: &Request, f: &mut BTreeMap<String, String>) -> bool {
+    match &r.body_display {
+        Some(d) if !r.body_truncated && saiife_touch::showable_text(d) => {
+            f.insert("body".into(), d.clone());
+            true
+        }
+        Some(d) => {
+            f.insert(
+                "body_summary".into(),
+                saiife_touch::showable_summary(d, BODY_SUMMARY_MAX),
+            );
+            false
+        }
+        None => r.body_sha256.is_none(),
     }
 }
 
@@ -561,6 +622,7 @@ fn same_request(r: &Request, new: &NewRequest) -> bool {
                 && r.headers == new.send.headers
                 && r.env == new.send.env
                 && r.env_base == new.send.env_base
+                && r.target == new.send.target
                 && r.project == new.project
                 && r.session == new.session
         }
@@ -892,6 +954,7 @@ impl Store {
             headers: req.send.headers,
             env: req.send.env,
             env_base: req.send.env_base,
+            target: req.send.target,
             display_faithful: req.send.faithful,
             touch_class: req.touch_class,
             request_sealed: sealed.map(|s| b64().encode(s)),
@@ -1239,7 +1302,9 @@ mod tests {
             "body_display": "{}", "body_sha256": "ab".repeat(32), "body_truncated": false,
             "amount": {"minor": 1250, "currency": "EUR"}, "headers": [],
             "env": "prod", "request_sealed": null, "state": "pending",
-            "decided_by": null, "note": null, "result_ref": null
+            "decided_by": null, "note": null, "result_ref": null,
+            "target": "POST https://erp.example/v1/payments/{id}",
+            "display_faithful": true
         })
     }
 
@@ -1296,6 +1361,9 @@ mod tests {
             ("amount", "1250 EUR"),
             ("param.id", "42"),
             ("param.memo", "x"),
+            ("target", "POST https://erp.example/v1/payments/{id}"),
+            ("body", "{}"),
+            ("shown", "all"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1312,9 +1380,20 @@ mod tests {
         base["env_base"] = true.into();
         base["body_sha256"] = serde_json::Value::Null;
         base["amount"] = serde_json::Value::Null;
+        base["body_display"] = serde_json::Value::Null;
+        base["target"] = serde_json::Value::Null;
         let f = rec(&from_json(base)).fields;
         assert_eq!(f["env_base"], "true");
-        for k in ["env", "body_sha256", "amount"] {
+        // No target (a request stored before targets): shown in part.
+        assert_eq!(f["shown"], "part");
+        for k in [
+            "env",
+            "body_sha256",
+            "amount",
+            "body",
+            "body_summary",
+            "target",
+        ] {
             assert!(!f.contains_key(k), "{k}");
         }
         assert!(f.values().all(|v| !v.is_empty()));
@@ -1327,12 +1406,188 @@ mod tests {
             ("input", "git push --force"),
             ("scope", "/p"),
             ("ask_rule", "core.git/push-force"),
+            ("shown", "all"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
         assert_eq!(a.fields, want);
         assert_eq!(a.summary, reauth_detail(&c));
+        assert!(a.signable());
+    }
+
+    /// WYSIWYS: the signed action shows what the request sends (target,
+    /// headers, the body whole) and binds the body's hash; a body the app
+    /// cannot show whole gets a showable summary and `shown = part`, so it
+    /// is not app-signable (fail closed).
+    #[test]
+    fn action_record_shows_the_body() {
+        let mut v = connector_json();
+        v["body_display"] = r#"{"amount":1250,"to":"ACME"}"#.into();
+        v["headers"] = serde_json::json!([["Idempotency-Key", "k1"]]);
+        let a = rec(&from_json(v.clone()));
+        assert_eq!(a.fields["body"], r#"{"amount":1250,"to":"ACME"}"#);
+        assert_eq!(a.fields["header.idempotency-key"], "k1");
+        assert_eq!(a.fields["shown"], "all");
+        assert!(a.signable());
+        let c = a.canonical_action();
+        for want in [
+            format!("\"body_sha256\":\"{}\"", "ab".repeat(32)),
+            r#""body":"{\"amount\":1250,\"to\":\"ACME\"}""#.to_string(),
+            r#""target":"POST https://erp.example/v1/payments/{id}""#.to_string(),
+            r#""header.idempotency-key":"k1""#.to_string(),
+            r#""shown":"all""#.to_string(),
+        ] {
+            assert!(c.contains(&want), "{want} in {c}");
+        }
+
+        // Each way the body cannot be shown whole: a summary (or nothing),
+        // the hash, `shown = part`, not app-signable.
+        let big = format!(r#"{{"memo":"{}"}}"#, "x".repeat(600));
+        let cases = [
+            ("too long", "body_display", big.into()),
+            (
+                "unshowable",
+                "body_display",
+                "{\"to\":\"a\u{202E}b\"}".into(),
+            ),
+            ("newline", "body_display", "{\n\"a\": 1\n}".into()),
+            ("cut", "body_truncated", true.into()),
+            ("hash only", "body_display", serde_json::Value::Null),
+            ("masked", "display_faithful", false.into()),
+            ("no target", "target", serde_json::Value::Null),
+            (
+                "repeated header",
+                "headers",
+                serde_json::json!([["X-A", "1"], ["x-a", "2"]]),
+            ),
+        ];
+        for (why, key, value) in cases {
+            let mut v = connector_json();
+            v[key] = value;
+            let a = rec(&from_json(v));
+            assert_eq!(a.fields["shown"], "part", "{why}");
+            assert_eq!(a.fields["body_sha256"], "ab".repeat(32), "{why}");
+            assert!(!a.signable(), "{why}");
+            if let Some(s) = a.fields.get("body_summary") {
+                assert!(saiife_touch::showable_text(s), "{why}: {s:?}");
+                assert!(s.chars().count() <= BODY_SUMMARY_MAX, "{why}");
+                assert!(!a.fields.contains_key("body"), "{why}");
+            }
+        }
+        // The summary of a long body is its start, cut with "...".
+        let mut v = connector_json();
+        v["body_display"] = format!(r#"{{"memo":"{}"}}"#, "x".repeat(600)).into();
+        let s = rec(&from_json(v)).fields["body_summary"].clone();
+        assert!(
+            s.starts_with(r#"{"memo":"xxx"#) && s.ends_with("..."),
+            "{s}"
+        );
+        // A command request: no body fields, and `shown = all` (M4: the
+        // exact command and every field are whole).
+        let c = rec(&from_json(command_json()));
+        assert!(!c.fields.contains_key("body"));
+        assert_eq!(c.fields["shown"], "all");
+    }
+
+    /// The guard approval vectors the phone app is pinned to
+    /// (`crates/wire/tests/vectors/app-touch-v1.json`) are what this
+    /// daemon builds for the matching requests, byte for byte.
+    #[test]
+    fn action_record_matches_the_app_vectors() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../wire/tests/vectors/app-touch-v1.json"))
+                .unwrap();
+        let body = r#"{"amount":1250,"charge":"ch_1"}"#;
+        let big = format!(r#"{{"memo":"{}"}}"#, "x".repeat(600));
+        let sha = |b: &str| {
+            use sha2::Digest as _;
+            let d: [u8; 32] = sha2::Sha256::digest(b.as_bytes()).into();
+            crate::grants::hex(&d)
+        };
+        let base = |id: u64, body: &str| {
+            serde_json::json!({
+                "id": id, "created": "c", "expires": "e", "uid": 1000, "user": "agent",
+                "session": null, "agent": "claude", "project": "/home/dev/shop",
+                "type": "connector", "service": "stripe", "operation": "refunds.create",
+                "capability": null, "params": {}, "input": null, "grant_key": null,
+                "body_display": body, "body_sha256": sha(body), "body_truncated": false,
+                "headers": [], "target": "POST https://api.stripe.com/v1/refunds",
+                "display_faithful": true, "request_sealed": null, "state": "pending",
+                "decided_by": null, "note": null
+            })
+        };
+        let mut a = base(7, body);
+        a["capability"] = "refunds:write".into();
+        a["env"] = "prod".into();
+        a["amount"] = serde_json::json!({"minor": 1250, "currency": "EUR"});
+        a["params"] = serde_json::json!({"charge": "ch_1"});
+        a["headers"] = serde_json::json!([["Idempotency-Key", "k-7"]]);
+        for (entry, req, nonce) in [
+            ("approval", a, [0xc0; 32]),
+            ("approval_unsignable", base(8, &big), [0xd0; 32]),
+        ] {
+            let r = from_json(req);
+            let rec = action_record(
+                &r,
+                saiife_touch::TouchClass::Deploy,
+                std::array::from_fn(|i| i as u8),
+                nonce,
+                1_800_000_000,
+            );
+            assert_eq!(
+                v[entry]["canonical"].as_str().unwrap(),
+                rec.canonical_action(),
+                "{entry}"
+            );
+            assert_eq!(v[entry]["app_signable"], rec.signable(), "{entry}");
+            assert_eq!(
+                v[entry]["signed_action"],
+                serde_json::to_value(rec.signed_action()).unwrap(),
+                "{entry}"
+            );
+        }
+    }
+
+    /// The remote ask vector (`crates/wire/tests/vectors/remote-ask-v1.json`,
+    /// owner decision 2026-12-04) is what this daemon builds for a plain ask
+    /// connector request approved remotely, byte for byte.
+    #[test]
+    fn action_record_matches_the_remote_ask_vector() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../wire/tests/vectors/remote-ask-v1.json"))
+                .unwrap();
+        let body = r#"{"note":"hi"}"#;
+        let sha = {
+            use sha2::Digest as _;
+            let d: [u8; 32] = sha2::Sha256::digest(body.as_bytes()).into();
+            crate::grants::hex(&d)
+        };
+        let r = from_json(serde_json::json!({
+            "id": 9, "created": "c", "expires": "e", "uid": 1000, "user": "agent",
+            "session": null, "agent": "claude", "project": "/home/dev/notes",
+            "type": "connector", "service": "notes", "operation": "notes.create",
+            "capability": null, "params": {}, "input": null, "grant_key": null,
+            "body_display": body, "body_sha256": sha, "body_truncated": false,
+            "headers": [], "target": "POST https://notes.example/v1/notes",
+            "display_faithful": true, "request_sealed": null, "state": "pending",
+            "decided_by": null, "note": null
+        }));
+        assert_eq!(r.touch_class, None);
+        let rec = action_record(
+            &r,
+            saiife_touch::TouchClass::Ask,
+            std::array::from_fn(|i| i as u8),
+            [0xa5; 32],
+            1_800_000_000,
+        );
+        let e = &v["approval_ask"];
+        assert_eq!(e["canonical"].as_str().unwrap(), rec.canonical_action());
+        assert_eq!(e["app_signable"], rec.signable());
+        assert_eq!(
+            e["signed_action"],
+            serde_json::to_value(rec.signed_action()).unwrap()
+        );
     }
 
     #[test]
@@ -1354,6 +1609,12 @@ mod tests {
             })
         );
         assert_ne!(base, changed(&|x| x.id = 9));
+        assert_ne!(base, changed(&|x| x.body_display = Some("[1]".into())));
+        assert_ne!(base, changed(&|x| x.target = Some("GET /".into())));
+        assert_ne!(
+            base,
+            changed(&|x| x.headers = vec![("x-a".into(), "1".into())])
+        );
         assert_eq!(base, changed(&|x| x.note = Some("hi".into())));
         assert_eq!(base, changed(&|x| x.state = State::Approved));
     }

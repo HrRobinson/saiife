@@ -29,7 +29,6 @@ const SECTIONS: &[Section] = &[
         "audit",
         &[
             ("dir", "\"/var/log/saiife/audit\""),
-            ("retention_months", "24"),
             ("checkpoint_every", "1000"),
             ("checkpoint_interval", "\"15m\""),
             ("min_free_mb", "512"),

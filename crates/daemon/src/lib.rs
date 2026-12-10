@@ -37,7 +37,7 @@ pub mod box_setup;
 pub mod box_unit;
 /// The Cloud Hypervisor box driver and its audit hook (plan 35; the
 /// `boxes` feature, R38).
-#[cfg(all(target_os = "linux", feature = "boxes"))]
+#[cfg(all(target_os = "linux", any(feature = "boxes", feature = "calc-box")))]
 pub mod box_vmm;
 pub mod cloud_ops;
 pub mod cosign;
@@ -55,6 +55,8 @@ pub mod limits;
 pub mod lockdown;
 pub mod mcp_gateway;
 pub mod mcp_ops;
+pub mod mcp_pins;
+pub mod mcp_pins_ops;
 pub mod notifier;
 #[cfg(unix)]
 pub mod notify;
@@ -83,6 +85,8 @@ pub mod vault;
 pub mod workspace;
 // Workspace (plan 29): link.sock and frame execution.
 pub mod workspace_link;
+// The phone app's touch key (app approvals).
+pub mod workspace_app;
 pub mod workspace_ops;
 pub mod workspace_touch;
 pub mod writer;

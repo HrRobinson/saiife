@@ -1,0 +1,2 @@
+ curl -H 'Authorization: Bearer abc.def' https://u:p@x.org/ API_KEY=s3 ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ‮​
+[31m

@@ -8,11 +8,11 @@
 //! - `saiife status` -> tamper checks; exit 1 if any fails
 //! - `saiife packs [ID]` -> list packs and which are on here, or one pack's rules
 //! - `saiife audit` -> the audit log as a table
-//! - `saiife daemon --system` -> saiifed, the locked-mode daemon (Linux or macOS, as the daemon user)
-//! - `saiife daemon --user` -> the personal broker, as the logged-in user (Linux; not a security boundary)
-//! - `saiife system install|uninstall` -> set up or remove locked mode (Linux, root)
-//! - `saiife secret add|list|rotate|remove|import` -> the vault, through the daemon (Linux or macOS, admin)
-//! - `saiife api <service> <operation> [k=v ...]` / `--list` -> connector calls through the daemon (Linux or macOS)
+//! - `saiife daemon --system` -> saiifed, the locked-mode daemon (Linux, macOS or Windows, as the daemon user)
+//! - `saiife daemon --user` -> the personal broker, as the logged-in user (Linux, macOS or Windows; not a security boundary)
+//! - `saiife system install|uninstall` -> set up or remove locked mode (Linux, macOS or Windows; root or an elevated admin)
+//! - `saiife secret add|list|rotate|remove|import` -> the vault, through the locked daemon or the personal broker (admin)
+//! - `saiife api <service> <operation> [k=v ...]` / `--list` / `result <id>` -> connector calls through the locked daemon or the personal broker
 //! - `saiife policy check|test <file>` / `show` / `reload` -> check and test a policy file; show or reload the one in force
 //! - `saiife doctor [--json]` -> locked-mode host checks; exit 0 pass / 1 warning / 2 failure
 
@@ -33,6 +33,9 @@ mod audit_locked;
 // `__blind-calc`, the Data Shield calculator process (plan 45).
 #[cfg(target_os = "linux")]
 mod blind_calc;
+// `__calc-guest`, the Data Shield calculator VM's server (plan 52).
+#[cfg(target_os = "linux")]
+mod calc_guest;
 // `saiife blind ask | status | audit`: Data Shield (plan 48; Linux only).
 mod blind_cmd;
 #[cfg(unix)]
@@ -54,7 +57,9 @@ mod check_managed;
 mod collection;
 mod connect_cmd;
 mod deadline_scale;
+mod dev_ask;
 mod dev_cmd;
+mod dev_park;
 #[cfg(any(unix, windows))]
 mod doctor_cmd;
 #[cfg(any(unix, windows))]
@@ -68,8 +73,10 @@ mod import_cmd;
 mod init_cmd;
 mod lockdown_cmd;
 mod mcp_cmd;
+mod mcp_pins_cmd;
 #[cfg(target_os = "linux")]
 mod mcp_spawn;
+mod next_step;
 mod packs_cmd;
 mod paths;
 mod policy_cmd;
@@ -82,6 +89,7 @@ mod report_html;
 mod rules_cmd;
 mod run_cmd;
 mod secret_cmd;
+mod setup_cmd;
 mod status_cmd;
 #[cfg(any(unix, windows))]
 mod system_cmd;
@@ -102,7 +110,9 @@ use saiifeguard::profile::{select_active, Profile};
 #[command(
     name = "saiife",
     version,
-    about = "Guard and audit for AI coding agents"
+    about = "Guard and audit for AI coding agents",
+    before_help = "New here? Run: saiife setup",
+    arg_required_else_help = true
 )]
 struct Cli {
     /// Enable an opt-in pack by id (repeatable), e.g. `--pack cloud.gcloud`.
@@ -143,7 +153,7 @@ enum Cmd {
         /// Which agent is calling (claude, codex, gemini); recorded in the audit log.
         #[arg(long = "agent", default_value = "unknown")]
         agent: String,
-        /// Locked mode (Linux, macOS): judge in a worker process, record through
+        /// Locked mode (Linux, macOS, Windows): judge in a worker process, record through
         /// the saiife daemon, fail closed on every error. Implies --hook-exit.
         #[arg(long)]
         managed: bool,
@@ -171,6 +181,27 @@ enum Cmd {
         /// Remove exactly what `saiife init` added.
         #[arg(long, conflicts_with = "agents")]
         off: bool,
+        /// Read the locked-mode tree under this directory (tests).
+        #[arg(long, hide = true, value_name = "DIR")]
+        root: Option<std::path::PathBuf>,
+    },
+    /// Set saiife up for this project in one go: find the agents, guard
+    /// the project, offer packs and never-rules, show one real block, and
+    /// print the one next step.
+    Setup {
+        /// Agent to set up (claude, codex, gemini; repeatable). Default: every
+        /// supported agent found on PATH.
+        #[arg(long = "agent", value_name = "AGENT")]
+        agents: Vec<String>,
+        /// Take every default without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Skip the demo block.
+        #[arg(long = "no-demo")]
+        no_demo: bool,
+        /// Print one JSON object: each step's result and the next step.
+        #[arg(long)]
+        json: bool,
         /// Read the locked-mode tree under this directory (tests).
         #[arg(long, hide = true, value_name = "DIR")]
         root: Option<std::path::PathBuf>,
@@ -205,8 +236,9 @@ enum Cmd {
         /// Only blocked actions.
         #[arg(long)]
         blocked: bool,
-        /// Only records of this kind (locked mode).
-        #[arg(long, value_parser = ["connector", "approval", "guard"])]
+        /// Only records of this kind: connector, approval, guard, or hook (a hook
+        /// call that ended without a verdict, or whose allow the service denied).
+        #[arg(long, value_parser = ["connector", "approval", "guard", "hook"])]
         kind: Option<String>,
         /// Only records of this connector service (locked mode).
         #[arg(long, value_name = "NAME")]
@@ -222,7 +254,7 @@ enum Cmd {
         #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
         report: Option<String>,
     },
-    /// Run saiifed: the locked-mode daemon (--system, as the `[daemon] user`) or the personal broker (--user) (Linux).
+    /// Run saiifed: the locked-mode daemon (--system, as the `[daemon] user`) or the personal broker (--user) (Linux, macOS, Windows).
     Daemon {
         /// System daemon mode (locked mode).
         #[arg(long, conflicts_with = "user")]
@@ -284,6 +316,19 @@ enum Cmd {
     /// read-only snapshot, writes one answer frame. Linux only.
     #[command(name = "__blind-calc", hide = true)]
     BlindCalc,
+    /// The Data Shield calculator VM's server (plan 52): serves PING and JOB
+    /// connections, one `__blind-calc` child per job. Linux only.
+    #[command(name = "__calc-guest", hide = true)]
+    CalcGuest {
+        /// Debug builds only: one connection on stdin and stdout.
+        #[cfg(debug_assertions)]
+        #[arg(long, requires = "data")]
+        stdio: bool,
+        /// Debug builds only: the snapshot file `GUEST_SNAPSHOT` maps to.
+        #[cfg(debug_assertions)]
+        #[arg(long, requires = "stdio")]
+        data: Option<std::path::PathBuf>,
+    },
     /// The box VMM launcher (the daemon runs it): checks a box's vm.json,
     /// then execs the pinned Cloud Hypervisor. Unix only.
     #[command(name = "__box-vmm", hide = true)]
@@ -292,6 +337,10 @@ enum Cmd {
         /// The locked layout (system install) instead of the user's own.
         #[arg(long)]
         locked: bool,
+        /// A calculator box (plan 52): its dir is in the calc layout, not
+        /// the agent boxes'.
+        #[arg(long)]
+        calc: bool,
     },
     /// The box guest init and its helpers (inside the box VM only).
     #[command(name = "__guest", hide = true)]
@@ -311,8 +360,8 @@ enum Cmd {
         input: std::path::PathBuf,
         output: std::path::PathBuf,
     },
-    /// Locked mode (Linux, macOS, admin): add, list, rotate or remove the
-    /// secrets in the daemon's vault. Values never leave the daemon.
+    /// Locked mode or the personal broker (Linux, macOS, Windows, admin): add, list, rotate or
+    /// remove the secrets in the daemon's vault. Values never leave the daemon.
     Secret {
         /// The system config (default /etc/saiife/config.toml).
         #[arg(long = "system-config", hide = true, global = true)]
@@ -320,11 +369,11 @@ enum Cmd {
         #[command(subcommand)]
         action: secret_cmd::SecretAction,
     },
-    /// Locked mode (Linux, macOS, admin): set up a connector service. Stores its
+    /// Locked mode or the personal broker (Linux, macOS, Windows, admin): set up a connector service. Stores its
     /// secret and writes policy.d/<service>.toml with every operation
     /// commented out (deny-all until you edit it).
     Connect(connect_cmd::ConnectArgs),
-    /// Locked mode (Linux, macOS): run one allowed, root-owned command with a
+    /// Locked mode or the personal broker (Linux, macOS, Windows): run one allowed, root-owned command with a
     /// secret in its environment; its output is masked.
     ///
     /// Trust boundary: any process of the agent's uid can lease a listed
@@ -360,14 +409,15 @@ enum Cmd {
         #[arg(last = true, required = true, value_name = "CMD")]
         command: Vec<String>,
     },
-    /// Locked mode (Linux, macOS): call a connector operation through the daemon,
-    /// or list the ones you may call. The credential never reaches you.
+    /// Locked mode or the personal broker (Linux, macOS, Windows): call a connector operation through the
+    /// daemon, list the ones you may call (--list), or fetch the result of an
+    /// approved request (`saiife api result <id>`). The credential never reaches you.
     Api(api_cmd::ApiArgs),
-    /// Locked mode (Linux, macOS): an MCP server on stdio that offers the
+    /// Locked mode or the personal broker (Linux, macOS, Windows): an MCP server on stdio that offers the
     /// connector operations you may call as tools, each call brokered by
     /// the daemon like `saiife api`.
     Mcp(mcp_cmd::McpArgs),
-    /// Locked mode (Linux, macOS): list, show and decide ask-gated requests.
+    /// Locked mode or the personal broker (Linux, macOS, Windows): list, show and decide ask-gated requests.
     /// `approvals [list] [--all|--pending] [--json]`, `approvals show <id>`.
     Approvals {
         /// The system config (default /etc/saiife/config.toml).
@@ -386,7 +436,7 @@ enum Cmd {
         #[command(subcommand)]
         action: touch_cmd::TouchAction,
     },
-    /// Locked mode (Linux, macOS, approver): approve request <id>. For your own
+    /// Locked mode or the personal broker (Linux, macOS, Windows, approver): approve request <id>. For your own
     /// request (`same_user = "reauth"`) you are asked to authenticate.
     /// A touch-class request asks you to touch your enrolled key (saiife touch).
     Approve {
@@ -402,7 +452,7 @@ enum Cmd {
         #[arg(long)]
         accept_truncated: bool,
     },
-    /// Locked mode (Linux, macOS, approver): reject request <id>.
+    /// Locked mode or the personal broker (Linux, macOS, Windows, approver): reject request <id>.
     Reject {
         /// The system config (default /etc/saiife/config.toml).
         #[arg(long = "system-config", hide = true)]
@@ -413,7 +463,7 @@ enum Cmd {
         #[arg(long)]
         note: Option<String>,
     },
-    /// Locked mode (Linux, macOS, admin or approver): `on` denies every connector
+    /// Locked mode (Linux, macOS, Windows, admin or approver): `on` denies every connector
     /// request (`--scope connectors`) or also every hook call (`--scope
     /// all`); `off` lifts it; no subcommand shows the state.
     Lockdown {
@@ -432,8 +482,9 @@ enum Cmd {
         #[command(subcommand)]
         action: workspace_cmd::WorkspaceAction,
     },
-    /// Check and test a policy kept in a file (`check`, `test`), or show
-    /// and reload the one in force (`show`, `reload`: locked mode).
+    /// Check and test a policy kept in a file (`check`, `test`), show the
+    /// one in force (`show`: locked mode, else the system config file), or
+    /// reload it (`reload`: locked mode or the personal broker).
     Policy {
         /// The system config (default /etc/saiife/config.toml).
         #[arg(long = "system-config", hide = true, global = true)]
@@ -533,6 +584,7 @@ fn windows_refusal(cmd: &Cmd) -> Option<&'static str> {
         // does not compile.
         // Says itself that it needs Linux (exit 5).
         Cmd::BlindCalc
+        | Cmd::CalcGuest { .. }
         | Cmd::Blind { .. }
         | Cmd::System { .. }
         | Cmd::Doctor { .. }
@@ -558,6 +610,7 @@ fn windows_refusal(cmd: &Cmd) -> Option<&'static str> {
         | Cmd::Test { .. }
         | Cmd::Explain { .. }
         | Cmd::Init { .. }
+        | Cmd::Setup { .. }
         | Cmd::Status { .. }
         | Cmd::Packs { .. } => None,
         #[cfg(debug_assertions)]
@@ -625,8 +678,8 @@ fn main() -> ExitCode {
             false => eval::worker_main(),
         };
     }
-    if let Cmd::BoxVmm { dir, locked } = cli.command {
-        return box_vmm_helper::run(dir, locked);
+    if let Cmd::BoxVmm { dir, locked, calc } = cli.command {
+        return box_vmm_helper::run(dir, locked, calc);
     }
     if let Cmd::Guest { cmd } = cli.command {
         return guest_cmd(cmd);
@@ -635,6 +688,26 @@ fn main() -> ExitCode {
     if let Cmd::BlindCalc = cli.command {
         #[cfg(target_os = "linux")]
         return blind_calc::run();
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("saiife: Data Shield runs on Linux in this release");
+            return ExitCode::from(5);
+        }
+    }
+    if let Cmd::CalcGuest { .. } = cli.command {
+        #[cfg(target_os = "linux")]
+        return {
+            #[cfg(debug_assertions)]
+            let Cmd::CalcGuest { stdio, data } = cli.command
+            else {
+                unreachable!()
+            };
+            #[cfg(debug_assertions)]
+            let code = calc_guest::run(stdio, data);
+            #[cfg(not(debug_assertions))]
+            let code = calc_guest::run();
+            code
+        };
         #[cfg(not(target_os = "linux"))]
         {
             eprintln!("saiife: Data Shield runs on Linux in this release");
@@ -864,12 +937,31 @@ fn main() -> ExitCode {
         Cmd::Explain { profile, .. } => Profile::from_name(profile).unwrap_or_default(),
         _ => Profile::Host,
     };
-    let user = match &cli.command {
-        Cmd::Test { .. } | Cmd::Explain { .. } | Cmd::Packs { .. } => dev_user_pack_list(profile),
-        _ => Vec::new(),
+    // The packs `.saiife/config.toml` turns on, read once by the one loader
+    // `test`, `explain` and `packs` share; its warnings are shown once.
+    let (user, project_cfg) = match &cli.command {
+        Cmd::Test { .. } | Cmd::Explain { .. } | Cmd::Packs { .. } => {
+            let start = cwd.clone().unwrap_or_default();
+            let found = project::project_packs(&start, &packs);
+            for w in &found.warnings {
+                warn(w);
+            }
+            (dev_user_pack_list(profile), found)
+        }
+        Cmd::Setup { .. } => (
+            dev_user_pack_list(profile),
+            project::ProjectPacks::default(),
+        ),
+        _ => (Vec::new(), project::ProjectPacks::default()),
     };
+    let enabled: Vec<String> = cli
+        .packs
+        .iter()
+        .chain(&project_cfg.enabled)
+        .cloned()
+        .collect();
     let active = || {
-        let mut a = select_active(packs.clone(), &cli.packs);
+        let mut a = select_active(packs.clone(), &enabled);
         a.extend(user.iter().cloned());
         a
     };
@@ -899,6 +991,7 @@ fn main() -> ExitCode {
         | Cmd::Eval { .. }
         | Cmd::McpSpawn
         | Cmd::BlindCalc
+        | Cmd::CalcGuest { .. }
         | Cmd::BoxVmm { .. }
         | Cmd::Guest { .. }
         | Cmd::Daemon { .. }
@@ -931,8 +1024,30 @@ fn main() -> ExitCode {
             off: false,
             root,
         } => init_cmd::run(&packs, &agents, &cli.packs, root),
+        Cmd::Setup {
+            agents,
+            yes,
+            no_demo,
+            json,
+            root,
+        } => {
+            let args = setup_cmd::SetupArgs {
+                agents,
+                yes,
+                no_demo,
+                json,
+            };
+            setup_cmd::run(&packs, args, root, judge_of(engine()))
+        }
         Cmd::Status { root } => status_cmd::run(&packs, root),
-        Cmd::Packs { id } => packs_cmd::run(&packs, &user, &cli.packs, &vars(), id.as_deref()),
+        Cmd::Packs { id } => packs_cmd::run(
+            &packs,
+            &user,
+            &project_cfg,
+            &cli.packs,
+            &vars(),
+            id.as_deref(),
+        ),
         Cmd::Audit {
             action:
                 Some(AuditAction::Verify {
@@ -1413,6 +1528,16 @@ fn dev_user_pack_list(profile: Profile) -> Vec<saiifeguard::Pack> {
     }
 }
 
+/// The verdict `saiife test` gives, as `saiife setup`'s demo needs it:
+/// `Some("<pack>: <reason>")` when `engine` blocks a command, `None` when it
+/// allows it.
+fn judge_of(engine: Engine) -> setup_cmd::Judge {
+    Box::new(move |command| match engine.evaluate(command) {
+        Decision::Deny { pack, reason, .. } => Some(format!("{pack}: {reason}")),
+        Decision::Allow { .. } => None,
+    })
+}
+
 fn cmd_test(engine: &Engine, command: &str) -> ExitCode {
     match engine.evaluate(command) {
         Decision::Deny {
@@ -1515,6 +1640,24 @@ fn trace(decision: Decision) -> String {
 
 pub(crate) fn warn(msg: &str) {
     let _ = writeln!(std::io::stderr(), "saiife: {msg}");
+}
+
+#[cfg(test)]
+mod judge_tests {
+    use super::*;
+
+    /// The judge `saiife setup` gets is the engine `saiife test` uses: the
+    /// default packs block `rm -rf ~` and allow `ls`.
+    #[test]
+    fn judge_blocks_what_test_blocks() {
+        let (packs, _) = builtin_packs();
+        let cwd = std::env::current_dir().ok();
+        let vars = paths::path_vars(cwd.as_deref(), None);
+        let judge = judge_of(Engine::new(select_active(packs, &[])).with_paths(vars));
+        let why = judge("rm -rf ~").expect("rm -rf ~ must be blocked");
+        assert!(why.starts_with("core."), "{why}");
+        assert_eq!(judge("ls -la"), None);
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -72,7 +72,8 @@ pub enum PolicyAction {
         #[arg(long, value_name = "USER")]
         user: Option<String>,
     },
-    /// Locked mode (admin): load the policy again, like SIGHUP. Prints
+    /// Locked mode (admin) or the personal broker: load the policy again, like
+    /// SIGHUP. Prints
     /// `loaded` or `rejected: <reason>` (the old policy stays).
     Reload,
 }
@@ -191,7 +192,7 @@ fn parse_example(ex: &Example) -> Result<Case, String> {
 
 /// The built-in packs with their `[[deny]]` rule ids (for `[guard] ask`), those
 /// of every OS: a policy can be shared across a fleet and checked on any host.
-fn pack_catalog() -> Vec<PackInfo> {
+pub(crate) fn pack_catalog() -> Vec<PackInfo> {
     let (packs, _) = saiifeguard::builtins::builtin_packs_every_rule();
     packs
         .iter()

@@ -1641,6 +1641,46 @@ async fn approved_form_and_built_bodies_are_sent() {
     assert_eq!(m.hits.load(Ordering::SeqCst), 2);
 }
 
+/// WYSIWYS: the pending request shows where the call goes, with the real
+/// host (the filled base URL), and the sealed copy binds it: a send whose
+/// target is not the sealed one (a manifest or service param changed since
+/// the approval) is `target_changed`, and nothing is sent.
+#[tokio::test]
+async fn approved_call_goes_only_to_the_signed_target() {
+    let (m, up) = mock().await;
+    let env = FakeEnv::ok();
+    let lim = Limiter::new();
+    let o = go(
+        &refund_call(&[("order_id", "7")]),
+        &snapshot(""),
+        &env,
+        &up,
+        &lim,
+    )
+    .await;
+    assert!(matches!(o, Outcome::Pending { .. }), "{o:?}");
+    let p = env.approvals.lock().unwrap()[0].clone();
+    let t = p.target.clone().expect("a shown target");
+    assert_eq!(p.stored.target.as_deref(), Some(t.as_str()));
+    assert!(t.starts_with("POST http"), "{t}");
+    assert!(!t.contains("{shop}") && !t.contains("{host}"), "{t}");
+    let mut moved = p.stored.clone();
+    moved.target = Some("POST https://elsewhere.example/refunds".into());
+    let (_, o, tr) = send_approved(&moved, &snapshot(""), &catalog(), &lim, &env, Some(&up)).await;
+    assert_eq!(rule(&o), "target_changed");
+    assert!(!tr.sent);
+    assert_eq!(m.hits.load(Ordering::SeqCst), 0);
+    // The sealed target: sent.
+    let (_, o, _) =
+        send_approved(&p.stored, &snapshot(""), &catalog(), &lim, &env, Some(&up)).await;
+    assert!(matches!(o, Outcome::Done { .. }), "{o:?}");
+    // A call sealed before targets existed is not checked.
+    let mut old = p.stored.clone();
+    old.target = None;
+    let (_, o, _) = send_approved(&old, &snapshot(""), &catalog(), &lim, &env, Some(&up)).await;
+    assert!(matches!(o, Outcome::Done { .. }), "{o:?}");
+}
+
 #[tokio::test]
 async fn manifest_change_between_ask_and_send_is_body_changed() {
     let (m, up) = mock().await;

@@ -2,8 +2,11 @@
 //! answer about real data is shown.
 //!
 //! Every number and date in the filled answer must be one the calculator
-//! printed (a slot recorded it), one written in the user's question, or part
-//! of a resolved parameter's display. Anything else refuses the whole answer.
+//! printed (a slot recorded it) or part of a resolved parameter's display.
+//! Anything else refuses the whole answer: a number of the user's question
+//! is shown only inside `param()` (ruling Q3, red-team F-5), never in the
+//! fixed text. Before the text rules, [`check`] binds the template to the
+//! method (`bind.rs`, red-team F-3/F-4/F-10).
 //! The refusal reason quotes a number only when it sits in the template's
 //! fixed text; a number inside a printed (data) or parameter span is never
 //! quoted. Invalid spans refuse; nothing here slices blindly.
@@ -12,8 +15,8 @@
 //! digits) refuses, a sign glued to a number belongs to it (`-18,420.00` is
 //! not `18,420.00`), a date span is classified on its own and refuses on any
 //! parser error, and a quantity word the number lexicon lacks (`twice`,
-//! `halvt`, `hundreds`) refuses unless the question has it (every answer also runs the other
-//! language's number words). Roman numerals are not read as
+//! `halvt`, `hundreds`) refuses, even when the question has it (every answer
+//! also runs the other language's number words). Roman numerals are not read as
 //! numbers: the fixed-text grammar refuses them outright (R6), and so does
 //! any slash date, whose `/` fails the delimiting rules or the date parser.
 //!
@@ -22,14 +25,23 @@
 //! words beside a number, no Roman numerals. `parse_template` enforces it and
 //! `check` re-checks it over the filled text, so no equivalent spelling of a
 //! number has to be denied one by one.
+//!
+//! Plan 49 R49-6: a hidden-value label span (`Printed::masked`) is a source
+//! like a parameter span. It must be exactly one label (`[hidden A]`,
+//! `[skjult A]`: no digit) and sit inside a non-parameter slot span (a
+//! list); anything else refuses.
 
+use crate::bind::{bind, BindCtx};
 use crate::grammar::{grammar_ok, Seg};
 use crate::lang::{
     find_dates, find_literals, find_numbers, find_unreadable_numerics, number_words, Literal,
 };
 use crate::schema::{Decimal, Lang, Param};
 use crate::sql::{ErrorClass, Validated};
-use crate::template::{check_params_covered, entity_display_ok, Filled, Printed, Template};
+use crate::template::{
+    check_params_covered, entity_display_ok, is_label, is_none_mark, masked_cols, Filled, Printed,
+    Template,
+};
 
 /// How many numbers and dates each source accounted for. A found number or
 /// date counts once, under the first source that accepts it (calculator,
@@ -38,6 +50,7 @@ use crate::template::{check_params_covered, entity_display_ok, Filled, Printed, 
 pub struct CheckReport {
     pub numbers: usize,
     pub from_calc: usize,
+    /// Always 0 since ruling Q3: the question is no source of the answer.
     pub from_question: usize,
     pub from_params: usize,
 }
@@ -51,7 +64,7 @@ pub struct CheckRefusal {
 }
 
 const DATA_REASON: &str = "a number in the answer is not from the calculator";
-const DATE_REASON: &str = "a date in the answer is not from the calculator or your question";
+const DATE_REASON: &str = "a date in the answer is not from the calculator";
 const SPAN_REASON: &str = "the answer could not be verified";
 
 fn refuse(reason: String) -> CheckRefusal {
@@ -63,6 +76,18 @@ fn refuse(reason: String) -> CheckRefusal {
 
 const COVER_REASON: &str = "the method does not apply every part of your question";
 const ENTITY_REASON: &str = "the answer names a record by values from the data";
+const MASKED_REASON: &str = "the answer does not hide every identifier output";
+
+/// R49-6 (final review I1): every masked output of the method (its output
+/// name and origin) is masked in the template, and the template masks
+/// nothing else. Otherwise a list could print a masked column's values.
+fn masked_tied(method: &Validated, template: &Template) -> bool {
+    let Ok(want) = masked_cols(method) else {
+        return false;
+    };
+    let have = template.masked();
+    have.len() == want.len() && want.iter().all(|m| have.contains(m))
+}
 
 /// The checker's entry point for an answer (R45-10, ruling F-f): the method
 /// must apply every bound parameter of the question, filter or threshold
@@ -71,6 +96,15 @@ const ENTITY_REASON: &str = "the answer names a record by values from the data";
 /// passes: rulings F-f, F-g), then
 /// the filled text must pass [`check_text`]. `filled` is `template` filled
 /// for `method`'s result.
+///
+/// Plan 49 R49-5 (R10): `spans` are the draft's local parameter spans
+/// (`Draft::param_spans`, byte ranges into `question`). A span that does
+/// not fit `question` refuses. Since ruling Q3 no number of the question
+/// is a source of the fixed text, so the spans are only validated.
+///
+/// `ctx` is what the template is bound against besides the method (the
+/// schema and the dataset's declared currency, [`bind`]).
+#[allow(clippy::too_many_arguments)]
 pub fn check(
     method: &Validated,
     template: &Template,
@@ -78,12 +112,22 @@ pub fn check(
     filled: &Filled,
     question: &str,
     lang: Lang,
+    spans: &[(String, usize, usize)],
+    ctx: &BindCtx,
 ) -> Result<CheckReport, CheckRefusal> {
+    if !masked_tied(method, template) {
+        return Err(refuse(MASKED_REASON.into()));
+    }
     if check_params_covered(method, template, params).is_err() {
         return Err(CheckRefusal {
             class: ErrorClass::ParamMisuse,
             reason: COVER_REASON.into(),
         });
+    }
+    // Red-team F-3/F-4/F-10 (rulings Q1, Q2): the template says what the
+    // method computed (`bind.rs`), checked again here.
+    if let Err(e) = bind(template, method, ctx) {
+        return Err(refuse(e.detail.unwrap_or_else(|| SPAN_REASON.to_string())));
     }
     // Ruling F-n: an entity a `{param(pN)}` slot shows is named only by the
     // user's own words or its type's plain word (`template::answer_params`).
@@ -94,14 +138,26 @@ pub fn check(
     if bad {
         return Err(refuse(ENTITY_REASON.into()));
     }
-    check_text(filled, question, lang)
+    spans_fit(question, spans)?;
+    check_text_with(filled, lang)
+}
+
+/// Every local parameter span fits `question` (R10): a span that does not
+/// refuses. Since ruling Q3 the question's numbers are no source of the
+/// fixed text, so the spans are only validated.
+fn spans_fit(question: &str, spans: &[(String, usize, usize)]) -> Result<(), CheckRefusal> {
+    for (_, a, b) in spans {
+        if a >= b || question.get(*a..*b).is_none() {
+            return Err(refuse(SPAN_REASON.into()));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
 enum Source {
     Calc,
     Params,
-    Question,
 }
 
 /// Where a byte range sits relative to the printed spans.
@@ -292,10 +348,30 @@ fn words(text: &str) -> Vec<(usize, usize, String)> {
 
 /// The text rules alone: every number and date has a source, and the
 /// fixed text keeps the grammar. An answer goes through [`check`].
-pub fn check_text(f: &Filled, question: &str, lang: Lang) -> Result<CheckReport, CheckRefusal> {
+pub fn check_text(f: &Filled, _question: &str, lang: Lang) -> Result<CheckReport, CheckRefusal> {
+    check_text_with(f, lang)
+}
+
+/// [`check_text`]: the question is no source of the fixed text (ruling Q3).
+fn check_text_with(f: &Filled, lang: Lang) -> Result<CheckReport, CheckRefusal> {
     let text = f.text.as_str();
     for p in &f.printed {
         if p.start > p.end || text.get(p.start..p.end).is_none() {
+            return Err(refuse(SPAN_REASON.into()));
+        }
+    }
+    // R49-6: a label span is exactly one label, inside a slot's span (not
+    // a parameter display, not another label), and shows nothing else.
+    for p in f.printed.iter().filter(|p| p.masked) {
+        let in_slot = f
+            .printed
+            .iter()
+            .any(|q| !q.masked && !q.from_param && q.start <= p.start && p.end <= q.end);
+        // Plan 49 T9a: or the marker of an empty masked cell.
+        let label = text
+            .get(p.start..p.end)
+            .is_some_and(|l| is_label(l) || is_none_mark(l));
+        if !in_slot || !label || p.from_param || !p.values.is_empty() || !p.dates.is_empty() {
             return Err(refuse(SPAN_REASON.into()));
         }
     }
@@ -309,27 +385,11 @@ pub fn check_text(f: &Filled, question: &str, lang: Lang) -> Result<CheckReport,
             .map(|(i, c)| (i, i + c.len_utf8())),
     );
     for (s, e) in runs {
-        if !matches!(place(&f.printed, s, e), Place::Inside(v) if v.iter().any(|p| p.from_param)) {
+        if !matches!(place(&f.printed, s, e), Place::Inside(v) if v.iter().any(|p| p.from_param || p.masked))
+        {
             return Err(refuse(UNREADABLE_REASON.into()));
         }
     }
-    let q_numbers: Vec<Decimal> = signed_numbers(question, lang)
-        .into_iter()
-        .map(|(_, _, d)| d)
-        .collect();
-    // A question date that cannot be classified is simply not a source.
-    let q_dates: Vec<(String, bool)> = find_dates(question, lang)
-        .into_iter()
-        .filter_map(|(s, e, iso)| classify_date(question, s, e, lang).map(|r| (iso, r)))
-        .collect();
-    let printed_values: Vec<&Decimal> = f
-        .printed
-        .iter()
-        .filter(|p| !p.from_param)
-        .flat_map(|p| p.values.iter())
-        .collect();
-    let printed_dates: Vec<&String> = f.printed.iter().flat_map(|p| p.dates.iter()).collect();
-
     let mut report = CheckReport {
         numbers: 0,
         from_calc: 0,
@@ -341,7 +401,6 @@ pub fn check_text(f: &Filled, question: &str, lang: Lang) -> Result<CheckReport,
         match src {
             Source::Calc => r.from_calc += 1,
             Source::Params => r.from_params += 1,
-            Source::Question => r.from_question += 1,
         }
     };
 
@@ -356,24 +415,17 @@ pub fn check_text(f: &Filled, question: &str, lang: Lang) -> Result<CheckReport,
             Place::Inside(spans) => {
                 if spans
                     .iter()
-                    .any(|p| !p.from_param && !is_range && p.dates.contains(&iso))
+                    .any(|p| !p.from_param && !p.masked && !is_range && p.dates.contains(&iso))
                 {
                     Some(Source::Calc)
-                } else if spans.iter().any(|p| p.from_param) {
+                } else if spans.iter().any(|p| p.from_param || p.masked) {
                     Some(Source::Params)
                 } else {
                     None
                 }
             }
-            Place::Fixed => {
-                if !is_range && printed_dates.iter().any(|d| **d == iso) {
-                    Some(Source::Calc)
-                } else if q_dates.iter().any(|(d, r)| *d == iso && *r == is_range) {
-                    Some(Source::Question)
-                } else {
-                    None
-                }
-            }
+            // Ruling Q3: a date in the fixed text is never a source.
+            Place::Fixed => None,
         };
         match src {
             Some(src) => {
@@ -393,28 +445,26 @@ pub fn check_text(f: &Filled, question: &str, lang: Lang) -> Result<CheckReport,
             Place::Inside(spans) => {
                 if spans
                     .iter()
-                    .any(|p| !p.from_param && p.values.contains(&value))
+                    .any(|p| !p.from_param && !p.masked && p.values.contains(&value))
                 {
                     Some(Source::Calc)
-                } else if spans.iter().any(|p| p.from_param) {
+                } else if spans.iter().any(|p| p.from_param || p.masked) {
                     Some(Source::Params)
                 } else {
                     None
                 }
             }
+            // Ruling Q3 (red-team F-5): a number in the fixed text is never
+            // a source, not even one the calculator printed or the question
+            // wrote. A question's number is shown only inside `param()`;
+            // a result only by its slot.
             Place::Fixed => {
-                if printed_values.iter().any(|v| **v == value) {
-                    Some(Source::Calc)
-                } else if q_numbers.contains(&value) {
-                    Some(Source::Question)
-                } else {
-                    return Err(refuse(match text.get(s..e) {
-                        Some(n) => {
-                            format!("the number {n} is not from the calculator or your question")
-                        }
-                        None => DATA_REASON.into(),
-                    }));
-                }
+                return Err(refuse(match text.get(s..e) {
+                    Some(n) => {
+                        format!("the number {n} is not from the calculator: only a slot prints it")
+                    }
+                    None => DATA_REASON.into(),
+                }));
             }
         };
         match src {
@@ -423,9 +473,8 @@ pub fn check_text(f: &Filled, question: &str, lang: Lang) -> Result<CheckReport,
         }
     }
 
-    // Quantity words outside parameter displays need the same word in the
-    // question.
-    let q_words: Vec<String> = words(question).into_iter().map(|(_, _, w)| w).collect();
+    // Quantity words outside parameter displays refuse (ruling Q3: not even
+    // the question's own).
     for (s, e, w) in words(text) {
         // Every answer also runs the other language's number words.
         let number_word = match lang {
@@ -435,14 +484,15 @@ pub fn check_text(f: &Filled, question: &str, lang: Lang) -> Result<CheckReport,
                     && number_words(Lang::Da).is_number_word(&w)
             }
         };
-        if !(is_quantity_word(&w) || number_word) || q_words.contains(&w) {
+        // Ruling Q3: a number word of the question is no source either.
+        if !(is_quantity_word(&w) || number_word) {
             continue;
         }
         match place(&f.printed, s, e) {
-            Place::Inside(v) if v.iter().any(|p| p.from_param) => {}
+            Place::Inside(v) if v.iter().any(|p| p.from_param || p.masked) => {}
             Place::Fixed => {
                 return Err(refuse(match text.get(s..e) {
-                    Some(n) => format!("the word {n} is not from the question"),
+                    Some(n) => format!("the word {n} states a number outside a slot"),
                     None => DATA_WORD_REASON.into(),
                 }));
             }
@@ -458,7 +508,9 @@ const GRAMMAR_REASON: &str = "the answer's fixed text is outside the allowed gra
 /// Re-check the fixed text (outside every printed span) against the grammar
 /// of `grammar.rs`, with each numeric or date span as a number slot.
 fn fixed_text_grammar(f: &Filled) -> Result<(), CheckRefusal> {
-    let mut spans: Vec<&Printed> = f.printed.iter().collect();
+    // A label span sits inside its slot's span (checked above): only the
+    // slot spans border the fixed text.
+    let mut spans: Vec<&Printed> = f.printed.iter().filter(|p| !p.masked).collect();
     spans.sort_by_key(|p| (p.start, p.end));
     let mut segs: Vec<Seg> = Vec::new();
     let mut at = 0;

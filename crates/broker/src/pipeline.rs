@@ -133,6 +133,12 @@ pub struct StoredCall {
     /// Absent in a call sealed before collections existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection: Option<String>,
+    /// Where the call went when it was asked ([`target_of`], unmasked):
+    /// the approver signed it, so the send refuses another
+    /// (`target_changed`). Absent in a call sealed before it existed (not
+    /// checked; such a request is never app-signable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 impl std::fmt::Debug for StoredCall {
@@ -203,6 +209,10 @@ pub struct PendingCall {
     pub amount: Option<(u64, String)>,
     /// The agent's headers (forwarded as the manifest allows), masked.
     pub headers: Vec<(String, String)>,
+    /// Where it goes ([`target_of`]): the stored target, when masking
+    /// changes none of it; else `None` (then the request is shown in
+    /// part).
+    pub target: Option<String>,
     /// The touch class (`saiife_policy::touch::class_for`) of the call's
     /// real, unmasked capability, or `None`. The daemon stores the stronger
     /// of this and its own class of the masked capability, so a masked
@@ -688,17 +698,38 @@ pub async fn send_approved(
     }
     let stage = Stage::Approved {
         body_sha256: stored.body_sha256.as_deref(),
+        target: stored.target.as_deref(),
     };
     let (o, t) = run_stage(&call, stage, cfg, cat, lim, env, up).await;
     (call, o, t)
 }
 
 /// A new request, or one approved earlier (with the hash of the body its
-/// approver was shown).
+/// approver was shown, and the target it signed when one was sealed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage<'a> {
     New,
-    Approved { body_sha256: Option<&'a str> },
+    Approved {
+        body_sha256: Option<&'a str>,
+        target: Option<&'a str>,
+    },
+}
+
+/// Where operation `op` of service `m` goes, unmasked: `{METHOD}
+/// {base_url}{path}` with the base URL filled from the service's params
+/// (so the host is the real one; the path's templates the call's params
+/// fill), or `mail {id}` for a mail operation. `None` when the base URL
+/// cannot be filled (the call is refused at build anyway).
+pub fn target_of(
+    m: &Manifest,
+    svc_params: &BTreeMap<String, String>,
+    op: &Operation,
+) -> Option<String> {
+    if op.method.is_empty() {
+        return Some(format!("mail {}", m.id));
+    }
+    let base = crate::request::fill_base(m, svc_params).ok()?;
+    Some(format!("{} {base}{}", op.method, op.path))
 }
 
 async fn run_stage(
@@ -902,11 +933,20 @@ async fn steps(
     let body = prepared.bytes.clone();
     let json_body = prepared.json.as_ref();
 
-    // An approved request sends only the bytes whose hash its approver saw.
-    if let Stage::Approved { body_sha256 } = stage {
+    let target = target_of(&m, &svc.params, op);
+    // An approved request sends only the bytes whose hash its approver saw,
+    // and only where its approver saw it go.
+    if let Stage::Approved {
+        body_sha256,
+        target: signed,
+    } = stage
+    {
         let now = body.as_ref().map(|b| hex(&Sha256::digest(b)));
         if now.as_deref() != body_sha256 {
             return denied("body_changed");
+        }
+        if signed.is_some() && target.as_deref() != signed {
+            return denied("target_changed");
         }
     }
 
@@ -997,6 +1037,7 @@ async fn steps(
                 env: snap.env.clone(),
                 env_recorded: true,
                 collection: call.collection.clone(),
+                target: target.clone(),
             },
             operation: masker.mask_text(&op.id),
             capability: tr.capability.as_deref().map(|c| masker.mask_text(c)),
@@ -1011,6 +1052,9 @@ async fn steps(
                 .iter()
                 .map(|(k, v)| (masker.mask_text(k), masker.mask_text(v)))
                 .collect(),
+            // Shown only when masking leaves it alone (else the request is
+            // shown in part, never app-signable).
+            target: target.clone().filter(|t| masker.mask_text(t) == *t),
             touch_class,
         };
         return match env.create_approval(&pending).await {

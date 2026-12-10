@@ -74,9 +74,30 @@ schema. Rules:
 - Refer to every specific value only through its parameter :pN. The only literals you may write \
 are the public values listed in the schema, numbers in LIMIT, and strftime/date format strings \
 and modifiers.
+- A parameter of type phrase may only appear as the WHERE condition t.c LIKE :pN on a free_text \
+column: write no ESCAPE and no pattern (saiife binds it as a contains-match).
 - One statement; SELECT only; at most two non-recursive WITH blocks; at most four INNER JOINs, \
-each ON an equality of a key pair the schema's joins declare (entity.key = table.column); no \
-subqueries, no CASE, no COALESCE, no CAST, no LEFT JOIN, no OFFSET.
+each ON an equality of a key pair the schema's joins declare (key table.key = table.column); no \
+CASE, no CAST, no OFFSET.
+- Subqueries only in these forms, never nested, and counted with the joins (at most four in all): \
+a WHERE condition [NOT] EXISTS (SELECT * FROM t WHERE t.a = o.b AND ...), where t.a = o.b is a \
+declared key pair between t and a table o of the enclosing query and the other conditions name \
+only t; for \"with no ...\", also LEFT JOIN t ON <declared key pair> [AND conditions on t] with \
+the WHERE condition t.<that column> IS NULL, qualified names (t.col) only, and t used nowhere \
+else; a comparison col > (SELECT AVG(t.c) FROM t WHERE ...) with <, <=, > or >=, one aggregate, \
+no reference to the enclosing query, in WHERE or HAVING; and for a share, a SELECT with no FROM \
+whose only outputs are ratios (SELECT COUNT(*) FROM t WHERE ...) / (SELECT COUNT(*) FROM t) AS \
+share, with / only. In a scalar subquery write the bare aggregate with no AS alias. No other \
+LEFT JOIN, no NOT EXISTS from a row to its parent table, no IN (SELECT ...), no other subquery \
+in the SELECT list, none in FROM.
+- For an amount still owed or open (an amount less what was paid against it, where some rows may \
+have no payment): WITH x AS (SELECT c.fk AS fk, SUM(c.amount) AS paid FROM child c [WHERE \
+conditions on c] GROUP BY c.fk) SELECT SUM(p.amount) - COALESCE(SUM(x.paid), 0) AS owed FROM \
+parent p ... LEFT JOIN x ON x.fk = p.key ..., where p.key = child.fk is a declared key pair with \
+p.key its key side; x is used nowhere else; the amount and the paid sum come from p and x only. \
+When the question pins one entity that is joined directly to p, the amount may be written \
+COALESCE(SUM(p.amount), 0), so a pinned entity whose rows are all paid gets 0. No other \
+COALESCE, no other LEFT JOIN, never join the child table directly.
 - Output aggregates or grouped columns. Never output an identifier-class column; you may count \
 it.
 - Name every output column with AS.
@@ -90,13 +111,17 @@ context holds.
 
 Write the answer template: short fixed text with slots in braces that saiife fills locally from \
 the method's result. A cell is a result column name (first row) or rN.column (row N, from 0). \
-Slots: {money(cell)} or {money(cell, ISO)} with a three-letter currency code, {number(cell)}, \
-{int(cell)}, {percent(cell)}, {ratio_percent(cell)}, {round(cell, D)} with D from 0 to 6, \
+Slots: {money(cell)} for an amount, {number(cell)}, \
+{int(cell)}, {ratio_percent(cell)} for a share a / b only, {round(cell, D)} with D from 0 to 6, \
 {date(cell)}, {cmp(cell, cell)} (says above, below or equal to; it compares the two cells \
 rounded to 2 decimals, so do not use it for finer differences), {param(pN)}, {rows()}, \
 {total_rows()}, {list(column, ...)}. Write {{ for a literal brace. Never write a number, date \
-or amount in the fixed text: every figure comes from a slot. Plain words only: no scale or unit \
-words next to a slot.
+or amount in the fixed text, not even one from the question: every figure comes from a slot, and \
+a value of the question only from {param(pN)}. Print every output column with a slot; print a \
+grouped result, or one with a label column, only with list(). Plain words only: no scale, unit \
+or currency words, no quantity words (no, none, all, never) except after a slot for a NOT EXISTS \
+condition. Name a figure only by what the method computes: total for SUM or COUNT, average for \
+AVG, highest or lowest for MAX or MIN; no net, gross, VAT or tax unless a column says so.
 
 Optionally add up to four self-checks: rows_between with min and max, or equal with two scalar \
 SELECTs (one output column each) that must agree. Give the intent: one plain sentence of at most \

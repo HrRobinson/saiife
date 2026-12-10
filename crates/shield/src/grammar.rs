@@ -80,6 +80,22 @@ const NEIGHBOURS: &[&str] = &[
     "pct",
     "mil",
     "mill",
+    // Red-team F-4: scale-and-currency compounds (`tkr.` is thousands of
+    // kroner), a lone `t` (`t. kr.`) and the dozen.
+    "tkr",
+    "mkr",
+    "kkr",
+    "tdkk",
+    "kdkk",
+    "mdkk",
+    "teur",
+    "keur",
+    "meur",
+    "kusd",
+    "musd",
+    "t",
+    "dozen",
+    "dusin",
 ];
 
 fn allowed_char(c: char) -> bool {
@@ -184,19 +200,27 @@ fn neighbour_bad(w: &str) -> bool {
     NEIGHBOURS.contains(&w.as_str()) || SCALE_STEMS.iter().any(|s| w.contains(s))
 }
 
+// The whole word next to a number, Danish letters included: an ASCII-only
+// scan cut `tæller` to `t`, which the scale neighbour `t` (`t. kr.`) then
+// refused.
 fn word_before(t: &str) -> &str {
     let t = t.trim_end_matches(|c: char| c == ' ' || PUNCT.contains(c));
-    let n = t
+    let n: usize = t
         .chars()
         .rev()
-        .take_while(char::is_ascii_alphabetic)
-        .count();
+        .take_while(|c| c.is_alphabetic())
+        .map(char::len_utf8)
+        .sum();
     &t[t.len() - n..]
 }
 
 fn word_after(t: &str) -> &str {
     let t = t.trim_start_matches(|c: char| c == ' ' || PUNCT.contains(c));
-    let n = t.chars().take_while(char::is_ascii_alphabetic).count();
+    let n: usize = t
+        .chars()
+        .take_while(|c| c.is_alphabetic())
+        .map(char::len_utf8)
+        .sum();
     &t[..n]
 }
 

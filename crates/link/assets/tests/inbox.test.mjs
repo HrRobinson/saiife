@@ -56,6 +56,28 @@ test("steer class has words (TouchClass::Steer)", () => {
   assert.equal(className("steer"), "Steer a box");
 });
 
+test("ask class has words (TouchClass::Ask)", () => {
+  assert.equal(className("ask"), "Approve a connector request");
+});
+
+// Every TouchClass::name() in crates/touch/src/action.rs has words in every
+// catalog, so no class the daemon sends shows raw.
+test("every daemon touch class has words in every catalog", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../../../touch/src/action.rs", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("pub fn name(self)"));
+  const names = [...body.slice(0, body.indexOf("\n    }\n")).matchAll(/=> "([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(names.includes("ask") && names.length >= 16, `parsed ${names}`);
+  for (const mod of ["../js/i18n/en.js", "../js/i18n/da.js"]) {
+    const cat = await import(mod);
+    const msgs = cat.MESSAGES;
+    for (const n of names) {
+      assert.equal(typeof msgs[`inbox.class.${n}`], "string", `${mod} lacks inbox.class.${n}`);
+    }
+  }
+  for (const n of names) assert.notEqual(className(n), n, `${n} shows raw`);
+});
+
 test("templateLabel marks beta", () => {
   assert.equal(templateLabel({ name: "codex", beta: true }), "codex (beta)");
   assert.equal(templateLabel({ name: "claude-code" }), "claude-code");

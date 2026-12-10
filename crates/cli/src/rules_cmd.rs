@@ -23,9 +23,15 @@ mod test_host;
 pub enum RulesAction {
     /// Propose rules from these files and confirm each one.
     Import {
+        /// Rules files to read (default: CLAUDE.md, AGENTS.md and GEMINI.md in
+        /// the project root).
         files: Vec<PathBuf>,
+        /// Also send the never-lines the rules could not use (not the whole
+        /// file) to `claude -p`, with your own Claude Code login (opt-in).
         #[arg(long)]
         llm: bool,
+        /// Name the pack `user.<SLUG>` (one file only); by default the id is
+        /// made from the file name and a hash of its path.
         #[arg(long, value_name = "SLUG")]
         name: Option<String>,
     },
@@ -33,11 +39,14 @@ pub enum RulesAction {
     ///
     /// Only the pack(s) named by the global `--pack <ID>` when given.
     Sync {
+        /// Also send new never-lines the rules could not use to `claude -p`, as
+        /// `import --llm` does (opt-in).
         #[arg(long)]
         llm: bool,
     },
     /// List the rules, where they apply and what is not enforced (the default).
     List {
+        /// Machine-readable output.
         #[arg(long)]
         json: bool,
     },
@@ -141,7 +150,7 @@ pub fn run(config: Option<PathBuf>, packs: Vec<String>, action: Option<RulesActi
 }
 
 /// The files `import` looks for when none is named (D6).
-const DEFAULT_FILES: [&str; 3] = ["CLAUDE.md", "AGENTS.md", "GEMINI.md"];
+pub(crate) const DEFAULT_FILES: [&str; 3] = ["CLAUDE.md", "AGENTS.md", "GEMINI.md"];
 
 /// Why `import` stopped: the exit code (1 stopped or refused, 2 bad input)
 /// and the message.
@@ -292,7 +301,7 @@ fn llm_pass(
 /// `file` as an absolute path, the one an import is known by: its directory
 /// resolved (so `../p/CLAUDE.md` and `/p/CLAUDE.md` are one source), its
 /// last component kept as is (a symlink there is refused when it is read).
-fn source_path(file: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn source_path(file: &Path) -> std::io::Result<PathBuf> {
     let abs = std::path::absolute(file)?;
     #[cfg(unix)]
     if let (Some(dir), Some(name)) = (abs.parent(), abs.file_name()) {

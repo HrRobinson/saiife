@@ -1,0 +1,12 @@
+{
+  "comment": "Hub claim and release statements (link -> hub, security review 2026-12-01 M1). hub_claim_msg = len(nonce) || nonce || machine_id || len(pair_session) || pair_session || len(pair_id) || pair_id || device_id (ASCII ids, each len one byte), signed by the machine key under hub_claim_domain; hub_release_msg = nonce || machine_id (ASCII), signed under hub_release_domain. nonce is the hub's challenge of the link connection that carries the statement. Signatures are ECDSA P-256 SHA-256, raw r||s, over domain||msg, randomized: the tests sign with a fresh key and check the domains do not cross. The same file is in saiife-hub backend/tests/relay/vectors and saiife-cli crates/wire/tests/vectors.",
+  "device_id": "d-5302211822a7695d",
+  "hub_claim_domain": "saiife-hub-claim-v1\n",
+  "hub_claim_hex": "20202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f63646636343965623738646538653038383465356436626363653962646231331641414543417751464267634943516f4c4441304f44771070566563546f722d636c61696d5f3031642d35333032323131383232613736393564",
+  "hub_nonce_b64u": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+  "hub_release_domain": "saiife-hub-release-v1\n",
+  "hub_release_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f6364663634396562373864653865303838346535643662636365396264623133",
+  "machine_id": "cdf649eb78de8e0884e5d6bcce9bdb13",
+  "pair_id": "pVecTor-claim_01",
+  "pair_session": "AAECAwQFBgcICQoLDA0ODw"
+}

@@ -788,6 +788,13 @@ impl Lexer<'_, '_> {
         } else {
             // A word of bare digits right before the operator is its
             // descriptor (`2>f`); anything else ends the word (`x>f`).
+            // `{NAME}` right before it (bash) names a descriptor the shell
+            // opens at 10 or above, and assigns NAME its number.
+            let named = self.expect_delim.is_none()
+                && self.word.in_word
+                && !self.word.quoted
+                && !self.word.has_sub
+                && names_a_descriptor(&self.word.text);
             let w = &mut self.word;
             let fd =
                 w.in_word && !w.quoted && !w.has_sub && w.text.bytes().all(|b| b.is_ascii_digit());
@@ -795,6 +802,9 @@ impl Lexer<'_, '_> {
                 w.in_word = false;
                 w.glob = false;
                 std::mem::take(&mut w.text)
+            } else if named {
+                self.word = WordState::default();
+                String::from("10")
             } else {
                 self.flush_word();
                 String::new()
@@ -1394,6 +1404,21 @@ fn read_heredoc(
     }
 }
 
+/// `{NAME}` or `{NAME[…]}`, the bash form that names a descriptor when a
+/// redirection operator follows it directly.
+fn names_a_descriptor(text: &str) -> bool {
+    let Some(inner) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) else {
+        return false;
+    };
+    let (name, subscript) = match inner.split_once('[') {
+        Some((name, rest)) => (name, Some(rest)),
+        None => (inner, None),
+    };
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && subscript.is_none_or(|r| r.ends_with(']') && !r[..r.len() - 1].contains(['[', ']']))
+}
+
 fn redirect_tok(text: String) -> LexTok {
     LexTok::Word(Word {
         text,
@@ -1481,6 +1506,8 @@ impl Iterator for Chars<'_> {
     fn next(&mut self) -> Option<char> {
         let c = self.peek()?;
         self.pos += c.len_utf8();
+        #[cfg(test)]
+        tests::CHARS_READ.with(|n| n.set(n.get() + 1));
         Some(c)
     }
 }
@@ -2203,6 +2230,19 @@ fn scan_brace_balanced(
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Characters every `Chars` cursor on this thread has read: the
+        /// lexer's work, counted the same on any machine and any load.
+        pub(super) static CHARS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The note of `cmd` and the characters lexing it read.
+    fn noted_and_read(cmd: &str) -> (Option<&'static str>, u64) {
+        let before = CHARS_READ.with(std::cell::Cell::get);
+        let note = split_segments_noted(cmd).1;
+        (note, CHARS_READ.with(std::cell::Cell::get) - before)
+    }
+
     fn words(cmd: &str) -> Vec<String> {
         split_segments(cmd)
             .into_iter()
@@ -2607,6 +2647,23 @@ mod tests {
     }
 
     #[test]
+    fn a_named_descriptor_is_part_of_its_redirection() {
+        // `{NAME}>f` (bash): the shell opens a descriptor of 10 or above and
+        // assigns NAME its number; NAME is no word of the command.
+        assert_eq!(words("{fd}>x git push"), vec!["10>", "x", "git", "push"]);
+        assert_eq!(words("exec {GIT_DIR}>&-"), vec!["exec", "10>&", "-"]);
+        assert_eq!(words("x {a[1]}<f"), vec!["x", "10<", "f"]);
+        assert_eq!(words("x {_v2}>>f"), vec!["x", "10>>", "f"]);
+        // Not an identifier, quoted, spaced or expanded: a word as before.
+        assert_eq!(words("rm {a,b}>f"), vec!["rm", "a", "b", ">", "f"]);
+        assert_eq!(words("x {a-b}>f"), vec!["x", "{a-b}", ">", "f"]);
+        assert_eq!(words("x \"{a}\">f"), vec!["x", "{a}", ">", "f"]);
+        assert_eq!(words("x {a} >f"), vec!["x", "{a}", ">", "f"]);
+        assert_eq!(words("x {$a}>f"), vec!["x", "{$a}", ">", "f"]);
+        assert!(flagged("{fd}>x git push")[0].1);
+    }
+
+    #[test]
     fn only_unquoted_redirections_are_flagged() {
         let t = |s: &str, r: bool| (s.to_string(), r);
         assert_eq!(
@@ -2861,6 +2918,18 @@ mod tests {
 
     #[test]
     fn what_cannot_be_lexed_exactly_is_noted() {
+        // The guards below keep lexing linear in the line: a line of
+        // these shapes is read a few times over at most, never once per
+        // `((` or per nesting level (that would be billions of reads on
+        // these lines). Counted in characters read, not wall-clock time,
+        // so a loaded machine cannot fail it.
+        let linear = |cmd: &str, read: u64| {
+            assert!(
+                read <= 8 * cmd.len() as u64,
+                "{read} characters read for a {}-byte line",
+                cmd.len()
+            );
+        };
         assert_eq!(split_segments_noted("(( i++ )); echo $((1<<3))").1, None);
         let long = format!("(( x = {}1 ))", "1 + ".repeat(2000));
         assert_eq!(split_segments_noted(&long).1, Some(ARITH_TOO_LONG));
@@ -2868,22 +2937,22 @@ mod tests {
         assert_eq!(split_segments_noted(&long).1, Some(ARITH_TOO_LONG));
         // The look-aheads of one line share one budget.
         let many = "(( i++ )); ".repeat(50_000);
-        let t = std::time::Instant::now();
-        assert_eq!(split_segments_noted(&many).1, Some(ARITH_TOO_LONG));
-        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        let (note, read) = noted_and_read(&many);
+        assert_eq!(note, Some(ARITH_TOO_LONG));
+        linear(&many, read);
         // Nesting deeper than the frames allow.
         let deep = format!("echo {}x{}", "\"$(".repeat(50_000), ")\"".repeat(50_000));
-        let t = std::time::Instant::now();
-        assert_eq!(split_segments_noted(&deep).1, Some(TOO_DEEP));
+        let (note, read) = noted_and_read(&deep);
+        assert_eq!(note, Some(TOO_DEEP));
+        linear(&deep, read);
         let deep = format!("echo {}x", "$(".repeat(50_000));
-        assert_eq!(split_segments_noted(&deep).1, Some(TOO_DEEP));
+        let (note, read) = noted_and_read(&deep);
+        assert_eq!(note, Some(TOO_DEEP));
+        linear(&deep, read);
+        // Unclosed `$((` look-aheads, each of which could read 4 KiB.
         let deep = format!("echo {}x", "$((".repeat(50_000));
-        let _ = split_segments_noted(&deep);
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(1),
-            "{:?}",
-            t.elapsed()
-        );
+        let (_, read) = noted_and_read(&deep);
+        linear(&deep, read);
     }
 
     #[test]

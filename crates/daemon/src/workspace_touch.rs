@@ -3,7 +3,9 @@
 //! The browser and the hub are untrusted: the origin an assertion was made
 //! for is read from its own `clientDataJSON` (which `verify` binds to the
 //! signature) and must be one the machine's config lists. The RP id is
-//! derived from the configured origin, never from the browser.
+//! derived from the configured origin, never from the browser. The phone
+//! app's origin is accepted only as `saiife-app:<the frame's device>`
+//! (`workspace_app`); its RP id is its stored credential's.
 
 use crate::ops::Ctx;
 use crate::touch::IssueKey;
@@ -215,7 +217,8 @@ async fn bind_inner(
                      approve it with `saiife approvals approve --accept-truncated`",
                 )));
             }
-            let class = crate::approval_ops::effective_class(ctx, &r)
+            // A plain ask gets class `ask` here (remote only).
+            let class = crate::approval_ops::remote_class(ctx, &r)
                 .ok_or_else(|| invalid(format!("request #{rid} needs no touch")))?;
             let rec = crate::approvals::action_record(&r, class, [0; 16], [0; 32], 0);
             Ok((class, rec.summary, rec.fields))
@@ -376,6 +379,13 @@ pub(crate) async fn begin(ctx: &Arc<Ctx>, v: &Verified) -> Result<Value, Refused
     m.insert("request_id".into(), request_id.to_string().into());
     m.insert("expires_at".into(), rec.expires_at.into());
     m.insert("class".into(), class.name().into());
+    // CLI-T7: the preimage, for the app to rebuild the challenge and show
+    // the action; and whether the app may sign it.
+    m.insert("action".into(), json!(rec.signed_action()));
+    // Only for what the app key may touch at all (a request; a land's
+    // touch is not begun here): a steer, revise, resume or spawn is not.
+    let app_may = crate::workspace_app::check_app_action(&action).is_ok();
+    m.insert("app_signable".into(), (app_may && rec.signable()).into());
     // What the audit record of this begin carries: the inner action and box
     // as the daemon bound them.
     let mut tb = json!({
@@ -468,8 +478,13 @@ pub async fn verify_frame(
                 "request_id is a decimal number",
             )
         })?;
-    // 2. The assertion, with an origin from the configured list.
-    let (asr, _origin) = web_assertion(proof, &origins(ctx)).map_err(touch_refused)?;
+    // 2. The assertion, with an origin from the configured list or this
+    // device's own app origin; the app key touches a land or a request only.
+    let (asr, origin) = web_assertion(proof, &origins(ctx), &v.device_id).map_err(touch_refused)?;
+    let app = crate::workspace_app::is_app_origin(&origin, &v.device_id);
+    if app {
+        crate::workspace_app::check_app_action(action)?;
+    }
     // 3. The credential: held by the frame's verified, ACTIVE device and by
     // the owner's touch store (R-T3b).
     let device = ctx
@@ -493,6 +508,13 @@ pub async fn verify_frame(
     .map_err(internal)?
     .ok_or_else(|| touch_refused(TouchError::Mismatch))?;
     let rp_id = cred.rp_id;
+    // The app-only limits bind to the key as well as to the origin: an app
+    // credential under a browser origin (which `verify` refuses anyway)
+    // still approves a land or a request only.
+    let app = app || rp_id == saiife_touch::APP_RP_ID;
+    if app {
+        crate::workspace_app::check_app_action(action)?;
+    }
     let now = ctx.workspace.now();
     let tk = |e| touch_refused(e);
     match action {
@@ -581,6 +603,11 @@ pub async fn verify_frame(
                     "the touch was for another box or another diff than this frame's",
                 ));
             }
+            // An app-key touch only for what the app can show (before the
+            // challenge is spent, so the browser can still approve it).
+            if app {
+                crate::workspace_app::check_app_signable(&pa.record)?;
+            }
             // Verified before the challenge is spent, so a proof that does
             // not verify cannot burn the daemon's own pending challenge; a
             // second valid assertion for it stops at `spend`.
@@ -612,13 +639,21 @@ pub async fn verify_frame(
             let r = pending_request(ctx, owner_uid, &v.owner_user, id)
                 .await
                 .map_err(refused)?;
-            let class = crate::approval_ops::effective_class(ctx, &r).ok_or_else(|| {
+            let class = crate::approval_ops::remote_class(ctx, &r).ok_or_else(|| {
                 Refused::new(
                     ErrorCode::BadRequest,
                     "invalid",
                     format!("request #{id} needs no touch"),
                 )
             })?;
+            // L20: an app-key touch only for what the app can show, checked
+            // before the challenge is spent (as for a land), so the browser
+            // can still approve it. Whether a record is signable does not
+            // depend on its nonce or expiry.
+            if app {
+                let probe = crate::approvals::action_record(&r, class, [0; 16], [0; 32], 0);
+                crate::workspace_app::check_app_signable(&probe)?;
+            }
             let key = IssueKey::Web {
                 device: v.device_id.clone(),
                 request_id: rid,
@@ -640,6 +675,9 @@ pub async fn verify_frame(
             .map_err(tk)?;
             if record.request_id != id {
                 return Err(mismatch("the touch was for another request"));
+            }
+            if app {
+                crate::workspace_app::check_app_signable(&record)?;
             }
             Ok(Proven::Approval(ev, id))
         }
@@ -711,12 +749,15 @@ pub fn rp_id_of(origin: &str) -> Option<String> {
 }
 
 /// Builds the WebAuthn assertion of a touch frame. The origin comes from the
-/// `clientDataJSON` and must be in `origins` (else `Mismatch`); everything
-/// else (type, challenge, crossOrigin, RP id hash, UV, counter) is
-/// `saiife_touch::verify`'s.
+/// `clientDataJSON` and must be in `origins` or be exactly the app origin of
+/// `device_id`, the frame's verified device (CLI-T2; else `Mismatch`);
+/// everything else (type, challenge, crossOrigin, RP id hash, UV, counter,
+/// the credential's own origins) is `saiife_touch::verify`'s. The RP id is
+/// always the stored credential's, never derived from this origin.
 pub fn web_assertion(
     p: &TouchProof,
     origins: &[String],
+    device_id: &str,
 ) -> Result<(Assertion, String), TouchError> {
     let dec = |s: &str| saiife_wire::b64::dec(s).map_err(|_| TouchError::Malformed);
     let credential_id = dec(&p.credential_id)?;
@@ -731,7 +772,7 @@ pub fn web_assertion(
         .and_then(|o| o.as_str())
         .ok_or(TouchError::Malformed)?
         .to_string();
-    if !origins.contains(&origin) {
+    if !origins.contains(&origin) && origin != saiife_touch::app_origin(device_id) {
         return Err(TouchError::Mismatch);
     }
     Ok((
@@ -998,7 +1039,7 @@ mod tests {
     #[test]
     fn web_assertion_rules() {
         let o = list();
-        let mm = |p: &TouchProof| web_assertion(p, &o).unwrap_err();
+        let mm = |p: &TouchProof| web_assertion(p, &o, "dev-a").unwrap_err();
         // Bad base64 in each field.
         for f in 0..4 {
             let mut p = proof(br#"{"origin":"http://localhost:47810"}"#);
@@ -1035,16 +1076,25 @@ mod tests {
             "https://app.saiife.com/",
             "https://APP.saiife.com",
             "",
+            // Another device's app origin, or one only like this device's.
+            "saiife-app:dev-b",
+            "saiife-app:",
+            "saiife-app:dev-a ",
+            "saiife-app:DEV-A",
+            "saiife-app:dev-a/",
         ] {
             let cdj = format!(r#"{{"origin":"{origin}"}}"#);
             assert_eq!(mm(&proof(cdj.as_bytes())), TouchError::Mismatch, "{origin}");
         }
         // An empty list refuses everything.
         let p = proof(br#"{"origin":"http://localhost:47810"}"#);
-        assert_eq!(web_assertion(&p, &[]).unwrap_err(), TouchError::Mismatch);
+        assert_eq!(
+            web_assertion(&p, &[], "dev-a").unwrap_err(),
+            TouchError::Mismatch
+        );
         // A good one keeps every byte.
         let cdj = br#"{"type":"webauthn.get","challenge":"x","origin":"https://app.saiife.com","crossOrigin":false}"#;
-        let (a, origin) = web_assertion(&proof(cdj), &o).unwrap();
+        let (a, origin) = web_assertion(&proof(cdj), &o, "dev-a").unwrap();
         assert_eq!(origin, "https://app.saiife.com");
         match a {
             Assertion::WebAuthn {
@@ -1061,6 +1111,17 @@ mod tests {
                 assert_eq!(origin, "https://app.saiife.com");
             }
             other => panic!("not a web assertion: {other:?}"),
+        }
+        // The app origin of exactly this frame's device (CLI-T2), with or
+        // without a configured list.
+        let cdj = br#"{"type":"webauthn.get","challenge":"x","origin":"saiife-app:dev-a"}"#;
+        for list in [o.clone(), Vec::new()] {
+            let (_, origin) = web_assertion(&proof(cdj), &list, "dev-a").unwrap();
+            assert_eq!(origin, "saiife-app:dev-a");
+            assert_eq!(
+                web_assertion(&proof(cdj), &list, "dev-b").unwrap_err(),
+                TouchError::Mismatch
+            );
         }
     }
 }

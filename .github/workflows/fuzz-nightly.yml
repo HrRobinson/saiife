@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      group:
+        description: "Targets to run (fuzz/targets.txt); auto = a on even days of the year, b on odd"
+        type: choice
+        options: [auto, a, b, all]
+        default: auto
 
 permissions:
   contents: read
@@ -11,7 +17,8 @@ permissions:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    # ~9 targets x 20 min plus the build.
+    timeout-minutes: 240
     env:
       # Beats rust-toolchain.toml (stable).
       RUSTUP_TOOLCHAIN: nightly-2026-10-01
@@ -35,12 +42,46 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
         run: cargo install cargo-fuzz --locked --version 0.12.0
-      - name: fuzz each target for 30 min
+      - name: pick the group
+        id: pick
+        env:
+          # Empty on schedule runs; passed via env, never inlined into the script.
+          GROUP_INPUT: ${{ inputs.group }}
         run: |
           set -euo pipefail
-          for t in ipc_frame proxy_path params gateway_request org_statement; do
-            cargo fuzz run "$t" -- -max_total_time=1800
-          done
+          group="${GROUP_INPUT:-auto}"
+          if [ "$group" = auto ]; then
+            # 10# : day-of-year has leading zeros (e.g. 008), not octal.
+            if [ $(( 10#$(date -u +%j) % 2 )) -eq 0 ]; then group=a; else group=b; fi
+          fi
+          case "$group" in
+            a|b) secs=1200 ;;
+            # 18 targets: 10 min each keeps it inside the job timeout.
+            all) secs=600 ;;
+            *) echo "bad group: $group" >&2; exit 1 ;;
+          esac
+          echo "group=$group" >> "$GITHUB_OUTPUT"
+          echo "secs=$secs" >> "$GITHUB_OUTPUT"
+      # Each night builds on the corpus the last run of its group grew.
+      - name: restore the corpus
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ steps.pick.outputs.group }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ steps.pick.outputs.group }}-
+      - name: fuzz each target of the group
+        env:
+          GROUP: ${{ steps.pick.outputs.group }}
+          SECS: ${{ steps.pick.outputs.secs }}
+        run: |
+          echo "fuzz group: $GROUP, ${SECS}s per target"
+          fuzz/run.sh "$GROUP" "$SECS"
+      - name: save the corpus
+        if: always() && steps.pick.outcome == 'success'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ steps.pick.outputs.group }}-${{ github.run_id }}
       - name: upload crashes
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

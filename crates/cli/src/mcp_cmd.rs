@@ -48,6 +48,16 @@ pub struct McpArgs {
     /// The system config (default /etc/saiife/config.toml).
     #[arg(long = "system-config", hide = true)]
     pub system_config: Option<PathBuf>,
+    #[command(subcommand)]
+    pub action: Option<McpAction>,
+}
+
+#[derive(clap::Subcommand)]
+pub enum McpAction {
+    /// The MCP tool pins: list them, approve a new or changed tool after
+    /// reviewing its diff, or forget a pin. A gateway tool that is new or
+    /// changed since it was pinned is withheld until approved.
+    Pins(crate::mcp_pins_cmd::PinsArgs),
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -55,13 +65,17 @@ pub fn run(a: McpArgs) -> ExitCode {
     let McpArgs {
         wait: _,
         system_config: _,
+        action: _,
     } = a;
     eprintln!("saiife: {}", saiife_system::NOT_SUPPORTED_OS);
     ExitCode::from(5)
 }
 
 #[cfg(any(unix, windows))]
-pub fn run(a: McpArgs) -> ExitCode {
+pub fn run(mut a: McpArgs) -> ExitCode {
+    if let Some(McpAction::Pins(p)) = a.action.take() {
+        return crate::mcp_pins_cmd::run(a.system_config, p);
+    }
     linux::run(a)
 }
 

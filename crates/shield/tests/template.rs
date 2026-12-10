@@ -27,6 +27,7 @@ fn rs(c: &[&str], rows: Vec<Vec<CellValue>>) -> ResultSet {
         total_rows: None,
         ms: 0,
         row_band: "1-9".into(),
+        tie_at_cut: None,
     }
 }
 
@@ -39,6 +40,7 @@ fn p1() -> Param {
         },
         bound: Some(Bound::Keys(vec![4411])),
         display: "Anna Berg (customer #4411)".into(),
+        role: None,
     }
 }
 
@@ -428,6 +430,7 @@ fn every_bound_question_param_is_used_or_shown() {
         ty: ParamType::DateRange,
         bound: Some(Bound::DateRange("2026-07-01".into(), "2026-10-01".into())),
         display: "Q3 2026".into(),
+        role: None,
     };
     let ps = vec![common::entity(1), q3];
     let all_time = "SELECT SUM(i.amount) AS total FROM invoices i \
@@ -501,6 +504,7 @@ fn every_bound_param_is_used_even_a_shown_threshold() {
             ty: ty.clone(),
             bound: Some(bound.clone()),
             display: "x".into(),
+            role: None,
         });
         // Echo only.
         let echo = parse_template(
@@ -533,6 +537,7 @@ fn every_bound_param_is_used_even_a_shown_threshold() {
             ty: ty.clone(),
             bound: Some(bound.clone()),
             display: "x".into(),
+            role: None,
         });
         let used = common::v(
             "SELECT SUM(i.amount) AS total, c.credit_limit FROM invoices i \
@@ -594,7 +599,9 @@ fn anna_draft(original: &str, text: &str, lang: Lang) -> saiife_shield::question
             },
             bound: Some(Bound::Keys(vec![4411])),
             display: "Anna Berg, anna.berg@example.dk (customer #4411)".into(),
+            role: None,
         }],
+        param_spans: vec![],
         pending: vec![],
     }
 }
@@ -678,6 +685,7 @@ fn entity_param_falls_back_to_the_plain_word() {
         ty: ParamType::Amount,
         bound: Some(Bound::Amount(dec("5000"))),
         display: "5,000.00".into(),
+        role: None,
     });
     let ps = answer_params(&d, &common::schema());
     assert_eq!(ps[0].display, "anna");
@@ -696,6 +704,7 @@ fn no_limit_covers_a_param() {
         ty: ParamType::Integer,
         bound: Some(Bound::Integer(n)),
         display: n.to_string(),
+        role: None,
     };
     let c = cols(&["city", "total"]);
     let method = |n: u32, ps: &[Param]| {
@@ -720,7 +729,8 @@ fn no_limit_covers_a_param() {
     // The same threshold applied as a comparison: used.
     let used = common::v(
         "SELECT c.city, COUNT(*) AS total FROM invoices i JOIN customers c \
-         ON c.id = i.customer_id GROUP BY c.city HAVING COUNT(*) > :p2 LIMIT 10",
+         ON c.id = i.customer_id GROUP BY c.city HAVING COUNT(*) > :p2 \
+         ORDER BY total DESC LIMIT 10",
         &ps,
     );
     check_params_covered(&used, &t, &ps).unwrap();
@@ -736,16 +746,28 @@ fn no_limit_covers_a_param() {
         let e = check_params_covered(&m, &t, one).unwrap_err();
         assert_eq!(e.class, ErrorClass::ParamMisuse);
     }
-    // LIMIT :pN stays refused by the validator.
-    let e = saiife_shield::sql::validate(
-        "SELECT c.city, SUM(i.amount) AS total FROM invoices i JOIN customers c \
-         ON c.id = i.customer_id GROUP BY c.city ORDER BY total DESC LIMIT :p2",
-        &common::schema(),
-        &common::public(),
-        &ps,
-    )
-    .unwrap_err();
-    assert_eq!(e.class, ErrorClass::ConstructNotAllowed);
+    // Plan 49 R49-4: `LIMIT :pN` with a plain Integer is `param_misuse`
+    // (the parameterizer did not read a row-count phrase).
+    let top = "SELECT c.city, SUM(i.amount) AS total FROM invoices i JOIN customers c \
+               ON c.id = i.customer_id GROUP BY c.city ORDER BY total DESC LIMIT :p2";
+    let e =
+        saiife_shield::sql::validate(top, &common::schema(), &common::public(), &ps).unwrap_err();
+    assert_eq!(e.class, ErrorClass::ParamMisuse);
+    // A RowCount parameter in the outermost LIMIT is used (R45-6), and
+    // covers itself only.
+    let rc = vec![Param {
+        role: Some(saiife_shield::schema::ParamRole::RowCount),
+        ..int("p2", 5)
+    }];
+    let m = common::v(top, &rc);
+    let t = parse_template("{list(city, total)}", &c, &rc, 100).unwrap();
+    check_params_covered(&m, &t, &rc).unwrap();
+    let mut two = rc.clone();
+    two.push(int("p3", 5));
+    let t = parse_template("{list(city, total)}", &c, &two, 100).unwrap();
+    let m = common::v(top, &two);
+    let e = check_params_covered(&m, &t, &two).unwrap_err();
+    assert_eq!(e.class, ErrorClass::ParamMisuse);
 }
 
 // ---- plan 48 T1: entities in pick lists and the preview (R-C2) ----
@@ -813,6 +835,7 @@ fn preview_params_use_the_users_words() {
         original: "What does anna berg owe?".into(),
         text: "What does :p1 owe?".into(),
         params: vec![p1],
+        param_spans: vec![],
         pending: vec![],
     };
     let none = |_: &str, _: &str| Vec::new();
@@ -901,4 +924,298 @@ fn empty_result_reason_reads_like_empty_for_key() {
         empty_result_reason(Lang::Da),
         "metoden fandt ingen rækker, der passer"
     );
+}
+
+// ---- plan 49 T8 (R49-6): hidden identifier outputs ----
+
+fn mcol(name: &str, column: &str) -> saiife_shield::template::MaskedCol {
+    saiife_shield::template::MaskedCol {
+        name: name.into(),
+        column: column.into(),
+    }
+}
+
+fn parse_masked(
+    s: &str,
+    c: &[&str],
+    masked: &[saiife_shield::template::MaskedCol],
+) -> Result<saiife_shield::template::Template, saiife_shield::sql::MethodError> {
+    saiife_shield::template::parse_template_masked(s, &cols(c), masked, &[], 100)
+}
+
+fn text(s: &str) -> CellValue {
+    CellValue::Text(s.into())
+}
+
+#[test]
+fn labels_stable_per_value() {
+    let m = [
+        mcol("first_name", "customers.first_name"),
+        mcol("last_name", "customers.last_name"),
+    ];
+    let t = parse_masked(
+        "{list(first_name, last_name, n)}",
+        &["first_name", "last_name", "n"],
+        &m,
+    )
+    .unwrap();
+    let r = rs(
+        &["first_name", "last_name", "n"],
+        vec![
+            vec![text("Anna"), text("Berg"), CellValue::Int(3)],
+            vec![text("Berg"), text("Holm"), CellValue::Int(2)],
+            vec![text("Anna"), text("Holm"), CellValue::Int(1)],
+        ],
+    );
+    let f = fill(&t, &r, &[], Lang::En).unwrap();
+    // Same value in the same column: same label; one value in two columns:
+    // two labels (per distinct column and value).
+    assert_eq!(
+        f.text,
+        "- [hidden A] · [hidden B] · 3\n- [hidden C] · [hidden D] · 2\n- [hidden A] · [hidden D] · 1"
+    );
+    let got: Vec<(&str, &str, &str)> = f
+        .hidden
+        .iter()
+        .map(|h| (h.label.as_str(), h.column.as_str(), h.value.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("A", "customers.first_name", "Anna"),
+            ("B", "customers.last_name", "Berg"),
+            ("C", "customers.first_name", "Berg"),
+            ("D", "customers.last_name", "Holm"),
+        ]
+    );
+    // The label spans are recorded as masked, inside the list's span.
+    let labels: Vec<&str> = f
+        .printed
+        .iter()
+        .filter(|p| p.masked)
+        .map(|p| &f.text[p.start..p.end])
+        .collect();
+    assert_eq!(labels.len(), 6);
+    assert!(labels.iter().all(|l| l.starts_with("[hidden ")));
+    let list = f.printed.iter().find(|p| !p.masked).unwrap();
+    assert_eq!(list.values, vec![dec("3"), dec("2"), dec("1")]);
+    assert!(f
+        .printed
+        .iter()
+        .filter(|p| p.masked)
+        .all(|p| list.start <= p.start && p.end <= list.end && p.values.is_empty()));
+    // A..Z, then AA, AB: 28 distinct values.
+    let rows: Vec<Vec<CellValue>> = (0..28).map(|i| vec![text(&format!("n{i}"))]).collect();
+    let m = [mcol("first_name", "customers.first_name")];
+    let t = parse_masked("{list(first_name)}", &["first_name"], &m).unwrap();
+    let f = fill(&t, &rs(&["first_name"], rows), &[], Lang::En).unwrap();
+    let labels: Vec<&str> = f.hidden.iter().map(|h| h.label.as_str()).collect();
+    assert_eq!(labels[0], "A");
+    assert_eq!(labels[25], "Z");
+    assert_eq!(labels[26], "AA");
+    assert_eq!(labels[27], "AB");
+    assert!(!f.text.contains("n1"));
+    // Without masked columns nothing is hidden and the list prints as before.
+    let t = parse("{list(first_name)}", &["first_name"]);
+    let f = fill(
+        &t,
+        &rs(&["first_name"], vec![vec![text("Anna")]]),
+        &[],
+        Lang::En,
+    )
+    .unwrap();
+    assert_eq!(f.text, "- Anna");
+    assert!(f.hidden.is_empty() && f.printed.iter().all(|p| !p.masked));
+}
+
+#[test]
+fn masked_column_in_number_slot_refused() {
+    let m = [mcol("cpr", "customers.cpr")];
+    let c = ["cpr", "n"];
+    for tpl in [
+        "{money(cpr)}",
+        "{money(cpr, DKK)}",
+        "{number(cpr)}",
+        "{int(cpr)}",
+        "{percent(cpr)}",
+        "{ratio_percent(cpr)}",
+        "{round(cpr, 2)}",
+        "{date(cpr)}",
+        "{cmp(cpr, n)}",
+        "{cmp(n, cpr)}",
+        "{int(r1.cpr)}",
+    ] {
+        let e = parse_masked(tpl, &c, &m).unwrap_err();
+        assert_eq!(e.class, ErrorClass::TemplateSlot, "{tpl}");
+    }
+    // A list of it and a number slot of another column are fine.
+    parse_masked("{list(cpr, n)} in all {int(n)}", &c, &m).unwrap();
+    // A masked name the method does not output is refused (fail closed).
+    let e = parse_masked("{list(n)}", &c, &[mcol("zzz", "customers.cpr")]).unwrap_err();
+    assert_eq!(e.class, ErrorClass::TemplateSlot);
+}
+
+#[test]
+fn hidden_debug_has_no_value() {
+    let m = [mcol("cpr", "customers.cpr")];
+    let t = parse_masked("{list(cpr)}", &["cpr"], &m).unwrap();
+    let secret = concat!("0101", "90-", "1234");
+    let f = fill(&t, &rs(&["cpr"], vec![vec![text(secret)]]), &[], Lang::En).unwrap();
+    assert!(!f.text.contains(secret));
+    assert_eq!(f.hidden[0].value.as_str(), secret);
+    for dbg in [
+        format!("{:?}", f.hidden[0]),
+        format!("{f:?}"),
+        format!("{t:?}"),
+    ] {
+        assert!(!dbg.contains(secret), "{dbg}");
+        assert!(!dbg.contains("0101"), "{dbg}");
+    }
+    let dbg = format!("{:?}", f.hidden[0]);
+    assert!(
+        dbg.contains("\"A\"") && dbg.contains("customers.cpr"),
+        "{dbg}"
+    );
+}
+
+#[test]
+fn danish_label() {
+    let m = [mcol("first_name", "customers.first_name")];
+    let t = parse_masked("{list(first_name, n)}", &["first_name", "n"], &m).unwrap();
+    let r = rs(
+        &["first_name", "n"],
+        vec![vec![text("Anna"), CellValue::Int(1200)]],
+    );
+    let f = fill(&t, &r, &[], Lang::Da).unwrap();
+    assert_eq!(f.text, "- [skjult A] · 1.200");
+    let f = fill(&t, &r, &[], Lang::En).unwrap();
+    assert_eq!(f.text, "- [hidden A] · 1,200");
+}
+
+/// Plan 49 T8 final review I1 / M1: `masked_cols` names masked outputs by
+/// the method's own output names and fails closed on an index or origin
+/// list that does not match.
+#[test]
+fn masked_cols_fail_closed() {
+    use saiife_shield::sql::{validate_opts, ValidateOpts};
+    use saiife_shield::template::masked_cols;
+    let sql = "SELECT c.first_name, c.last_name, SUM(i.amount) AS s FROM invoices i \
+        JOIN customers c ON c.id = i.customer_id GROUP BY c.id, c.first_name, c.last_name";
+    let o = ValidateOpts {
+        mask_identifiers: true,
+    };
+    let v = validate_opts(sql, &common::schema(), &common::public(), &[], o).unwrap();
+    assert_eq!(
+        masked_cols(&v).unwrap(),
+        vec![
+            mcol("first_name", "customers.first_name"),
+            mcol("last_name", "customers.last_name")
+        ]
+    );
+    // An index that names no output column.
+    let mut bad = v.clone();
+    bad.masked.push(9);
+    bad.masked_origins.push("customers.city".into());
+    assert_eq!(
+        masked_cols(&bad).unwrap_err().class,
+        ErrorClass::TemplateSlot
+    );
+    // Origins out of step with the indexes.
+    let mut bad = v.clone();
+    bad.masked_origins.pop();
+    assert_eq!(
+        masked_cols(&bad).unwrap_err().class,
+        ErrorClass::TemplateSlot
+    );
+}
+
+// ---- plan 49 T9a (owner decision 2026-12-03): an empty hidden cell ----
+
+#[test]
+fn masked_null_shows_none() {
+    use saiife_shield::template::{NONE_MARK_DA, NONE_MARK_EN};
+    assert_eq!(NONE_MARK_EN, "[none]");
+    assert_eq!(NONE_MARK_DA, "[ingen]");
+    let m = [mcol("email", "customers.email")];
+    let t = parse_masked("{list(email, n)}", &["email", "n"], &m).unwrap();
+    let r = rs(
+        &["email", "n"],
+        vec![
+            vec![CellValue::Null, CellValue::Int(4)],
+            vec![text(""), CellValue::Int(3)],
+            vec![text("  "), CellValue::Int(2)],
+            vec![text("a@b.dk"), CellValue::Int(1)],
+            vec![CellValue::Null, CellValue::Int(1)],
+        ],
+    );
+    let f = fill(&t, &r, &[], Lang::En).unwrap();
+    assert_eq!(
+        f.text,
+        "- [none] · 4\n- [none] · 3\n- [none] · 2\n- [hidden A] · 1\n- [none] · 1"
+    );
+    // The marker is a masked span (like a label) and holds no digit.
+    let marks: Vec<&str> = f
+        .printed
+        .iter()
+        .filter(|p| p.masked)
+        .map(|p| &f.text[p.start..p.end])
+        .collect();
+    assert_eq!(
+        marks,
+        vec!["[none]", "[none]", "[none]", "[hidden A]", "[none]"]
+    );
+    let f = fill(&t, &r, &[], Lang::Da).unwrap();
+    assert_eq!(
+        f.text,
+        "- [ingen] · 4\n- [ingen] · 3\n- [ingen] · 2\n- [skjult A] · 1\n- [ingen] · 1"
+    );
+}
+
+#[test]
+fn none_mark_not_revealable() {
+    let m = [mcol("email", "customers.email")];
+    let t = parse_masked("{list(email)}", &["email"], &m).unwrap();
+    let r = rs(
+        &["email"],
+        vec![vec![CellValue::Null], vec![text(" ")], vec![text("x@y.dk")]],
+    );
+    let f = fill(&t, &r, &[], Lang::En).unwrap();
+    // Only the real value has a label and a Hidden entry; the marker never
+    // shares a label with it.
+    assert_eq!(f.hidden.len(), 1);
+    assert_eq!(f.hidden[0].label, "A");
+    assert_eq!(f.hidden[0].value.as_str(), "x@y.dk");
+    assert_eq!(f.text, "- [none]\n- [none]\n- [hidden A]");
+    // Only NULL and empty rows: nothing to reveal at all.
+    let r = rs(&["email"], vec![vec![CellValue::Null], vec![text("")]]);
+    let f = fill(&t, &r, &[], Lang::En).unwrap();
+    assert!(f.hidden.is_empty());
+    assert!(saiife_shield::template::is_none_mark("[none]"));
+    assert!(saiife_shield::template::is_none_mark("[ingen]"));
+    assert!(!saiife_shield::template::is_none_mark("[none A]"));
+    assert!(!saiife_shield::template::is_label("[none]"));
+}
+
+/// T9a review M3: a real value that reads `[none]` or `[ingen]` is a value
+/// like any other: it gets a label, is never printed, and stays apart
+/// from an empty cell's marker.
+#[test]
+fn literal_none_value_is_labelled() {
+    let m = [mcol("email", "customers.email")];
+    let t = parse_masked("{list(email)}", &["email"], &m).unwrap();
+    let r = rs(
+        &["email"],
+        vec![
+            vec![text("[none]")],
+            vec![CellValue::Null],
+            vec![text("[ingen]")],
+        ],
+    );
+    let f = fill(&t, &r, &[], Lang::En).unwrap();
+    assert_eq!(f.text, "- [hidden A]\n- [none]\n- [hidden B]");
+    assert_eq!(f.hidden.len(), 2);
+    assert_eq!(f.hidden[0].value.as_str(), "[none]");
+    assert_eq!(f.hidden[1].value.as_str(), "[ingen]");
+    let f = fill(&t, &r, &[], Lang::Da).unwrap();
+    assert_eq!(f.text, "- [skjult A]\n- [ingen]\n- [skjult B]");
 }

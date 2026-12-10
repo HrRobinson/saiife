@@ -30,6 +30,79 @@ pub fn hub_hello_msg(nonce: &[u8], machine_id: &str) -> Vec<u8> {
     v
 }
 
+/// Domain of the machine key's claim statement (link → hub `claim`, over
+/// [`hub_claim_msg`]): the machine's owner confirmed a pairing whose device
+/// proved the offer's secret, so the hub may claim the machine for the
+/// account of that pairing session. A `p:` seal hello never claims.
+pub const HUB_CLAIM_DOMAIN: &[u8] = b"saiife-hub-claim-v1\n";
+
+/// Domain of the machine key's release statement (link → hub `release`,
+/// over [`hub_release_msg`]): the machine gives up its hub claim.
+pub const HUB_RELEASE_DOMAIN: &[u8] = b"saiife-hub-release-v1\n";
+
+fn push_len_prefixed(v: &mut Vec<u8>, field: &[u8], what: &str) -> Result<(), WireError> {
+    let n = u8::try_from(field.len())
+        .map_err(|_| WireError::Malformed(format!("{what} is longer than 255 bytes")))?;
+    v.push(n);
+    v.extend_from_slice(field);
+    Ok(())
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// What the machine key signs for a hub claim (domain [`HUB_CLAIM_DOMAIN`]):
+/// len(nonce) ‖ nonce ‖ machine_id ‖ len(pair_session) ‖ pair_session ‖
+/// len(pair_id) ‖ pair_id ‖ device_id (ids ASCII, each len one byte).
+/// `nonce` is the hub's challenge of the link connection that carries the
+/// claim (so the statement cannot be replayed on another connection),
+/// `pair_session` the hub's id of the pairing session the device's proof
+/// came over (the hub knows its account), `device_id` the device the owner
+/// confirmed.
+pub fn hub_claim_msg(
+    nonce: &[u8],
+    machine_id: &str,
+    pair_session: &str,
+    pair_id: &str,
+    device_id: &str,
+) -> Result<Vec<u8>, WireError> {
+    if machine_id.len() != 32 || !is_lower_hex(machine_id) {
+        return Err(WireError::Malformed(
+            "machine_id is 32 lowercase hex".into(),
+        ));
+    }
+    let dev_ok = device_id
+        .strip_prefix("d-")
+        .is_some_and(|h| h.len() == 16 && is_lower_hex(h));
+    if !dev_ok {
+        return Err(WireError::Malformed("device_id is d- and 16 hex".into()));
+    }
+    if pair_session.is_empty()
+        || pair_id.is_empty()
+        || !pair_session.is_ascii()
+        || !pair_id.is_ascii()
+    {
+        return Err(WireError::Malformed(
+            "pair_session and pair_id are non-empty ASCII".into(),
+        ));
+    }
+    let mut v = Vec::with_capacity(3 + nonce.len() + 32 + pair_session.len() + pair_id.len() + 18);
+    push_len_prefixed(&mut v, nonce, "the nonce")?;
+    v.extend_from_slice(machine_id.as_bytes());
+    push_len_prefixed(&mut v, pair_session.as_bytes(), "pair_session")?;
+    push_len_prefixed(&mut v, pair_id.as_bytes(), "pair_id")?;
+    v.extend_from_slice(device_id.as_bytes());
+    Ok(v)
+}
+
+/// What the machine key signs for a hub release (domain
+/// [`HUB_RELEASE_DOMAIN`]): nonce ‖ machine_id (ASCII), the connection's
+/// challenge nonce as in [`hub_hello_msg`].
+pub fn hub_release_msg(nonce: &[u8], machine_id: &str) -> Vec<u8> {
+    hub_hello_msg(nonce, machine_id)
+}
+
 /// What a sealed session is for: a paired device (its id), or a pairing
 /// offer (its pair_id) for a pairing-only session.
 #[derive(Debug, Clone, PartialEq, Eq)]

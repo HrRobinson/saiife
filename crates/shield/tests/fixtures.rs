@@ -332,6 +332,7 @@ pub fn accept_all(name: &str, props: &[Proposal]) -> Schema {
         tables,
         entities,
         joins: vec![],
+        row_keys: vec![],
     }
 }
 

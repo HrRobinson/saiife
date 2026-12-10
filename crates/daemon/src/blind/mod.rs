@@ -7,6 +7,11 @@
 pub mod ask;
 pub mod audit;
 pub mod calc;
+#[cfg(all(target_os = "linux", feature = "calc-box"))]
+pub mod calcbox;
+#[cfg(not(all(target_os = "linux", feature = "calc-box")))]
+#[path = "calcbox_stub.rs"]
+pub mod calcbox;
 pub mod data;
 pub mod keys;
 pub mod model;
@@ -14,6 +19,7 @@ pub mod ner;
 pub mod ops;
 pub mod outbox;
 pub mod pg;
+pub mod prefs;
 pub mod touch;
 
 use saiife_ipc::msg::ErrorCode;
@@ -51,6 +57,8 @@ pub struct Blind {
     /// The touches begun and not yet committed (plan 48 T3), by request
     /// id. Never logged: one holds a kept name or a column.
     pub touches: Mutex<touch::Touches>,
+    /// The calculator boxes, one per live snapshot (plan 53).
+    pub calcboxes: calcbox::CalcBoxes,
     /// Held across a key store change (create, rotate, shred), so a check
     /// of `keys.sealed` still holds when it is written or removed.
     keys_lock: Mutex<()>,
@@ -240,6 +248,7 @@ impl Blind {
             sessions: Mutex::new(saiife_shield::session::Sessions::new()),
             asks: Mutex::new(ask::Asks::new()),
             touches: Mutex::new(touch::Touches::new()),
+            calcboxes: calcbox::CalcBoxes::new(),
             keys_lock: Mutex::new(()),
             methods_locks: Mutex::new(BTreeMap::new()),
             #[cfg(debug_assertions)]

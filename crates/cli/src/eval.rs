@@ -623,7 +623,7 @@ fn judge_in(
 /// Whether a deny of `command` by `pack/id` may be approved: `pack/id` is
 /// in `ask`, and the engine without every `ask` rule allows the command
 /// (no other deny anywhere in it). One more evaluation, on ask paths only.
-fn askable(
+pub(crate) fn askable(
     engine: &Engine,
     command: &str,
     dialects: Dialects,
@@ -1402,9 +1402,11 @@ mod tests {
         let a = ask("PowerShell", cmd);
         assert_eq!(a.verdict, Verdict::Deny, "{a:?}");
         assert_eq!(a.pack.as_deref(), Some("core.git"), "{a:?}");
-        // Windows denies the unterminated substitution too: what the reader
-        // cannot read is no allow there (W5).
-        assert_eq!(ask("Bash", cmd).verdict == Verdict::Deny, cfg!(windows));
+        // Bash denies the unterminated substitution too: on Windows what the
+        // reader cannot read is no allow (W5), and on every OS a line that
+        // runs git with a construct the guard does not follow fails closed
+        // (saiifeguard.globalopts).
+        assert_eq!(ask("Bash", cmd).verdict, Verdict::Deny);
         for cmd in ["iex $x", "[IO.File]::Delete('x')", "pwsh -e !!notbase64"] {
             let a = ask("PowerShell", cmd);
             assert_eq!(a.verdict, Verdict::Deny, "{cmd}: {a:?}");
