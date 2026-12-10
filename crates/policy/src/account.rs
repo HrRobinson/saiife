@@ -24,7 +24,10 @@ const MAX_SECONDS: u64 = 86_400;
 /// A bundle as the machine applies it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bundle {
-    pub min_saiife: (u16, u16, u16),
+    /// Kept as validated text (`^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$`) so the
+    /// canonical form keeps leading zeros like the hub's; compare with
+    /// [`too_new`].
+    pub min_saiife: String,
     pub packs: BTreeSet<String>,
     pub ask: BTreeSet<String>,
     pub timeout: Option<u64>,
@@ -37,7 +40,7 @@ impl Bundle {
     /// Nothing set, any version may apply it.
     pub fn empty() -> Bundle {
         Bundle {
-            min_saiife: (0, 0, 0),
+            min_saiife: "0.0.0".to_string(),
             packs: BTreeSet::new(),
             ask: BTreeSet::new(),
             timeout: None,
@@ -185,13 +188,9 @@ pub fn parse_bundle_value(v: &Value) -> Result<Bundle, BundleError> {
         Some(Value::Number(n)) if n.as_u64() == Some(1) => {}
         _ => return err("version"),
     }
-    let min_saiife = match top
-        .get("min_saiife")
-        .and_then(Value::as_str)
-        .and_then(parse_min)
-    {
-        Some(m) => m,
-        None => return err("min_saiife"),
+    let min_saiife = match top.get("min_saiife").and_then(Value::as_str) {
+        Some(m) if parse_min(m).is_some() => m.to_string(),
+        _ => return err("min_saiife"),
     };
     let empty = Value::Object(Map::new());
     let guard = object(
@@ -222,7 +221,7 @@ pub fn parse_bundle_value(v: &Value) -> Result<Bundle, BundleError> {
         Some(_) => return err("approval.same_user"),
     };
 
-    let mut acct_packs = BTreeMap::new();
+    let mut listed: Vec<(String, String)> = Vec::new();
     match top.get("pack") {
         None => {}
         Some(Value::Array(items)) if items.len() <= MAX_PACKS => {
@@ -240,15 +239,15 @@ pub fn parse_bundle_value(v: &Value) -> Result<Bundle, BundleError> {
                 let Some(text) = text.as_str().filter(|t| t.len() <= MAX_TEXT_BYTES) else {
                     return err("pack.text");
                 };
-                if acct_packs
-                    .insert(id.to_string(), text.to_string())
-                    .is_some()
-                {
-                    return err("pack.id");
-                }
+                listed.push((id.to_string(), text.to_string()));
             }
         }
         Some(_) => return err("pack"),
+    }
+    // Duplicates after the loop, like the hub: a bad text of a later pack wins.
+    let acct_packs: BTreeMap<String, String> = listed.iter().cloned().collect();
+    if acct_packs.len() != listed.len() {
+        return err("pack.id");
     }
     let b = Bundle {
         min_saiife,
@@ -286,11 +285,10 @@ pub fn canonical_bytes(b: &Bundle) -> Vec<u8> {
         .iter()
         .map(|(id, text)| json!({"id": id, "text": text}))
         .collect();
-    let (a, m, p) = b.min_saiife;
     let v = json!({
         "approval": approval,
         "guard": {"ask": b.ask, "packs": b.packs},
-        "min_saiife": format!("{a}.{m}.{p}"),
+        "min_saiife": &b.min_saiife,
         "pack": pack,
         "version": 1,
     });
@@ -329,10 +327,10 @@ pub fn too_new(b: &Bundle, version: &str) -> bool {
     let mut part = || it.next().and_then(|p| p.parse::<u32>().ok());
     match (part(), part(), part()) {
         (Some(a), Some(m), Some(p)) => {
-            let (ba, bm, bp) = b.min_saiife;
+            let (ba, bm, bp) = parse_min(&b.min_saiife).unwrap_or((u16::MAX, 0, 0));
             (u32::from(ba), u32::from(bm), u32::from(bp)) > (a, m, p)
         }
-        _ => b.min_saiife != (0, 0, 0),
+        _ => parse_min(&b.min_saiife) != Some((0, 0, 0)),
     }
 }
 
@@ -405,7 +403,10 @@ fn eff_same_user(local: SameUser, account: Option<SameUser>) -> SameUser {
     }
 }
 
-/// Item-wise on the merged effective layer (AR-5). `default_on` is the set of
+/// Item-wise on the merged effective layer (AR-5). `local` must be the config
+/// WITHOUT the account layer merged: a merged config would already hold the
+/// account's packs and shorter timeouts and hide the loosen items.
+/// `default_on` is the set of
 /// built-in default-on pack ids (plus `core.lock` when `local.locked`).
 pub fn classify(
     local: &SystemConfig,
@@ -523,21 +524,7 @@ pub struct Merged {
 /// acct packs as user packs, ask entries only for an active pack.
 /// `Err` only when an acct pack's header does not parse.
 pub fn merge_account(local: &mut SystemConfig, b: &Bundle) -> Result<Merged, String> {
-    let mut out = Merged::default();
-    for p in &b.packs {
-        if !local.guard.packs.contains(p) {
-            local.guard.packs.push(p.clone());
-        }
-    }
-    if let Some(t) = b.timeout {
-        local.approval.timeout = local.approval.timeout.min(Duration::from_secs(t));
-    }
-    if let Some(t) = b.grant_ttl {
-        local.approval.grant_ttl = local.approval.grant_ttl.min(Duration::from_secs(t));
-    }
-    if b.same_user == Some(SameUser::Deny) {
-        local.approval.same_user = SameUser::Deny;
-    }
+    // Parse every acct pack first: on Err `local` stays untouched.
     let mut files: Vec<UserPackFile> = Vec::new();
     for (id, text) in &b.acct_packs {
         let path = format!("account-rules/current.json#{id}");
@@ -554,6 +541,21 @@ pub fn merge_account(local: &mut SystemConfig, b: &Bundle) -> Result<Merged, Str
             return Err(format!("{path}: pack id {:?} differs from {id:?}", f.id));
         }
         files.push(f);
+    }
+    let mut out = Merged::default();
+    for p in &b.packs {
+        if !local.guard.packs.contains(p) {
+            local.guard.packs.push(p.clone());
+        }
+    }
+    if let Some(t) = b.timeout {
+        local.approval.timeout = local.approval.timeout.min(Duration::from_secs(t));
+    }
+    if let Some(t) = b.grant_ttl {
+        local.approval.grant_ttl = local.approval.grant_ttl.min(Duration::from_secs(t));
+    }
+    if b.same_user == Some(SameUser::Deny) {
+        local.approval.same_user = SameUser::Deny;
     }
     for f in &files {
         for r in &f.ask {
@@ -628,7 +630,7 @@ mod tests {
         assert_eq!(canon(&shuffled).unwrap(), EXAMPLE.as_bytes());
         assert_eq!(canon(&example()).unwrap(), EXAMPLE.as_bytes());
         let b = parse_canonical(EXAMPLE.as_bytes()).unwrap();
-        assert_eq!(b.min_saiife, (3, 2, 0));
+        assert_eq!(b.min_saiife, "3.2.0");
         assert_eq!(canonical_bytes(&b), EXAMPLE.as_bytes());
     }
 
@@ -877,6 +879,48 @@ mod tests {
     }
 
     #[test]
+    fn min_saiife_keeps_leading_zeros() {
+        let raw = EXAMPLE.replace("\"3.2.0\"", "\"03.2.0\"");
+        let b = parse_canonical(raw.as_bytes()).unwrap();
+        assert_eq!(b.min_saiife, "03.2.0");
+        assert_eq!(canonical_bytes(&b), raw.as_bytes());
+        assert!(!too_new(&b, "3.2.0"));
+        assert!(too_new(&b, "3.1.9"));
+    }
+
+    #[test]
+    fn key_order_is_not_canonical() {
+        let raw = r#"{"version":1,"approval":{},"guard":{"ask":[],"packs":[]},"min_saiife":"3.2.0","pack":[]}"#;
+        assert_eq!(
+            parse_canonical(raw.as_bytes()).unwrap_err().field,
+            "not_canonical"
+        );
+    }
+
+    #[test]
+    fn duplicate_pack_ids_are_checked_after_each_text() {
+        let v = set(
+            &["pack"],
+            json!([{"id": "acct.x", "text": "a"}, {"id": "acct.x", "text": 1}]),
+        );
+        assert_eq!(parse_bundle_value(&v).unwrap_err().field, "pack.text");
+    }
+
+    #[test]
+    fn merge_error_leaves_local_untouched() {
+        let mut l = local("");
+        let before = l.clone();
+        let mut b = base();
+        b.packs = set_of(&["cloud.aws"]);
+        b.timeout = Some(5);
+        b.acct_packs
+            .insert("acct.a".into(), "[pack]\nid = \"acct.a\"\n".into());
+        b.acct_packs.insert("acct.b".into(), "bad [".into());
+        assert!(merge_account(&mut l, &b).is_err());
+        assert_eq!(l, before);
+    }
+
+    #[test]
     fn sha256_is_prefixed_hex() {
         assert_eq!(
             bundle_sha256(b""),
@@ -906,14 +950,14 @@ mod tests {
     fn too_new_cases() {
         let mut b = Bundle::empty();
         assert!(!too_new(&b, "0.1.0"));
-        b.min_saiife = (3, 2, 0);
+        b.min_saiife = "3.2.0".into();
         assert!(!too_new(&b, "3.2.0"));
         assert!(!too_new(&b, "3.10.0"));
         assert!(!too_new(&b, "4.0.0-beta.1"));
         assert!(too_new(&b, "3.1.9"));
         assert!(too_new(&b, "2.99.99"));
         assert!(!too_new(&b, "3.2.0-pre"));
-        b.min_saiife = (3, 10, 0);
+        b.min_saiife = "3.10.0".into();
         assert!(too_new(&b, "3.9.9"));
         assert!(too_new(&b, "garbage"));
     }
