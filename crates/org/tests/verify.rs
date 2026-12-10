@@ -36,8 +36,28 @@ fn member(id: &str, role: Role, keys: &[&Key]) -> Member {
         name: id.into(),
         role,
         credentials: keys.iter().map(|k| k.cred.clone()).collect(),
-        device_keys: vec![format!("dk_{id}")],
+        device_keys: vec![dk(id)],
     }
+}
+
+/// A well-formed device key for member `id`: base64url of `0x04`, the id
+/// length and the id bytes repeated (distinct per id).
+fn dk(id: &str) -> String {
+    let mut b = vec![0u8; 65];
+    b[0] = 0x04;
+    b[1] = id.len() as u8;
+    for (i, x) in b[2..].iter_mut().enumerate() {
+        *x = id.as_bytes()[i % id.len()];
+    }
+    URL_SAFE_NO_PAD.encode(b)
+}
+
+/// The `n`th extra well-formed device key (distinct from every `dk`).
+fn dkn(n: u16) -> String {
+    let mut b = vec![0xEE; 65];
+    b[0] = 0x04;
+    b[1..3].copy_from_slice(&n.to_be_bytes());
+    URL_SAFE_NO_PAD.encode(b)
 }
 
 /// A well-formed recovery key: base64url of `0x04` and 64 bytes of `n`.
@@ -679,7 +699,7 @@ fn duplicate_credential_across_members_malformed() {
     // Duplicate device key across members.
     let n = key(RP_APP);
     let mut nm = member("n1", Role::Member, &[&n]);
-    nm.device_keys = vec!["dk_m1".into()];
+    nm.device_keys = vec![dk("m1")];
     let st = next(&org.head, Kind::Roster, with(&org.head.statement.state, nm));
     assert_eq!(
         verify_next(&org.head, &sign(st, &[("a1", &org.a1)]), NOW),
@@ -997,12 +1017,13 @@ fn root_can_lower_policy_threshold_and_remove_admin() {
     assert!(verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW).is_ok());
 
     // A root statement that changes the policy body still needs policy_threshold admins.
+    // (N6: no longer reachable, a root statement may not change it at all.)
     let mut s = org.head.statement.state.clone();
     s.policy_sha256 = Some("sha256:pol".into());
     let st = next(&org.head, Kind::Root, s);
     assert_eq!(
         verify_next(&org.head, &sign(st, &[("o1", &org.o1)]), NOW),
-        Err(OrgError::Threshold)
+        Err(OrgError::Kind)
     );
 }
 
@@ -1375,4 +1396,194 @@ fn owner_sid_in_roster_refused() {
         verify_genesis(&sign(st, &[("o", &o)]), NOW),
         Err(OrgError::Malformed)
     );
+}
+
+// ---- final review fix wave ----
+
+#[test]
+fn app_only_admin_does_not_count_toward_policy_threshold() {
+    let (o1, adm) = (key(RP_CLI), key(RP_APP));
+    let mut s = state(
+        vec![
+            member("a1", Role::Admin, &[&adm]),
+            member("o1", Role::Owner, &[&o1]),
+        ],
+        1,
+    );
+    s.policy_threshold = 2;
+    assert_eq!(s.validate(), Err(OrgError::Malformed));
+    // The same admin on a CLI key counts.
+    let adm = key(RP_CLI);
+    let mut s = state(
+        vec![
+            member("a1", Role::Admin, &[&adm]),
+            member("o1", Role::Owner, &[&o1]),
+        ],
+        1,
+    );
+    s.policy_threshold = 2;
+    assert_eq!(s.validate(), Ok(()));
+}
+
+#[test]
+fn genesis_signed_with_app_key_not_verified() {
+    let (cli, app) = (key(RP_CLI), key(RP_APP));
+    let s = state(vec![member("o", Role::Owner, &[&cli, &app])], 1);
+    assert_eq!(s.validate(), Ok(()));
+    let st = statement(0, "", Kind::Root, s, NOW + WEEK);
+    assert_eq!(
+        verify_genesis(&sign(st.clone(), &[("o", &app)]), NOW),
+        Err(OrgError::Touch(TouchError::NotVerified))
+    );
+    assert!(verify_genesis(&sign(st, &[("o", &cli)]), NOW).is_ok());
+}
+
+#[test]
+fn more_than_max_sigs_malformed() {
+    use saiife_org::verify::MAX_SIGS;
+    assert_eq!(MAX_SIGS, 16);
+    // next: 17 copies of one valid assertion.
+    let org = org();
+    let n = key(RP_CLI);
+    let st = next(
+        &org.head,
+        Kind::Roster,
+        with(&org.head.statement.state, member("n1", Role::Member, &[&n])),
+    );
+    let one = sign(st.clone(), &[("a1", &org.a1)]);
+    assert!(verify_next(&org.head, &one, NOW).is_ok());
+    let mut many = one.clone();
+    many.sigs = vec![one.sigs[0].clone(); 17];
+    assert_eq!(verify_next(&org.head, &many, NOW), Err(OrgError::Malformed));
+    many.sigs.truncate(16);
+    assert!(verify_next(&org.head, &many, NOW).is_ok());
+
+    // genesis.
+    let o = key(RP_CLI);
+    let s = state(vec![member("o", Role::Owner, &[&o])], 1);
+    let g = sign(statement(0, "", Kind::Root, s, NOW + WEEK), &[("o", &o)]);
+    assert!(verify_genesis(&g, NOW).is_ok());
+    let mut many = g.clone();
+    many.sigs = vec![g.sigs[0].clone(); 17];
+    assert_eq!(verify_genesis(&many, NOW), Err(OrgError::Malformed));
+}
+
+/// An org state with owner `o` plus `n - 1` keyless members (n members).
+fn big_state(n: usize) -> OrgState {
+    let o = key(RP_CLI);
+    let mut ms = vec![member("a0000", Role::Owner, &[&o])];
+    for i in 1..n {
+        ms.push(Member {
+            id: format!("m{i:05}"),
+            name: "m".into(),
+            role: Role::Member,
+            credentials: vec![],
+            device_keys: vec![],
+        });
+    }
+    state(ms, 1)
+}
+
+#[test]
+fn member_count_cap() {
+    assert_eq!(big_state(1024).validate(), Ok(()));
+    assert_eq!(big_state(1025).validate(), Err(OrgError::Malformed));
+}
+
+#[test]
+fn credentials_per_member_cap() {
+    let keys: Vec<Key> = (0..17).map(|_| key(RP_CLI)).collect();
+    let refs: Vec<&Key> = keys.iter().collect();
+    let s = state(vec![member("o", Role::Owner, &refs[..16])], 1);
+    assert_eq!(s.validate(), Ok(()));
+    let s = state(vec![member("o", Role::Owner, &refs)], 1);
+    assert_eq!(s.validate(), Err(OrgError::Malformed));
+}
+
+#[test]
+fn device_keys_per_member_cap() {
+    let o = key(RP_CLI);
+    let mut m = member("o", Role::Owner, &[&o]);
+    m.device_keys = (0..16).map(dkn).collect();
+    assert_eq!(state(vec![m.clone()], 1).validate(), Ok(()));
+    m.device_keys = (0..17).map(dkn).collect();
+    assert_eq!(state(vec![m], 1).validate(), Err(OrgError::Malformed));
+}
+
+#[test]
+fn long_text_malformed() {
+    let o = key(RP_CLI);
+    let ok = |f: &dyn Fn(&mut Member)| {
+        let mut m = member("o", Role::Owner, &[&o]);
+        f(&mut m);
+        state(vec![m], 1).validate()
+    };
+    assert_eq!(ok(&|m| m.name = "n".repeat(256)), Ok(()));
+    assert_eq!(ok(&|m| m.name = "n".repeat(257)), Err(OrgError::Malformed));
+    assert_eq!(ok(&|m| m.id = "i".repeat(256)), Ok(()));
+    assert_eq!(ok(&|m| m.id = "i".repeat(257)), Err(OrgError::Malformed));
+    assert_eq!(ok(&|m| m.credentials[0].label = "l".repeat(256)), Ok(()));
+    assert_eq!(
+        ok(&|m| m.credentials[0].label = "l".repeat(257)),
+        Err(OrgError::Malformed)
+    );
+}
+
+#[test]
+fn device_key_must_be_sec1_point() {
+    let o = key(RP_CLI);
+    let with_key = |k: String| {
+        let mut m = member("o", Role::Owner, &[&o]);
+        m.device_keys = vec![k];
+        state(vec![m], 1).validate()
+    };
+    assert_eq!(with_key(dk("o")), Ok(()));
+    assert_eq!(with_key("not-a-key".into()), Err(OrgError::Malformed));
+    assert_eq!(
+        with_key(URL_SAFE_NO_PAD.encode([4u8; 64])),
+        Err(OrgError::Malformed)
+    );
+    let mut b = vec![7u8; 65];
+    b[0] = 0x02;
+    assert_eq!(
+        with_key(URL_SAFE_NO_PAD.encode(b)),
+        Err(OrgError::Malformed)
+    );
+}
+
+#[test]
+fn root_changing_policy_body_is_kind() {
+    let org = org();
+    let mut s = org.head.statement.state.clone();
+    s.policy_sha256 = Some("sha256:pol".into());
+    let st = next(&org.head, Kind::Root, s);
+    // Even all the owners and admins signing cannot do it through a root.
+    assert_eq!(
+        verify_next(
+            &org.head,
+            &sign(st, &[("o1", &org.o1), ("a1", &org.a1)]),
+            NOW
+        ),
+        Err(OrgError::Kind)
+    );
+}
+
+#[test]
+fn rp_app_is_the_touch_app_rp() {
+    assert_eq!(RP_APP, "app.saiife.local");
+}
+
+#[test]
+fn check_loaded_head() {
+    let org = org();
+    assert_eq!(org.head.check_loaded(), Ok(()));
+    // A wrong hash.
+    let mut h = org.head.clone();
+    h.hash = "sha256:00".into();
+    assert_eq!(h.check_loaded(), Err(OrgError::Malformed));
+    // A credential carrying app_attest.
+    let mut h = org.head.clone();
+    h.statement.state.members[0].credentials[0].app_attest = Some(strongbox());
+    h.hash = h.statement.hash();
+    assert_eq!(h.check_loaded(), Err(OrgError::Malformed));
 }

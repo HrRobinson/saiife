@@ -5,10 +5,10 @@ use base64::Engine as _;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use saiife_org::recovery::{Applied, Chain, RECOVERY_DELAY};
-use saiife_org::verify::{verify_next, Head, MAX_SKEW, RP_CLI, RP_HUB, RP_WEB};
+use saiife_org::verify::{verify_next, Head, MAX_SKEW, RP_APP, RP_CLI, RP_HUB, RP_WEB};
 use saiife_org::{Kind, Member, OrgError, OrgSig, OrgState, Role, SignedStatement, Statement};
 use saiife_touch::soft::SoftAuthenticator;
-use saiife_touch::Credential;
+use saiife_touch::{Credential, TouchError};
 
 const NOW: u64 = 1_800_000_000;
 const WEEK: u64 = 7 * 86_400;
@@ -55,13 +55,31 @@ fn recovery_key() -> RecoveryKey {
     RecoveryKey { pair, public }
 }
 
+/// A well-formed device key for member `id` (distinct per id).
+fn dk(id: &str) -> String {
+    let mut b = vec![0u8; 65];
+    b[0] = 0x04;
+    b[1] = id.len() as u8;
+    for (i, x) in b[2..].iter_mut().enumerate() {
+        *x = id.as_bytes()[i % id.len()];
+    }
+    URL_SAFE_NO_PAD.encode(b)
+}
+
+/// An app-rp key (no verified evidence: never signs).
+fn app_key() -> Key {
+    let soft = SoftAuthenticator::new_es256();
+    let cred = soft.credential(RP_APP, 0, "k");
+    Key { soft, cred }
+}
+
 fn member(id: &str, role: Role, keys: &[&Key]) -> Member {
     Member {
         id: id.into(),
         name: id.into(),
         role,
         credentials: keys.iter().map(|k| k.cred.clone()).collect(),
-        device_keys: vec![format!("dk_{id}")],
+        device_keys: vec![dk(id)],
     }
 }
 
@@ -831,4 +849,58 @@ fn cancel_signed_with_hub_credential_refused() {
     );
     assert_eq!(chain.head, before);
     assert_eq!(chain.pending, Some((rec, NOW)));
+}
+
+#[test]
+fn owner_app_key_cannot_cancel_recovery() {
+    let (o1, app, n1) = (key(), app_key(), key());
+    let (rk, rk2) = (recovery_key(), recovery_key());
+    let mut chain = chain_at(state(
+        vec![member("o1", Role::Owner, &[&o1, &app])],
+        &rk.public,
+    ));
+    let before = chain.head.clone();
+    let rec = recover(recovery_statement(&before, &n1, &rk2.public), &rk);
+    assert_eq!(chain.apply(rec.clone(), NOW), Ok(Applied::PendingRecovery));
+    assert_eq!(
+        chain.apply(touch(noop_root(&before), &[("o1", &app)]), NOW + 3600),
+        Err(OrgError::Touch(TouchError::NotVerified))
+    );
+    assert_eq!(chain.head, before);
+    assert_eq!(chain.pending, Some((rec, NOW)));
+    // The owner's CLI key still cancels.
+    assert_eq!(
+        chain.apply(touch(noop_root(&before), &[("o1", &o1)]), NOW + 3600),
+        Ok(Applied::RecoveryCancelled)
+    );
+}
+
+#[test]
+fn check_loaded_chain() {
+    let mut o = org();
+    assert_eq!(o.chain.check_loaded(), Ok(()));
+    let (n1, rk2) = (key(), recovery_key());
+    let rec = recover(recovery_statement(&o.chain.head, &n1, &rk2.public), &o.rk);
+    assert_eq!(o.chain.apply(rec, NOW), Ok(Applied::PendingRecovery));
+    assert_eq!(o.chain.check_loaded(), Ok(()));
+
+    // A head credential carrying app_attest.
+    let mut c = o.chain.clone();
+    c.head.statement.state.members[0].credentials[0].app_attest =
+        Some(saiife_touch::AppKeyAttestation {
+            security: saiife_touch::KeySecurity::StrongBox,
+            user_auth: true,
+        });
+    c.head.hash = c.head.statement.hash();
+    assert_eq!(c.check_loaded(), Err(OrgError::Malformed));
+
+    // A wrong head hash.
+    let mut c = o.chain.clone();
+    c.head.hash = "sha256:00".into();
+    assert_eq!(c.check_loaded(), Err(OrgError::Malformed));
+
+    // A bad pending statement.
+    let mut c = o.chain.clone();
+    c.pending.as_mut().unwrap().0.statement.state.root_threshold = 0;
+    assert_eq!(c.check_loaded(), Err(OrgError::Malformed));
 }

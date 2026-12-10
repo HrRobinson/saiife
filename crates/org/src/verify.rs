@@ -33,7 +33,13 @@
 //! that member's own signature is enough (spec 6.3), even for an admin or
 //! owner, as long as the statement keeps the head's `valid_from` and
 //! `valid_until` (a member must not shorten the roster's life and stall org
-//! approvals). `OrgState::validate` keeps enough grant-capable owners.
+//! approvals). `OrgState::validate` keeps enough grant-capable owners. A
+//! member whose only credentials are app keys cannot self-remove until
+//! attestation evidence (TR2a) lets app keys sign; an admin removes them.
+//!
+//! Every verifier first refuses more than `MAX_SIGS` signatures (`Malformed`).
+//! A daemon that loads a persisted `Chain` or `Head` from disk calls
+//! `Chain::check_loaded` and refuses it on error.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -83,12 +89,35 @@ impl Head {
             statement,
         })
     }
+
+    /// For a head a daemon deserialized from disk: re-runs `Statement::check`
+    /// and `OrgState::validate` on the statement and requires
+    /// `hash == statement.hash()`. Any failure is `Malformed`. See
+    /// `recovery::Chain::check_loaded`.
+    pub fn check_loaded(&self) -> Result<(), OrgError> {
+        check_shape(&self.statement)?;
+        if self.hash != self.statement.hash() {
+            return Err(OrgError::Malformed);
+        }
+        Ok(())
+    }
 }
 
+/// The most signatures a statement may carry (the hub contract's cap).
+pub const MAX_SIGS: usize = 16;
 /// The longest `valid_until - issued_at`.
 pub const MAX_VALIDITY: u64 = 30 * 86_400;
 /// How far `issued_at` may lie ahead of the verifier's clock.
 pub const MAX_SKEW: u64 = 300;
+
+/// At most `MAX_SIGS` signatures, checked before anything else so an
+/// untrusted statement can't buy unbounded signature verifications.
+fn check_sig_count(s: &SignedStatement) -> Result<(), OrgError> {
+    if s.sigs.len() > MAX_SIGS {
+        return Err(OrgError::Malformed);
+    }
+    Ok(())
+}
 
 /// `check`, then `validate` on the carried state.
 fn check_shape(st: &Statement) -> Result<(), OrgError> {
@@ -185,6 +214,7 @@ fn enough(
 /// Verifies the genesis statement (`seq` 0): only and every owner it lists
 /// signs, at least `root_threshold` of them, through the app or CLI rp.
 pub fn verify_genesis(s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
+    check_sig_count(s)?;
     let st = &s.statement;
     check_shape(st)?;
     if st.seq != 0 || !st.prev.is_empty() {
@@ -241,6 +271,7 @@ pub fn verify_genesis(s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
 /// The new head's `renewed_at` is `issued_at` when the statement grants
 /// (`Diff::grants`), else the old head's.
 pub fn verify_next(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
+    check_sig_count(s)?;
     let st = &s.statement;
     let prev = &head.statement;
     check_shape(st)?;
@@ -379,6 +410,7 @@ pub fn verify_recovery(head: &Head, s: &SignedStatement, now: u64) -> Result<Hea
 ///
 /// The returned head's `renewed_at` is the cancel's `issued_at`.
 pub fn verify_cancel(head: &Head, s: &SignedStatement, now: u64) -> Result<Head, OrgError> {
+    check_sig_count(s)?;
     let st = &s.statement;
     let prev = &head.statement;
     // Only recovery_pub may differ (a new value, or the same one kept).

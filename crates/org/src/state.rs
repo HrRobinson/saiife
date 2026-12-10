@@ -9,6 +9,15 @@ use saiife_touch::{CoseKey, Credential};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+/// The most members a roster may list.
+pub const MAX_MEMBERS: usize = 1024;
+/// The most credentials one member may hold.
+pub const MAX_CREDENTIALS_PER_MEMBER: usize = 16;
+/// The most device keys one member may hold.
+pub const MAX_DEVICE_KEYS_PER_MEMBER: usize = 16;
+/// The longest member id, member name or credential label, in bytes.
+pub const MAX_TEXT_LEN: usize = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -72,6 +81,13 @@ impl OrgState {
     ///   attestation: an app key's evidence must be verified by each machine,
     ///   never taken from a signed statement; until then app keys are in the
     ///   roster but never sign or approve, see `saiife_touch::app::uv_credible`);
+    /// - more than `MAX_MEMBERS` members, `MAX_CREDENTIALS_PER_MEMBER`
+    ///   credentials or `MAX_DEVICE_KEYS_PER_MEMBER` device keys on one
+    ///   member, or a member id, member name or credential label over
+    ///   `MAX_TEXT_LEN` bytes (the hub is untrusted: bound the work `diff`
+    ///   does before any signature is checked);
+    /// - a device key that is not base64url of a 65-byte uncompressed SEC1
+    ///   point, like `recovery_pub`;
     /// - a credential whose `owner_uid` is not 0 or whose `owner_sid` is set.
     ///   `owner_uid` 0 is a placeholder with no meaning across machines, never
     ///   "root": lookups ignore it, and nothing in this crate or its callers
@@ -86,7 +102,7 @@ impl OrgState {
         if self.root_threshold == 0 || self.policy_threshold == 0 {
             return Err(OrgError::Malformed);
         }
-        if !is_sec1_p256(&self.recovery_pub) {
+        if !is_sec1_p256(&self.recovery_pub) || self.members.len() > MAX_MEMBERS {
             return Err(OrgError::Malformed);
         }
         let mut last: Option<&str> = None;
@@ -101,6 +117,14 @@ impl OrgState {
                 return Err(OrgError::Malformed);
             }
             last = Some(m.id.as_str());
+            if m.id.len() > MAX_TEXT_LEN
+                || m.name.len() > MAX_TEXT_LEN
+                || m.credentials.len() > MAX_CREDENTIALS_PER_MEMBER
+                || m.device_keys.len() > MAX_DEVICE_KEYS_PER_MEMBER
+                || m.credentials.iter().any(|c| c.label.len() > MAX_TEXT_LEN)
+            {
+                return Err(OrgError::Malformed);
+            }
             let grant_capable = m
                 .credentials
                 .iter()
@@ -124,7 +148,7 @@ impl OrgState {
                 }
             }
             for k in &m.device_keys {
-                if !keys.insert(k.as_str()) {
+                if !is_sec1_p256(k) || !keys.insert(k.as_str()) {
                     return Err(OrgError::Malformed);
                 }
             }

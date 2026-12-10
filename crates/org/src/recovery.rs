@@ -59,6 +59,20 @@ impl Chain {
         }
     }
 
+    /// For a chain a daemon deserialized from disk: `Head::check_loaded` on
+    /// the head, and `Statement::check` plus `OrgState::validate` on a
+    /// pending recovery's statement. Any failure is `Malformed`. Daemons must
+    /// call it after loading and refuse the chain on error: a file on disk
+    /// is not trusted to be what `apply` once verified.
+    pub fn check_loaded(&self) -> Result<(), OrgError> {
+        self.head.check_loaded()?;
+        if let Some((s, _)) = &self.pending {
+            s.statement.check()?;
+            s.statement.state.validate()?;
+        }
+        Ok(())
+    }
+
     /// Applies `s` at time `now`. A pending recovery whose `valid_from` has
     /// passed is activated first (so a late owner statement can't cancel it);
     /// call `tick` before `apply` to see that `RecoveryActivated` event.

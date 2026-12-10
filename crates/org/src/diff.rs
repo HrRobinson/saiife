@@ -148,13 +148,13 @@ pub fn diff(prev: &OrgState, next: &OrgState, prev_until: u64, next_until: u64) 
 /// Whether a statement of this kind may carry this change. A member's own
 /// removal fits `Roster` even when it touches root (spec 6.3: leaving needs
 /// only their own signature); the verifier keeps owners >= root_threshold.
-/// `Root` carries any change, a `policy_threshold` repair included (owners
-/// lowering it while removing a compromised admin); the verifier still asks
-/// for `policy_threshold` admins when a root statement changes the policy
-/// body itself.
+/// `Root` carries any change except one to the policy body
+/// (`policy_sha256`: a root or roster statement keeps it, hub contract 2.5),
+/// a `policy_threshold` repair included (owners lowering it while removing a
+/// compromised admin).
 pub fn kind_matches(kind: Kind, d: &Diff) -> bool {
     match kind {
-        Kind::Root => true,
+        Kind::Root => !d.touches_policy_body,
         Kind::Roster if d.self_removal_of.is_some() => true,
         Kind::Roster => !d.touches_root && !d.touches_policy && !d.touches_audit,
         Kind::Policy => !d.touches_root && !d.touches_audit && !d.touches_roster,
@@ -362,7 +362,8 @@ mod tests {
         assert!(r.touches_policy && r.touches_policy_body && r.grants && !r.touches_root);
         assert!(!kind_matches(Kind::Roster, &r));
         assert!(kind_matches(Kind::Policy, &r));
-        assert!(kind_matches(Kind::Root, &r));
+        // N6: a root statement may not change the policy body.
+        assert!(!kind_matches(Kind::Root, &r));
         assert!(!kind_matches(Kind::AuditKey, &r));
         let mut n = base();
         n.policy_threshold = 1;
@@ -522,6 +523,6 @@ mod tests {
         assert!(r.touches_roster && r.touches_policy);
         assert!(!kind_matches(Kind::Policy, &r));
         assert!(!kind_matches(Kind::AuditKey, &r));
-        assert!(kind_matches(Kind::Root, &r) && !kind_matches(Kind::Roster, &r));
+        assert!(!kind_matches(Kind::Root, &r) && !kind_matches(Kind::Roster, &r));
     }
 }
