@@ -37,7 +37,10 @@
 //! member whose only credentials are app keys cannot self-remove until
 //! attestation evidence (TR2a) lets app keys sign; an admin removes them.
 //!
-//! Every verifier first refuses more than `MAX_SIGS` signatures (`Malformed`).
+//! `verify_genesis`, `verify_next` and `verify_cancel` first refuse more than
+//! `MAX_SIGS` signatures (`Malformed`); `verify_recovery` takes exactly one
+//! recovery signature and refuses anything else before any crypto
+//! (`Threshold`).
 //! A daemon that loads a persisted `Chain` or `Head` from disk calls
 //! `Chain::check_loaded` and refuses it on error.
 

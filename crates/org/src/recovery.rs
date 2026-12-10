@@ -62,8 +62,11 @@ impl Chain {
     /// For a chain a daemon deserialized from disk: `Head::check_loaded` on
     /// the head, and `Statement::check` plus `OrgState::validate` on a
     /// pending recovery's statement. Any failure is `Malformed`. Daemons must
-    /// call it after loading and refuse the chain on error: a file on disk
-    /// is not trusted to be what `apply` once verified.
+    /// call it after loading and refuse the chain on error. It re-checks
+    /// shape, roster rules and the head hash only: it does not re-verify
+    /// signatures, nor that the pending recovery extends the head, so it is
+    /// no defence against a file an attacker rewrote. Keep the chain file
+    /// writable by the daemon (root) only.
     pub fn check_loaded(&self) -> Result<(), OrgError> {
         self.head.check_loaded()?;
         if let Some((s, _)) = &self.pending {
