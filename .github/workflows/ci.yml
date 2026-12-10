@@ -24,7 +24,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The FIDO2 key transport (plan 27) is a feature; hidapi needs libudev on Linux.
@@ -328,7 +328,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: build the calculator (saiife) and the bench
         run: cargo build --release --locked -p saiife --bin saiife -p saiife-shield-bench
       - name: bench SMALL with the gate
@@ -354,7 +354,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # Ubuntu 24.04 blocks unprivileged user namespaces by default.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ./scripts/test-offline.sh
@@ -435,7 +435,7 @@ jobs:
       # has polkitd (and pkexec), 22.04 only policykit-1.
       - name: install jq and polkit
         run: sudo apt-get install -y jq polkitd pkexec || sudo apt-get install -y jq policykit-1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # Static (musl), like the release, but with debug assertions on: the
       # SAIIFE_EVAL_FAULT test seam exists only there. run.sh installs it
       # with --allow-test-build (spec §9.2 A4: never in production).
@@ -496,7 +496,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # Debug assertions on (the SAIIFE_EVAL_FAULT seam), like locked-linux.
       - run: cargo build --locked --profile ci-locked --bin saiife
       # Ad hoc, with the hardened runtime: dyld then ignores DYLD_* for the
@@ -540,7 +540,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # Debug assertions on, like locked-macos; the static CRT and the load flag come from
       # .cargo/config.toml.
       - run: cargo build --locked --profile ci-locked --bin saiife
@@ -589,7 +589,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo build --locked --profile ci-locked --bin saiife
       - name: sign ad hoc with the hardened runtime
         run: codesign --force --options runtime --sign - target/ci-locked/saiife
@@ -633,7 +633,7 @@ jobs:
       - run: rustup target add x86_64-unknown-linux-musl
       - name: install musl-tools and jq
         run: sudo apt-get update && sudo apt-get install -y musl-tools jq
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo build --release --locked --target x86_64-unknown-linux-musl -p saiife
       # The name detector (plan 46), static musl. Never `--features fake` and never --all-features:
       # the fake carries test-only panic switches and must not reach a package.
@@ -750,7 +750,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo build --release --locked --bin saiife
       # The Content Prep Tool, cached as the nfpm tarball is (see package-linux). build.ps1
       # takes a copy from SAIIFE_DOWNLOAD_CACHE, checks its SHA-256 either way, and puts a
@@ -874,7 +874,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: nightly-2026-10-01
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: fuzz
       # cargo-fuzz 0.12.0's locked rustix does not build on this nightly;
