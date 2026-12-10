@@ -5,7 +5,7 @@ This pack stops an agent from killing processes without saying which one.
 `pkill -u me` every process you own, and `kill -9 -1` every process you may
 signal. An agent that only wanted to stop its own dev server can take down
 your desktop session this way. While saiife was being built, an agent ran
-`pkill -n` and `pkill -o` and crashed its owner's machine.
+`pkill -n` and `pkill -o` and crashed the machine it ran on.
 
 ## On by default
 
@@ -24,7 +24,7 @@ blocked like `pkill -n`, and in `kill 1234 2>&1` the `1` is not a pid.
   `-u`/`--euid`, `-U`/`--uid`, `-g`/`--pgroup`, `-G`/`--group`,
   `-s`/`--session`, `-P`/`--parent`, `-t`/`--terminal`, `-O`/`--older`,
   `-r`/`--runstates`, `--cgroup`, `--ns` and `--env`. So `pkill -n`,
-  `pkill -9 -o` and `pkill -u jonas` are blocked. A parent, process group
+  `pkill -9 -o` and `pkill -u alice` are blocked. A parent, process group
   or session given as literal ids above 1, or `$$`, names a target and is
   allowed (`pkill -P 1234`, `pkill -g $$`); `0` (pkill's own group or
   session, which holds the agent), `1` (init) and a value from a variable
@@ -43,7 +43,7 @@ blocked like `pkill -n`, and in `kill 1234 2>&1` the `1` is not a pid.
   `pkill "x$X"`, `killall -r "$X"`. It may come out empty (an empty
   pattern matches every process) or as anything.
 - `killall` without a process name, with `-u`/`--user` or `-Z`/`--context`
-  (`killall -u jonas`).
+  (`killall -u alice`).
 - `killall5`, which signals every process on the machine.
 - `kill` with the pid `-1` (every process you may signal), `0` or `-0`
   (your own process group, which holds the agent itself) or `1` (init):
@@ -56,9 +56,9 @@ blocked like `pkill -n`, and in `kill 1234 2>&1` the `1` is not a pid.
 Options are read the way the tools read them, from each tool's own option
 list: long options can be shortened (`pkill --new`), short ones bundled
 (`pkill -en`), and an option's value is not mistaken for a pattern
-(`pkill -u jonas` has no pattern; in `pkill --signal 9 node`,
+(`pkill -u alice` has no pattern; in `pkill --signal 9 node`,
 `pkill -u 0 node` and `killall -r -s 9 '^node$'` the pattern is the last
-word). A signal in front (`pkill -9 -n`, `killall -KILL -u jonas`) does not
+word). A signal in front (`pkill -9 -n`, `killall -KILL -u alice`) does not
 hide the option: only the first word can be a signal, and it is read both
 as the signal and as options.
 
@@ -74,7 +74,7 @@ as the signal and as options.
 - Listing signals: `kill -l`, `kill -l 1`, `kill -L`, `killall -l`.
 - `pkill` and `killall` with a process name or a pattern:
   `pkill node`, `pkill -f 'npm run dev'`, `pkill -n node` (the newest
-  `node`), `pkill -u jonas node`, `killall -HUP nginx`,
+  `node`), `pkill -u alice node`, `killall -HUP nginx`,
   `killall -r '^node$'`. A pattern of two characters is allowed
   (`pkill sh`), even though it may match several processes.
 - `pkill -F app.pid` and `pkill -p 12345`, which name their process.
@@ -150,16 +150,16 @@ deny timeout 5 pkill -n
 deny setsid pkill -o
 deny nice -n 5 pkill -n
 deny env pkill -n
-deny pkill -u jonas
-deny pkill --euid jonas
+deny pkill -u alice
+deny pkill --euid alice
 deny pkill -G users
 deny pkill -t pts/1
 deny pkill --inverse node
 deny pkill .
 deny pkill ''
 deny pkill -f .
-deny killall -u jonas
-deny killall -9 -u jonas
+deny killall -u alice
+deny killall -9 -u alice
 deny killall -r .
 deny killall5
 deny kill -9 -1
@@ -186,7 +186,7 @@ allow pkill sh
 allow pkill node
 allow pkill -f 'npm run dev'
 allow pkill -n node
-allow pkill -u jonas node
+allow pkill -u alice node
 allow pkill --signal 9 node
 allow pkill -u 0 node
 allow pkill -P 1234

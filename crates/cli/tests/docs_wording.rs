@@ -1,6 +1,6 @@
 //! The wording rule of spec section 10: the docs and the README never say
-//! "the agent never holds a credential" on its own. The plans and specs under
-//! `docs/superpowers/` quote the phrase and are not checked.
+//! "the agent never holds a credential" on its own. Local planning notes
+//! (a git-ignored `superpowers/` folder) are not checked.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -404,11 +404,7 @@ fn mcp_page_holds_the_warning_text() {
 #[test]
 fn network_is_never_called_sandboxed() {
     let root = root();
-    for f in [
-        "docs/mcp.md",
-        "docs/threats.md",
-        "docs/superpowers/specs/2026-10-19-saiife-v2-design.md",
-    ] {
+    for f in ["docs/mcp.md", "docs/threats.md"] {
         let t = flat(&fs::read_to_string(root.join(f)).unwrap());
         assert!(
             t.contains("network is **not** sandboxed") || t.contains("network is not sandboxed"),
@@ -549,24 +545,12 @@ fn macos_same_user_approval_is_documented_as_off() {
 
 // ---- Plan 20: a killed or crashed hook never counts as an allow ----
 
-/// The first fenced block of `lang` after the line `marker` in `text`.
-fn block_after<'a>(text: &'a str, marker: &str, lang: &str) -> &'a str {
-    let at = text.find(marker).unwrap_or_else(|| panic!("no {marker:?}"));
-    let fence = format!("```{lang}\n");
-    let start = at + text[at..].find(&fence).expect("no fence") + fence.len();
-    let end = start + text[start..].find("```").expect("no closing fence");
-    &text[start..end]
-}
-
-/// Spec §8.3 shows the Claude Code drop-in saiife writes, byte for byte.
+/// The committed copy of the Claude Code drop-in saiife writes (the managed
+/// fixture the lock checks install, see docs/lock-check.md) matches it byte for
+/// byte.
 #[test]
 fn spec_83_matches_the_drop_in() {
-    let spec = page_text("docs/superpowers/specs/2026-10-19-saiife-v2-design.md");
-    let shown = block_after(
-        &spec,
-        "**Claude Code** `/etc/claude-code/managed-settings.d/50-saiife.json`:",
-        "json",
-    );
+    let shown = page_text("crates/agents/tests/fixtures/managed/claude/50-saiife.json");
     assert_eq!(shown, saiife_agents::claude::managed_settings());
 }
 

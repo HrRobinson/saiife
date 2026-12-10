@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash disable=SC2034,SC2154,SC2317,SC2329
 # Codex lock checks: the per-agent contract for `in-container.sh run codex`
-# (plan 7, Task 4; spec §6.1.3, §8.3, §9.3; research
-# docs/superpowers/research/2026-10-13-codex-hooks.md).
+# (plan 7, Task 4; spec §6.1.3, §8.3, §9.3).
 #
 # Sourced after lib.sh inside the lock-check container. It writes, as root,
 # the managed requirements file (default /etc/codex/requirements.toml) with

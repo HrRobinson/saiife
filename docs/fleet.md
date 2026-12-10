@@ -39,8 +39,7 @@ The package's `postinst` (deb) or `%post` (rpm) runs
 `--fleet` reads two files in `/etc/saiife/fleet/`. Both are optional. Put them
 there before you install the package.
 
-`/etc/saiife/fleet/config.toml` is the system config
-([spec 8.1](superpowers/specs/2026-10-19-saiife-v2-design.md)). It must say
+`/etc/saiife/fleet/config.toml` is the system config. It must say
 `locked = true`:
 
 ```toml

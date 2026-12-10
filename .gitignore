@@ -1,1 +1,5 @@
 /target
+
+# Internal planning notes stay out of the repo.
+docs/superpowers/
+.superpowers/

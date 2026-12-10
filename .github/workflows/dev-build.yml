@@ -1,7 +1,7 @@
 name: dev-build
 
-# Linux x86_64 dev binaries for the owner's hardware smokes (launch checklist A1, A5, A6, A8,
-# and the saiife-ner part of A12), so nobody compiles Rust locally for them. Not a release:
+# Linux x86_64 dev binaries for hardware smoke tests, so nobody compiles Rust locally
+# for them. Not a release:
 # no secrets, no signing, nothing published to Releases; artifacts expire after 14 days.
 #
 # Download the latest main build (tarball + .sha256; the tarball keeps the exec bits):
@@ -46,7 +46,7 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
       - run: rustup target add "$NER_TARGET"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # hidapi (fido-hid) needs libudev; saiife-ner is the static musl build, as release.yml ships it.
       - name: install libudev headers and musl-tools
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config musl-tools
