@@ -7,6 +7,12 @@
 //!   verification never moves the head (AR-2); refused content moves the
 //!   head but never the applied rules (R-R6).
 //! - [`store`] holds the daemon's files in `<config dir>/account-rules/`.
+//! - [`service`] is the [`Rules`] service in `Ctx`: the hub link's outbox
+//!   (`rules_want`, signed `rules_ack`, CLI requests), the hub's messages
+//!   (`workspace.hub.rules`), policy reload, start-up and audit records.
 
 pub mod engine;
+pub mod service;
 pub mod store;
+
+pub use service::{prepare, Engine, Loader, Rules, Signer, Wait};

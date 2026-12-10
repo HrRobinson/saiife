@@ -36,6 +36,11 @@ pub const CHAIN_FILE: &str = "chain.json";
 pub const TARGET_FILE: &str = "target.json";
 pub const PENDING_FILE: &str = "pending.json";
 pub const STATE_FILE: &str = "state.json";
+/// The `current.json` a write replaced, kept until the policy reload with
+/// the new one succeeded (empty: there was none). Found at start, it is put
+/// back: the new one was never confirmed, and `chain.json` (written last)
+/// is still behind it, so the hub delivers the statement again.
+pub const BACKUP_FILE: &str = "current.prev.json";
 /// Makes each temp file name unique within the process.
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// The largest file the store reads.
@@ -253,6 +258,50 @@ impl Store {
             CURRENT_FILE,
             &current_text(chain, seq, &canonical_bytes(bundle)),
         )
+    }
+
+    /// Keeps the present `current.json` (none: an empty file) as
+    /// [`BACKUP_FILE`], before a new one is written.
+    pub fn backup_current(&self) -> Result<(), String> {
+        let bytes = match check_dir(&self.dir)? {
+            Some(uid) => read_file(&self.dir.join(CURRENT_FILE), uid)?.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.write(BACKUP_FILE, &bytes)
+            .map_err(|e| bad(&self.dir.join(BACKUP_FILE), e))
+    }
+
+    /// The new `current.json` is in force: the backup goes.
+    pub fn drop_backup(&self) -> Result<(), String> {
+        match std::fs::remove_file(self.dir.join(BACKUP_FILE)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(bad(&self.dir.join(BACKUP_FILE), e))
+            }
+            _ => {}
+        }
+        crate::fsx::sync_dir(&self.dir).map_err(|e| bad(&self.dir, e))
+    }
+
+    /// Puts the [`BACKUP_FILE`] back as `current.json` (an empty one: no
+    /// `current.json`) and drops it; `false` when there is none.
+    pub fn restore_backup(&self) -> Result<bool, String> {
+        let Some(uid) = check_dir(&self.dir)? else {
+            return Ok(false);
+        };
+        let Some(bytes) = read_file(&self.dir.join(BACKUP_FILE), uid)? else {
+            return Ok(false);
+        };
+        let cur = self.dir.join(CURRENT_FILE);
+        if bytes.is_empty() {
+            match std::fs::remove_file(&cur) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(bad(&cur, e)),
+                _ => {}
+            }
+        } else {
+            self.write(CURRENT_FILE, &bytes).map_err(|e| bad(&cur, e))?;
+        }
+        self.drop_backup()?;
+        Ok(true)
     }
 
     fn modes(&self) -> (u32, u32) {
@@ -558,6 +607,35 @@ mod tests {
                 assert_eq!(mode(&dir.join(&n)), f, "{n}");
             }
         }
+    }
+
+    #[test]
+    fn backup_restores_the_old_current_or_none() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("account-rules");
+        let s = Store::open(dir.clone(), false).unwrap();
+        let c = chain();
+        // No current.json yet: the backup says so, and a restore removes
+        // the new one.
+        s.backup_current().unwrap();
+        s.write_current(&c.head.org_id, 1, &bundle()).unwrap();
+        assert!(s.restore_backup().unwrap());
+        assert!(!dir.join(CURRENT_FILE).exists());
+        assert!(!dir.join(BACKUP_FILE).exists());
+        assert!(!s.restore_backup().unwrap());
+        // With one: it comes back byte for byte.
+        s.write_current(&c.head.org_id, 1, &bundle()).unwrap();
+        let old = std::fs::read(dir.join(CURRENT_FILE)).unwrap();
+        s.backup_current().unwrap();
+        s.write_current(&c.head.org_id, 2, &Bundle::empty())
+            .unwrap();
+        assert!(s.restore_backup().unwrap());
+        assert_eq!(std::fs::read(dir.join(CURRENT_FILE)).unwrap(), old);
+        // A confirmed write drops it.
+        s.backup_current().unwrap();
+        s.drop_backup().unwrap();
+        assert!(!dir.join(BACKUP_FILE).exists());
+        assert_eq!(s.applied(&c.head.org_id).unwrap(), Some((1, bundle())));
     }
 
     #[test]

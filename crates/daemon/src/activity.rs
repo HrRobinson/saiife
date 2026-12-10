@@ -20,7 +20,7 @@
 use crate::forwarder::{Clock, Host, SendError, SendFuture, Transport};
 use bytes::Bytes;
 use saiife_audit::{DecisionKind, Record};
-use saiife_wire::events::{validate_item, BUILTIN_PACKS, MAX_ITEMS};
+use saiife_wire::events::{validate_item, BUILTIN_PACKS, MAX_ITEMS, RULES_REASONS};
 use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -306,6 +306,54 @@ fn box_land(rec: &Record, minute: u64) -> Mapped {
     ))
 }
 
+/// The activity kind of an `account_rules` record's `action` (AR-12);
+/// `None` for one that is not an event (enable, disable, a hub refusal).
+fn rules_kind(action: Option<&str>) -> Option<&'static str> {
+    match action? {
+        "apply" => Some("rules_applied"),
+        "partial" => Some("rules_partial"),
+        "reject" | "too_old" => Some("rules_rejected"),
+        "accept" => Some("rules_loosen_accepted"),
+        _ => None,
+    }
+}
+
+/// An `account_rules` record as `rules_*` with `{seq, pending_loosen,
+/// reason}`: the statement seq (`rules_seq`), the pending count and the
+/// ack reason, a fixed label from `RULES_REASONS` (`none` when there is
+/// none). Anything else does not fit: dropped.
+fn account_rules(rec: &Record, minute: u64) -> Mapped {
+    let Some(kind) = rules_kind(extra_str(rec, "action")) else {
+        return Mapped::NotEvent;
+    };
+    let int = |k: &str, hi: u64| {
+        rec.extra
+            .get(k)
+            .and_then(Value::as_u64)
+            .filter(|n| *n <= hi)
+    };
+    let (Some(seq), Some(pending)) = (int("rules_seq", MAX_REQUEST), int("pending_loosen", 10_000))
+    else {
+        return Mapped::Dropped;
+    };
+    let reason: &'static str = match rec.reason.as_deref() {
+        None => "none",
+        Some(r) => match RULES_REASONS.iter().find(|x| **x == r) {
+            Some(x) => x,
+            None => return Mapped::Dropped,
+        },
+    };
+    Mapped::Item(Item::new(
+        kind,
+        minute,
+        vec![
+            ("seq", AttrVal::Int(seq)),
+            ("pending_loosen", AttrVal::Int(pending)),
+            ("reason", AttrVal::label(reason)),
+        ],
+    ))
+}
+
 fn lockdown(on: bool, minute: u64) -> Mapped {
     Mapped::Item(Item::new(
         "lockdown",
@@ -319,7 +367,10 @@ fn lockdown(on: bool, minute: u64) -> Mapped {
 fn event_kind(kind: Option<&str>, decision: Option<&str>) -> bool {
     match kind {
         None | Some("guard") => decision == Some("deny"),
-        Some(k) => matches!(k, "approval" | "box" | "lockdown" | "forward" | "workspace"),
+        Some(k) => matches!(
+            k,
+            "approval" | "box" | "lockdown" | "forward" | "workspace" | "account_rules"
+        ),
     }
 }
 
@@ -344,6 +395,7 @@ pub fn to_activity(rec: &Record, own_target: &str) -> Mapped {
             extra_str(rec, "event") == Some("failing")
                 && extra_str(rec, "target") != Some(own_target)
         }
+        "account_rules" => rules_kind(extra_str(rec, "action")).is_some(),
         _ => false,
     };
     if !event {
@@ -369,6 +421,7 @@ pub fn to_activity(rec: &Record, own_target: &str) -> Mapped {
         "box" => box_land(rec, minute),
         "lockdown" => lockdown(extra_str(rec, "action") == Some("on"), minute),
         "workspace" => lockdown(true, minute),
+        "account_rules" => account_rules(rec, minute),
         "forward" => {
             // A failing record names its target; one that does not is not
             // known to be another target's.
@@ -527,7 +580,7 @@ const ID_SHIFT: u32 = 10;
 /// any earlier outbox of this process. The link keeps the ids it sent for
 /// its whole hub connection, which can outlive a daemon run: ids that
 /// restarted at 1 would be dropped as already sent.
-fn id_base() -> u64 {
+pub(crate) fn id_base() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST: AtomicU64 = AtomicU64::new(0);
     let millis = std::time::SystemTime::now()
@@ -914,6 +967,78 @@ mod tests {
             let v = item(json!({"decision": "deny", "pack": pack, "rule": rule}));
             assert_eq!(v["attrs"]["rule"], "user", "{pack} {rule}");
         }
+    }
+
+    fn rules_rec(extra: Value) -> Value {
+        let mut v = json!({"kind": "account_rules", "tool": "account_rules",
+            "input": "account rules seq 4", "rules_chain": format!("sha256:{}", "ab".repeat(32)),
+            "outcome": "applied", "tighten": 2, "loosen": 1});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    #[test]
+    fn maps_account_rules() {
+        for (action, kind, reason, pending, want) in [
+            ("apply", "rules_applied", Value::Null, 0, "none"),
+            ("partial", "rules_partial", Value::Null, 3, "none"),
+            (
+                "reject",
+                "rules_rejected",
+                json!("bad_signature"),
+                0,
+                "bad_signature",
+            ),
+            (
+                "too_old",
+                "rules_rejected",
+                json!("min_saiife"),
+                0,
+                "min_saiife",
+            ),
+            ("accept", "rules_loosen_accepted", Value::Null, 0, "none"),
+        ] {
+            let v = item(rules_rec(json!({"action": action, "rules_seq": 4,
+                "pending_loosen": pending, "reason": reason})));
+            assert_eq!(
+                v,
+                json!({"kind": kind, "at": MIN, "count": 1,
+                    "attrs": {"seq": 4, "pending_loosen": pending, "reason": want}}),
+                "{action}"
+            );
+        }
+        // Seq 0 (a genesis) is a seq.
+        let v = item(rules_rec(
+            json!({"action": "apply", "rules_seq": 0, "pending_loosen": 0}),
+        ));
+        assert_eq!(v["attrs"]["seq"], 0);
+    }
+
+    #[test]
+    fn account_rules_that_do_not_fit_are_dropped_or_not_events() {
+        for action in ["enable", "disable", "hub_refused", "x"] {
+            let r = rules_rec(json!({"action": action, "rules_seq": 1, "pending_loosen": 0}));
+            assert_eq!(map(r), Mapped::NotEvent, "{action}");
+        }
+        assert_eq!(map(rules_rec(json!({"rules_seq": 1}))), Mapped::NotEvent);
+        for extra in [
+            json!({"action": "reject", "rules_seq": 1, "pending_loosen": 0, "reason": "free text"}),
+            json!({"action": "apply", "pending_loosen": 0}),
+            json!({"action": "apply", "rules_seq": "1", "pending_loosen": 0}),
+            json!({"action": "apply", "rules_seq": 9_007_199_254_740_992u64, "pending_loosen": 0}),
+            json!({"action": "partial", "rules_seq": 1, "pending_loosen": 10_001}),
+            json!({"action": "partial", "rules_seq": 1}),
+        ] {
+            assert_eq!(map(rules_rec(extra.clone())), Mapped::Dropped, "{extra}");
+        }
+        // Nothing of the record's own strings leaves.
+        let v = item(rules_rec(
+            json!({"action": "apply", "rules_seq": 1, "pending_loosen": 0}),
+        ));
+        assert!(!v.to_string().contains("sha256"), "{v}");
+        assert!(event_kind(Some("account_rules"), None));
     }
 
     #[test]

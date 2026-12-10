@@ -360,6 +360,9 @@ pub struct Ctx {
     pub forwarders: crate::forwarder::Forwarders,
     /// The activity batch the hub link sends next (plan T-R1).
     pub activity: Arc<crate::activity::Outbox>,
+    /// Account rules (R3): the hub link's `rules` outbox and the engine.
+    /// Off until the start (or `Rules::open`) installs a pinned chain.
+    pub account_rules: Arc<crate::account_rules::Rules>,
     /// The approval request store (`<state>/approvals/`), or why it could
     /// not be opened: then every `ask` is denied (fail closed).
     pub approvals: Result<crate::approvals::Store, String>,
@@ -780,6 +783,7 @@ impl Ctx {
             notifier: crate::notifier::Notifier::new(),
             forwarders: crate::forwarder::Forwarders::default(),
             activity: Arc::default(),
+            account_rules: Arc::default(),
             approvals: i.approvals,
             // polkit on Linux, `security authorize` on macOS.
             reauth: crate::reauth::host_reauth(),
