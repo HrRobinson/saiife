@@ -181,8 +181,8 @@ fn index_lists_every_pack() {
     }
 }
 
-/// Every `.md` file under `dir`, skipping `docs/superpowers/` (plans, specs
-/// and research are working notes, not user docs).
+/// Every `.md` file under `dir`, skipping a local, git-ignored `superpowers/`
+/// folder (working notes, not user docs).
 fn markdown_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
     let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     for entry in entries {

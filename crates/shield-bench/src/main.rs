@@ -17,8 +17,8 @@
 //! runs each method in its own sandboxed process; by default the `saiife`
 //! next to this binary. The bench runs on Linux only.
 //!
-//! `--size 3m` (3M customers, 9M invoices) is for the owner's machine: see
-//! the research note for the disk and time estimate before running it.
+//! `--size 3m` (3M customers, 9M invoices) needs a large machine: check free
+//! disk and allow plenty of time before running it.
 #![forbid(unsafe_code)]
 
 use saiife_shield_bench::report::BuildPhase;

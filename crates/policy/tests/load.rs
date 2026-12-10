@@ -360,7 +360,7 @@ fn dotfiles_in_policy_d_are_skipped() {
         ],
     );
     std::os::unix::fs::symlink(
-        "jonas@host.1234:1700000000",
+        "alice@host.1234:1700000000",
         d.path().join("policy.d/.#a.toml"),
     )
     .unwrap();

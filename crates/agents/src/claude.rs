@@ -1,5 +1,4 @@
 //! Claude Code: `PreToolUse` hook in `.claude/settings.json`
-//! (contract: docs/superpowers/research/2026-10-13-claude-code-hooks.md).
 
 use std::path::{Path, PathBuf};
 

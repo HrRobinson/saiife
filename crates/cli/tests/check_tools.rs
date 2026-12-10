@@ -1,5 +1,5 @@
 //! `saiife check` against recorded-shape payloads of every agent and tool
-//! (fixtures built from docs/superpowers/research/2026-10-13-*-hooks.md).
+//! (fixtures follow each agent's documented hook payload shapes).
 
 mod common;
 

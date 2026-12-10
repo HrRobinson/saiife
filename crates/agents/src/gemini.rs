@@ -1,5 +1,4 @@
 //! Gemini CLI: `BeforeTool` hook in `.gemini/settings.json`
-//! (contract: docs/superpowers/research/2026-10-13-gemini-hooks.md).
 
 use std::path::Path;
 

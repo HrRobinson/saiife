@@ -1,5 +1,4 @@
 //! Codex: `[[hooks.PreToolUse]]` in `.codex/config.toml`
-//! (contract: docs/superpowers/research/2026-10-13-codex-hooks.md).
 //!
 //! Edited with `toml_edit`, so the user's comments, key order and
 //! formatting survive. saiife writes the array-of-tables form

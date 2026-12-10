@@ -198,7 +198,7 @@ fn persistence_is_denied() {
         // More schedulers and unit managers (I2).
         "echo x | batch",
         "loginctl enable-linger",
-        "loginctl enable-linger jonas",
+        "loginctl enable-linger alice",
         "systemctl --user link /tmp/x.service",
         "systemctl --user enable x",
         "systemctl --user enable --now x",
@@ -326,7 +326,7 @@ fn pattern_operands_matching_saiifed_are_denied() {
     }
     for cmd in [
         "pkill -f sain",
-        "pkill -u jonas node",
+        "pkill -u alice node",
         "pkill -f 'python app.py'",
         "systemctl restart saint",
         "systemctl stop sa",
@@ -677,7 +677,7 @@ fn everyday_work_and_reading_the_setup_are_allowed() {
         "atq",
         "systemctl --user status x",
         "loginctl list-sessions",
-        "pkill -u jonas node",
+        "pkill -u alice node",
         "systemctl restart nginx",
         "batchelor",
         "env -u FOO npm test",

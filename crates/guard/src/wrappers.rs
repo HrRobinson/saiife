@@ -58,7 +58,7 @@ const TRANSPARENT_PREFIXES: &[&str] = &[
 // ---- Option tables -----------------------------------------------------------
 //
 // Each table is the tool's option list as installed on the reference
-// machine (Arch Linux, 2026-10): `--help` of the tool, with every option's
+// Linux machine (GNU tools, 2026-10): `--help` of the tool, with every option's
 // arity checked by running it bare (`tool -x`: "requires an argument") and
 // long ones also as `--name` / `--name=x`. Options of the BSD/macOS
 // variants are added where they take a value, so a macOS host peels them
