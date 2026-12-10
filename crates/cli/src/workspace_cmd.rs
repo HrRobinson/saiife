@@ -1,5 +1,5 @@
-//! `saiife workspace pair | devices | revoke | hub release | serve` (plan
-//! 29, Task 5): the machine side of the Workspace link. `pair`, `devices`,
+//! `saiife workspace pair | devices | revoke | hub release | serve |
+//! activity` (plan 29, Task 5; T-R1): the machine side of the Workspace link. `pair`, `devices`,
 //! `revoke` and `hub release` call the daemon's control-socket ops
 //! (`workspace.*`); `serve` runs
 //! `saiife-link`, the user-process half between a browser or phone and the
@@ -56,6 +56,22 @@ pub enum WorkspaceAction {
         #[command(subcommand)]
         action: HubAction,
     },
+    /// Content-free activity counts to your saiife account (a `type = "hub"`
+    /// audit target in the machine's config; root on a locked host).
+    Activity {
+        #[command(subcommand)]
+        action: ActivityAction,
+    },
+}
+
+#[derive(Subcommand, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ActivityAction {
+    /// Send activity counts (no commands, files or data); only new activity.
+    On,
+    /// Stop sending activity counts.
+    Off,
+    /// Say whether activity counts are on.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -157,8 +173,10 @@ pub fn run(config: Option<PathBuf>, action: WorkspaceAction) -> ExitCode {
 #[cfg(unix)]
 mod imp {
     use super::{
-        origins_hint, page_choice, pair_url, qr_text, HubAction, WorkspaceAction, HOSTED_NEEDS_HUB,
+        origins_hint, page_choice, pair_url, qr_text, ActivityAction, HubAction, WorkspaceAction,
+        HOSTED_NEEDS_HUB,
     };
+    use crate::activity_cfg::{self, ApplyError};
     use crate::broker::{self, Target};
     use crate::secret_cmd::linux::{call_to, Stop};
     use crate::text::sanitize;
@@ -170,7 +188,7 @@ mod imp {
     use std::io::{BufRead, IsTerminal, Write};
     use std::path::PathBuf;
     use std::process::ExitCode;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -193,6 +211,9 @@ mod imp {
             WorkspaceAction::Hub {
                 action: HubAction::Release,
             } => resolve(config).and_then(|t| hub_release(&t)),
+            WorkspaceAction::Activity { action } => {
+                resolve(config).and_then(|t| activity(&t, action))
+            }
         };
         match done {
             Ok(()) => ExitCode::SUCCESS,
@@ -251,17 +272,77 @@ mod imp {
         let cancel = Arc::new(Cancel::default());
         watch_interrupt(Arc::clone(&cancel));
         let mut call = caller(t);
+        let mut out = std::io::stdout();
+        let mut input = stdin.lock();
         let mut io = PairIo {
-            out: &mut std::io::stdout(),
-            input: &mut stdin.lock(),
+            out: &mut out,
+            input: &mut input,
             tty,
             now: &now_secs,
             sleep: &|| std::thread::sleep(Duration::from_secs(1)),
             cancel: &cancel,
         };
-        pair_flow(&mut call, &mut io, label, local, port)
-            // The device id is the daemon's text: sanitized.
-            .map(|id| outln!("Paired {}", sanitize(&id)))
+        let id = pair_flow(&mut call, &mut io, label, local, port)?;
+        // From here a Ctrl-C leaves a finished pairing: exit 0.
+        cancel.after.store(AFTER_PAIRED, Ordering::SeqCst);
+        // The device id is the daemon's text: sanitized.
+        outln!("Paired {}", sanitize(&id));
+        // Ask once, after a hosted pairing, with a person at the terminal,
+        // while activity counts are off.
+        if !local && tty && stdin.is_terminal() {
+            let off = std::fs::read_to_string(t.config())
+                .ok()
+                .and_then(|text| activity_cfg::state(&text).ok())
+                == Some(false);
+            if off {
+                cancel.after.store(AFTER_ASKING, Ordering::SeqCst);
+                let mut set = || {
+                    // The write and the reload finish (and clean up their
+                    // temp copy) before a Ctrl-C ends the command.
+                    cancel.after.store(AFTER_WRITING, Ordering::SeqCst);
+                    let done = activity_cfg::set(t, true);
+                    cancel.after.store(AFTER_PAIRED, Ordering::SeqCst);
+                    done
+                };
+                offer_activity(&mut out, &mut input, &mut set);
+            }
+        }
+        Ok(())
+    }
+
+    /// The opt-in question after a hosted pairing: an empty answer is yes,
+    /// anything but yes or an empty answer is no, and so is end of input.
+    /// The pairing stands whatever happens here.
+    pub fn offer_activity(
+        out: &mut dyn Write,
+        input: &mut dyn BufRead,
+        set: &mut dyn FnMut() -> Result<String, ApplyError>,
+    ) {
+        if !activity_cfg::consent(out, input) {
+            let _ = writeln!(
+                out,
+                "Activity counts stay off; turn them on later: saiife workspace activity on"
+            );
+            return;
+        }
+        match set() {
+            Ok(m) => {
+                let _ = writeln!(out, "{m}");
+            }
+            Err(e) => eprintln!("saiife: {}", sanitize(e.message())),
+        }
+    }
+
+    /// `saiife workspace activity on|off|status`.
+    fn activity(t: &Target, action: ActivityAction) -> Result<(), Stop> {
+        let line = match action {
+            ActivityAction::Status => activity_cfg::status_line(t.config()),
+            ActivityAction::On => activity_cfg::set(t, true),
+            ActivityAction::Off => activity_cfg::set(t, false),
+        }
+        .map_err(|e| Stop::Refused(e.message().to_string()))?;
+        outln!("{line}");
+        Ok(())
     }
 
     fn now_secs() -> u64 {
@@ -270,14 +351,38 @@ mod imp {
             .map_or(0, |d| d.as_secs())
     }
 
+    /// [`Cancel::after`]: still pairing.
+    const AFTER_NONE: u8 = 0;
+    /// Paired; nothing else under way.
+    const AFTER_PAIRED: u8 = 1;
+    /// Paired; the activity question is open.
+    const AFTER_ASKING: u8 = 2;
+    /// Paired; activity counts are being written: Ctrl-C waits.
+    const AFTER_WRITING: u8 = 3;
+
     /// What Ctrl-C needs to say.
     #[derive(Default)]
     pub struct Cancel {
         /// The accept has been sent: the device may be paired.
         committing: AtomicBool,
+        /// After the pairing: one of the `AFTER_*` values.
+        after: AtomicU8,
     }
 
-    /// Ctrl-C ends `pair` with exit 2. A thread waits for SIGINT (tokio's
+    /// The exit code and line for a Ctrl-C in this state.
+    fn interrupted(cancel: &Cancel) -> (i32, &'static str) {
+        match cancel.after.load(Ordering::SeqCst) {
+            AFTER_ASKING => (0, "paired; activity counts stay off"),
+            AFTER_NONE if cancel.committing.load(Ordering::SeqCst) => (
+                2,
+                "interrupted while confirming; check `saiife workspace devices`",
+            ),
+            AFTER_NONE => (2, "cancelled; nothing is paired"),
+            _ => (0, "paired"),
+        }
+    }
+
+    /// Ctrl-C ends `pair` with exit 2 (0 once the device is paired). A thread waits for SIGINT (tokio's
     /// signal handling; no unsafe, no new crate).
     fn watch_interrupt(cancel: Arc<Cancel>) {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -298,16 +403,16 @@ mod imp {
                         return std::future::pending::<()>().await;
                     };
                     let _ = ready_tx.send(());
-                    sig.recv().await;
+                    loop {
+                        sig.recv().await;
+                        if cancel.after.load(Ordering::SeqCst) != AFTER_WRITING {
+                            break;
+                        }
+                    }
                 });
-                if cancel.committing.load(Ordering::SeqCst) {
-                    eprintln!(
-                        "\nsaiife: interrupted while confirming; check `saiife workspace devices`"
-                    );
-                } else {
-                    eprintln!("\nsaiife: cancelled; nothing is paired");
-                }
-                std::process::exit(2);
+                let (code, line) = interrupted(&cancel);
+                eprintln!("\nsaiife: {line}");
+                std::process::exit(code);
             });
         // The handler is in place before the offer is made.
         if spawned.is_ok() {
@@ -595,6 +700,97 @@ mod imp {
             assert!(!p.contains('\x1b'), "{p:?}");
             assert!(p.starts_with("Browser \""), "{p:?}");
             assert!(p.ends_with("shows: 123 456. Same code? [y/N] "), "{p:?}");
+        }
+
+        #[test]
+        fn activity_on_without_permission_refuses_and_changes_nothing() {
+            use std::os::unix::fs::PermissionsExt;
+            if rustix::process::geteuid().is_root() {
+                // Root writes anywhere: nothing to refuse here.
+                return;
+            }
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path().join("etc");
+            std::fs::create_dir(&dir).unwrap();
+            let config = dir.join("config.toml");
+            let text = "version = 2\n# the owner's note\n";
+            std::fs::write(&config, text).unwrap();
+            /// Gives the dir its mode back even when an assert fails, so the
+            /// tempdir can be removed.
+            struct Writable<'a>(&'a std::path::Path);
+            impl Drop for Writable<'_> {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            let _restore = Writable(&dir);
+            // As a locked host's /etc/saiife looks to a non-root user.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let t = Target::Personal {
+                config: config.clone(),
+                socket_dir: d.path().join("no-daemon"),
+                owner_uid: 0,
+            };
+            let Err(stop) = activity(&t, ActivityAction::On) else {
+                panic!("a write without permission must be refused");
+            };
+            let (code, m) = exit_of(stop);
+            assert_eq!(code, 2, "{m}");
+            assert!(
+                m.contains("run it as root: sudo saiife workspace activity on"),
+                "{m}"
+            );
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+            let names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["config.toml"], "no temp file is left");
+            // Off on a config that is already off changes nothing and needs no root.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(activity(&t, ActivityAction::Off).is_ok());
+            assert!(activity(&t, ActivityAction::Status).is_ok());
+        }
+
+        #[test]
+        fn ctrl_c_after_pairing_exits_0() {
+            let c = Cancel::default();
+            assert_eq!(interrupted(&c), (2, "cancelled; nothing is paired"));
+            c.committing.store(true, Ordering::SeqCst);
+            assert_eq!(interrupted(&c).0, 2);
+            c.after.store(AFTER_ASKING, Ordering::SeqCst);
+            assert_eq!(interrupted(&c), (0, "paired; activity counts stay off"));
+            c.after.store(AFTER_PAIRED, Ordering::SeqCst);
+            assert_eq!(interrupted(&c), (0, "paired"));
+        }
+
+        #[test]
+        fn pair_offer_defaults_to_yes_and_needs_a_yes() {
+            for (answer, turned_on) in [
+                ("\n", true),
+                ("y\n", true),
+                ("YES\n", true),
+                ("n\n", false),
+                ("maybe\n", false),
+                ("", false),
+            ] {
+                let mut out = Vec::new();
+                let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
+                let mut calls = 0;
+                let mut set = || {
+                    calls += 1;
+                    Ok("activity counts are on".to_string())
+                };
+                offer_activity(&mut out, &mut input, &mut set);
+                assert_eq!(calls == 1, turned_on, "{answer:?}");
+                let text = String::from_utf8(out).unwrap();
+                assert!(
+                    text.starts_with(&format!("{} [Y/n] ", activity_cfg::QUESTION)),
+                    "{text}"
+                );
+            }
         }
 
         #[test]

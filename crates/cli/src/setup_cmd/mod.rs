@@ -1,9 +1,11 @@
 //! `saiife setup`: one command from "installed" to "this project is guarded"
 //! (first-run spec, "saiife setup"). Steps, in order: `platform`, `agents`,
-//! `guard`, `packs`, `rules`, `demo`, `approval`, then one `Next:` line.
+//! `guard`, `packs`, `rules`, `demo`, `approval`, `activity`, then one
+//! `Next:` line.
 //! Each step prints one status line; a failed step makes the exit code 1,
 //! and the later steps still run.
 
+mod activity;
 mod approval;
 mod approval_demo;
 mod demo;
@@ -186,7 +188,10 @@ pub fn run(
     } else {
         &mut defaults
     };
-    for r in later_steps(&ctx, args.no_demo, ask) {
+    for r in later_steps(&ctx, args.no_demo, ask)
+        .into_iter()
+        .chain([activity::step(&ctx, ask)])
+    {
         show(&r);
         steps.push(r);
     }

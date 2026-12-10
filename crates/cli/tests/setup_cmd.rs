@@ -86,7 +86,7 @@ fn setup_json_is_one_object() {
         .collect();
     assert_eq!(
         ids,
-        ["platform", "agents", "guard", "packs", "rules", "demo", "approval"]
+        ["platform", "agents", "guard", "packs", "rules", "demo", "approval", "activity"]
     );
     assert_eq!(v["steps"][2]["status"], "done");
     assert!(!v["next_step"].as_str().unwrap().is_empty());

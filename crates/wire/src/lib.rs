@@ -6,6 +6,7 @@ pub mod b64;
 #[cfg(feature = "fake")]
 pub mod conformance;
 pub mod device;
+pub mod events;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod frame;

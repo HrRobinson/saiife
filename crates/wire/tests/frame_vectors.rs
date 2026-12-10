@@ -169,7 +169,12 @@ fn hub_claim_and_release_messages() {
     let pk = key.public_raw();
     let sig = key.sign(HUB_CLAIM_DOMAIN, &claim, &rng);
     assert!(verify_p256_domain(&pk, HUB_CLAIM_DOMAIN, &claim, &sig));
-    for other in [HUB_RELEASE_DOMAIN, HUB_HELLO_DOMAIN, MACHINE_HELLO_DOMAIN] {
+    for other in [
+        HUB_RELEASE_DOMAIN,
+        HUB_HELLO_DOMAIN,
+        MACHINE_HELLO_DOMAIN,
+        saiife_wire::events::EVENTS_DOMAIN,
+    ] {
         assert!(!verify_p256_domain(&pk, other, &claim, &sig));
     }
     let sig = key.sign(HUB_RELEASE_DOMAIN, &release, &rng);

@@ -485,7 +485,7 @@ fn use_project(system: Option<&Path>, name: &str) -> Result<Done, Failure> {
 /// Replace `path` with `bytes`: a temp file in the same directory, fsynced,
 /// renamed over it, keeping the mode and owner of the old file.
 #[cfg(unix)]
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let old = fs::metadata(path)?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let tmp = dir.join(format!(
@@ -524,7 +524,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// it. The temp file inherits the directory's descriptor, which on `etc` is W14's, and
 /// nothing else names an owner or a mode here.
 #[cfg(windows)]
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let tmp = dir.join(format!(
         ".{}.tmp-{}",

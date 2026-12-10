@@ -1,0 +1,35 @@
+{
+  "canonical_items": "[{\"at\":1765278000,\"attrs\":{\"agent\":\"claude\",\"rule\":\"core.git/force-push\"},\"count\":3,\"kind\":\"guard_denied\"},{\"at\":1765280040,\"attrs\":{\"outcome\":\"approved\",\"request\":42,\"touch\":true,\"via\":\"app\"},\"count\":1,\"kind\":\"approval_decided\"}]",
+  "comment": "events (link -> hub, contract 2026-12-09 section 1.1). events_msg = len8(nonce) || nonce || machine_id (32 ASCII) || SHA-256(canonical_items) || u64be(from) || u64be(to); signed by the machine key under EVENTS_DOMAIN (ECDSA P-256 SHA-256, raw r||s over domain||msg, randomized). canonical_items = compact JSON, object keys sorted. Same file in saiife-hub backend/tests/relay/vectors and saiife-cli crates/wire.",
+  "domain": "saiife-events-v1\n",
+  "from": 120,
+  "items": [
+    {
+      "at": 1765278000,
+      "attrs": {
+        "agent": "claude",
+        "rule": "core.git/force-push"
+      },
+      "count": 3,
+      "kind": "guard_denied"
+    },
+    {
+      "at": 1765280040,
+      "attrs": {
+        "outcome": "approved",
+        "request": 42,
+        "touch": true,
+        "via": "app"
+      },
+      "count": 1,
+      "kind": "approval_decided"
+    }
+  ],
+  "items_sha256_hex": "3894d0f23ade103a81b0c11d24a2b75fb2fd554848455a51bd8e4f70cca1b7e4",
+  "machine_id": "925c4c8aa0bc5b1004d445d7ca547ec1",
+  "msg_hex": "20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f39323563346338616130626335623130303464343435643763613534376563313894d0f23ade103a81b0c11d24a2b75fb2fd554848455a51bd8e4f70cca1b7e4000000000000007800000000000000b4",
+  "nonce_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "pub_b64u": "BKl20ErA8yBJ1cEyHSc70yByCLKwNuxZ0zLpy4vN3h-_XNgE5shVctDeMRYUAw0i4zViU0V3hOyksWbdpFpKR2E",
+  "sig_b64u": "LZKAIzcCyLt5HiVeh3zkQCS1vR5PYK5Vv-wCZH-Xw1e4jBibSZNXXgT_2B-O9cJTaiYui3xpqdwCnJ-b1NBQaA",
+  "to": 180
+}

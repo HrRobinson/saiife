@@ -214,6 +214,19 @@ pub enum ForwardCfg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ca: Option<PathBuf>,
     },
+    /// Activity counts to the hub (T-R1). At most one such target.
+    Hub {
+        #[serde(default)]
+        level: HubLevel,
+    },
+}
+
+/// How much of the audit log a `hub` target sends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum HubLevel {
+    #[default]
+    #[serde(rename = "counts")]
+    Counts,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -334,6 +347,7 @@ impl AuditCfg {
         if self.retention_months.is_some() {
             return Err(RETENTION_REFUSED.into());
         }
+        let mut hubs = 0;
         for (name, t) in &self.forward {
             let bad = |why: &str| Err(format!("[audit.forward.{name}]: {why}"));
             if name.is_empty()
@@ -397,6 +411,12 @@ impl AuditCfg {
                     if ca.as_ref().is_some_and(|p| !abs(p)) {
                         return bad("ca must be an absolute path");
                     }
+                }
+                ForwardCfg::Hub { .. } => {
+                    if hubs > 0 {
+                        return bad("only one type = \"hub\" target is allowed");
+                    }
+                    hubs += 1;
                 }
             }
         }
@@ -931,6 +951,34 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn hub_forward_parses() {
+        let c = fwd("[audit.forward.h]\ntype = \"hub\"\n").unwrap();
+        assert!(c.audit.validate().is_ok());
+        assert_eq!(
+            c.audit.forward["h"],
+            ForwardCfg::Hub {
+                level: HubLevel::Counts
+            }
+        );
+        let c = fwd("[audit.forward.h]\ntype = \"hub\"\nlevel = \"counts\"\n").unwrap();
+        assert_eq!(
+            c.audit.forward["h"],
+            ForwardCfg::Hub {
+                level: HubLevel::Counts
+            }
+        );
+    }
+
+    #[test]
+    fn hub_forward_refusals() {
+        assert!(fwd("[audit.forward.h]\ntype = \"hub\"\nlevel = \"full\"\n").is_err());
+        assert!(fwd("[audit.forward.h]\ntype = \"hub\"\nurl = \"https://h\"\n").is_err());
+        let e = fwd_valid("[audit.forward.a]\ntype = \"hub\"\n[audit.forward.b]\ntype = \"hub\"\n")
+            .unwrap_err();
+        assert!(e.contains("only one"), "{e}");
     }
 
     #[test]

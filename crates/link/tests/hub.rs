@@ -11,6 +11,7 @@ use common::{args, control, me, world, World};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::RootCertStore;
+use saiife_daemon::activity::{build_batch, Answer, Pending};
 use saiife_ipc::msg::{
     LINK_SOCKET_NAME, OP_WORKSPACE_HUB_RELEASE, OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM,
     OP_WORKSPACE_PAIR_FINISH,
@@ -19,6 +20,7 @@ use saiife_link::hub::{self, Backoff, HUB_PATH, MAX_SESSIONS};
 use saiife_link::ws::server_side::{accept, AcceptOpts, ServerWs};
 use saiife_link::ws::Message;
 use saiife_link::{Daemon, HubConfig, HubOpts, Rate, MAX_DAEMON_CALLS};
+use saiife_wire::events::{canonical_items, events_msg, EVENTS_DOMAIN};
 use saiife_wire::frame::{Frame, SignedFrame};
 use saiife_wire::seal::{
     hub_claim_msg, hub_release_msg, BrowserChannel, SealBinding, TestBrowserEnd, HUB_CLAIM_DOMAIN,
@@ -32,7 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::server::TlsStream;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -1279,4 +1281,158 @@ async fn release_is_machine_signed_and_confirmed_by_the_hub() {
     assert_eq!(a["released"], true, "{a}");
     // Nothing more: the claim it dropped is not sent again.
     quiet_for(&mut c, Duration::from_millis(300)).await;
+}
+
+// ---- activity batches (plan T-R1 Task 6) ---------------------------------------------------
+
+/// An audit line of the daemon's activity vocabulary, with `v` merged in.
+fn activity_line(v: Value) -> bytes::Bytes {
+    let mut base = json!({
+        "v": 2, "ts": "2025-12-09T11:34:56.789Z", "agent": "claude",
+        "project": "/home/u/zqproj", "tool": "Bash", "input": "zqcmd --token zqtok",
+        "decision": "allow", "saiife": "1.0.0",
+    });
+    for (k, x) in v.as_object().unwrap() {
+        base[k] = x.clone();
+    }
+    bytes::Bytes::from(serde_json::to_vec(&base).unwrap())
+}
+
+/// Makes a batch the daemon's pending one, as its hub transport does.
+fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<Answer>) {
+    let b = build_batch(lines, "hub", saiife_daemon::workspace::now_secs()).unwrap();
+    let p = Pending {
+        id: w.ctx.activity.next_id(),
+        from: b.from,
+        to: b.to,
+        canonical: canonical_items(&b.items).unwrap(),
+        items: b.items,
+    };
+    let rx = w.ctx.activity.put(p.clone());
+    (p, rx)
+}
+
+/// The next link message must be `p`'s `events` text, signed by the
+/// machine over this connection's nonce, with `items` as the very bytes
+/// that were signed.
+async fn expect_events(c: &mut Conn, w: &World, p: &Pending) {
+    let m = tokio::time::timeout(WAIT, c.ws.recv())
+        .await
+        .expect("link sent nothing")
+        .unwrap();
+    let Message::Text(text) = m else {
+        panic!("not text: {m:?}");
+    };
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["t"], "events", "{v}");
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["from", "items", "sig", "t", "to", "v"]);
+    assert_eq!(
+        (v["from"].as_u64(), v["to"].as_u64()),
+        (Some(p.from), Some(p.to))
+    );
+    let canon = std::str::from_utf8(&p.canonical).unwrap();
+    assert!(text.contains(&format!("\"items\":{canon},")), "{text}");
+    let msg = events_msg(&c.nonce, &machine_id(w), &p.canonical, p.from, p.to).unwrap();
+    let sig = b64::dec_n::<64>(v["sig"].as_str().unwrap()).unwrap();
+    assert!(verify_p256_domain(
+        &machine_pub(w),
+        EVENTS_DOMAIN,
+        &msg,
+        &sig
+    ));
+}
+
+/// The outbox's batch goes once per connection, again on a new connection
+/// signed over its nonce, and the hub's `events_ok` with the batch's `to`
+/// reaches the daemon as `workspace.hub.events {batch, to}`; another `to`
+/// or a malformed answer does not.
+#[tokio::test]
+async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
+    let w = world().await;
+    let ca = ca();
+    let mut hub = FakeHub::start(&ca).await;
+    let daemon = Daemon::new(w.run.clone(), me());
+    tokio::spawn(hub::run(hub.config(&ca.roots, claim_opts()), daemon));
+    let mut c = hub.next().await;
+    // Only the owner of a paired device is given the batch.
+    paired(&w).await;
+    let (p, mut rx) = put_batch(
+        &w,
+        &[
+            activity_line(
+                json!({"seq": 7, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+            ),
+            activity_line(json!({"seq": 9, "kind": "lockdown", "action": "on"})),
+        ],
+    );
+    assert_eq!((p.from, p.to), (7, 9));
+    expect_events(&mut c, &w, &p).await;
+    // Once per connection, though every poll signs it anew.
+    quiet_for(&mut c, Duration::from_millis(300)).await;
+    // The hub drops the link before it answered: the next connection sends
+    // the same batch again, signed over its own nonce, once.
+    c.ws.send(Message::Close(Some(1000))).await.unwrap();
+    drop(c);
+    let mut c2 = hub.next().await;
+    expect_events(&mut c2, &w, &p).await;
+    quiet_for(&mut c2, Duration::from_millis(300)).await;
+    // Answers that do not fit are not reported: another `to`, a float, an
+    // extra key, an `after` out of range.
+    c2.send(json!({"t": "events_ok", "to": p.to + 1})).await;
+    c2.send(json!({"t": "events_ok", "to": p.to as f64})).await;
+    c2.send(json!({"t": "events_ok", "to": p.to, "x": 1})).await;
+    c2.send(json!({"t": "events_later", "after": 0})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "an answer that does not fit counted"
+    );
+    assert_eq!(w.ctx.activity.pending().map(|x| x.id), Some(p.id));
+    // The hub's `events_ok` for the batch: the daemon gets it.
+    c2.send(json!({"t": "events_ok", "to": p.to})).await;
+    let a = tokio::time::timeout(WAIT, &mut rx).await.unwrap().unwrap();
+    assert_eq!(a, Answer::Ok(p.to));
+    assert_eq!(w.ctx.activity.pending(), None);
+    // Nothing more goes out, and the link stays.
+    quiet_for(&mut c2, Duration::from_millis(300)).await;
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 2);
+}
+
+/// `events_later` reaches the daemon as `workspace.hub.events {batch,
+/// after}` for the batch sent last.
+#[tokio::test]
+async fn events_later_reaches_the_daemon() {
+    let (w, _hub, mut c, _) = up_with(claim_opts()).await;
+    paired(&w).await;
+    let (p, rx) = put_batch(
+        &w,
+        &[activity_line(
+            json!({"seq": 4, "kind": "lockdown", "action": "on"}),
+        )],
+    );
+    expect_events(&mut c, &w, &p).await;
+    c.send(json!({"t": "events_later", "after": 30})).await;
+    let a = tokio::time::timeout(WAIT, rx).await.unwrap().unwrap();
+    assert_eq!(a, Answer::Later(30));
+}
+
+/// A link whose user owns no paired device is given no batch and sends
+/// nothing; a stray `events_ok` from the hub is ignored and the link stays.
+#[tokio::test]
+async fn no_events_without_a_paired_device() {
+    let (w, hub, mut c, _) = up_with(claim_opts()).await;
+    let (p, mut rx) = put_batch(
+        &w,
+        &[activity_line(
+            json!({"seq": 4, "kind": "lockdown", "action": "on"}),
+        )],
+    );
+    quiet_for(&mut c, Duration::from_millis(300)).await;
+    c.send(json!({"t": "events_ok", "to": p.to})).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(rx.try_recv().is_err());
+    quiet_for(&mut c, Duration::from_millis(200)).await;
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
 }

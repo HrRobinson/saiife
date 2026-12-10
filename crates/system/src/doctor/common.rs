@@ -99,6 +99,7 @@ pub(super) fn forwarding_detail(config: &Result<saiife_policy::LoadedPolicy, Str
                 ForwardCfg::Syslog { .. } => "syslog",
                 ForwardCfg::File { .. } => "file",
                 ForwardCfg::Https { .. } => "https",
+                ForwardCfg::Hub { .. } => "hub",
             };
             format!("{name} ({kind})")
         })

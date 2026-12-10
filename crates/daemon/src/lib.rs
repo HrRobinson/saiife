@@ -6,6 +6,7 @@
 //! and the service manager stops and reloads it. The personal broker there is Task 11.
 #![forbid(unsafe_code)]
 
+pub mod activity;
 pub mod api_ops;
 pub mod approval_ops;
 pub mod approvals;

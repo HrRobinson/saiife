@@ -26,6 +26,8 @@ use clap::{Parser, Subcommand};
 #[macro_use]
 mod out;
 
+#[cfg(unix)]
+mod activity_cfg;
 mod api_cmd;
 mod approvals_cmd;
 mod audit_cmd;

@@ -58,6 +58,10 @@ pub enum SignPurpose {
     /// A hub release statement (`saiife_wire::seal::HUB_RELEASE_DOMAIN`,
     /// over `saiife_wire::seal::hub_release_msg`).
     HubRelease,
+    /// An activity batch (`saiife_wire::events::EVENTS_DOMAIN`, over
+    /// `saiife_wire::events::events_msg`); only `workspace.hub.outbox`
+    /// signs one.
+    HubEvents,
 }
 
 /// How long a confirmed hub pairing's claim waits for the hub link.
@@ -103,6 +107,7 @@ impl SignPurpose {
             SignPurpose::HubHello => saiife_wire::seal::HUB_HELLO_DOMAIN,
             SignPurpose::HubClaim => saiife_wire::seal::HUB_CLAIM_DOMAIN,
             SignPurpose::HubRelease => saiife_wire::seal::HUB_RELEASE_DOMAIN,
+            SignPurpose::HubEvents => saiife_wire::events::EVENTS_DOMAIN,
         }
     }
 }
@@ -1208,6 +1213,7 @@ mod tests {
                 SignPurpose::HubRelease,
                 saiife_wire::seal::HUB_RELEASE_DOMAIN,
             ),
+            (SignPurpose::HubEvents, saiife_wire::events::EVENTS_DOMAIN),
         ] {
             let sig = ws.sign(p, b"x").unwrap();
             assert!(saiife_wire::sig::verify_p256_domain(

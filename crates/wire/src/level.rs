@@ -162,6 +162,7 @@ const IPC_OPS: &[&str] = &[
     "workspace.devices",
     "workspace.frame",
     "workspace.hello",
+    "workspace.hub.events",
     "workspace.hub.outbox",
     "workspace.hub.release",
     "workspace.hub.released",
