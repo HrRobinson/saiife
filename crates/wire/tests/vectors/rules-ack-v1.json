@@ -1,0 +1,14 @@
+{
+  "chain": "sha256:04f3ae690c2e8a785d1c789fd3f95d216eb7d67ecbf5cea8f19f2550ba41a52c",
+  "comment": "rules_ack (link -> hub, contract 2026-12-09 section 2.4). rules_ack_msg = len8(nonce) || nonce || machine_id || len8(chain) || u64be(seq) || len8(outcome) || u32be(pending_loosen) || len8(reason, empty when null); signed by the machine key under RULES_ACK_DOMAIN (ECDSA P-256 SHA-256, raw r||s over domain||msg, randomized). Same file in saiife-hub backend/tests/relay/vectors and saiife-cli crates/wire.",
+  "domain": "saiife-rules-ack-v1\n",
+  "machine_id": "925c4c8aa0bc5b1004d445d7ca547ec1",
+  "msg_hex": "20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f3932356334633861613062633562313030346434343564376361353437656331477368613235363a30346633616536393063326538613738356431633738396664336639356432313665623764363765636266356365613866313966323535306261343161353263000000000000000c077061727469616c0000000200",
+  "nonce_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "outcome": "partial",
+  "pending_loosen": 2,
+  "pub_b64u": "BK3hNHcXin_2jDAF4fhkF1U7-UQkbE8PtZiaWVhuObPgaKjGDg5Lr2MODSLzHVwFyKBy9ciOIVxm8JEBnAykXQI",
+  "reason": null,
+  "seq": 12,
+  "sig_b64u": "1J7zb16kXdwPS7oeDXsusGMikvFLOradN9WDSbzyBLgo108ogJmqj--XjQ8rzNzJRicHepbwkN_zDY3_TMonag"
+}

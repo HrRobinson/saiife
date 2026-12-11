@@ -60,6 +60,10 @@ pub enum IssueKey {
     Blind(u64),
     /// An MCP tool pin approve or forget (`mcp.pins begin`), per uid.
     McpPin(u32),
+    /// A local accept of an account rules version's loosening items
+    /// (`account_rules.accept.begin`): the target seq and the admin's uid
+    /// (two admins' accepts do not replace each other).
+    RulesLoosen(u64, u32),
 }
 
 /// One live challenge.

@@ -360,6 +360,9 @@ pub struct Ctx {
     pub forwarders: crate::forwarder::Forwarders,
     /// The activity batch the hub link sends next (plan T-R1).
     pub activity: Arc<crate::activity::Outbox>,
+    /// Account rules: the hub link's `rules` outbox and the engine.
+    /// Off until the start (or `Rules::open`) installs a pinned chain.
+    pub account_rules: Arc<crate::account_rules::Rules>,
     /// The approval request store (`<state>/approvals/`), or why it could
     /// not be opened: then every `ask` is denied (fail closed).
     pub approvals: Result<crate::approvals::Store, String>,
@@ -780,6 +783,7 @@ impl Ctx {
             notifier: crate::notifier::Notifier::new(),
             forwarders: crate::forwarder::Forwarders::default(),
             activity: Arc::default(),
+            account_rules: Arc::default(),
             approvals: i.approvals,
             // polkit on Linux, `security authorize` on macOS.
             reauth: crate::reauth::host_reauth(),
@@ -1426,6 +1430,10 @@ pub async fn dispatch_conn(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         | saiife_ipc::msg::OP_WORKSPACE_REVOKE
         | saiife_ipc::msg::OP_WORKSPACE_HUB_RELEASE => {
             Box::pin(crate::workspace_ops::handle(ctx, conn, req)).await
+        }
+        // Account rules: control socket, machine local only.
+        op if saiife_ipc::msg::ACCOUNT_RULES_OPS.contains(&op) => {
+            Box::pin(crate::account_rules::ops::handle(ctx, &conn.peer, req)).await
         }
         op if crate::box_ops::OPS.contains(&op) => {
             Box::pin(crate::box_ops::handle(ctx, conn, req)).await

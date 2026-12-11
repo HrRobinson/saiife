@@ -12,6 +12,7 @@ pub mod fake;
 pub mod frame;
 pub mod level;
 pub mod pair;
+pub mod rules;
 pub mod seal;
 pub mod sig;
 pub mod source;

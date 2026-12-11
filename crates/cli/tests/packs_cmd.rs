@@ -145,3 +145,29 @@ fn project_pack_warning_is_shown_once() {
         );
     }
 }
+
+#[test]
+fn packs_json_lists_builtins() {
+    let env = Env::new(&[]);
+    let out = env.saiife(&["packs", "--json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let packs = v["packs"].as_array().unwrap();
+    let ids: Vec<&str> = packs.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    assert_eq!(ids, sorted);
+    assert!(ids.iter().all(|i| !i.starts_with("user.")), "{ids:?}");
+    let git = packs.iter().find(|p| p["id"] == "core.git").unwrap();
+    assert_eq!(git["default_on"], true);
+    assert!(git["summary"].as_str().is_some_and(|s| !s.is_empty()));
+    let rules: Vec<&str> = git["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    assert!(rules.contains(&"force-push"), "{rules:?}");
+    let pg = packs.iter().find(|p| p["id"] == "db.postgres").unwrap();
+    assert_eq!(pg["default_on"], false);
+}

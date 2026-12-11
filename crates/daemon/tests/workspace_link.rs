@@ -17,8 +17,9 @@ use saiife_ipc::frame::{body_len_max, encode_max, MAX_ANSWER_FRAME, MAX_FRAME};
 use saiife_ipc::msg::{
     Request, LINK_OPS, LINK_SOCKET_NAME, OP_HELLO, OP_STATUS, OP_WORKSPACE_FRAME,
     OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_EVENTS, OP_WORKSPACE_HUB_OUTBOX,
-    OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM,
-    OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_REVOKE, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE, PROTO,
+    OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_HUB_RULES, OP_WORKSPACE_PAIR_BEGIN,
+    OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_REVOKE, OP_WORKSPACE_SIGN,
+    OP_WORKSPACE_WAKE, PROTO,
 };
 use saiife_ipc::peer::PeerCred;
 use saiife_policy::{Directory, Fsync, GroupEntry, UserEntry};
@@ -5063,6 +5064,13 @@ async fn hub_outbox_needs_a_device_or_pairing_right() {
         .call(OP_WORKSPACE_HUB_RELEASED, json!({"release": "x"}))
         .await;
     assert_eq!(a["error"], "forbidden", "{a}");
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_RULES,
+            json!({"msg": r#"{"t":"rules_ack_ok","chain":"x","seq":1}"#}),
+        )
+        .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
 }
 
 // ---- activity batches over the hub link (plan T-R1 Task 5) ----
@@ -5449,4 +5457,1754 @@ async fn activity_batch_only_for_the_device_owner() {
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
     assert_eq!(w.ctx.activity.pending(), None);
+}
+
+// ---- account rules over the hub link ----
+
+use saiife_daemon::account_rules::engine::{self as rules_engine, Input as RulesInput, Outcome};
+use saiife_daemon::account_rules::store::Store as RulesStore;
+use saiife_org::personal::{genesis, next_policy};
+use saiife_org::verify::{verify_genesis, RP_CLI};
+use saiife_org::{Chain, OrgSig, SignedStatement, Statement};
+use saiife_policy::account::{bundle_sha256, canonical_bytes, Bundle, Item, ItemKind};
+use saiife_wire::rules::{rules_ack_msg, RULES_ACK_DOMAIN};
+
+const RULES_ORG: &str = "acct_0123456789abcdef0123456789abcdef";
+
+/// The account as the hub holds it: its key and its chain's head.
+struct Acct {
+    soft: SoftAuthenticator,
+    head: Statement,
+    chain: String,
+}
+
+/// A statement signed by `soft` (one CLI touch), as the hub serves it.
+fn sign_stmt(st: Statement, soft: &SoftAuthenticator) -> Vec<u8> {
+    let ch = st.challenge().unwrap();
+    serde_json::to_vec(&SignedStatement {
+        statement: st,
+        sigs: vec![OrgSig::Touch {
+            member: "owner".into(),
+            assertion: soft.assert_ctap(RP_CLI, &ch),
+        }],
+    })
+    .unwrap()
+}
+
+/// One page item: statement, bundle, the hub's refusal.
+type PageItem = (Vec<u8>, Option<Vec<u8>>, Option<&'static str>);
+
+impl Acct {
+    /// The next policy statement (`b`'s rules; `None`: none), signed.
+    fn next(&mut self, b: Option<&Bundle>) -> PageItem {
+        let bytes = b.map(canonical_bytes);
+        let st = next_policy(&self.head, bytes.as_deref().map(bundle_sha256), now_secs());
+        self.head = st.clone();
+        (sign_stmt(st, &self.soft), bytes, None)
+    }
+
+    fn page(&self, items: &[PageItem], head: u64) -> String {
+        json!({
+            "t": "rules", "org": RULES_ORG, "chain": self.chain, "head": head,
+            "statements": items.iter().map(|i| b64::enc(&i.0)).collect::<Vec<_>>(),
+            "bundles": items.iter().map(|i| i.1.as_deref().map(b64::enc)).collect::<Vec<_>>(),
+            "refused": items.iter().map(|i| i.2).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+}
+
+fn rules_dir(w: &World) -> PathBuf {
+    w.state.join("account-rules")
+}
+
+/// A personal broker whose config follows a freshly pinned chain
+/// (`[account_rules]` with `loosen`, `chain.json` at the genesis), its
+/// account rules opened as the start does, and a link of the owner of a
+/// paired device (only that link passes account-rules messages).
+async fn rules_world(loosen: &str) -> (World, Acct, Link, TestDevice) {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world().await;
+    std::fs::set_permissions(&w.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let soft = SoftAuthenticator::new_es256();
+    let mut rpub = vec![7u8; 65];
+    rpub[0] = 0x04;
+    let now = now_secs();
+    let g = genesis(
+        RULES_ORG,
+        soft.credential(RP_CLI, 0, "k"),
+        b64::enc(&rpub),
+        now,
+    );
+    let signed: SignedStatement = serde_json::from_slice(&sign_stmt(g, &soft)).unwrap();
+    let head = verify_genesis(&signed, now).unwrap();
+    let config = w.state.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "version = 2\n\n[account_rules]\nchain = \"{}\"\nhead = \"{}\"\nloosen = \"{loosen}\"\n",
+            head.org_id, head.hash
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut store = RulesStore::open(rules_dir(&w), false).unwrap();
+    store.save_chain(&Chain::new(head.clone())).unwrap();
+    w.ctx.account_rules.open(&w.ctx).await.unwrap();
+    assert!(w.ctx.account_rules.enabled());
+    let a = Acct {
+        soft,
+        head: head.statement,
+        chain: head.org_id,
+    };
+    let mut link = Link::open(&w).await;
+    let d = pair_device(&w, &mut link).await;
+    (w, a, link, d)
+}
+
+/// The outbox's `rules` for the connection of `nonce`: (id, parsed msg).
+async fn rules_out(link: &mut Link, nonce: &[u8]) -> Vec<(u64, Value)> {
+    let a = link
+        .call(OP_WORKSPACE_HUB_OUTBOX, json!({"nonce": b64::enc(nonce)}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    a["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            assert!(exact_keys(r, &["id", "msg"]), "{r}");
+            let m = serde_json::from_str(r["msg"].as_str().unwrap()).unwrap();
+            (r["id"].as_u64().unwrap(), m)
+        })
+        .collect()
+}
+
+async fn hub_says(link: &mut Link, text: &str) {
+    let a = link
+        .call(OP_WORKSPACE_HUB_RULES, json!({"msg": text}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+}
+
+/// The one `rules_ack` of `out`, checked: exact keys, the machine's
+/// signature under `RULES_ACK_DOMAIN` over `nonce` (and not over `other`).
+fn the_ack(w: &World, out: &[(u64, Value)], nonce: &[u8], other: &[u8]) -> (u64, Value) {
+    let acks: Vec<_> = out.iter().filter(|(_, m)| m["t"] == "rules_ack").collect();
+    assert_eq!(acks.len(), 1, "{out:?}");
+    let (id, m) = acks[0].clone();
+    assert!(
+        exact_keys(
+            &m,
+            &[
+                "t",
+                "chain",
+                "seq",
+                "outcome",
+                "pending_loosen",
+                "reason",
+                "sig"
+            ]
+        ),
+        "{m}"
+    );
+    let mid = w.ctx.workspace.machine_id();
+    let msg = |n: &[u8]| {
+        rules_ack_msg(
+            n,
+            &mid,
+            m["chain"].as_str().unwrap(),
+            m["seq"].as_u64().unwrap(),
+            m["outcome"].as_str().unwrap(),
+            m["pending_loosen"].as_u64().unwrap() as u32,
+            m["reason"].as_str(),
+        )
+        .unwrap()
+    };
+    let sig = b64::dec_n::<64>(m["sig"].as_str().unwrap()).unwrap();
+    let key = machine_pub(w);
+    assert!(saiife_wire::sig::verify_p256_domain(
+        &key,
+        RULES_ACK_DOMAIN,
+        &msg(nonce),
+        &sig
+    ));
+    assert!(!saiife_wire::sig::verify_p256_domain(
+        &key,
+        RULES_ACK_DOMAIN,
+        &msg(other),
+        &sig
+    ));
+    (id, m)
+}
+
+fn wants(out: &[(u64, Value)]) -> Vec<Value> {
+    out.iter()
+        .filter(|(_, m)| m["t"] == "rules_want")
+        .map(|(_, m)| m.clone())
+        .collect()
+}
+
+/// The `account_rules` records so far, oldest first.
+fn rules_records(w: &World) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut stack = vec![w.audit.clone()];
+    while let Some(p) = stack.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&p).unwrap().flatten().collect();
+        entries.sort_by_key(|e| e.path());
+        for e in entries {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(t) = std::fs::read_to_string(&p) {
+                out.extend(
+                    t.lines()
+                        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                        .filter(|v| v["kind"] == "account_rules"),
+                );
+            }
+        }
+    }
+    out
+}
+
+fn timeout(t: Option<u64>) -> Bundle {
+    let mut b = Bundle::empty();
+    b.timeout = t;
+    b
+}
+
+/// A pinned chain: the first poll of a connection asks for what follows the
+/// head; a tightening statement is written to `current.json`, the policy
+/// reloads with it, and the hub gets an ack signed over the connection's
+/// nonce, again (fresh id) on a new connection until it answers
+/// `rules_ack_ok`. One `account_rules` record per statement.
+#[tokio::test]
+async fn account_rules_want_apply_and_signed_ack() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let (n1, n2) = ([1u8; 32], [2u8; 32]);
+    let out = rules_out(&mut link, &n1).await;
+    assert_eq!(
+        wants(&out),
+        [json!({"t": "rules_want", "chain": a.chain, "have": 0})]
+    );
+    assert_eq!(out.len(), 1, "{out:?}");
+    // The same connection: the same id.
+    assert_eq!(rules_out(&mut link, &n1).await[0].0, out[0].0);
+    assert_eq!(w.ctx.policy().hash, None);
+
+    let s1 = a.next(Some(&timeout(Some(600))));
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    assert_eq!(
+        store.applied(&a.chain).unwrap(),
+        Some((1, timeout(Some(600))))
+    );
+    assert_eq!(store.chain.as_ref().unwrap().head.statement.seq, 1);
+    let h1 = w.ctx.policy().hash.clone();
+    assert!(h1.is_some(), "the policy reloaded with the account layer");
+    let out = rules_out(&mut link, &n1).await;
+    // Answered: no want on this connection now.
+    assert!(wants(&out).is_empty(), "{out:?}");
+    let (_, ack) = the_ack(&w, &out, &n1, &n2);
+    assert_eq!(
+        (&ack["chain"], &ack["seq"], &ack["outcome"]),
+        (&json!(a.chain), &json!(1), &json!("applied"))
+    );
+    assert_eq!(
+        (&ack["pending_loosen"], &ack["reason"]),
+        (&json!(0), &Value::Null)
+    );
+
+    // A second tightening moves the hash again.
+    let s2 = a.next(Some(&timeout(Some(300))));
+    hub_says(&mut link, &a.page(&[s2], 2)).await;
+    let h2 = w.ctx.policy().hash.clone();
+    assert!(h2.is_some() && h2 != h1);
+    let (id2, ack) = the_ack(&w, &rules_out(&mut link, &n1).await, &n1, &n2);
+    assert_eq!(ack["seq"], 2);
+
+    // The link reconnects before the hub answered: a want from the held
+    // head and the ack again, signed over the new nonce, under a new id.
+    let out = rules_out(&mut link, &n2).await;
+    assert_eq!(
+        wants(&out),
+        [json!({"t": "rules_want", "chain": a.chain, "have": 2})]
+    );
+    let (id3, ack) = the_ack(&w, &out, &n2, &n1);
+    assert_ne!(id3, id2);
+    assert_eq!(ack["seq"], 2);
+
+    // The hub confirms another seq: nothing; this one: the ack is done.
+    let ok1 = json!({"t": "rules_ack_ok", "chain": a.chain, "seq": 1}).to_string();
+    hub_says(&mut link, &ok1).await;
+    assert_eq!(
+        rules_out(&mut link, &n2)
+            .await
+            .iter()
+            .filter(|(_, m)| m["t"] == "rules_ack")
+            .count(),
+        1
+    );
+    let ok2 = json!({"t": "rules_ack_ok", "chain": a.chain, "seq": 2}).to_string();
+    hub_says(&mut link, &ok2).await;
+    let out = rules_out(&mut link, &[3u8; 32]).await;
+    assert!(out.iter().all(|(_, m)| m["t"] != "rules_ack"), "{out:?}");
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    assert!(store.state.ack_ok);
+    assert_eq!(store.state.org.as_deref(), Some(RULES_ORG));
+
+    // One record per statement, with nothing of the rules in it.
+    let recs = rules_records(&w);
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    for (r, seq) in recs.iter().zip([1u64, 2]) {
+        assert_eq!(r["action"], "apply", "{r}");
+        assert_eq!(r["rules_seq"], seq, "{r}");
+        assert_eq!(r["rules_chain"], json!(a.chain), "{r}");
+        assert_eq!(r["outcome"], "applied", "{r}");
+        assert_eq!((&r["tighten"], &r["loosen"]), (&json!(1), &json!(0)), "{r}");
+        assert_eq!(r["reason"], Value::Null, "{r}");
+    }
+}
+
+/// A statement that fails verification, a replay of the head, a hub-refused
+/// one: no rules change, the ack says why and names the head.
+#[tokio::test]
+async fn account_rules_bad_statements_change_nothing() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let n = [5u8; 32];
+    let chain_before = std::fs::read(rules_dir(&w).join("chain.json")).unwrap();
+    // Signed by a key the chain does not hold.
+    let other = SoftAuthenticator::new_es256();
+    let b = timeout(Some(600));
+    let bytes = canonical_bytes(&b);
+    let st = next_policy(&a.head, Some(bundle_sha256(&bytes)), now_secs());
+    let forged = (sign_stmt(st, &other), Some(bytes), None);
+    hub_says(&mut link, &a.page(&[forged], 1)).await;
+    assert!(!rules_dir(&w).join("current.json").exists());
+    assert_eq!(
+        std::fs::read(rules_dir(&w).join("chain.json")).unwrap(),
+        chain_before
+    );
+    assert_eq!(w.ctx.policy().hash, None);
+    let (_, ack) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[6u8; 32]);
+    assert_eq!(
+        (
+            &ack["seq"],
+            &ack["outcome"],
+            &ack["reason"],
+            &ack["pending_loosen"]
+        ),
+        (
+            &json!(0),
+            &json!("rejected"),
+            &json!("bad_signature"),
+            &json!(0)
+        )
+    );
+
+    // The real one applies; its replay changes nothing.
+    let s1 = a.next(Some(&b));
+    hub_says(&mut link, &a.page(std::slice::from_ref(&s1), 1)).await;
+    let current = std::fs::read(rules_dir(&w).join("current.json")).unwrap();
+    let h1 = w.ctx.policy().hash.clone();
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    assert_eq!(
+        std::fs::read(rules_dir(&w).join("current.json")).unwrap(),
+        current
+    );
+
+    // Refused by the hub: the head moves, the rules do not.
+    let refused_b = canonical_bytes(&timeout(Some(60)));
+    let st = next_policy(&a.head, Some(bundle_sha256(&refused_b)), now_secs());
+    a.head = st.clone();
+    let r2 = (sign_stmt(st, &a.soft), None, Some("pro_required"));
+    hub_says(&mut link, &a.page(&[r2], 2)).await;
+    assert_eq!(
+        std::fs::read(rules_dir(&w).join("current.json")).unwrap(),
+        current
+    );
+    assert_eq!(w.ctx.policy().hash, h1);
+    let (_, ack) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[6u8; 32]);
+    assert_eq!(
+        (&ack["seq"], &ack["outcome"], &ack["reason"]),
+        (&json!(2), &json!("rejected"), &json!("hub_refused"))
+    );
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    assert_eq!(store.chain.as_ref().unwrap().head.statement.seq, 2);
+
+    let actions: Vec<Value> = rules_records(&w)
+        .iter()
+        .map(|r| json!([r["action"], r["rules_seq"], r["reason"]]))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            json!(["reject", 1, "bad_signature"]),
+            json!(["apply", 1, null]),
+            json!(["reject", 2, "hub_refused"]),
+        ]
+    );
+}
+
+/// A gap (the page starts after the head + 1) is not judged: the daemon
+/// asks again from its head (a fresh id: the link sends it again on the
+/// same connection). A `rules_refused` is recorded once.
+#[tokio::test]
+async fn account_rules_gap_asks_again_and_refusal_is_recorded_once() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let n = [7u8; 32];
+    let first = rules_out(&mut link, &n).await;
+    let _s1 = a.next(Some(&timeout(Some(600))));
+    let s2 = a.next(Some(&timeout(Some(300))));
+    hub_says(&mut link, &a.page(&[s2], 2)).await;
+    assert!(!rules_dir(&w).join("current.json").exists());
+    let out = rules_out(&mut link, &n).await;
+    assert_eq!(
+        wants(&out),
+        [json!({"t": "rules_want", "chain": a.chain, "have": 0})]
+    );
+    assert_ne!(out[0].0, first[0].0, "a fresh id: the link sends it again");
+    assert!(out.iter().all(|(_, m)| m["t"] != "rules_ack"));
+    let refused =
+        json!({"t": "rules_refused", "op": "want", "reason": "rate_limited", "head": null})
+            .to_string();
+    hub_says(&mut link, &refused).await;
+    hub_says(&mut link, &refused).await;
+    let recs = rules_records(&w);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0]["action"], "hub_refused");
+    assert_eq!(recs[0]["reason"], "rate_limited");
+}
+
+/// `workspace.hub.rules` is strict, and account rules that are off ignore
+/// even a well-formed page.
+#[tokio::test]
+async fn hub_rules_is_strict_and_ignored_while_off() {
+    let (w, mut link, _d) = paired().await;
+    for bad in [
+        json!({}),
+        json!({"msg": 1}),
+        json!({"msg": "{}", "x": 1}),
+        json!({"msg": r#"{"t":"rules_ack_ok","chain":"x","seq":1}"#}),
+        json!({"msg": r#"{"t":"rules_x"}"#}),
+    ] {
+        let a = link.call(OP_WORKSPACE_HUB_RULES, bad.clone()).await;
+        assert_eq!(a["error"], "bad_request", "{bad} {a}");
+    }
+    let page = json!({"t": "rules", "org": RULES_ORG, "chain": null, "head": null,
+        "statements": [], "bundles": [], "refused": []})
+    .to_string();
+    hub_says(&mut link, &page).await;
+    assert!(!w.state.join("account-rules").exists());
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_OUTBOX,
+            json!({"nonce": b64::enc(&[1u8; 32])}),
+        )
+        .await;
+    assert_eq!(a["rules"], json!([]), "{a}");
+    assert!(rules_records(&w).is_empty());
+}
+
+/// A restart and the superseded grant: a partial apply with its
+/// loosening item pending survives a restart (want from the persisted head,
+/// the unanswered ack signed over the new nonce); a later refused policy
+/// supersedes that target on disk, so after another restart the old
+/// statement's accept grant applies nothing.
+#[tokio::test]
+async fn account_rules_survive_a_restart_and_a_superseded_grant_applies_nothing() {
+    let (w, mut a, mut link, _d) = rules_world("local").await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    // Unset timeout: a loosening item, held back under `local`.
+    let s2 = a.next(Some(&Bundle::empty()));
+    hub_says(&mut link, &a.page(&[s1, s2], 2)).await;
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    assert_eq!(
+        store.applied(&a.chain).unwrap(),
+        Some((2, timeout(Some(600))))
+    );
+    assert_eq!(store.target, Some((2, Bundle::empty())));
+    assert_eq!(store.pending.as_ref().unwrap().0, 2);
+    assert_eq!(store.pending.as_ref().unwrap().1.len(), 1);
+    let pending_item: Item = store.pending.as_ref().unwrap().1[0].clone();
+    assert_eq!(pending_item.kind, ItemKind::Timeout);
+
+    // Restart: a new daemon over the same state and config.
+    let w2 = world_in(Some(w.state.clone())).await;
+    w2.ctx.account_rules.open(&w2.ctx).await.unwrap();
+    let mut link2 = Link::open(&w2).await;
+    let n = [8u8; 32];
+    let out = rules_out(&mut link2, &n).await;
+    assert_eq!(
+        wants(&out),
+        [json!({"t": "rules_want", "chain": a.chain, "have": 2})]
+    );
+    let (_, ack) = the_ack(&w2, &out, &n, &[9u8; 32]);
+    assert_eq!(
+        (&ack["seq"], &ack["outcome"], &ack["pending_loosen"]),
+        (&json!(2), &json!("partial"), &json!(1))
+    );
+
+    // A newer policy the hub refused: the old target is superseded.
+    let other = canonical_bytes(&timeout(Some(60)));
+    let st = next_policy(&a.head, Some(bundle_sha256(&other)), now_secs());
+    a.head = st.clone();
+    let s3 = (sign_stmt(st, &a.soft), None, Some("pro_required"));
+    hub_says(&mut link2, &a.page(&[s3], 3)).await;
+
+    // Restart again: what is on disk is the superseded target.
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    assert_eq!(store.target, Some((3, timeout(Some(600)))));
+    assert_eq!(store.pending, Some((3, Vec::new())));
+    // An accept with the grant of seq 2's loosening item applies nothing.
+    let (applied_seq, applied) = store.applied(&a.chain).unwrap().unwrap();
+    let mut inp = RulesInput {
+        chain: store.chain.clone().unwrap(),
+        applied,
+        applied_seq,
+        target: store.target.clone(),
+        loosen: saiife_policy::Loosen::Local,
+        local: toml::from_str("version = 2\n").unwrap(),
+        default_on: Default::default(),
+        accepted: Some((2, vec![pending_item.hash()])),
+    };
+    let step = rules_engine::reapply(&mut inp, true, "99.0.0", &|_, _| Ok(()));
+    assert_eq!(step.write, None);
+    assert_eq!(step.outcome, Outcome::Applied);
+    assert!(step.pending.is_empty());
+}
+
+/// Only the link of a paired device's owner passes account-rules messages
+/// or sees the `rules` outbox: with the device revoked, the same user (who
+/// may still pair) is refused and nothing changes.
+#[tokio::test]
+async fn account_rules_need_the_owner_of_a_paired_device() {
+    let (w, mut a, mut link, d) = rules_world("signed").await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    let n = [4u8; 32];
+    assert!(!rules_out(&mut link, &n).await.is_empty());
+    let state = std::fs::read(rules_dir(&w).join("state.json")).unwrap();
+    let r = control(&w, OP_WORKSPACE_REVOKE, json!({"device_id": d.device_id()})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let empty = json!({"t": "rules", "org": RULES_ORG, "chain": a.chain, "head": 1,
+        "statements": [], "bundles": [], "refused": []})
+    .to_string();
+    let ok = json!({"t": "rules_ack_ok", "chain": a.chain, "seq": 1}).to_string();
+    for text in [ok, empty] {
+        let r = link
+            .call(OP_WORKSPACE_HUB_RULES, json!({"msg": text}))
+            .await;
+        assert_eq!(r["error"], "forbidden", "{r}");
+    }
+    assert!(rules_out(&mut link, &[5u8; 32]).await.is_empty());
+    assert_eq!(
+        std::fs::read(rules_dir(&w).join("state.json")).unwrap(),
+        state
+    );
+}
+
+/// `ack` without its `sig`.
+fn unsigned(ack: &Value) -> Value {
+    let mut a = ack.clone();
+    a.as_object_mut().unwrap().remove("sig");
+    a
+}
+
+/// Statements at or below the head are skipped silently: a page sent
+/// again, a chunk sent again, an overlapping page. No ack change, no
+/// record, no `last_rules_at` refresh; what follows the head is applied.
+#[tokio::test]
+async fn account_rules_redelivered_statements_are_skipped() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let n = [6u8; 32];
+    let s1 = a.next(Some(&timeout(Some(600))));
+    let s2 = a.next(Some(&timeout(Some(300))));
+    hub_says(&mut link, &a.page(&[s1.clone(), s2.clone()], 2)).await;
+    let (id, ack) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    assert_eq!(
+        (&ack["seq"], &ack["outcome"]),
+        (&json!(2), &json!("applied"))
+    );
+    let state = std::fs::read(rules_dir(&w).join("state.json")).unwrap();
+    let current = std::fs::read(rules_dir(&w).join("current.json")).unwrap();
+    hub_says(&mut link, &a.page(&[s1.clone(), s2.clone()], 2)).await;
+    hub_says(&mut link, &a.page(std::slice::from_ref(&s2), 2)).await;
+    hub_says(&mut link, &a.page(std::slice::from_ref(&s1), 2)).await;
+    let (id2, ack2) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    // The same ack (ECDSA signatures differ each time).
+    assert_eq!((id2, unsigned(&ack2)), (id, unsigned(&ack)));
+    assert_eq!(
+        std::fs::read(rules_dir(&w).join("state.json")).unwrap(),
+        state
+    );
+    assert_eq!(
+        std::fs::read(rules_dir(&w).join("current.json")).unwrap(),
+        current
+    );
+    assert_eq!(rules_records(&w).len(), 2);
+    // An overlapping page: only the new statement counts.
+    let s3 = a.next(Some(&timeout(Some(120))));
+    hub_says(&mut link, &a.page(&[s2, s3], 3)).await;
+    let (_, ack3) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    assert_eq!(
+        (&ack3["seq"], &ack3["outcome"]),
+        (&json!(3), &json!("applied"))
+    );
+    let seqs: Vec<Value> = rules_records(&w)
+        .iter()
+        .map(|r| r["rules_seq"].clone())
+        .collect();
+    assert_eq!(seqs, [json!(1), json!(2), json!(3)]);
+    // A chunked page (head 5 in two chunks): chunk 1 queues a want, the
+    // hub's answer to it repeats chunk 2. No bad_seq on the way.
+    let s4 = a.next(Some(&timeout(Some(100))));
+    let s5 = a.next(Some(&timeout(Some(90))));
+    hub_says(&mut link, &a.page(std::slice::from_ref(&s4), 5)).await;
+    hub_says(&mut link, &a.page(std::slice::from_ref(&s5), 5)).await;
+    let (id5, ack5) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    assert_eq!(
+        (&ack5["seq"], &ack5["outcome"]),
+        (&json!(5), &json!("applied"))
+    );
+    hub_says(&mut link, &a.page(&[s4, s5], 5)).await;
+    let (id5b, ack5b) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    assert_eq!((id5b, unsigned(&ack5b)), (id5, unsigned(&ack5)));
+    let recs = rules_records(&w);
+    assert!(recs.iter().all(|r| r["reason"] != "bad_seq"), "{recs:?}");
+    let seqs: Vec<Value> = recs.iter().map(|r| r["rules_seq"].clone()).collect();
+    assert_eq!(seqs, [json!(1), json!(2), json!(3), json!(4), json!(5)]);
+    // A page of another chain is dropped whole.
+    let s6 = a.next(Some(&timeout(Some(60))));
+    let mut other: Value = serde_json::from_str(&a.page(&[s6], 6)).unwrap();
+    other["chain"] = json!(format!("sha256:{}", "cd".repeat(32)));
+    hub_says(&mut link, &other.to_string()).await;
+    assert_eq!(rules_records(&w).len(), 5);
+}
+
+/// An `acct.*` pack text as the guard loads it.
+fn acct_pack(id: &str, rules: usize, pattern: &str) -> String {
+    let mut t = format!("[pack]\nid = \"{id}\"\ntriggers = [\"zz\"]\n");
+    for i in 0..rules {
+        t.push_str(&format!(
+            "[[deny]]\nid = \"d{i}\"\npattern = '{pattern}'\nreason = \"r\"\n"
+        ));
+    }
+    t
+}
+
+/// The real compile check (`start::check_candidate`): a bundle that loads
+/// but does not compile is `compile_failed`; `current.json` and the policy
+/// stay as they were. A good `acct.*` pack then applies.
+#[tokio::test]
+async fn account_rules_bundles_that_do_not_compile_are_refused() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let n = [7u8; 32];
+    let s1 = a.next(Some(&timeout(Some(600))));
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    let current = std::fs::read(rules_dir(&w).join("current.json")).unwrap();
+    let h1 = w.ctx.policy().hash.clone();
+    assert!(h1.is_some());
+    let good = acct_pack("acct.ok", 1, "^zz$");
+    let mut unknown = timeout(Some(600));
+    unknown.packs.insert("core.nope".into());
+    let mut bad_regex = timeout(Some(600));
+    bad_regex
+        .acct_packs
+        .insert("acct.bad".into(), acct_pack("acct.bad", 1, "(["));
+    let mut missing_rule = timeout(Some(600));
+    missing_rule
+        .acct_packs
+        .insert("acct.ok".into(), good.clone());
+    missing_rule.ask.insert("acct.ok/nope".into());
+    let mut too_many = timeout(Some(600));
+    too_many
+        .acct_packs
+        .insert("acct.big".into(), acct_pack("acct.big", 129, "^zz$"));
+    for (i, b) in [unknown, bad_regex, missing_rule, too_many]
+        .iter()
+        .enumerate()
+    {
+        let seq = i as u64 + 2;
+        let s = a.next(Some(b));
+        hub_says(&mut link, &a.page(&[s], seq)).await;
+        let (_, ack) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+        assert_eq!(
+            (&ack["seq"], &ack["outcome"], &ack["reason"]),
+            (&json!(seq), &json!("rejected"), &json!("compile_failed")),
+            "case {i}"
+        );
+        assert_eq!(
+            std::fs::read(rules_dir(&w).join("current.json")).unwrap(),
+            current,
+            "case {i}"
+        );
+        assert!(
+            !rules_dir(&w).join("current.prev.json").exists(),
+            "case {i}"
+        );
+        assert_eq!(w.ctx.policy().hash, h1, "case {i}");
+        // The refused bundle is never the target: the applied rules are,
+        // at the new seq, with nothing pending.
+        let store = RulesStore::open(rules_dir(&w), false).unwrap();
+        assert_eq!(store.target, Some((seq, timeout(Some(600)))), "case {i}");
+        assert_eq!(store.pending, Some((seq, Vec::new())), "case {i}");
+    }
+    let mut fine = timeout(Some(600));
+    fine.acct_packs.insert("acct.ok".into(), good);
+    let s = a.next(Some(&fine));
+    hub_says(&mut link, &a.page(&[s], 6)).await;
+    let (_, ack) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    assert_eq!(
+        (&ack["seq"], &ack["outcome"]),
+        (&json!(6), &json!("applied"))
+    );
+    assert_ne!(w.ctx.policy().hash, h1);
+}
+
+/// A policy reload that fails after `current.json` was written puts the
+/// old one back (no backup left), keeps the policy, acks `compile_failed`
+/// and leaves the engine at the old applied rules.
+#[tokio::test]
+async fn account_rules_reload_failure_rolls_back() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let n = [8u8; 32];
+    let s1 = a.next(Some(&timeout(Some(600))));
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    let current = std::fs::read(rules_dir(&w).join("current.json")).unwrap();
+    let h1 = w.ctx.policy().hash.clone();
+    w.ctx.account_rules.fail_next_reload();
+    let s2 = a.next(Some(&timeout(Some(300))));
+    hub_says(&mut link, &a.page(&[s2], 2)).await;
+    assert_eq!(
+        std::fs::read(rules_dir(&w).join("current.json")).unwrap(),
+        current
+    );
+    assert!(!rules_dir(&w).join("current.prev.json").exists());
+    assert_eq!(w.ctx.policy().hash, h1);
+    let (_, ack) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    assert_eq!(
+        (&ack["seq"], &ack["outcome"], &ack["reason"]),
+        (&json!(2), &json!("rejected"), &json!("compile_failed"))
+    );
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    assert_eq!(store.target, Some((2, timeout(Some(600)))));
+    assert_eq!(store.pending, Some((2, Vec::new())));
+    assert_eq!(store.chain.as_ref().unwrap().head.statement.seq, 2);
+    // The engine is at the old rules: the next one is one tightening.
+    let s3 = a.next(Some(&timeout(Some(300))));
+    hub_says(&mut link, &a.page(&[s3], 3)).await;
+    let recs = rules_records(&w);
+    let last = recs.last().unwrap();
+    assert_eq!(
+        json!([
+            last["action"],
+            last["rules_seq"],
+            last["tighten"],
+            last["loosen"]
+        ]),
+        json!(["apply", 3, 1, 0])
+    );
+    assert_eq!(
+        RulesStore::open(rules_dir(&w), false)
+            .unwrap()
+            .applied(&a.chain)
+            .unwrap(),
+        Some((3, timeout(Some(300))))
+    );
+}
+
+/// Start (`prepare`, here through `Rules::open`): an unconfirmed
+/// `current.json` goes back to the backup; a target the applied rules lag
+/// is applied again (touch = false) and loaded.
+#[tokio::test]
+async fn account_rules_start_restores_and_reapplies() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    let dir = rules_dir(&w);
+    let current = std::fs::read(dir.join("current.json")).unwrap();
+    let h1 = w.ctx.policy().hash.clone();
+    // A crash between the write and the reload.
+    let mut store = RulesStore::open(dir.clone(), false).unwrap();
+    store.backup_current().unwrap();
+    store
+        .write_current(&a.chain, 2, &timeout(Some(60)))
+        .unwrap();
+    let unconfirmed = std::fs::read(dir.join("current.json")).unwrap();
+    assert_ne!(unconfirmed, current);
+    // The start of a new daemon over the same files: no policy loaded yet,
+    // so the policy it ends with is the one the restored file gives (a
+    // reload of the same files gives the same hash).
+    let w2 = world_in(Some(w.state.clone())).await;
+    assert_eq!(w2.ctx.policy().hash, None);
+    w2.ctx.account_rules.open(&w2.ctx).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("current.json")).unwrap(), current);
+    assert!(!dir.join("current.prev.json").exists());
+    let h2 = w2.ctx.policy().hash.clone();
+    assert!(h2.is_some());
+    assert_eq!(reload_hash(&w2).await, h2);
+    w.ctx.account_rules.open(&w.ctx).await.unwrap();
+    assert_eq!(w.ctx.policy().hash, h1);
+    // A crash after target.json but before current.json caught up.
+    store.save_target(2, &timeout(Some(300))).unwrap();
+    w.ctx.account_rules.open(&w.ctx).await.unwrap();
+    let store = RulesStore::open(dir.clone(), false).unwrap();
+    assert_eq!(
+        store.applied(&a.chain).unwrap(),
+        Some((2, timeout(Some(300))))
+    );
+    assert!(!dir.join("current.prev.json").exists());
+    assert_ne!(w.ctx.policy().hash, h1);
+}
+
+/// A reload that fails after `open`
+/// re-applied a lagging target puts back `current.json`, `target.json` and
+/// `pending.json` as they were.
+#[tokio::test]
+async fn account_rules_open_reload_failure_puts_the_files_back() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    let dir = rules_dir(&w);
+    let h1 = w.ctx.policy().hash.clone();
+    let mut store = RulesStore::open(dir.clone(), false).unwrap();
+    let current = std::fs::read(dir.join("current.json")).unwrap();
+    let pending = std::fs::read(dir.join("pending.json")).unwrap();
+    let state = std::fs::read(dir.join("state.json")).unwrap();
+    // A target the applied rules lag (as a crash leaves it).
+    store.save_target(2, &timeout(Some(300))).unwrap();
+    let target = std::fs::read(dir.join("target.json")).unwrap();
+    w.ctx.account_rules.fail_next_reload();
+    assert!(w.ctx.account_rules.open(&w.ctx).await.is_err());
+    assert_eq!(std::fs::read(dir.join("current.json")).unwrap(), current);
+    assert_eq!(std::fs::read(dir.join("target.json")).unwrap(), target);
+    assert_eq!(std::fs::read(dir.join("pending.json")).unwrap(), pending);
+    assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), state);
+    assert!(!dir.join("current.prev.json").exists());
+    assert_eq!(w.ctx.policy().hash, h1);
+    assert!(w.ctx.account_rules.enabled());
+}
+
+/// A bundle with an `acct.*` pack and an ask entry for its rule: the pack
+/// is a tightening item, the ask entry a loosening one.
+fn pack_and_ask() -> Bundle {
+    let mut b = Bundle::empty();
+    b.acct_packs
+        .insert("acct.ok".into(), acct_pack("acct.ok", 1, "^zz$"));
+    b.ask.insert("acct.ok/d0".into());
+    b
+}
+
+/// Start: a `current.json` missing while the target holds rules (a crash
+/// right after `enable` pinned a genesis that carries rules, before the
+/// first write) is lag: the rules are applied again and loaded.
+#[tokio::test]
+async fn account_rules_start_rewrites_a_missing_current() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world().await;
+    std::fs::set_permissions(&w.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let soft = SoftAuthenticator::new_es256();
+    let mut rpub = vec![7u8; 65];
+    rpub[0] = 0x04;
+    let bytes = canonical_bytes(&timeout(Some(600)));
+    let mut g = genesis(
+        RULES_ORG,
+        soft.credential(RP_CLI, 0, "k"),
+        b64::enc(&rpub),
+        now_secs(),
+    );
+    g.state.policy_sha256 = Some(bundle_sha256(&bytes));
+    let item = (sign_stmt(g.clone(), &soft), Some(bytes), None);
+    let a = Acct {
+        soft,
+        chain: g.hash(),
+        head: g,
+    };
+    let mut link = Link::open(&w).await;
+    pair_device(&w, &mut link).await;
+    write_config(&w, &a.chain, &a.head.hash(), "signed");
+    probe(&w, &mut link, &a.page(&[item], 0)).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    assert_eq!(
+        (&r["ok"], &r["applied_seq"], &r["outcome"]),
+        (&json!(true), &json!(0), &json!("applied")),
+        "{r}"
+    );
+    let dir = rules_dir(&w);
+    let current = std::fs::read(dir.join("current.json")).unwrap();
+    let h1 = w.ctx.policy().hash.clone();
+    assert!(h1.is_some());
+    std::fs::remove_file(dir.join("current.json")).unwrap();
+    let w2 = world_in(Some(w.state.clone())).await;
+    assert_eq!(w2.ctx.policy().hash, None);
+    w2.ctx.account_rules.open(&w2.ctx).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("current.json")).unwrap(), current);
+    // Reloaded after the write: the policy is the one of the files.
+    let h2 = w2.ctx.policy().hash.clone();
+    assert!(h2.is_some());
+    assert_eq!(reload_hash(&w2).await, h2);
+}
+
+/// `policy.reload` on `w`: the policy hash it answers.
+async fn reload_hash(w: &World) -> Option<String> {
+    let r = control(w, saiife_ipc::msg::OP_POLICY_RELOAD, json!({})).await;
+    assert_eq!(r["result"], "loaded", "{r}");
+    r["hash"].as_str().map(str::to_string)
+}
+
+/// Start: an applied seq newer than the target (a crash between a page's
+/// `current.json` and its `target.json`) is not lag: the newer rules stay.
+#[tokio::test]
+async fn account_rules_start_keeps_rules_newer_than_the_target() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    let s2 = a.next(Some(&timeout(Some(300))));
+    hub_says(&mut link, &a.page(&[s1, s2], 2)).await;
+    let dir = rules_dir(&w);
+    let current = std::fs::read(dir.join("current.json")).unwrap();
+    let mut store = RulesStore::open(dir.clone(), false).unwrap();
+    store.save_target(1, &timeout(Some(600))).unwrap();
+    let w2 = world_in(Some(w.state.clone())).await;
+    w2.ctx.account_rules.open(&w2.ctx).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("current.json")).unwrap(), current);
+    assert!(!dir.join("current.prev.json").exists());
+    assert_eq!(
+        RulesStore::open(dir, false).unwrap().target,
+        Some((1, timeout(Some(600))))
+    );
+}
+
+/// Start: loosening items a reapply holds back (no touch) make the owed
+/// ack `partial`, not the `applied` of the statement that set them.
+#[tokio::test]
+async fn account_rules_start_reapply_acks_what_it_held_back() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let s1 = a.next(Some(&pack_and_ask()));
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    let n = [31u8; 32];
+    let (_, ack) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    assert_eq!(
+        (&ack["seq"], &ack["outcome"]),
+        (&json!(1), &json!("applied"))
+    );
+    std::fs::remove_file(rules_dir(&w).join("current.json")).unwrap();
+    let w2 = world_in(Some(w.state.clone())).await;
+    w2.ctx.account_rules.open(&w2.ctx).await.unwrap();
+    let s = control(&w2, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert_eq!(s["outcome"], "partial", "{s}");
+    assert_eq!(s["pending"].as_array().unwrap().len(), 1, "{s}");
+    let mut link2 = Link::open(&w2).await;
+    let n = [32u8; 32];
+    let (_, ack) = the_ack(&w2, &rules_out(&mut link2, &n).await, &n, &[0u8; 32]);
+    assert_eq!(
+        (&ack["seq"], &ack["outcome"]),
+        (&json!(1), &json!("partial"))
+    );
+    assert!(ack["pending_loosen"].as_u64().unwrap() > 0, "{ack}");
+    let mut held = pack_and_ask();
+    held.ask.clear();
+    assert_eq!(
+        RulesStore::open(rules_dir(&w), false)
+            .unwrap()
+            .applied(&a.chain)
+            .unwrap(),
+        Some((1, held))
+    );
+}
+
+/// Another statement at the held head's seq (a fork) changes nothing: no
+/// ack, no state, no head, no record, the same policy.
+#[tokio::test]
+async fn account_rules_a_fork_at_the_head_changes_nothing() {
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let g = a.head.clone();
+    let s1 = a.next(Some(&timeout(Some(600))));
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    let n = [33u8; 32];
+    let (id, ack) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    let dir = rules_dir(&w);
+    let chain = std::fs::read(dir.join("chain.json")).unwrap();
+    let state = std::fs::read(dir.join("state.json")).unwrap();
+    let h1 = w.ctx.policy().hash.clone();
+    let recs = rules_records(&w).len();
+    let other = canonical_bytes(&timeout(Some(60)));
+    let st = next_policy(&g, Some(bundle_sha256(&other)), now_secs());
+    let fork = (sign_stmt(st, &a.soft), Some(other), None);
+    hub_says(&mut link, &a.page(&[fork], 1)).await;
+    let (id2, ack2) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[0u8; 32]);
+    assert_eq!((id2, unsigned(&ack2)), (id, unsigned(&ack)));
+    assert_eq!(std::fs::read(dir.join("chain.json")).unwrap(), chain);
+    assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), state);
+    assert_eq!(w.ctx.policy().hash, h1);
+    assert_eq!(rules_records(&w).len(), recs);
+}
+
+// ---- account rules control ops ----
+
+use saiife_ipc::msg::{
+    ACCOUNT_RULES_OPS, OP_ACCOUNT_RULES_ACCEPT_BEGIN, OP_ACCOUNT_RULES_ACCEPT_COMMIT,
+    OP_ACCOUNT_RULES_DISABLE, OP_ACCOUNT_RULES_DRAFTS, OP_ACCOUNT_RULES_ENABLE,
+    OP_ACCOUNT_RULES_PROBE, OP_ACCOUNT_RULES_STATUS, OP_ACCOUNT_RULES_SUBMIT,
+};
+use saiife_touch::LOCAL_RP_ID;
+
+/// A personal broker whose owner has a chain on the hub (its genesis, also
+/// returned as a page item) that this machine has not pinned, and a link of
+/// the owner of a paired device.
+async fn unpinned_world() -> (World, Acct, PageItem, Link) {
+    let mut rpub = vec![7u8; 65];
+    rpub[0] = 0x04;
+    unpinned_world_with(b64::enc(&rpub)).await
+}
+
+/// [`unpinned_world`] with the chain's recovery public key.
+async fn unpinned_world_with(recovery_pub: String) -> (World, Acct, PageItem, Link) {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world().await;
+    std::fs::set_permissions(&w.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let soft = SoftAuthenticator::new_es256();
+    let g = genesis(
+        RULES_ORG,
+        soft.credential(RP_CLI, 0, "k"),
+        recovery_pub,
+        now_secs(),
+    );
+    let item = (sign_stmt(g.clone(), &soft), None, None);
+    let a = Acct {
+        soft,
+        chain: g.hash(),
+        head: g,
+    };
+    let mut link = Link::open(&w).await;
+    pair_device(&w, &mut link).await;
+    (w, a, item, link)
+}
+
+fn write_config(w: &World, chain: &str, head: &str, loosen: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let config = w.state.join("config.toml");
+    std::fs::write(
+        &config,
+        format!("version = 2\n\n[account_rules]\nchain = \"{chain}\"\nhead = \"{head}\"\nloosen = \"{loosen}\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Runs control op `op` while the hub answers the request it queues (the
+/// outbox message `want`) with `answer`.
+async fn ask_hub(
+    w: &World,
+    link: &mut Link,
+    op: &str,
+    args: Value,
+    want: Value,
+    answer: &str,
+) -> Value {
+    let hub = async {
+        for _ in 0..1000 {
+            let out = rules_out(link, &[11u8; 32]).await;
+            if out.iter().any(|(_, m)| *m == want) {
+                hub_says(link, answer).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the request {want} never reached the outbox");
+    };
+    let (a, ()) = tokio::join!(control(w, op, args), hub);
+    a
+}
+
+fn probe_want() -> Value {
+    json!({"t": "rules_want", "chain": null, "have": null})
+}
+
+async fn probe(w: &World, link: &mut Link, page: &str) -> Value {
+    let p = ask_hub(
+        w,
+        link,
+        OP_ACCOUNT_RULES_PROBE,
+        json!({}),
+        probe_want(),
+        page,
+    )
+    .await;
+    assert_eq!(p["ok"], true, "{p}");
+    p
+}
+
+/// The pin fingerprint of `a`'s head, as the admin reads it on a machine
+/// that already holds it.
+fn fp(a: &Acct) -> String {
+    saiife_org::pin::fingerprint(&a.chain, &a.head).unwrap()
+}
+
+/// `enable`'s arguments: the chain and the fingerprint of `a`'s head.
+fn enable_args(a: &Acct) -> Value {
+    json!({"chain": a.chain, "fingerprint": fp(a)})
+}
+
+fn refused_with(a: &Value, code: &str, text: &str) {
+    assert_eq!(a["ok"], false, "{a}");
+    assert_eq!(a["error"], code, "{a}");
+    assert!(a["message"].as_str().unwrap().contains(text), "{a}");
+}
+
+/// Another user than the personal broker's own, and on a
+/// locked host a user who is neither root nor in `[admin] groups`, gets
+/// `forbidden` from every account-rules op.
+#[tokio::test]
+async fn account_rules_ops_are_for_admins_only() {
+    let personal = world().await;
+    let tmp = scratch();
+    let state = tmp.path().join("state");
+    let (ws, _) = Workspace::open(dir_in(&state));
+    let locked = build_as(tmp, state, ws, DaemonMode::Locked, me()).await;
+    let other = PeerCred {
+        uid: me() + 1,
+        gid: me() + 1,
+        pid: std::process::id(),
+        sid: None,
+        group_sids: Vec::new(),
+    };
+    assert_ne!(other.uid, 0);
+    for w in [&personal, &locked] {
+        for op in ACCOUNT_RULES_OPS {
+            let req = Request {
+                id: 1,
+                op: (*op).into(),
+                args: Map::new(),
+            };
+            let a = ops::dispatch(&w.ctx, &other, req).await;
+            assert_eq!(a["error"], "forbidden", "{op} {a}");
+        }
+        assert!(!w.state.join("account-rules").exists());
+    }
+}
+
+/// No answer from the hub: the op says "try again" after its wait, and the
+/// request leaves the outbox.
+#[tokio::test]
+async fn account_rules_probe_times_out_cleanly() {
+    let (w, mut link, _d) = paired().await;
+    w.ctx
+        .account_rules
+        .set_request_wait(Duration::from_millis(300));
+    let hub = async {
+        for _ in 0..1000 {
+            let out = rules_out(&mut link, &[12u8; 32]).await;
+            if out.iter().any(|(_, m)| *m == probe_want()) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    };
+    let (a, seen) = tokio::join!(control(&w, OP_ACCOUNT_RULES_PROBE, json!({})), hub);
+    assert!(seen, "the want went out");
+    refused_with(&a, "unavailable", "try again");
+    assert!(rules_out(&mut link, &[12u8; 32]).await.is_empty());
+    assert!(rules_out(&mut link, &[13u8; 32]).await.is_empty());
+    // Nobody polls the outbox any more: the same.
+    let a = control(&w, OP_ACCOUNT_RULES_DRAFTS, json!({})).await;
+    refused_with(&a, "unavailable", "try again");
+    // Bad arguments are refused before anything is queued.
+    let a = control(&w, OP_ACCOUNT_RULES_SUBMIT, json!({"statement": "!"})).await;
+    assert_eq!(a["error"], "bad_request", "{a}");
+}
+
+/// The hub's answer to a CLI request comes back as is (`t` names it).
+#[tokio::test]
+async fn account_rules_drafts_and_submit_return_the_hub_answer() {
+    let (w, a, g, mut link) = unpinned_world().await;
+    let ans = json!({"t": "rules_drafts", "chain": a.chain, "drafts": []});
+    let r = ask_hub(
+        &w,
+        &mut link,
+        OP_ACCOUNT_RULES_DRAFTS,
+        json!({}),
+        json!({"t": "rules_drafts"}),
+        &ans.to_string(),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!((&r["t"], &r["drafts"]), (&ans["t"], &json!([])));
+    let args = json!({"statement": b64::enc(&g.0), "bundle": null, "hash": a.chain,
+        "draft": null});
+    let want = json!({"t": "rules_submit", "statement": b64::enc(&g.0), "bundle": null,
+        "hash": a.chain, "draft": null});
+    let ans = json!({"t": "rules_refused", "op": "submit", "reason": "chain_exists", "head": 0});
+    let r = ask_hub(
+        &w,
+        &mut link,
+        OP_ACCOUNT_RULES_SUBMIT,
+        args,
+        want,
+        &ans.to_string(),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    for k in ["t", "op", "reason", "head"] {
+        assert_eq!(r[k], ans[k], "{r}");
+    }
+    // Nothing is applied from either.
+    assert!(!rules_dir(&w).join("chain.json").exists());
+}
+
+/// `enable` pins the probed chain only when the config names its chain and
+/// head; it applies the head's rules, reloads, queues the ack and records
+/// it. `status` reports it; `disable` removes the files (not the dir).
+#[tokio::test]
+async fn account_rules_enable_status_disable() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "probe first");
+    // A file of the CLI's in the dir (signer.json) is not the
+    // daemon's: enable and disable leave it.
+    std::fs::create_dir(rules_dir(&w)).unwrap();
+    std::fs::write(rules_dir(&w).join("signer.json"), b"{}").unwrap();
+    let s1 = a.next(Some(&timeout(Some(600))));
+    let p = probe(&w, &mut link, &a.page(&[g, s1], 1)).await;
+    assert_eq!((&p["t"], &p["head"]), (&json!("rules"), &json!(1)));
+    assert_eq!(p["statements"].as_array().unwrap().len(), 2);
+    assert_eq!(p["recoveries"], json!([]), "{p}");
+    let other = format!("sha256:{}", "ab".repeat(32));
+    let head = a.head.hash();
+    // The config names another chain, then another head: refused.
+    write_config(&w, &other, &head, "signed");
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "[account_rules] chain");
+    write_config(&w, &a.chain, &other, "signed");
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "[account_rules] head");
+    assert!(!rules_dir(&w).join("chain.json").exists());
+    assert!(!w.ctx.account_rules.enabled());
+
+    write_config(&w, &a.chain, &head, "signed");
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(
+        (&r["head"], &r["applied_seq"], &r["outcome"], &r["reason"]),
+        (&json!(1), &json!(1), &json!("applied"), &Value::Null)
+    );
+    assert!(w.ctx.account_rules.enabled());
+    assert_eq!(r["recoveries"], json!([]), "{r}");
+    assert_eq!(
+        std::fs::read(rules_dir(&w).join("signer.json")).unwrap(),
+        b"{}"
+    );
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    assert_eq!(
+        store.applied(&a.chain).unwrap(),
+        Some((1, timeout(Some(600))))
+    );
+    assert_eq!(store.chain.as_ref().unwrap().head.hash, head);
+    assert!(w.ctx.policy().hash.is_some());
+    let n = [14u8; 32];
+    let out = rules_out(&mut link, &n).await;
+    assert_eq!(
+        wants(&out),
+        [json!({"t": "rules_want", "chain": a.chain, "have": 1})]
+    );
+    let (_, ack) = the_ack(&w, &out, &n, &[15u8; 32]);
+    assert_eq!(
+        (&ack["seq"], &ack["outcome"]),
+        (&json!(1), &json!("applied"))
+    );
+    let recs = rules_records(&w);
+    assert_eq!(recs.last().unwrap()["action"], "enable", "{recs:?}");
+    // A second enable: refused.
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "already enabled");
+
+    let s = control(&w, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert!(
+        exact_keys(
+            &s,
+            &[
+                "id",
+                "ok",
+                "enabled",
+                "chain",
+                "head",
+                "applied_seq",
+                "outcome",
+                "reason",
+                "pending",
+                "loosen",
+                "last_rules_at",
+                "stale",
+                "fingerprint"
+            ]
+        ),
+        "{s}"
+    );
+    assert_eq!(s["enabled"], true);
+    assert_eq!(s["fingerprint"], json!(fp(&a)), "{s}");
+    assert_eq!(s["chain"], json!(a.chain));
+    assert_eq!((&s["head"], &s["applied_seq"]), (&json!(1), &json!(1)));
+    assert_eq!(
+        (&s["outcome"], &s["loosen"]),
+        (&json!("applied"), &json!("signed"))
+    );
+    assert_eq!((&s["pending"], &s["stale"]), (&json!([]), &json!(false)));
+    assert!(s["last_rules_at"].as_u64().is_some());
+
+    let r = control(&w, OP_ACCOUNT_RULES_DISABLE, json!({})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["reload"], "loaded", "{r}");
+    assert_eq!(r["removed"], 5, "{r}");
+    assert!(rules_dir(&w).is_dir());
+    let left: Vec<_> = std::fs::read_dir(rules_dir(&w))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["signer.json"]);
+    assert!(!w.ctx.account_rules.enabled());
+    assert!(rules_out(&mut link, &[16u8; 32]).await.is_empty());
+    assert_eq!(rules_records(&w).last().unwrap()["action"], "disable");
+    let s = control(&w, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert_eq!((&s["enabled"], &s["head"]), (&json!(false), &Value::Null));
+    assert_eq!(s["fingerprint"], Value::Null, "{s}");
+}
+
+/// Nothing on disk, nothing enabled, no ack queued for the hub.
+async fn nothing_pinned(w: &World, link: &mut Link) {
+    assert!(!rules_dir(w).join("chain.json").exists());
+    assert!(!rules_dir(w).join("current.json").exists());
+    assert!(!rules_dir(w).join("state.json").exists());
+    assert!(!w.ctx.account_rules.enabled());
+    assert!(rules_out(link, &[19u8; 32]).await.is_empty());
+    assert!(rules_records(w).iter().all(|r| r["action"] != "enable"));
+}
+
+/// `enable` without a typed fingerprint (none, empty, or not one) is
+/// `forbidden` with rule `org_pin_mismatch`, before anything is written.
+#[tokio::test]
+async fn account_rules_enable_without_fingerprint_refused() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    write_config(&w, &a.chain, &a.head.hash(), "signed");
+    probe(&w, &mut link, &a.page(&[g, s1], 1)).await;
+    for args in [
+        json!({"chain": a.chain}),
+        json!({"chain": a.chain, "fingerprint": null}),
+        json!({"chain": a.chain, "fingerprint": ""}),
+        json!({"chain": a.chain, "fingerprint": 7}),
+        json!({"chain": a.chain, "fingerprint": "not a fingerprint"}),
+    ] {
+        let r = control(&w, OP_ACCOUNT_RULES_ENABLE, args.clone()).await;
+        refused_with(&r, "forbidden", "fingerprint");
+        assert_eq!(r["rule"], "org_pin_mismatch", "{args} {r}");
+    }
+    nothing_pinned(&w, &mut link).await;
+}
+
+/// A fingerprint that is not the verified head's (another version's,
+/// one character off, another chain's) is refused and nothing is pinned;
+/// the message names the head's seq to re-read.
+#[tokio::test]
+async fn account_rules_enable_with_wrong_fingerprint_refused_and_nothing_pinned() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let fp0 = fp(&a);
+    let s1 = a.next(Some(&timeout(Some(600))));
+    write_config(&w, &a.chain, &a.head.hash(), "signed");
+    probe(&w, &mut link, &a.page(&[g, s1], 1)).await;
+    let right = fp(&a);
+    let mut off: Vec<char> = right.chars().collect();
+    off[0] = if off[0] == 'a' { 'b' } else { 'a' };
+    let off: String = off.into_iter().collect();
+    let other =
+        saiife_org::pin::fingerprint(&format!("sha256:{}", "ab".repeat(32)), &a.head).unwrap();
+    for wrong in [fp0, off, other] {
+        let r = control(
+            &w,
+            OP_ACCOUNT_RULES_ENABLE,
+            json!({"chain": a.chain, "fingerprint": wrong}),
+        )
+        .await;
+        refused_with(&r, "forbidden", "re-read the fingerprint at seq 1");
+        assert_eq!(r["rule"], "org_pin_mismatch", "{r}");
+    }
+    nothing_pinned(&w, &mut link).await;
+}
+
+/// The right fingerprint (typed with spaces and capitals) pins the head;
+/// `status` then shows this machine's own fingerprint and seq.
+#[tokio::test]
+async fn account_rules_enable_with_fingerprint_pins() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    write_config(&w, &a.chain, &a.head.hash(), "signed");
+    probe(&w, &mut link, &a.page(&[g, s1], 1)).await;
+    let typed = fp(&a).to_uppercase().replace('-', " ");
+    let r = control(
+        &w,
+        OP_ACCOUNT_RULES_ENABLE,
+        json!({"chain": a.chain, "fingerprint": typed}),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!((&r["head"], &r["outcome"]), (&json!(1), &json!("applied")));
+    assert!(w.ctx.account_rules.enabled());
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    assert_eq!(store.chain.as_ref().unwrap().head.hash, a.head.hash());
+    let s = control(&w, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert_eq!(
+        (&s["fingerprint"], &s["head"]),
+        (&json!(fp(&a)), &json!(1)),
+        "{s}"
+    );
+    // A newer statement moves the head: the fingerprint follows it.
+    let s2 = a.next(Some(&timeout(Some(300))));
+    hub_says(&mut link, &a.page(&[s2], 2)).await;
+    let s = control(&w, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert_eq!(
+        (&s["fingerprint"], &s["head"]),
+        (&json!(fp(&a)), &json!(2)),
+        "{s}"
+    );
+}
+
+/// A probed chain whose statement does not link to its
+/// predecessor, or whose signature is not the chain's, is never pinned.
+#[tokio::test]
+async fn account_rules_enable_refuses_a_broken_chain() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let b = canonical_bytes(&timeout(Some(600)));
+    let mut st = next_policy(&a.head, Some(bundle_sha256(&b)), now_secs());
+    st.prev = format!("sha256:{}", "00".repeat(32));
+    let unlinked = (sign_stmt(st.clone(), &a.soft), Some(b.clone()), None);
+    write_config(&w, &a.chain, &st.hash(), "signed");
+    probe(&w, &mut link, &a.page(&[g.clone(), unlinked], 1)).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "does not link");
+
+    let st = next_policy(&a.head, Some(bundle_sha256(&b)), now_secs());
+    let forged = (
+        sign_stmt(st.clone(), &SoftAuthenticator::new_es256()),
+        Some(b),
+        None,
+    );
+    write_config(&w, &a.chain, &st.hash(), "signed");
+    probe(&w, &mut link, &a.page(&[g.clone(), forged], 1)).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "does not verify");
+
+    // Statement 0 is another chain's genesis, under this chain's id.
+    let other = SoftAuthenticator::new_es256();
+    let mut rpub = vec![7u8; 65];
+    rpub[0] = 0x04;
+    let g2 = genesis(
+        RULES_ORG,
+        other.credential(RP_CLI, 0, "k"),
+        b64::enc(&rpub),
+        now_secs(),
+    );
+    write_config(&w, &a.chain, &g2.hash(), "signed");
+    let foreign = (sign_stmt(g2, &other), None, None);
+    probe(&w, &mut link, &a.page(&[foreign], 0)).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "not the genesis");
+
+    // A seq gap.
+    let _s1 = a.next(Some(&timeout(Some(600))));
+    let s2 = a.next(Some(&timeout(Some(300))));
+    write_config(&w, &a.chain, &a.head.hash(), "signed");
+    probe(&w, &mut link, &a.page(&[g, s2], 2)).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "has seq 2");
+
+    assert!(!rules_dir(&w).join("chain.json").exists());
+    assert!(!rules_dir(&w).join("current.json").exists());
+    assert!(!w.ctx.account_rules.enabled());
+}
+
+/// A chain whose head is a recovery still waiting out its delay is not
+/// pinned; the probe names the recovery's seq for the CLI to show.
+#[tokio::test]
+async fn account_rules_enable_refuses_a_recovery_in_its_delay() {
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let rk =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let (w, a, g, mut link) = unpinned_world_with(b64::enc(rk.public_key().as_ref())).await;
+    let now = now_secs();
+    let mut st = a.head.clone();
+    st.seq = 1;
+    st.prev = a.head.hash();
+    st.kind = saiife_org::Kind::Root;
+    let mut next_pub = vec![9u8; 65];
+    next_pub[0] = 0x04;
+    st.state.recovery_pub = b64::enc(&next_pub);
+    st.issued_at = now;
+    st.valid_from = now + saiife_org::RECOVERY_DELAY;
+    st.valid_until = now + saiife_org::RECOVERY_DELAY + 7 * 86_400;
+    let sig = rk.sign(&rng, &st.preimage().unwrap()).unwrap();
+    let rec = serde_json::to_vec(&SignedStatement {
+        statement: st.clone(),
+        sigs: vec![OrgSig::Recovery {
+            signature: sig.as_ref().to_vec(),
+        }],
+    })
+    .unwrap();
+    write_config(&w, &a.chain, &st.hash(), "signed");
+    let p = probe(&w, &mut link, &a.page(&[g, (rec, None, None)], 1)).await;
+    assert_eq!(p["recoveries"], json!([1]), "{p}");
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "waiting out its delay");
+    assert!(!rules_dir(&w).join("chain.json").exists());
+    assert!(!w.ctx.account_rules.enabled());
+}
+
+/// Under `loosen = "local"` a loosening item waits; `accept` with a touch
+/// of the admin's enrolled key (class `rules_loosen`, bound to the version
+/// and the items) applies it, acks and records it.
+#[tokio::test]
+async fn account_rules_accept_applies_pending_loosening() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    write_config(&w, &a.chain, &a.head.hash(), "local");
+    probe(&w, &mut link, &a.page(&[g, s1], 1)).await;
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    assert_eq!(r["outcome"], "applied", "{r}");
+    let r = control(&w, OP_ACCOUNT_RULES_ACCEPT_BEGIN, json!({})).await;
+    refused_with(&r, "bad_request", "no loosening items");
+
+    // Unset timeout: a loosening item, held back.
+    let s2 = a.next(Some(&Bundle::empty()));
+    hub_says(&mut link, &a.page(&[s2], 2)).await;
+    let s = control(&w, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert_eq!(s["outcome"], "partial", "{s}");
+    assert_eq!(s["pending"].as_array().unwrap().len(), 1, "{s}");
+    assert_eq!(s["pending"][0]["kind"], "timeout", "{s}");
+
+    // No enrolled key: refused.
+    let r = control(&w, OP_ACCOUNT_RULES_ACCEPT_BEGIN, json!({})).await;
+    refused_with(&r, "forbidden", "enrolled key");
+    let soft = SoftAuthenticator::new_es256();
+    w.ctx
+        .touch
+        .add(soft.credential(LOCAL_RP_ID, me(), "key"))
+        .unwrap();
+    let b = control(&w, OP_ACCOUNT_RULES_ACCEPT_BEGIN, json!({})).await;
+    assert_eq!(b["ok"], true, "{b}");
+    assert_eq!(
+        (&b["class"], &b["seq"], &b["count"]),
+        (&json!("rules_loosen"), &json!(2), &json!(1))
+    );
+    let tr: saiife_touch::TouchRequest = serde_json::from_value(b["touch"].clone()).unwrap();
+    assert_eq!(tr.summary, "accept 1 loosening items of version 2");
+    // Another key's touch: refused, and the challenge is spent.
+    let wrong = SoftAuthenticator::new_es256().assert_ctap(LOCAL_RP_ID, &tr.challenge);
+    let r = control(
+        &w,
+        OP_ACCOUNT_RULES_ACCEPT_COMMIT,
+        json!({"assertion": wrong}),
+    )
+    .await;
+    assert_eq!(r["error"], "forbidden", "{r}");
+    let asr = soft.assert_ctap(LOCAL_RP_ID, &tr.challenge);
+    let r = control(
+        &w,
+        OP_ACCOUNT_RULES_ACCEPT_COMMIT,
+        json!({"assertion": asr}),
+    )
+    .await;
+    assert_eq!(r["error"], "forbidden", "a spent challenge: {r}");
+
+    let b = control(&w, OP_ACCOUNT_RULES_ACCEPT_BEGIN, json!({})).await;
+    let tr: saiife_touch::TouchRequest = serde_json::from_value(b["touch"].clone()).unwrap();
+    let asr = soft.assert_ctap(LOCAL_RP_ID, &tr.challenge);
+    let r = control(
+        &w,
+        OP_ACCOUNT_RULES_ACCEPT_COMMIT,
+        json!({"assertion": asr}),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(
+        (&r["seq"], &r["outcome"], &r["pending_loosen"]),
+        (&json!(2), &json!("applied"), &json!(0))
+    );
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    assert_eq!(store.applied(&a.chain).unwrap(), Some((2, Bundle::empty())));
+    let s = control(&w, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert_eq!(
+        (&s["outcome"], &s["pending"]),
+        (&json!("applied"), &json!([]))
+    );
+    let n = [17u8; 32];
+    let (_, ack) = the_ack(&w, &rules_out(&mut link, &n).await, &n, &[18u8; 32]);
+    assert_eq!(
+        (&ack["seq"], &ack["outcome"]),
+        (&json!(2), &json!("applied"))
+    );
+    assert_eq!(rules_records(&w).last().unwrap()["action"], "accept");
+
+    // A grant dies with the version it was for: begin for seq 4, then a
+    // newer statement (seq 5) arrives before the commit.
+    let s3 = a.next(Some(&timeout(Some(600))));
+    let s4 = a.next(Some(&timeout(Some(1200))));
+    hub_says(&mut link, &a.page(&[s3, s4], 4)).await;
+    let b = control(&w, OP_ACCOUNT_RULES_ACCEPT_BEGIN, json!({})).await;
+    assert_eq!((&b["seq"], &b["count"]), (&json!(4), &json!(1)), "{b}");
+    let tr: saiife_touch::TouchRequest = serde_json::from_value(b["touch"].clone()).unwrap();
+    let s5 = a.next(Some(&timeout(Some(1500))));
+    hub_says(&mut link, &a.page(&[s5], 5)).await;
+    let asr = soft.assert_ctap(LOCAL_RP_ID, &tr.challenge);
+    let r = control(
+        &w,
+        OP_ACCOUNT_RULES_ACCEPT_COMMIT,
+        json!({"assertion": asr}),
+    )
+    .await;
+    assert_eq!(r["error"], "forbidden", "{r}");
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    let (pseq, items) = store.pending.clone().unwrap();
+    assert_eq!((pseq, items.len()), (5, 1));
+    assert_eq!(
+        store.applied(&a.chain).unwrap(),
+        Some((5, timeout(Some(600))))
+    );
+}
+
+/// On a locked host the CLI's requests go only over an admin's link: a
+/// device owner who is not an admin never sees them in the outbox, and
+/// their link cannot answer them (the op still says "try again").
+#[tokio::test]
+async fn account_rules_cli_requests_only_over_an_admins_link() {
+    if me() == 0 {
+        return; // root is always an admin
+    }
+    let (w, mut link, _d, _) = paired_locked("version = 2\nlocked = true\n").await;
+    w.ctx
+        .account_rules
+        .set_request_wait(Duration::from_millis(400));
+    let root = PeerCred {
+        uid: 0,
+        gid: 0,
+        pid: std::process::id(),
+        sid: None,
+        group_sids: Vec::new(),
+    };
+    let req = Request {
+        id: 1,
+        op: OP_ACCOUNT_RULES_DRAFTS.into(),
+        args: Map::new(),
+    };
+    let ans = json!({"t": "rules_drafts", "chain": format!("sha256:{}", "ab".repeat(32)),
+        "drafts": []})
+    .to_string();
+    let mid = w.ctx.workspace.machine_id();
+    let hub = async {
+        let mut queued = false;
+        for _ in 0..20 {
+            let out = rules_out(&mut link, &[21u8; 32]).await;
+            assert!(out.iter().all(|(_, m)| m["t"] != "rules_drafts"), "{out:?}");
+            // What an admin's link would get: the request is queued.
+            let all = w
+                .ctx
+                .account_rules
+                .outbox(&[22u8; 32], &mid, &|_| Some([0u8; 64]), true)
+                .unwrap();
+            queued |= all
+                .iter()
+                .any(|r| r["msg"].as_str().unwrap().contains("rules_drafts"));
+            hub_says(&mut link, &ans).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        queued
+    };
+    let (a, queued) = tokio::join!(ops::dispatch(&w.ctx, &root, req), hub);
+    assert!(queued, "the request was queued");
+    refused_with(&a, "unavailable", "try again");
+}
+
+/// A `disable` whose files cannot be removed leaves account rules on, with
+/// the engine back from the files still there.
+#[tokio::test]
+async fn account_rules_disable_that_fails_keeps_the_engine() {
+    use std::os::unix::fs::PermissionsExt;
+    if me() == 0 {
+        return; // root removes files from a read-only dir
+    }
+    let (w, mut a, mut link, _d) = rules_world("signed").await;
+    let s1 = a.next(Some(&timeout(Some(600))));
+    hub_says(&mut link, &a.page(&[s1], 1)).await;
+    let dir = rules_dir(&w);
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let r = control(&w, OP_ACCOUNT_RULES_DISABLE, json!({})).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    assert_eq!(r["error"], "internal", "{r}");
+    assert!(w.ctx.account_rules.enabled());
+    let s = control(&w, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert_eq!(
+        (&s["enabled"], &s["head"]),
+        (&json!(true), &json!(1)),
+        "{s}"
+    );
+    assert!(dir.join("current.json").exists());
+    assert_eq!(
+        wants(&rules_out(&mut link, &[23u8; 32]).await),
+        [json!({"t": "rules_want", "chain": a.chain, "have": 1})]
+    );
+    assert!(rules_records(&w).iter().all(|r| r["action"] != "disable"));
+}
+
+/// A chain whose head is a recovery past its delay is pinned: `enable`
+/// names the recovery's seq, and so does its record.
+#[tokio::test]
+async fn account_rules_enable_takes_a_recovery_past_its_delay() {
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let rk =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let (w, mut a, g, mut link) = unpinned_world_with(b64::enc(rk.public_key().as_ref())).await;
+    let issued = now_secs() - saiife_org::RECOVERY_DELAY - 3600;
+    let mut st = a.head.clone();
+    st.seq = 1;
+    st.prev = a.head.hash();
+    st.kind = saiife_org::Kind::Root;
+    let mut next_pub = vec![9u8; 65];
+    next_pub[0] = 0x04;
+    st.state.recovery_pub = b64::enc(&next_pub);
+    st.issued_at = issued;
+    st.valid_from = issued + saiife_org::RECOVERY_DELAY;
+    st.valid_until = issued + saiife_org::RECOVERY_DELAY + 7 * 86_400;
+    let sig = rk.sign(&rng, &st.preimage().unwrap()).unwrap();
+    let rec = serde_json::to_vec(&SignedStatement {
+        statement: st.clone(),
+        sigs: vec![OrgSig::Recovery {
+            signature: sig.as_ref().to_vec(),
+        }],
+    })
+    .unwrap();
+    a.head = st.clone();
+    write_config(&w, &a.chain, &st.hash(), "signed");
+    let p = probe(&w, &mut link, &a.page(&[g, (rec, None, None)], 1)).await;
+    assert_eq!(p["recoveries"], json!([1]), "{p}");
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(
+        (&r["head"], &r["recoveries"]),
+        (&json!(1), &json!([1])),
+        "{r}"
+    );
+    assert!(w.ctx.account_rules.enabled());
+    let recs = rules_records(&w);
+    let last = recs.last().unwrap();
+    assert_eq!(
+        (&last["action"], &last["recoveries"]),
+        (&json!("enable"), &json!([1])),
+        "{last}"
+    );
 }

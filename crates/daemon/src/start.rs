@@ -19,7 +19,10 @@ use saiife_ipc::msg::LINK_SOCKET_NAME;
 #[cfg(unix)]
 use saiife_ipc::msg::{GATEWAY_SOCKET_NAME, SOCKET_NAME};
 use saiife_policy::PackInfo;
-use saiife_policy::{load_and_check, parse_duration, AuditCfg, DaemonCfg, Fsync, LoadedPolicy};
+use saiife_policy::{
+    check_scopes, load_system_full, parse_duration, AccountSrc, AuditCfg, DaemonCfg, Fsync,
+    LoadedPolicy,
+};
 use serde_json::{json, Value};
 use std::io::Read;
 #[cfg(unix)]
@@ -681,7 +684,29 @@ pub(crate) fn load_policy(
     catalog: &[PackInfo],
     personal: Option<&PersonalCfg>,
 ) -> Result<(LoadedPolicy, Catalog, PolicyState), String> {
-    let mut l = load_and_check(config, dir).map_err(|e| e.to_string())?;
+    load_policy_with(mode, config, dir, catalog, personal, AccountSrc::Disk)
+}
+
+/// [`load_policy`] with the account rule layer from `account`: the on-disk
+/// one (`Disk`, start and reload), a candidate bundle (`Given`, the account
+/// rules' compile check) or none (`Off`, the local config they are
+/// classified against).
+pub(crate) fn load_policy_with(
+    mode: Mode,
+    config: &Path,
+    dir: &dyn saiife_policy::Directory,
+    catalog: &[PackInfo],
+    personal: Option<&PersonalCfg>,
+    account: AccountSrc,
+) -> Result<(LoadedPolicy, Catalog, PolicyState), String> {
+    // `load_and_check` with the account layer chosen: the same drop-ins
+    // (`<config dir>/policy.d`) and the same scope check.
+    let dropins = config
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join("policy.d");
+    let mut l = load_system_full(config, &dropins, account).map_err(|e| e.to_string())?;
+    check_scopes(&l.config, dir).map_err(|e| e.to_string())?;
     let owner = match personal {
         Some(p) => {
             // A locked-mode config is never served by the personal broker:
@@ -854,7 +879,29 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
     // 3. The policy; an invalid one still lets the daemon accept audit.
     // The services are checked against the connector catalog as part of
     // the policy: a broken one makes the whole policy invalid.
+    // Account rules, before the policy loads them: an unconfirmed
+    // `current.json` goes back, and a target the applied rules lag is
+    // applied again.
+    let (account_engine, account_rules_unavailable) =
+        match crate::account_rules::prepare(crate::account_rules::Loader {
+            mode,
+            config: config.clone(),
+            dir: Arc::clone(&directory),
+            catalog: catalog.clone(),
+            personal: pcfg.clone(),
+        }) {
+            Ok((e, _)) => (e, None),
+            Err(why) => {
+                eprintln!("saiife: warning: {why}: account rules are not served");
+                (None, Some(why))
+            }
+        };
     let loaded = load_policy(mode, &config, directory.as_ref(), &catalog, pcfg.as_ref());
+    // The policy loaded what `prepare` wrote: its backup goes (else the
+    // next start puts the rules before it back).
+    if let (Ok(_), Some(e)) = (&loaded, &account_engine) {
+        e.confirm_current();
+    }
     let (mut daemon_cfg, mut audit_cfg, policy, policy_err) = match &loaded {
         Ok((l, _, state)) => (
             l.config.daemon.clone(),
@@ -1189,6 +1236,7 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
         blind,
     }));
     ctx.mcp.attach(Arc::downgrade(&ctx));
+    rt.block_on(ctx.account_rules.install(account_engine));
     // Data Shield (plan 47): the datasets built before this start, opened
     // again (keys from the vault; a locked vault leaves them unavailable).
     // Plan 48 C2: in the background; they show `opening` until then.
@@ -1249,6 +1297,7 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
         ("grants_unreadable", grants_unreadable),
         ("touch_unreadable", touch_unreadable),
         ("mcp_pins_unavailable", mcp_pins_unavailable),
+        ("account_rules_unavailable", account_rules_unavailable),
     ]
     .into_iter()
     .filter_map(|(e, r)| Some((e, r?, serde_json::Map::new())))
@@ -2128,7 +2177,19 @@ async fn serve(
                 }
             },
             event = events.next() => match event {
-                ServeEvent::Reload => { let _ = reload(&ctx).await; }
+                ServeEvent::Reload => {
+                    if reload(&ctx).await.is_ok() {
+                        // `[account_rules]` may have changed: the account
+                        // rules follow (in the background: a page may hold
+                        // the engine lock).
+                        let c = Arc::clone(&ctx);
+                        tokio::spawn(async move {
+                            if let Err(why) = c.account_rules.open(&c).await {
+                                eprintln!("saiife: warning: account rules: {why}");
+                            }
+                        });
+                    }
+                }
                 ServeEvent::Stop => break,
             },
             // Outside a stop the writer never ends on its own: without it
@@ -2248,6 +2309,65 @@ fn check_ask(
     })
 }
 
+/// Whether the account bundle `b` at `seq` would load and compile (the
+/// engine's compile check): the very load a reload does
+/// ([`load_policy_with`] with `AccountSrc::Given`), then what the loader
+/// lets through for an account-origin entry, checked strictly: every
+/// pack the bundle turns on exists, every `ask` entry of an active pack
+/// names one of its rules, and all user and account packs compile as the
+/// guard compiles them (regexes, the 128-rule cap).
+pub(crate) fn check_candidate(
+    mode: Mode,
+    config: &Path,
+    dir: &dyn saiife_policy::Directory,
+    catalog: &[PackInfo],
+    personal: Option<&PersonalCfg>,
+    seq: u64,
+    b: &saiife_policy::account::Bundle,
+) -> Result<(), String> {
+    let bytes = saiife_policy::account::canonical_bytes(b);
+    let given = AccountSrc::Given {
+        seq,
+        bundle: &bytes,
+    };
+    let (l, _, _) = load_policy_with(mode, config, dir, catalog, personal, given)?;
+    for p in &b.packs {
+        if !catalog.iter().any(|c| &c.id == p) && !b.acct_packs.contains_key(p) {
+            return Err(format!("account rules: unknown pack {p}"));
+        }
+    }
+    let mut strict = l.config.clone();
+    strict.account = None;
+    saiife_policy::check_guard_ask(&strict, catalog).map_err(|e| format!("account rules: {e}"))?;
+    let srcs: Vec<saiifeguard::userpack::UserSrc> = l
+        .config
+        .user_packs
+        .iter()
+        .map(|f| saiifeguard::userpack::UserSrc {
+            source: &f.path,
+            text: &f.text,
+        })
+        .collect();
+    saiifeguard::userpack::load_user_packs(
+        &srcs,
+        saiifeguard::canon::PathStyle::host(),
+        saiifeguard::profile::Profile::Host,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The personal broker's fixed settings of a running daemon (`None`:
+/// locked).
+pub(crate) fn personal_of(c: &Ctx) -> Option<PersonalCfg> {
+    (c.mode == Mode::Personal).then(|| PersonalCfg {
+        own_user: c.own_user.clone(),
+        own_uid: c.own_uid,
+        socket_dir: c.socket_dir.clone(),
+        audit_dir: c.audit_dir.clone(),
+    })
+}
+
 /// SIGHUP: load and check the policy again. A valid one replaces the old in
 /// one step; an invalid one is refused and the old one stays. First the
 /// audit dir goes back to `saiife-audit`: the `ExecReload=` command that
@@ -2258,12 +2378,7 @@ pub(crate) async fn reload(ctx: &Arc<Ctx>) -> Result<(), String> {
     let _one_at_a_time = ctx.reloads.lock().await;
     let c = Arc::clone(ctx);
     let loaded = tokio::task::spawn_blocking(move || {
-        let personal = (c.mode == Mode::Personal).then(|| PersonalCfg {
-            own_user: c.own_user.clone(),
-            own_uid: c.own_uid,
-            socket_dir: c.socket_dir.clone(),
-            audit_dir: c.audit_dir.clone(),
-        });
+        let personal = personal_of(&c);
         if c.mode == Mode::Locked {
             #[cfg(unix)]
             regroup_audit_dir(&c.audit_dir, c.directory.as_ref());

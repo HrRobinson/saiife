@@ -438,6 +438,9 @@ fn import_one(
         source: &new_path,
         text: &pack,
     });
+    // The applied account packs count toward the same rule cap.
+    let acct = store::account_packs(target.config()).map_err(refuse)?;
+    srcs.extend(acct.iter().map(|(s, t)| UserSrc { source: s, text: t }));
     for profile in [Profile::Host, Profile::Box] {
         load_user_packs(&srcs, PathStyle::host(), profile).map_err(|e| refuse(e.to_string()))?;
     }
@@ -721,6 +724,9 @@ fn sync_one(
             text: &new_text,
         });
     }
+    // The applied account packs count toward the same rule cap.
+    let acct = store::account_packs(target.config()).map_err(refuse)?;
+    srcs.extend(acct.iter().map(|(s, t)| UserSrc { source: s, text: t }));
     for profile in [Profile::Host, Profile::Box] {
         load_user_packs(&srcs, PathStyle::host(), profile).map_err(|e| refuse(e.to_string()))?;
     }

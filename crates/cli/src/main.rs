@@ -26,6 +26,7 @@ use clap::{Parser, Subcommand};
 #[macro_use]
 mod out;
 
+mod account_rules_cmd;
 #[cfg(unix)]
 mod activity_cfg;
 mod api_cmd;
@@ -220,6 +221,10 @@ enum Cmd {
         /// Show the rules of this pack.
         #[arg(value_name = "ID")]
         id: Option<String>,
+        /// Print the built-in catalog as JSON (id, default_on, rule ids,
+        /// summary), for account rules.
+        #[arg(long, conflicts_with = "id")]
+        json: bool,
     },
     /// Show the audit log: every allowed, blocked and fail-open decision.
     #[command(args_conflicts_with_subcommands = true)]
@@ -430,6 +435,15 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<approvals_cmd::ApprovalsAction>,
     },
+    /// Locked mode and the personal broker (Linux, macOS): your account's signed rules chain:
+    /// create it, pin this machine to it, sign drafts, accept loosening, turn it off.
+    AccountRules {
+        /// The system config (default /etc/saiife/config.toml).
+        #[arg(long = "system-config", hide = true, global = true)]
+        system_config: Option<std::path::PathBuf>,
+        #[command(subcommand)]
+        action: account_rules_cmd::AccountRulesAction,
+    },
     /// Locked mode and the personal broker: enrol, list, remove and test the FIDO2 keys your touch approvals use.
     Touch {
         /// The system config (default /etc/saiife/config.toml).
@@ -580,6 +594,9 @@ fn windows_refusal(cmd: &Cmd) -> Option<&'static str> {
         Cmd::McpSpawn => Some(NO_GATEWAY),
         Cmd::BoxVmm { .. } => Some("saiife: __box-vmm: boxes need Linux or macOS"),
         Cmd::Guest { .. } => Some("saiife: __guest: runs inside a box VM"),
+        Cmd::AccountRules { .. } => {
+            Some("saiife: account-rules: this version runs on Linux and macOS")
+        }
         // `daemon --system` and `daemon --user` both run on Windows (plan 19b).
         Cmd::Daemon { .. } => None,
         // No wildcard: a new subcommand must be put on one side or the other here, or this
@@ -846,6 +863,13 @@ fn main() -> ExitCode {
     {
         return touch_cmd::run(system_config, action);
     }
+    if let Cmd::AccountRules {
+        system_config,
+        action,
+    } = cli.command
+    {
+        return account_rules_cmd::run(system_config, action);
+    }
     if let Cmd::Approve {
         system_config,
         id,
@@ -1007,6 +1031,7 @@ fn main() -> ExitCode {
         | Cmd::Workspace { .. }
         | Cmd::Approvals { .. }
         | Cmd::Touch { .. }
+        | Cmd::AccountRules { .. }
         | Cmd::Policy { .. }
         | Cmd::Env { .. }
         | Cmd::Box { .. }
@@ -1042,7 +1067,8 @@ fn main() -> ExitCode {
             setup_cmd::run(&packs, args, root, judge_of(engine()))
         }
         Cmd::Status { root } => status_cmd::run(&packs, root),
-        Cmd::Packs { id } => packs_cmd::run(
+        Cmd::Packs { json: true, .. } => packs_cmd::run_json(&packs),
+        Cmd::Packs { id, json: false } => packs_cmd::run(
             &packs,
             &user,
             &project_cfg,

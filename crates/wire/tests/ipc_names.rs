@@ -49,7 +49,18 @@ fn machine_side_workspace_ops_are_machine_only() {
         OP_WORKSPACE_HUB_RELEASED,
         OP_WORKSPACE_HUB_RELEASE,
         OP_WORKSPACE_HUB_EVENTS,
+        OP_WORKSPACE_HUB_RULES,
     ] {
         assert_eq!(level_for(op), Some(Level::MachineOnly), "{op}");
+    }
+}
+
+#[test]
+fn account_rules_ops_are_machine_only() {
+    assert_eq!(ACCOUNT_RULES_OPS.len(), 9);
+    for op in ACCOUNT_RULES_OPS {
+        assert!(op.starts_with("account_rules."), "{op}");
+        assert_eq!(level_for(op), Some(Level::MachineOnly), "{op}");
+        assert!(!LINK_OPS.contains(op), "{op}");
     }
 }

@@ -729,6 +729,27 @@ fn policy_reload_goes_by_the_token() {
     assert_eq!(join.join().unwrap(), 0);
 }
 
+/// The account-rules ops answer `unavailable` on Windows, for any peer.
+#[test]
+fn account_rules_ops_are_unavailable_here() {
+    let t = tree();
+    let pipe = pipe_name("account-rules");
+    let (tx, join) = start(&t, &pipe);
+    let mut c = connect(&pipe);
+    for op in saiife_ipc::msg::ACCOUNT_RULES_OPS {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        match c.call(op, serde_json::Map::new(), deadline) {
+            Err(ClientError::Refused { code, message }) => {
+                assert_eq!(code, ErrorCode::Unavailable.as_str(), "{op}");
+                assert_eq!(message, saiife_daemon::account_rules::ops::NOT_HERE, "{op}");
+            }
+            other => panic!("{op}: expected unavailable, got {other:?}"),
+        }
+    }
+    tx.send(Control::Stop).unwrap();
+    assert_eq!(join.join().unwrap(), 0);
+}
+
 /// The start record opens this month's file, in the audit dir, where it can be listed.
 #[test]
 fn the_start_opens_a_month_file() {

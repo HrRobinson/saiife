@@ -3,8 +3,9 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use saiife_org::lookup::fresh;
+use saiife_org::pin::fingerprint;
 use saiife_org::verify::{
-    verify_genesis, verify_next, Head, MAX_VALIDITY, RP_APP, RP_CLI, RP_HUB, RP_WEB,
+    verify_genesis, verify_next, Head, MAX_SKEW, MAX_VALIDITY, RP_APP, RP_CLI, RP_HUB, RP_WEB,
 };
 use saiife_org::{Kind, Member, OrgError, OrgSig, OrgState, Role, SignedStatement, Statement};
 use saiife_touch::soft::SoftAuthenticator;
@@ -1104,7 +1105,8 @@ fn duplicate_public_key_malformed() {
 fn pin_refuses_invalid_state() {
     let org = org();
     let st = org.head.statement.clone();
-    let h = Head::pin(st.clone(), "sha256:genesis".into()).unwrap();
+    let fp = fingerprint("sha256:genesis", &st).unwrap();
+    let h = Head::pin(st.clone(), "sha256:genesis".into(), &fp, NOW).unwrap();
     assert_eq!(h.hash, st.hash());
     assert_eq!(h.renewed_at, st.issued_at);
     assert_eq!(h, org.head);
@@ -1112,20 +1114,142 @@ fn pin_refuses_invalid_state() {
     let mut bad = st.clone();
     bad.state.root_threshold = 0;
     assert_eq!(
-        Head::pin(bad, "sha256:genesis".into()),
+        Head::pin(bad, "sha256:genesis".into(), &fp, NOW),
         Err(OrgError::Malformed)
     );
     let mut bad = st.clone();
     bad.state.members.reverse();
     assert_eq!(
-        Head::pin(bad, "sha256:genesis".into()),
+        Head::pin(bad, "sha256:genesis".into(), &fp, NOW),
         Err(OrgError::Malformed)
     );
     let mut bad = st;
     bad.org = "a".repeat(u16::MAX as usize + 1);
     assert_eq!(
-        Head::pin(bad, "sha256:genesis".into()),
+        Head::pin(bad, "sha256:genesis".into(), &fp, NOW),
         Err(OrgError::Malformed)
+    );
+}
+
+#[test]
+fn pin_needs_the_fingerprint() {
+    let org = org();
+    let st = org.head.statement.clone();
+    let id = "sha256:genesis";
+    let fp = fingerprint(id, &st).unwrap();
+    assert_eq!(
+        Head::pin(st.clone(), id.into(), &fp, NOW),
+        Ok(org.head.clone())
+    );
+    // Typed with spaces and capitals: the same fingerprint.
+    let typed = fp.to_uppercase().replace('-', " ");
+    assert_eq!(
+        Head::pin(st.clone(), id.into(), &typed, NOW),
+        Ok(org.head.clone())
+    );
+    // One character off.
+    let mut off: Vec<char> = fp.chars().collect();
+    off[0] = if off[0] == 'a' { 'b' } else { 'a' };
+    let off: String = off.into_iter().collect();
+    assert_eq!(
+        Head::pin(st.clone(), id.into(), &off, NOW),
+        Err(OrgError::PinMismatch)
+    );
+    // Empty, too short, or not base32.
+    for bad in ["", "abcde", "00000-00000-00000-00000", &fp[..22]] {
+        assert_eq!(
+            Head::pin(st.clone(), id.into(), bad, NOW),
+            Err(OrgError::PinMismatch),
+            "{bad:?}"
+        );
+    }
+    // The fingerprint is bound to the org id.
+    let other = fingerprint("sha256:other", &st).unwrap();
+    assert_eq!(
+        Head::pin(st, id.into(), &other, NOW),
+        Err(OrgError::PinMismatch)
+    );
+}
+
+/// A hub that serves a statement differing from the real
+/// head only in a free field (a member name) is refused, whatever its short
+/// code: the typed fingerprint was read from the real head. Pin never
+/// consults `short_code`.
+#[test]
+fn pin_refuses_a_statement_with_the_confirmed_short_code_but_another_fingerprint() {
+    let org = org();
+    let a = org.head.statement.clone();
+    let b = Statement {
+        state: edit(&a.state, "m1", |m| m.name = "m1x".into()),
+        ..a.clone()
+    };
+    assert_ne!(a, b);
+    let id = "sha256:genesis";
+    let fa = fingerprint(id, &a).unwrap();
+    assert_ne!(fa, fingerprint(id, &b).unwrap());
+    assert_eq!(
+        Head::pin(b.clone(), id.into(), &fa, NOW),
+        Err(OrgError::PinMismatch)
+    );
+    // A statement that differs only in `issued_at`: refused too.
+    let c = Statement {
+        issued_at: a.issued_at + 1,
+        ..a
+    };
+    assert_eq!(
+        Head::pin(c, id.into(), &fa, NOW),
+        Err(OrgError::PinMismatch)
+    );
+}
+
+#[test]
+fn pin_genesis_org_id_must_be_its_hash() {
+    let o = key(RP_CLI);
+    let s = state(vec![member("o", Role::Owner, &[&o])], 1);
+    let st = statement(0, "", Kind::Root, s, NOW + WEEK);
+    let id = st.hash();
+    let fp = fingerprint(&id, &st).unwrap();
+    let h = Head::pin(st.clone(), id.clone(), &fp, NOW).unwrap();
+    assert_eq!(
+        (h.org_id.as_str(), h.hash.as_str()),
+        (id.as_str(), id.as_str())
+    );
+    // Another org id, with that id's own fingerprint: still refused.
+    let other = "sha256:other".to_string();
+    let fp_other = fingerprint(&other, &st).unwrap();
+    assert_eq!(
+        Head::pin(st, other, &fp_other, NOW),
+        Err(OrgError::PinMismatch)
+    );
+}
+
+#[test]
+fn pin_refuses_future_valid_from() {
+    let org = org();
+    let id = "sha256:genesis";
+    let mut st = org.head.statement.clone();
+    st.valid_from = NOW + 3600;
+    let fp = fingerprint(id, &st).unwrap();
+    assert_eq!(
+        Head::pin(st.clone(), id.into(), &fp, NOW),
+        Err(OrgError::NotYetValid)
+    );
+    // Shape comes first: a malformed statement is Malformed, not NotYetValid.
+    let mut bad = st.clone();
+    bad.state.root_threshold = 0;
+    assert_eq!(
+        Head::pin(bad, id.into(), &fp, NOW),
+        Err(OrgError::Malformed)
+    );
+    // Up to MAX_SKEW ahead is fine.
+    st.valid_from = NOW + MAX_SKEW;
+    let fp = fingerprint(id, &st).unwrap();
+    assert!(Head::pin(st.clone(), id.into(), &fp, NOW).is_ok());
+    st.valid_from = NOW + MAX_SKEW + 1;
+    let fp = fingerprint(id, &st).unwrap();
+    assert_eq!(
+        Head::pin(st, id.into(), &fp, NOW),
+        Err(OrgError::NotYetValid)
     );
 }
 
@@ -1309,8 +1433,9 @@ fn app_attest_in_roster_refused() {
         verify_genesis(&sign(st.clone(), &[("o", &o)]), NOW),
         Err(OrgError::Malformed)
     );
+    let fp = fingerprint(&st.hash(), &st).unwrap();
     assert_eq!(
-        Head::pin(st.clone(), st.hash()).map(|_| ()),
+        Head::pin(st.clone(), st.hash(), &fp, NOW).map(|_| ()),
         Err(OrgError::Malformed)
     );
 

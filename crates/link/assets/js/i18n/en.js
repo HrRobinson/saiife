@@ -144,6 +144,7 @@ export const MESSAGES = Object.freeze({
   "inbox.class.blind:name": "Send an unknown name",
   "inbox.class.blind:show": "Show one hidden value of your own answer",
   "inbox.class.ask": "Approve a connector request",
+  "inbox.class.rules_loosen": "Loosen account rules on this machine",
 
   // Spawn
   "spawn.title": "New box",

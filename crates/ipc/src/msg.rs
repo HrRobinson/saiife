@@ -279,8 +279,14 @@ pub const OP_WORKSPACE_WAKE: &str = "workspace.wake";
 /// is the pending activity batch, `{id: u64, msg:
 /// string}` with `msg` the whole `events` text to send (signed with
 /// `EVENTS_DOMAIN` over `events_msg(nonce, machine_id, items, from, to)`),
-/// or null; report the hub's answer with [`OP_WORKSPACE_HUB_EVENTS`]. The
-/// same peers as a `hub_hello` sign. Never recorded.
+/// or null; report the hub's answer with [`OP_WORKSPACE_HUB_EVENTS`].
+/// `rules` (absent or empty when there is nothing to
+/// send) is a list of `{id: u64, msg: string}`, each `msg` a whole `rules_*`
+/// link text (contract 2026-12-09 sections 2.2-2.5) that link sends as is,
+/// once per id per connection; only for a peer who owns an active paired
+/// device, and the CLI's `rules` requests (drafts, draft, submit, probe)
+/// only for an admin's link. The same peers as a `hub_hello` sign. Never
+/// recorded.
 pub const OP_WORKSPACE_HUB_OUTBOX: &str = "workspace.hub.outbox";
 /// link.sock only: the hub confirmed the release (`{"t":"released"}`).
 /// `{release: release_id}` -> `{}`. The same peers as
@@ -294,6 +300,16 @@ pub const OP_WORKSPACE_HUB_RELEASED: &str = "workspace.hub.released";
 /// (else `forbidden`); an answer for another batch than the pending one is
 /// ignored.
 pub const OP_WORKSPACE_HUB_EVENTS: &str = "workspace.hub.events";
+/// link.sock only: an account-rules message from the hub (`t` one of `saiife_wire::rules::RULES_TYPES`), passed on by link as
+/// is. `{msg: string}` (the whole hub text, at most 768 KiB so the request
+/// fits the frame cap: link splits a longer `rules` page into consecutive
+/// pages with the same `org`, `chain` and `head`) -> `{}`. Link checks only
+/// that `msg` is a JSON object with such a `t`; the daemon parses it
+/// strictly and drops what does not fit. Only from a peer who owns an
+/// active paired device (else `forbidden`); it answers a waiting CLI
+/// request only over an admin's link (the only link that got the
+/// request). Never recorded.
+pub const OP_WORKSPACE_HUB_RULES: &str = "workspace.hub.rules";
 /// Control socket: give up this machine's hub claim (`saiife workspace hub
 /// release`). `{}` -> `{released: bool}` once the hub confirmed it (true) or
 /// after about 30 s without a confirmation (false; the release stays queued
@@ -430,6 +446,64 @@ pub const FD_OPS: &[&str] = &[
     OP_BLIND_DATA_STAGE,
     OP_BLIND_DATA_REFRESH,
 ];
+// Account rules: control socket only, root and `[admin] groups` (the
+// personal broker's own user); everyone else gets `forbidden`. The ops that
+// wait for the hub answer `unavailable` ("try again") after about 20 s.
+/// `{}` -> the hub's answer to `rules_want{chain: null, have: null}` (this
+/// machine's owner's chain from its genesis): `{t: "rules", org, chain|null,
+/// head|null, statements: [b64u], bundles: [b64u|null], refused:
+/// [null|reason], recoveries: [seq]}` (`recoveries`: the seqs of statements
+/// signed with the recovery key), or `{t: "rules_refused", op, reason, head}`. The daemon
+/// keeps the `rules` answer for [`OP_ACCOUNT_RULES_ENABLE`]. The probe's
+/// `recoveries` are read from the hub's answer without verification: only
+/// `enable` verifies the chain.
+pub const OP_ACCOUNT_RULES_PROBE: &str = "account_rules.probe";
+/// `{chain, fingerprint}` -> `{chain, head, applied_seq, outcome, reason,
+/// pending_loosen, recoveries}`:
+/// pins the chain of the last probe (every statement verified from its
+/// genesis, the config's `[account_rules]` naming the same chain and head,
+/// the verified head matching the typed `fingerprint`), applies its rules,
+/// queues the first ack. A missing or wrong fingerprint is `forbidden`, rule
+/// `org_pin_mismatch` (nothing written). Recorded (`account_rules`, action
+/// `enable`).
+pub const OP_ACCOUNT_RULES_ENABLE: &str = "account_rules.enable";
+/// `{}` -> `{removed: n, reload}`: the daemon's account rules files go (the
+/// dir and any other file in it stay) and the
+/// policy reloads without the account layer. Recorded (action `disable`).
+pub const OP_ACCOUNT_RULES_DISABLE: &str = "account_rules.disable";
+/// `{}` -> `{enabled, chain, head, applied_seq, outcome, reason, pending:
+/// [{kind, key}], loosen, last_rules_at, stale, fingerprint}` (`fingerprint`:
+/// the chain fingerprint of this machine's verified head, or null).
+pub const OP_ACCOUNT_RULES_STATUS: &str = "account_rules.status";
+/// `{}` -> `{touch: TouchRequest, expires_at, class: "rules_loosen", seq,
+/// count}`: a local touch accepting every pending loosening item of the
+/// current version.
+pub const OP_ACCOUNT_RULES_ACCEPT_BEGIN: &str = "account_rules.accept.begin";
+/// `{assertion}` -> `{seq, outcome, pending_loosen}`. Recorded (action
+/// `accept`).
+pub const OP_ACCOUNT_RULES_ACCEPT_COMMIT: &str = "account_rules.accept.commit";
+/// `{}` -> the hub's `{t: "rules_drafts", chain, drafts: [{id, base_seq,
+/// short_code, created_at, size}]}` or `{t: "rules_refused", ...}`.
+pub const OP_ACCOUNT_RULES_DRAFTS: &str = "account_rules.drafts";
+/// `{id}` -> `{t: "rules_draft", id, base_seq, short_code, bundle: b64u}` or
+/// `{t: "rules_refused", ...}`.
+pub const OP_ACCOUNT_RULES_DRAFT: &str = "account_rules.draft";
+/// `{statement: b64u, bundle: b64u|null, hash, draft: uuid|null}` -> `{t:
+/// "rules_submitted", chain, seq, hash, refused}` or `{t: "rules_refused",
+/// ...}`. Nothing is applied: the statement comes back in a `rules` page.
+pub const OP_ACCOUNT_RULES_SUBMIT: &str = "account_rules.submit";
+/// Every `account_rules.*` op.
+pub const ACCOUNT_RULES_OPS: &[&str] = &[
+    OP_ACCOUNT_RULES_PROBE,
+    OP_ACCOUNT_RULES_ENABLE,
+    OP_ACCOUNT_RULES_DISABLE,
+    OP_ACCOUNT_RULES_STATUS,
+    OP_ACCOUNT_RULES_ACCEPT_BEGIN,
+    OP_ACCOUNT_RULES_ACCEPT_COMMIT,
+    OP_ACCOUNT_RULES_DRAFTS,
+    OP_ACCOUNT_RULES_DRAFT,
+    OP_ACCOUNT_RULES_SUBMIT,
+];
 /// The only ops link.sock answers; every other name is `unknown_op`.
 pub const LINK_OPS: &[&str] = &[
     OP_HELLO,
@@ -441,6 +515,7 @@ pub const LINK_OPS: &[&str] = &[
     OP_WORKSPACE_HUB_OUTBOX,
     OP_WORKSPACE_HUB_RELEASED,
     OP_WORKSPACE_HUB_EVENTS,
+    OP_WORKSPACE_HUB_RULES,
 ];
 
 /// Largest `rec` that `audit.append` takes, as compact JSON
@@ -626,7 +701,7 @@ mod tests {
 
     #[test]
     fn link_ops_are_few() {
-        assert_eq!(LINK_OPS.len(), 9);
+        assert_eq!(LINK_OPS.len(), 10);
         assert!(!LINK_OPS.contains(&OP_WORKSPACE_HUB_RELEASE));
         for op in LINK_OPS {
             assert!(

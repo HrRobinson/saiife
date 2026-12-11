@@ -5,9 +5,10 @@
 //! [`super::windows`] instead, where `Layout::at` has no run dir, unit or credstore.
 
 use super::common::{
-    agent_label, allow_server_warnings, claude_installed, cloud_sts, config_valid, cosign_asker,
-    cosign_listen, cosign_rejudge, entry_fingerprint, health_check, hooks_no_verdict,
-    hooks_rejudge_denied, install_record, mcp_restrictions, DaemonStatus, NOT_INSTALLED,
+    account_rules_stale, agent_label, allow_server_warnings, claude_installed, cloud_sts,
+    config_valid, cosign_asker, cosign_listen, cosign_rejudge, entry_fingerprint, health_check,
+    hooks_no_verdict, hooks_rejudge_denied, install_record, mcp_restrictions, DaemonStatus,
+    NOT_INSTALLED,
 };
 pub use super::common::{unpinned_saiife, SAIIFE_LISTED_UNPINNED};
 use super::report::{Check, Status};
@@ -82,6 +83,7 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     if let Ok(p) = &ctx.config {
         out.extend(cloud_sts(&p.config));
     }
+    out.push(account_rules_stale(ctx));
     if let Some(i) = &ctx.installed {
         out.push(vault_key(ctx, i));
         out.extend(claude_mdm(ctx, i));

@@ -78,13 +78,38 @@ pub struct Head {
 }
 
 impl Head {
-    /// The head a machine trusts at join or repin (spec 5.2, 6.1), after its
-    /// local root confirmed the short code: `Statement::check` and
-    /// `OrgState::validate` (`Malformed`), then the hash. `renewed_at` is
-    /// the statement's `issued_at`. No signature or window check: the local
-    /// confirmation is the trust; freshness still applies (`lookup::fresh`).
-    pub fn pin(statement: Statement, org_id: String) -> Result<Head, OrgError> {
+    /// The head a machine trusts at join or repin (spec 5.2, 6.1), on the
+    /// fingerprint its local admin typed, in order:
+    /// - `Statement::check` and `OrgState::validate` (`Malformed`);
+    /// - `valid_from` at most `MAX_SKEW` ahead of `now` (`NotYetValid`);
+    /// - at seq 0, `org_id == statement.hash()` (`PinMismatch`);
+    /// - `typed_fingerprint`, normalized (`pin::normalize`), equals
+    ///   `pin::fingerprint(&org_id, &statement)` (`PinMismatch`).
+    ///
+    /// The six-digit short code is UX only; it never carries trust: an
+    /// attacker who sees the statement first can grind it in under a second.
+    /// Trust comes from the fingerprint, read from the admin's own CLI or
+    /// app, never from the Workspace or any page the hub serves; a y/N
+    /// prompt is not enough. `renewed_at` is the statement's `issued_at`. No
+    /// signature or expiry check: the typed fingerprint is the trust;
+    /// freshness still applies (`lookup::fresh`).
+    pub fn pin(
+        statement: Statement,
+        org_id: String,
+        typed_fingerprint: &str,
+        now: u64,
+    ) -> Result<Head, OrgError> {
         check_shape(&statement)?;
+        if statement.valid_from > now.saturating_add(MAX_SKEW) {
+            return Err(OrgError::NotYetValid);
+        }
+        if statement.seq == 0 && org_id != statement.hash() {
+            return Err(OrgError::PinMismatch);
+        }
+        let want = crate::pin::fingerprint(&org_id, &statement)?;
+        if !crate::pin::matches(typed_fingerprint, &want) {
+            return Err(OrgError::PinMismatch);
+        }
         Ok(Head {
             org_id,
             hash: statement.hash(),
