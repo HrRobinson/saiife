@@ -2735,16 +2735,23 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"{broken");
     }
 
-    // ------------------- a failed seeding writes nothing (fix round 2)
+    // -------- a failed seeding writes an incomplete file (fix rounds 2, 3)
 
     fn devices_path(state: &std::path::Path) -> std::path::PathBuf {
         crate::workspace::dir_in(state).join(crate::workspace::DEVICES_FILE)
     }
 
-    /// After a failed seeding: no file, everyone marked, alice's pairing
-    /// and host-approved first enrolment refused.
+    /// The marker file of `state`, parsed.
+    fn marker_file(state: &std::path::Path) -> Value {
+        serde_json::from_slice(&std::fs::read(crate::touch_required::path_in(state)).unwrap())
+            .unwrap()
+    }
+
+    /// After a failed seeding: an incomplete file (seeded again by the next
+    /// start), everyone marked, alice's pairing and host-approved first
+    /// enrolment refused.
     async fn failed_seeding_refuses(f: &Fx, state: &std::path::Path, pair_rule: Option<&str>) {
-        assert!(!crate::touch_required::path_in(state).exists());
+        assert_eq!(marker_file(state)["incomplete"], true);
         assert!(f.ctx.touch_required.closed().is_some());
         assert!(f.ctx.touch_required.is_set(ALICE) && f.ctx.touch_required.is_set(MALLORY));
         match pair_rule {
@@ -2768,22 +2775,23 @@ mod tests {
         assert_eq!(v["ok"], false, "{v}");
         assert_eq!(v["error"], "forbidden", "{v}");
         assert!(f.ctx.touch.credentials_of(ALICE).is_empty());
-        // Still nothing written after the refusals.
-        assert!(!crate::touch_required::path_in(state).exists());
+        // Still incomplete after the refusals.
+        assert_eq!(marker_file(state)["incomplete"], true);
     }
 
-    /// A later clean start seeds fully and writes the file.
+    /// A later clean start seeds fully and writes the file complete.
     fn clean_start_seeds(state: &std::path::Path) {
         let f = personal_on(state);
         assert!(f.ctx.touch_required.closed().is_none());
         assert!(f.ctx.touch_required.is_set(ALICE));
         assert!(!f.ctx.touch_required.is_set(MALLORY));
-        let text = std::fs::read_to_string(crate::touch_required::path_in(state)).unwrap();
-        assert!(text.contains("1000"), "{text}");
+        let m = marker_file(state);
+        assert_eq!(m["incomplete"], false, "{m}");
+        assert_eq!(m["uids"], json!([ALICE]), "{m}");
     }
 
     #[tokio::test]
-    async fn seeding_with_an_unreadable_touch_store_writes_nothing() {
+    async fn seeding_with_an_unreadable_touch_store_writes_an_incomplete_file() {
         let s = tempfile::tempdir().unwrap();
         paired_and_revoked(s.path()).await;
         std::fs::remove_file(crate::touch_required::path_in(s.path())).unwrap();
@@ -2801,7 +2809,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seeding_with_unreadable_devices_writes_nothing() {
+    async fn seeding_with_unreadable_devices_writes_an_incomplete_file() {
         let s = tempfile::tempdir().unwrap();
         paired_and_revoked(s.path()).await;
         std::fs::remove_file(crate::touch_required::path_in(s.path())).unwrap();
@@ -2816,7 +2824,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seeding_with_an_unresolvable_owner_writes_nothing() {
+    async fn seeding_with_an_unresolvable_owner_writes_an_incomplete_file() {
         let s = tempfile::tempdir().unwrap();
         paired_and_revoked(s.path()).await;
         std::fs::remove_file(crate::touch_required::path_in(s.path())).unwrap();
@@ -2848,11 +2856,11 @@ mod tests {
         clean_start_seeds(s.path());
     }
 
-    /// A pairing made while the marker is closed and its file missing (with
-    /// a local key's touch) writes no file; the next healthy start marks
-    /// the uid from what that pairing left.
+    /// A pairing made while the marker is closed after a failed seeding
+    /// (with a local key's touch) is written to the incomplete file; the
+    /// next healthy start keeps it and completes the file.
     #[tokio::test]
-    async fn pairing_while_closed_is_marked_by_the_next_healthy_start() {
+    async fn pairing_while_closed_is_written_and_kept() {
         use saiife_touch::Touch as _;
         let s = tempfile::tempdir().unwrap();
         paired_and_revoked(s.path()).await;
@@ -2872,7 +2880,9 @@ mod tests {
         let tr: saiife_touch::TouchRequest = serde_json::from_value(t.clone()).unwrap();
         let c = accept_with(&f, ALICE, &b, Some(&soft.request(&tr).unwrap())).await;
         assert_eq!(c["ok"], true, "{c}");
-        assert!(!crate::touch_required::path_in(s.path()).exists());
+        let m = marker_file(s.path());
+        assert_eq!(m["incomplete"], true, "{m}");
+        assert_eq!(m["uids"], json!([ALICE]), "{m}");
         // Root removes the stale entry; the new device stays.
         let mut list: Value = serde_json::from_slice(&std::fs::read(&devices).unwrap()).unwrap();
         list["devices"]
@@ -2884,6 +2894,55 @@ mod tests {
         let f = personal_on(s.path());
         assert!(f.ctx.touch_required.closed().is_none());
         assert!(f.ctx.touch_required.is_set(ALICE));
-        assert!(crate::touch_required::path_in(s.path()).exists());
+        assert_eq!(marker_file(s.path())["incomplete"], false);
+    }
+
+    /// A uid a failed seeding found is never dropped: after the failed
+    /// start alice has nothing left (every device revoked, no credential),
+    /// and the healthy restart finds no trace of her in its sources (her
+    /// device entries gone), yet she stays marked: her pairing and a
+    /// host-approved first enrolment are still refused.
+    #[tokio::test]
+    async fn failed_start_then_revoke_all_keeps_alice_marked() {
+        let s = tempfile::tempdir().unwrap();
+        paired_and_revoked(s.path()).await;
+        std::fs::remove_file(crate::touch_required::path_in(s.path())).unwrap();
+        let creds = s
+            .path()
+            .join("state")
+            .join("touch")
+            .join("credentials.json");
+        std::fs::write(&creds, "{").unwrap();
+        let f = personal_on(s.path());
+        assert!(f.ctx.touch_required.closed().is_some());
+        let m = marker_file(s.path());
+        assert_eq!(m["incomplete"], true, "{m}");
+        assert_eq!(m["uids"], json!([ALICE]), "{m}");
+        assert!(f
+            .ctx
+            .workspace
+            .devices()
+            .iter()
+            .all(|d| d.state == saiife_wire::device::DeviceState::Revoked));
+        drop(f);
+        // Healthy sources with no trace of alice.
+        std::fs::remove_file(&creds).unwrap();
+        let devices = devices_path(s.path());
+        let mut list: Value = serde_json::from_slice(&std::fs::read(&devices).unwrap()).unwrap();
+        list["devices"] = json!([]);
+        std::fs::write(&devices, serde_json::to_vec(&list).unwrap()).unwrap();
+        let f = personal_on(s.path());
+        assert!(f.ctx.touch_required.closed().is_none());
+        assert!(f.ctx.workspace.devices().is_empty());
+        assert!(f.ctx.touch.credentials_of(ALICE).is_empty());
+        assert!(f.ctx.touch_required.is_set(ALICE));
+        let m = marker_file(s.path());
+        assert_eq!(m["incomplete"], false, "{m}");
+        assert_eq!(m["uids"], json!([ALICE]), "{m}");
+        let (b, _) = offer(&f, ALICE).await;
+        refused_with(&accept_with(&f, ALICE, &b, None).await, "pairing_needs_key");
+        let v = enrol_op(&f, &saiife_touch::soft::SoftAuthenticator::new_es256()).await;
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["error"], "forbidden", "{v}");
     }
 }

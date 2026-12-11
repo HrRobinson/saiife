@@ -10,21 +10,30 @@
 //! key) and then pair or enrol a device of its own with no touch.
 //!
 //! `<state>/state/touch_required.json` (0600, written atomically) holds
-//! `{"v": 1, "uids": [...]}`. A file that cannot be read, is corrupt, or
-//! sits in an unsafe directory counts as set for every uid (fail closed),
-//! as does a seeding that failed at start (which writes no file, so the
-//! next start seeds again); a broken file is never written
-//! over (it must be fixed or deleted on the host). When the file does not
-//! exist (the first start with this marker, or a deleted file), the daemon
-//! seeds it at start, before it serves: every uid that has a touch
-//! credential and every owner of a Workspace device, revoked ones
-//! included. An existing file is the record and is not seeded again.
+//! `{"v": 1, "uids": [...], "incomplete": bool}` (a file without
+//! `incomplete` is complete). A uid, once in the file, is never dropped by
+//! the daemon.
+//!
+//! - Missing file (the first start with this marker, or a deleted file):
+//!   start seeds it before the daemon serves, with every uid that has a
+//!   touch credential and every owner of a Workspace device, revoked ones
+//!   included.
+//! - A seeding with a source it could not read (an unreadable touch store
+//!   or devices file, an owner name it cannot resolve) still writes the
+//!   uids it did find, with `incomplete: true`, and the marker is set for
+//!   every uid for that run. Every start that finds an incomplete file
+//!   seeds again and merges into it; only a clean seeding writes
+//!   `incomplete: false`. A uid marked during such a run is written too.
+//! - A complete file is the record: start does not seed it again.
+//! - A file that cannot be read, is corrupt, or sits in an unsafe directory
+//!   counts as set for every uid and is never written over (fix or delete
+//!   it on the host).
 //!
 //! Host recovery (no IPC op clears it): with the daemon stopped, the host
-//! user (root for the locked daemon) removes the uid from `uids` and keeps
-//! the file. That holds across restarts, whatever credentials or revoked
-//! devices remain. Deleting the file does not clear anything: the next
-//! start seeds it again.
+//! user (root for the locked daemon) removes the uid from `uids` of a
+//! complete file and keeps the file. That holds across restarts, whatever
+//! credentials or revoked devices remain. Deleting the file does not clear
+//! anything: the next start seeds it again.
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -43,15 +52,29 @@ pub fn path_in(state_dir: &Path) -> PathBuf {
 struct File {
     v: u32,
     uids: BTreeSet<u32>,
+    /// A seeding that could not read every source wrote it.
+    #[serde(default)]
+    incomplete: bool,
 }
 
-#[derive(Debug, Default)]
+/// What is on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OnDisk {
+    /// No file yet: [`seed`] fills and writes it.
+    Missing,
+    /// A valid file; `incomplete` as it says.
+    Valid { incomplete: bool },
+    /// Unreadable, corrupt or in an unsafe dir: never written.
+    Broken,
+}
+
+#[derive(Debug)]
 struct State {
     uids: BTreeSet<u32>,
-    /// Why the marker counts as set for everyone (fail closed).
+    disk: OnDisk,
+    /// Why the marker counts as set for everyone this run (fail closed): a
+    /// broken file, or a seeding that could not read every source.
     closed: Option<String>,
-    /// The file did not exist at open: [`seed`] fills and writes it.
-    missing: bool,
 }
 
 pub struct Marker {
@@ -69,25 +92,35 @@ impl Marker {
         Marker {
             path: None,
             state: Mutex::new(State {
-                missing: true,
-                ..State::default()
+                uids: BTreeSet::new(),
+                disk: OnDisk::Missing,
+                closed: None,
             }),
         }
     }
 
     /// Reads the file. A missing file means no uid is marked (until [`seed`]
-    /// fills it). Anything else
-    /// that is not a valid marker counts as set for everyone, and the second
-    /// value says why (for the start record).
+    /// fills it). Anything else that is not a valid marker counts as set
+    /// for everyone, and the second value says why (for the start record).
     pub fn open(path: PathBuf) -> (Marker, Option<String>) {
         let read = crate::lockdown::check_parent(&path)
             .map_err(|e| format!("touch-required dir unsafe: {e}"))
             .and_then(|()| read(&path).map_err(|e| format!("touch-required file unreadable: {e}")));
         let (state, why) = match read {
-            Ok(found) => (
+            Ok(None) => (
                 State {
-                    missing: found.is_none(),
-                    uids: found.unwrap_or_default(),
+                    uids: BTreeSet::new(),
+                    disk: OnDisk::Missing,
+                    closed: None,
+                },
+                None,
+            ),
+            Ok(Some(f)) => (
+                State {
+                    uids: f.uids,
+                    disk: OnDisk::Valid {
+                        incomplete: f.incomplete,
+                    },
                     closed: None,
                 },
                 None,
@@ -95,8 +128,8 @@ impl Marker {
             Err(why) => (
                 State {
                     uids: BTreeSet::new(),
+                    disk: OnDisk::Broken,
                     closed: Some(why.clone()),
-                    missing: false,
                 },
                 Some(why),
             ),
@@ -121,47 +154,48 @@ impl Marker {
         lock(&self.state).closed.clone()
     }
 
-    /// From now on the marker counts as set for everyone (it is never
-    /// written again while this daemon runs, so a broken file is never
-    /// overwritten).
-    pub fn fail_closed(&self, why: String) {
+    /// From now on the marker counts as set for everyone, for this run.
+    fn fail_closed(&self, why: String) {
         lock(&self.state).closed.get_or_insert(why);
     }
 
     /// Marks `uid`, on disk before in memory. `Err`: not saved (the caller
-    /// refuses what needed the mark). With the marker closed, every uid
-    /// counts as marked already and nothing is written.
+    /// refuses what needed the mark). A broken file is never written (every
+    /// uid counts as marked already). A uid marked while the marker is set
+    /// for everyone after a failed seeding is still written to the file,
+    /// which stays incomplete.
     pub fn set(&self, uid: u32) -> io::Result<()> {
-        self.set_all(std::iter::once(uid))
-    }
-
-    /// [`Marker::set`] for several uids with one write.
-    pub fn set_all(&self, uids: impl IntoIterator<Item = u32>) -> io::Result<()> {
         let mut s = lock(&self.state);
-        if s.closed.is_some() {
+        let incomplete = match s.disk {
+            OnDisk::Broken => return Ok(()),
+            OnDisk::Valid { incomplete } => incomplete,
+            // Not seeded: complete unless this run is set for everyone.
+            OnDisk::Missing => s.closed.is_some(),
+        };
+        if s.uids.contains(&uid) && s.disk != OnDisk::Missing {
             return Ok(());
         }
         let mut next = s.uids.clone();
-        next.extend(uids);
-        if next == s.uids && !s.missing {
+        next.insert(uid);
+        self.save(&mut s, next, incomplete)
+    }
+
+    /// Writes `uids` with `incomplete` (none when broken) and takes them.
+    fn save(&self, s: &mut State, uids: BTreeSet<u32>, incomplete: bool) -> io::Result<()> {
+        if s.disk == OnDisk::Broken {
             return Ok(());
         }
         if let Some(p) = &self.path {
-            write(p, &next)?;
+            write(p, &uids, incomplete)?;
         }
-        s.uids = next;
-        s.missing = false;
+        s.uids = uids;
+        s.disk = OnDisk::Valid { incomplete };
         Ok(())
-    }
-
-    /// Whether the file did not exist yet (seeding still to do).
-    fn missing(&self) -> bool {
-        lock(&self.state).missing
     }
 }
 
-/// The marked uids; `None` when there is no file.
-fn read(path: &Path) -> io::Result<Option<BTreeSet<u32>>> {
+/// The file; `None` when there is none.
+fn read(path: &Path) -> io::Result<Option<File>> {
     let f = match crate::vault::open_regular(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -180,10 +214,10 @@ fn read(path: &Path) -> io::Result<Option<BTreeSet<u32>>> {
             format!("unknown version {}", f.v),
         ));
     }
-    Ok(Some(f.uids))
+    Ok(Some(f))
 }
 
-fn write(file: &Path, uids: &BTreeSet<u32>) -> io::Result<()> {
+fn write(file: &Path, uids: &BTreeSet<u32>, incomplete: bool) -> io::Result<()> {
     let dir = file
         .parent()
         .ok_or_else(|| io::Error::other("the touch-required file has no directory"))?;
@@ -192,6 +226,7 @@ fn write(file: &Path, uids: &BTreeSet<u32>) -> io::Result<()> {
     let bytes = serde_json::to_vec(&File {
         v: 1,
         uids: uids.clone(),
+        incomplete,
     })
     .map_err(io::Error::other)?;
     let tmp = dir.join(format!(".{FILE_NAME}.tmp"));
@@ -210,15 +245,17 @@ fn write(file: &Path, uids: &BTreeSet<u32>) -> io::Result<()> {
     crate::fsx::sync_dir(dir)
 }
 
-/// At start. When the marker file did not exist, seeds and writes it:
-/// every uid with a touch credential and every owner of a Workspace device
-/// (revoked ones included). An existing file is kept as it is (host
-/// recovery removes a uid there), and a broken one stays set for everyone.
-/// An unreadable touch store or devices file, an owner name that cannot be
-/// resolved while seeding, or a failed write makes the marker set for
-/// everyone; a seeding with any such failure writes nothing, so the file
-/// stays missing and the next start seeds again. Gives the reason then,
-/// for the warning and the start record.
+/// At start, before the daemon serves. A missing or incomplete file is
+/// seeded: every uid with a touch credential and every owner of a
+/// Workspace device (revoked ones included), merged into the uids it holds
+/// (none is ever dropped). A clean seeding writes the file complete; one
+/// with a source it could not read (an unreadable touch store or devices
+/// file, an owner name it cannot resolve) writes what it found as
+/// incomplete and leaves the marker set for everyone for this run. A
+/// complete file is kept as it is (host recovery removes a uid there),
+/// and a broken one stays set for everyone, unwritten. Unreadable sources
+/// or a failed write also set it for everyone. Gives the reason then, for
+/// the warning and the start record.
 pub fn seed(
     marker: &Marker,
     touch: &crate::touch::TouchState,
@@ -233,36 +270,36 @@ pub fn seed(
     if workspace.locked() {
         why.push("the Workspace devices cannot be read".into());
     }
-    let seeding = marker.missing();
-    let mut uids: BTreeSet<u32> = BTreeSet::new();
+    let disk = lock(&marker.state).disk.clone();
+    let seeding = matches!(disk, OnDisk::Missing | OnDisk::Valid { incomplete: true });
     if seeding {
-        uids.extend(touch.all().iter().map(|c| c.owner_uid));
-    }
-    for d in workspace.devices().into_iter().filter(|_| seeding) {
-        if d.owner_user == own.1 && !own.1.is_empty() {
-            uids.insert(own.0);
-            continue;
-        }
-        match directory.user(&d.owner_user) {
-            Some(u) => {
-                uids.insert(u.uid);
+        let mut found: BTreeSet<u32> = touch.all().iter().map(|c| c.owner_uid).collect();
+        for d in workspace.devices() {
+            if d.owner_user == own.1 && !own.1.is_empty() {
+                found.insert(own.0);
+                continue;
             }
-            None => why.push(format!(
-                "the owner {:?} of device {:?} cannot be resolved (as root, with the daemon \
-                 stopped, remove or fix that stale owner entry in {}, or fix the user lookup)",
-                d.owner_user,
-                d.id,
-                crate::workspace::DEVICES_FILE
-            )),
+            match directory.user(&d.owner_user) {
+                Some(u) => {
+                    found.insert(u.uid);
+                }
+                None => why.push(format!(
+                    "the owner {:?} of device {:?} cannot be resolved (as root, with the \
+                     daemon stopped, remove or fix that stale owner entry in {}, or fix the \
+                     user lookup)",
+                    d.owner_user,
+                    d.id,
+                    crate::workspace::DEVICES_FILE
+                )),
+            }
         }
-    }
-    // Only a seeding whose every source could be read is written: a
-    // partial one would be taken as the record by the next start, and a uid
-    // it missed would stay unmarked for good. On any failure nothing is
-    // written (the file stays missing, so the next start seeds again) and
-    // the marker is set for everyone below.
-    if seeding && why.is_empty() {
-        if let Err(e) = marker.set_all(uids) {
+        // Merged, never replaced: a uid the file holds stays. A seeding
+        // that missed a source says so in the file, and the next start
+        // seeds again.
+        let mut s = lock(&marker.state);
+        let mut next = s.uids.clone();
+        next.extend(found);
+        if let Err(e) = marker.save(&mut s, next, !why.is_empty()) {
             why.push(format!("cannot save the touch-required marker: {e}"));
         }
     }
@@ -346,5 +383,38 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(r.is_err());
         assert!(!m.is_set(1000));
+    }
+
+    fn on_disk(p: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn set_on_an_incomplete_file_keeps_it_incomplete() {
+        let d = tmp();
+        let p = path_in(d.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, br#"{"v":1,"uids":[1],"incomplete":true}"#).unwrap();
+        let (m, why) = Marker::open(p.clone());
+        assert!(why.is_none(), "{why:?}");
+        m.set(2).unwrap();
+        let f = on_disk(&p);
+        assert_eq!(f["uids"], serde_json::json!([1, 2]));
+        assert_eq!(f["incomplete"], true);
+    }
+
+    #[test]
+    fn a_file_without_incomplete_is_complete() {
+        let d = tmp();
+        let p = path_in(d.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, br#"{"v":1,"uids":[1]}"#).unwrap();
+        let (m, why) = Marker::open(p.clone());
+        assert!(why.is_none(), "{why:?}");
+        assert!(m.is_set(1) && !m.is_set(2));
+        m.set(2).unwrap();
+        let f = on_disk(&p);
+        assert_eq!(f["uids"], serde_json::json!([1, 2]));
+        assert_eq!(f["incomplete"], false);
     }
 }
