@@ -4225,10 +4225,7 @@ async fn unattested_app_key_cannot_approve_a_command() {
     .await;
     assert_eq!(a["ok"], false, "{a}");
     assert_eq!(a["error"], "forbidden", "{a}");
-    assert!(
-        a["rule"] == "touch_failed" || a["rule"] == "command_needs_app",
-        "{a}"
-    );
+    assert_eq!(a["rule"], "touch_failed", "{a}");
     assert_eq!(
         approval_state(&w, r.id),
         saiife_daemon::approvals::State::Pending
@@ -4965,7 +4962,7 @@ async fn app_land_not_signable_refused() {
     assert_eq!(a["rule"], "touch_not_signable", "{a}");
     assert_eq!(
         a["message"],
-        "this action has text the app cannot show; approve it on the machine or in the web Workspace",
+        "this action has text the app cannot show; approve it on the machine (or, unless it is a command, in the web Workspace)",
         "{a}"
     );
     assert_eq!(completes(&w), 0);

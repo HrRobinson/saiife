@@ -86,8 +86,8 @@ pub(crate) fn check_app_action(action: &str) -> Result<(), Refused> {
 }
 
 /// An app-key touch is for an action the app can show as it is bound
-/// (CLI-T7): else it is refused, and the machine or the web Workspace
-/// approves it.
+/// (CLI-T7): else it is refused, and the machine or (except for a
+/// command) the web Workspace approves it.
 pub(crate) fn check_app_signable(rec: &ActionRecord) -> Result<(), Refused> {
     if rec.signable() {
         Ok(())
@@ -95,7 +95,7 @@ pub(crate) fn check_app_signable(rec: &ActionRecord) -> Result<(), Refused> {
         Err(Refused::new(
             ErrorCode::Forbidden,
             "touch_not_signable",
-            "this action has text the app cannot show; approve it on the machine or in the web Workspace",
+            "this action has text the app cannot show; approve it on the machine (or, unless it is a command, in the web Workspace)",
         ))
     }
 }

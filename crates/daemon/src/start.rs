@@ -1814,10 +1814,6 @@ impl OneAtATime {
     }
 }
 
-/// The start records after the vault's: one `daemon` record per note
-/// `(event, reason, fields)` (`ca_refused`, `tokens_reset`,
-/// `limits_rebuild_failed`, `limits_rebuild_capped`), then one
-/// `approval`/`expired` record per request the start sweep expired.
 /// The lockdown flag and the command grants as a start opens them, with
 /// the reasons for their start records.
 struct StartLockdown {
@@ -1864,6 +1860,10 @@ fn open_lockdown_and_grants(state_dir: &Path, now: std::time::SystemTime) -> Sta
     }
 }
 
+/// The start records after the vault's: one `daemon` record per note
+/// `(event, reason, fields)` (`ca_refused`, `tokens_reset`,
+/// `limits_rebuild_failed`, `limits_rebuild_capped`), then one
+/// `approval`/`expired` record per request the start sweep expired.
 fn start_notes(
     ctx: &Ctx,
     notes: Vec<(&'static str, String, serde_json::Map<String, Value>)>,
