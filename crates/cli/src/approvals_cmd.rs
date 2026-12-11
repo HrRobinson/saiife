@@ -558,13 +558,13 @@ mod linux {
         }
     }
 
-    pub(crate) fn no_usable_key(id: u64) -> String {
+    fn no_usable_key(id: u64) -> String {
         format!(
             "request #{id} needs a touch from a security key enrolled on this machine (saiife touch enrol) or from the paired phone app with an attested key; neither is set up for you"
         )
     }
 
-    pub(crate) fn approve_on_phone(id: u64) -> String {
+    fn approve_on_phone(id: u64) -> String {
         format!(
             "request #{id} needs a touch and no security key is enrolled on this machine: approve it in the saiife app on your paired phone"
         )
@@ -671,13 +671,6 @@ mod linux {
     /// Waits for the paired phone to decide request `id`: polls
     /// `approval.show` (a new connection each time, every 2 s) for up to
     /// `wait`. `sent` is success. Never decides anything.
-    #[allow(dead_code)]
-    pub(crate) fn wait_for_phone(config: &Target, id: u64, wait: Duration) -> Result<(), Stop> {
-        let c = connect(config)?;
-        let mut live = Live { config, c };
-        wait_for_phone_via(&mut live, id, wait, PHONE_INTERVAL)
-    }
-
     fn wait_for_phone_via(
         rpc: &mut dyn Rpc,
         id: u64,
@@ -707,9 +700,15 @@ mod linux {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(unavailable(format!(
-                    "request #{id} is still waiting: approve it in the app, or run saiife approve {id} again"
-                )));
+                return Err(unavailable(if state == "approved" {
+                    format!(
+                        "request #{id} is approved but not yet sent: run saiife approve {id} again"
+                    )
+                } else {
+                    format!(
+                        "request #{id} is still waiting: approve it in the app, or run saiife approve {id} again"
+                    )
+                }));
             }
             std::thread::sleep(interval.min(deadline - now));
         }
@@ -1052,6 +1051,62 @@ mod linux {
                 "request #7 is still waiting: approve it in the app, or run saiife approve 7 again"
             );
             assert!(f.calls.iter().all(|c| c == "approval.show"));
+        }
+
+        #[test]
+        fn phone_wait_ends_approved_not_sent_exits_5() {
+            let mut f = Fake::new(vec![
+                show("pending", Some("phone")),
+                show("approved", Some("phone")),
+            ]);
+            let o = approve(&mut f, 40);
+            assert_eq!(code(&o.result), 5);
+            assert_eq!(
+                message(&o.result),
+                "request #7 is approved but not yet sent: run saiife approve 7 again"
+            );
+            assert!(f.calls.iter().all(|c| c == "approval.show"));
+        }
+
+        #[test]
+        fn a_poll_refusal_exits_5_and_decides_nothing() {
+            struct Refusing(Vec<String>);
+            impl Rpc for Refusing {
+                fn call(
+                    &mut self,
+                    op: &str,
+                    _a: Map<String, Value>,
+                ) -> Result<Map<String, Value>, Stop> {
+                    self.0.push(op.into());
+                    if self.0.len() == 1 {
+                        return show("pending", Some("phone")).map_err(Stop::Unavailable);
+                    }
+                    Err(Stop::Refused(vec![
+                        "refused (not_approver)".into(),
+                        "no".into(),
+                    ]))
+                }
+                fn reconnect(&mut self) -> Result<(), Stop> {
+                    Ok(())
+                }
+            }
+            let mut f = Refusing(vec![]);
+            let r = decide_via(
+                &mut f,
+                false,
+                Duration::from_millis(2000),
+                Duration::from_millis(5),
+                Decision::Approve {
+                    id: 7,
+                    note: None,
+                    accept_truncated: false,
+                },
+                &mut |_, _| panic!("no local touch"),
+                &mut |_| {},
+            );
+            assert_eq!(code(&r), 5);
+            assert!(message(&r).contains("not_approver"), "{}", message(&r));
+            assert!(f.0.iter().all(|c| c == "approval.show"), "{:?}", f.0);
         }
 
         #[test]
