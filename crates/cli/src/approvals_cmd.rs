@@ -508,11 +508,101 @@ mod linux {
 
     // ------------------------------------------------------- decisions
 
+    /// The calls of one decision, so a test can stand in for the daemon
+    /// (no socket in a unit test).
+    trait Rpc {
+        /// One call, as [`call`] makes it.
+        fn call(&mut self, op: &str, args: Map<String, Value>) -> Result<Map<String, Value>, Stop>;
+        /// A new connection for the next call (D6: never one left idle
+        /// through a touch or a wait).
+        fn reconnect(&mut self) -> Result<(), Stop>;
+    }
+
+    /// The real daemon: one connection at a time.
+    struct Live<'a> {
+        config: &'a Target,
+        c: Client,
+    }
+
+    impl Rpc for Live<'_> {
+        fn call(&mut self, op: &str, args: Map<String, Value>) -> Result<Map<String, Value>, Stop> {
+            call(&mut self.c, op, args)
+        }
+
+        fn reconnect(&mut self) -> Result<(), Stop> {
+            self.c = connect(self.config)?;
+            Ok(())
+        }
+    }
+
+    /// Where the daemon says the caller can give the touch of a request.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Route {
+        /// A key on this machine, or a daemon that does not say (today's way).
+        Local,
+        /// Only the paired phone: it decides, this command only waits.
+        Phone,
+        /// Nothing usable (an unknown answer counts too: fail closed).
+        NoKey,
+    }
+
+    fn route(item: &Value) -> Route {
+        match item.get("touch_where") {
+            None => Route::Local,
+            Some(Value::String(w)) => match w.as_str() {
+                "machine" => Route::Local,
+                "phone" => Route::Phone,
+                _ => Route::NoKey,
+            },
+            Some(_) => Route::NoKey,
+        }
+    }
+
+    pub(crate) fn no_usable_key(id: u64) -> String {
+        format!(
+            "request #{id} needs a touch from a security key enrolled on this machine (saiife touch enrol) or from the paired phone app with an attested key; neither is set up for you"
+        )
+    }
+
+    pub(crate) fn approve_on_phone(id: u64) -> String {
+        format!(
+            "request #{id} needs a touch and no security key is enrolled on this machine: approve it in the saiife app on your paired phone"
+        )
+    }
+
+    /// How long and how often the phone is asked about a request.
+    const PHONE_WAIT: Duration = Duration::from_secs(120);
+    const PHONE_INTERVAL: Duration = Duration::from_secs(2);
+
     pub fn decide(config: Option<PathBuf>, d: Decision) -> ExitCode {
         finish(target(config).and_then(|t| decide_inner(&t, d)))
     }
 
     fn decide_inner(config: &Target, d: Decision) -> Result<(), Stop> {
+        let c = connect(config)?;
+        let mut live = Live { config, c };
+        decide_via(
+            &mut live,
+            config.is_locked(),
+            crate::deadline_scale::scaled(PHONE_WAIT),
+            PHONE_INTERVAL,
+            d,
+            &mut |rpc, id| touch_for(rpc, id),
+            &mut |m| eprintln!("saiife: {m}"),
+        )
+    }
+
+    /// `approve` / `reject`. `touch` gives the touch of a request at this
+    /// machine; `say` prints a notice on stderr.
+    fn decide_via(
+        rpc: &mut dyn Rpc,
+        locked: bool,
+        wait: Duration,
+        interval: Duration,
+        d: Decision,
+        touch: &mut dyn FnMut(&mut dyn Rpc, u64) -> Result<Value, Stop>,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<(), Stop> {
         let (id, action, note, ack) = match d {
             Decision::Approve {
                 id,
@@ -521,7 +611,6 @@ mod linux {
             } => (id, "approve", note, accept_truncated),
             Decision::Reject { id, note } => (id, "reject", note, false),
         };
-        let mut c = connect(config)?;
         let mut a = args([("request", json!(id)), ("action", json!(action))]);
         if let Some(n) = note {
             a.insert("note".into(), json!(n));
@@ -534,22 +623,38 @@ mod linux {
         // What is approved is printed first, so a password prompt is never
         // answered blind.
         let _held = if action == "approve" {
-            let shown = call(&mut c, "approval.show", args([("request", json!(id))]))?;
-            eprintln!("saiife: approving {}", request_summary(id, &shown["item"]));
+            let shown = rpc.call("approval.show", args([("request", json!(id))]))?;
+            say(&format!(
+                "approving {}",
+                request_summary(id, &shown["item"])
+            ));
             if shown["item"]["touch_class"].is_string() {
-                let asr = touch_for(&mut c, id)?;
-                a.insert("touch".into(), asr);
-                // D6: a touch may take 120 s; the decision goes over a
-                // new connection, never one left idle that long.
-                c = connect(config)?;
-            } else if !config.is_locked() {
+                match route(&shown["item"]) {
+                    Route::Local => {
+                        let asr = touch(rpc, id)?;
+                        a.insert("touch".into(), asr);
+                        // D6: a touch may take 120 s; the decision goes over a
+                        // new connection, never one left idle that long.
+                        rpc.reconnect()?;
+                    }
+                    Route::NoKey => return Err(unavailable(no_usable_key(id))),
+                    Route::Phone => {
+                        // The phone decides; this never sends a decision and
+                        // never starts a local touch.
+                        say(&approve_on_phone(id));
+                        wait_for_phone_via(rpc, id, wait, interval)?;
+                        outln!("request #{id} approved on your phone");
+                        return Ok(());
+                    }
+                }
+            } else if !locked {
                 // The personal broker without a touch: say what this is.
-                eprintln!("saiife: {WORKFLOW_AID_LINE}");
+                say(WORKFLOW_AID_LINE);
             }
             let uid = shown["item"]["uid"].as_u64();
             // The personal broker needs no re-authentication for the
             // user's own requests (spec 6.10.2): no prompt agent.
-            if config.is_locked() && is_own_uid(uid) {
+            if locked && is_own_uid(uid) {
                 Some(prepare_reauth(&mut a).map_err(unavailable)?)
             } else {
                 None
@@ -557,10 +662,57 @@ mod linux {
         } else {
             None
         };
-        let ans = call(&mut c, "approval.decide", a)?;
+        let ans = rpc.call("approval.decide", a)?;
         let state = ans.get("state").and_then(Value::as_str).unwrap_or(action);
         outln!("request #{id} {state}");
         Ok(())
+    }
+
+    /// Waits for the paired phone to decide request `id`: polls
+    /// `approval.show` (a new connection each time, every 2 s) for up to
+    /// `wait`. `sent` is success. Never decides anything.
+    #[allow(dead_code)]
+    pub(crate) fn wait_for_phone(config: &Target, id: u64, wait: Duration) -> Result<(), Stop> {
+        let c = connect(config)?;
+        let mut live = Live { config, c };
+        wait_for_phone_via(&mut live, id, wait, PHONE_INTERVAL)
+    }
+
+    fn wait_for_phone_via(
+        rpc: &mut dyn Rpc,
+        id: u64,
+        wait: Duration,
+        interval: Duration,
+    ) -> Result<(), Stop> {
+        let deadline = Instant::now() + wait;
+        loop {
+            rpc.reconnect()?;
+            let shown = rpc
+                .call("approval.show", args([("request", json!(id))]))
+                .map_err(|e| match e {
+                    Stop::Refused(lines) => unavailable(lines.join(": ")),
+                    other => other,
+                })?;
+            let state = shown["item"]["state"].as_str().unwrap_or("unknown");
+            match state {
+                "sent" => return Ok(()),
+                // Approved on the phone, not yet sent: keep waiting.
+                "approved" | "pending" => {}
+                other => {
+                    return Err(Stop::Refused(vec![format!(
+                        "request #{id} is {}",
+                        sanitize(other)
+                    )]))
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(unavailable(format!(
+                    "request #{id} is still waiting: approve it in the app, or run saiife approve {id} again"
+                )));
+            }
+            std::thread::sleep(interval.min(deadline - now));
+        }
     }
 
     /// Shown when the personal broker approves without a touch (first-run
@@ -573,10 +725,9 @@ mod linux {
     /// first, so no challenge is issued (and no code shown) for a build or
     /// seam with no key. A touch error stops here: nothing is decided and
     /// the request stays pending.
-    fn touch_for(c: &mut Client, id: u64) -> Result<Value, Stop> {
+    fn touch_for(c: &mut dyn Rpc, id: u64) -> Result<Value, Stop> {
         let key = crate::touch_cmd::pick().map_err(Stop::Unavailable)?;
-        let b = call(
-            c,
+        let b = c.call(
             "touch.begin",
             args([("purpose", json!("approve")), ("request", json!(id))]),
         )?;
@@ -736,5 +887,236 @@ mod linux {
         // the safe side).
         std::thread::sleep(Duration::from_millis(150));
         Some(Agent(child))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::collections::VecDeque;
+
+        /// A daemon that answers from a script and records every call.
+        struct Fake {
+            /// `approval.show` answers, in order; the last one repeats.
+            shows: VecDeque<Result<Map<String, Value>, String>>,
+            calls: Vec<String>,
+            connects: usize,
+        }
+
+        fn show(state: &str, touch_where: Option<&str>) -> Result<Map<String, Value>, String> {
+            let mut item = json!({
+                "type": "command", "command": "git push --force", "state": state,
+                "touch_class": "egress:external", "uid": 1000,
+            });
+            if let Some(w) = touch_where {
+                item["touch_where"] = json!(w);
+            }
+            Ok(args([("ok", json!(true)), ("item", item)]))
+        }
+
+        impl Fake {
+            fn new(shows: Vec<Result<Map<String, Value>, String>>) -> Fake {
+                Fake {
+                    shows: shows.into(),
+                    calls: vec![],
+                    connects: 0,
+                }
+            }
+        }
+
+        impl Rpc for Fake {
+            fn call(
+                &mut self,
+                op: &str,
+                _a: Map<String, Value>,
+            ) -> Result<Map<String, Value>, Stop> {
+                self.calls.push(op.into());
+                match op {
+                    "approval.show" => {
+                        let next = if self.shows.len() > 1 {
+                            self.shows.pop_front().unwrap()
+                        } else {
+                            self.shows.front().cloned().unwrap()
+                        };
+                        next.map_err(Stop::Unavailable)
+                    }
+                    "approval.decide" => Ok(args([("ok", json!(true)), ("state", json!("sent"))])),
+                    other => panic!("unexpected call {other}"),
+                }
+            }
+
+            fn reconnect(&mut self) -> Result<(), Stop> {
+                self.connects += 1;
+                Ok(())
+            }
+        }
+
+        struct Outcome {
+            result: Result<(), Stop>,
+            said: Vec<String>,
+            picked: usize,
+        }
+
+        fn approve(fake: &mut Fake, wait_ms: u64) -> Outcome {
+            let mut said = Vec::new();
+            let mut picked = 0;
+            let result = decide_via(
+                fake,
+                false,
+                Duration::from_millis(wait_ms),
+                Duration::from_millis(5),
+                Decision::Approve {
+                    id: 7,
+                    note: None,
+                    accept_truncated: false,
+                },
+                &mut |_, _| {
+                    picked += 1;
+                    Ok(json!({}))
+                },
+                &mut |m| said.push(m.to_string()),
+            );
+            Outcome {
+                result,
+                said,
+                picked,
+            }
+        }
+
+        fn code(r: &Result<(), Stop>) -> u8 {
+            match r {
+                Ok(()) => 0,
+                Err(Stop::Refused(_)) => 2,
+                Err(Stop::Unavailable(_)) => 5,
+                Err(Stop::Touch(_)) => 6,
+            }
+        }
+
+        fn message(r: &Result<(), Stop>) -> String {
+            match r {
+                Err(Stop::Refused(l)) => l.join("\n"),
+                Err(Stop::Unavailable(m)) => m.clone(),
+                _ => String::new(),
+            }
+        }
+
+        #[test]
+        fn approve_with_only_a_phone_waits_for_the_phone() {
+            let mut f = Fake::new(vec![
+                show("pending", Some("phone")),
+                show("pending", Some("phone")),
+                show("approved", Some("phone")),
+                show("sent", Some("phone")),
+            ]);
+            let o = approve(&mut f, 2000);
+            assert_eq!(code(&o.result), 0, "{}", message(&o.result));
+            assert_eq!(o.picked, 0, "no local key was picked");
+            assert!(
+                o.said
+                    .iter()
+                    .any(|m| m.contains("approve it in the saiife app")),
+                "{:?}",
+                o.said
+            );
+            assert!(
+                f.calls.iter().all(|c| c == "approval.show"),
+                "{:?}",
+                f.calls
+            );
+            // The first show plus one connection per poll.
+            assert!(f.connects >= 3, "{}", f.connects);
+        }
+
+        #[test]
+        fn phone_reject_exits_2() {
+            let mut f = Fake::new(vec![
+                show("pending", Some("phone")),
+                show("pending", Some("phone")),
+                show("rejected", Some("phone")),
+            ]);
+            let o = approve(&mut f, 2000);
+            assert_eq!(code(&o.result), 2);
+            assert!(
+                message(&o.result).contains("rejected"),
+                "{}",
+                message(&o.result)
+            );
+        }
+
+        #[test]
+        fn phone_wait_times_out_exits_5() {
+            let mut f = Fake::new(vec![show("pending", Some("phone"))]);
+            let o = approve(&mut f, 40);
+            assert_eq!(code(&o.result), 5);
+            assert_eq!(
+                message(&o.result),
+                "request #7 is still waiting: approve it in the app, or run saiife approve 7 again"
+            );
+            assert!(f.calls.iter().all(|c| c == "approval.show"));
+        }
+
+        #[test]
+        fn a_poll_error_exits_5_and_decides_nothing() {
+            let mut f = Fake::new(vec![
+                show("pending", Some("phone")),
+                Err("cannot reach the saiife daemon: gone".into()),
+            ]);
+            let o = approve(&mut f, 2000);
+            assert_eq!(code(&o.result), 5);
+            assert!(message(&o.result).contains("cannot reach"));
+            assert!(!f.calls.iter().any(|c| c == "approval.decide"));
+        }
+
+        #[test]
+        fn approval_decide_is_never_sent_in_the_phone_branch() {
+            for last in ["sent", "rejected", "pending"] {
+                let mut f = Fake::new(vec![
+                    show("pending", Some("phone")),
+                    show(last, Some("phone")),
+                ]);
+                let o = approve(&mut f, 40);
+                assert_eq!(o.picked, 0);
+                assert!(
+                    f.calls.iter().all(|c| c == "approval.show"),
+                    "{last}: {:?}",
+                    f.calls
+                );
+            }
+        }
+
+        #[test]
+        fn approve_with_no_usable_key_says_so() {
+            let mut f = Fake::new(vec![show("pending", Some("none"))]);
+            let o = approve(&mut f, 40);
+            assert_eq!(o.picked, 0);
+            assert_eq!(code(&o.result), 5);
+            assert_eq!(
+                message(&o.result),
+                "request #7 needs a touch from a security key enrolled on this machine (saiife touch enrol) or from the paired phone app with an attested key; neither is set up for you"
+            );
+            assert_eq!(f.calls, vec!["approval.show"]);
+        }
+
+        #[test]
+        fn unknown_touch_where_is_treated_as_none() {
+            for w in ["somewhere", "", "Phone"] {
+                let mut f = Fake::new(vec![show("pending", Some(w))]);
+                let o = approve(&mut f, 40);
+                assert_eq!(o.picked, 0, "{w}");
+                assert_eq!(code(&o.result), 5, "{w}");
+                assert_eq!(message(&o.result), no_usable_key(7), "{w}");
+                assert_eq!(f.calls, vec!["approval.show"], "{w}");
+            }
+        }
+
+        #[test]
+        fn a_machine_key_or_no_answer_takes_todays_path() {
+            for w in [Some("machine"), None] {
+                let mut f = Fake::new(vec![show("pending", w)]);
+                let o = approve(&mut f, 40);
+                assert_eq!(o.picked, 1, "{w:?}");
+                assert_eq!(code(&o.result), 0);
+                assert_eq!(f.calls, vec!["approval.show", "approval.decide"]);
+            }
+        }
     }
 }

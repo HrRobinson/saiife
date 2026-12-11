@@ -547,10 +547,45 @@ async fn show(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value {
         Ok(None) => unknown(id, rid),
         Ok(Some(r)) => {
             let mut m = Map::new();
-            m.insert("item".into(), with_effective_class(ctx, &r, item(&r)));
+            let mut it = with_effective_class(ctx, &r, item(&r));
+            // Personal mode only: where the caller can give the touch.
+            if ctx.mode == crate::ops::Mode::Personal {
+                if let Some(o) = it.as_object_mut().filter(|o| o.contains_key("touch_class")) {
+                    o.insert(
+                        "touch_where".into(),
+                        touch_where(ctx, peer.uid).await.into(),
+                    );
+                }
+            }
+            m.insert("item".into(), it);
             ok(id, m)
         }
     }
+}
+
+/// Where `uid` can give a touch: `machine` (a local security key), `phone`
+/// (no local key, an attested app key) or `none` (neither; an unreadable
+/// touch store or a failed lookup too: fail closed).
+async fn touch_where(ctx: &Arc<Ctx>, uid: u32) -> &'static str {
+    let c = Arc::clone(ctx);
+    tokio::task::spawn_blocking(move || {
+        if c.touch.is_unreadable() {
+            return "none";
+        }
+        let creds = c.touch.credentials_of(uid);
+        if creds
+            .iter()
+            .any(|c| c.kind == "fido2" && c.rp_id == saiife_touch::LOCAL_RP_ID)
+        {
+            "machine"
+        } else if creds.iter().any(crate::touch_ops::is_attested_app_key) {
+            "phone"
+        } else {
+            "none"
+        }
+    })
+    .await
+    .unwrap_or("none")
 }
 
 /// `v` (the [`item`] or [`brief`] of `r`) with `touch_class` the class a
