@@ -2170,7 +2170,7 @@ mod imp {
             (j, b)
         }
 
-        /// M2: a real hook record carries the rule's pattern in `rule` and
+        /// A real hook record carries the rule's pattern in `rule` and
         /// its id in `rule_id`; the activity item names the id.
         #[test]
         fn real_hook_deny_record_maps_to_its_builtin_label() {
