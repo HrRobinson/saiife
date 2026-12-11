@@ -701,6 +701,17 @@ mod cmd {
         Ok((chain, v))
     }
 
+    /// Refused unless the verified chain (head `seq`) reaches the hub's
+    /// head: this saiife `doing` (e.g. "pins only") from the latest only.
+    fn at_head(p: &Probed, seq: u64, doing: &str) -> Result<(), Stop> {
+        match p.head.filter(|h| *h != seq) {
+            None => Ok(()),
+            Some(h) => Err(refused(format!(
+                "the hub sent the chain up to version {seq} of {h}; this saiife {doing} the latest"
+            ))),
+        }
+    }
+
     /// Whether two verified probes end at the same head of the same chain.
     fn same_head(a: &Head, b: &Head) -> bool {
         a.org_id == b.org_id && a.hash == b.hash
@@ -1049,6 +1060,17 @@ mod cmd {
         )))
     }
 
+    /// What a repin that stopped after removing the old chain's section
+    /// leaves: the rules are off once the daemon `reloaded` the config
+    /// without it; else the daemon keeps the old rules.
+    fn repin_off_note(reloaded: bool) -> &'static str {
+        if reloaded {
+            "saiife: account rules are off on this machine now: run saiife account-rules repin again"
+        } else {
+            "saiife: the config no longer names [account_rules], but the daemon keeps the old rules until a reload succeeds: run saiife account-rules repin again"
+        }
+    }
+
     fn enable(
         t: &Target,
         loosen: Option<LoosenArg>,
@@ -1075,6 +1097,7 @@ mod cmd {
         let p = probe(t)?;
         let (chain, v) = verified(&p)?;
         let head = &v.chain.head;
+        at_head(&p, head.statement.seq, "pins only")?;
         let new_text = set_account_rules(
             &text,
             &chain,
@@ -1127,20 +1150,42 @@ mod cmd {
         // The prompt may have waited long: probe again right before anything
         // changes, so the daemon holds a fresh probe and the hub still serves
         // the head the fingerprint was checked on (else nothing changes).
-        let (chain_now, v_now) = verified(&probe(t)?)?;
+        let p_now = probe(t)?;
+        let (chain_now, v_now) = verified(&p_now)?;
+        at_head(&p_now, v_now.chain.head.statement.seq, "pins only")?;
         if chain_now != chain || !same_head(&v_now.chain.head, head) {
             return Err(refused(
                 "the hub's rules chain moved while you confirmed; nothing was changed: run the command again",
             ));
         }
         let disabled = repin && on;
+        // The config as it is on disk from here on.
+        let mut on_disk = text.clone();
         if disabled {
-            op(t, OP_ACCOUNT_RULES_DISABLE, json!({}))?;
+            // The old chain's section goes first: a locked daemon drops the
+            // layer only once the config no longer names it.
+            let off = remove_account_rules(&text).map_err(refused)?;
+            if off != text {
+                write_config(t.config(), &off)?;
+                on_disk = off;
+            }
+            if let Err(e) = reload(t) {
+                if on_disk != text {
+                    eprintln!("{}", repin_off_note(false));
+                }
+                return Err(e);
+            }
+            if let Err(e) = op(t, OP_ACCOUNT_RULES_DISABLE, json!({})) {
+                if on_disk != text {
+                    eprintln!("{}", repin_off_note(true));
+                }
+                return Err(e);
+            }
         }
         let mut written = false;
         let done = (|| {
             prepare_dir(t)?;
-            if new_text != text {
+            if new_text != on_disk {
                 write_config(t.config(), &new_text)?;
                 written = true;
             }
@@ -1155,11 +1200,9 @@ mod cmd {
             Ok(m) => m,
             Err(e) => {
                 if disabled {
-                    eprintln!(
-                        "saiife: account rules are off on this machine now: run saiife account-rules repin again"
-                    );
+                    eprintln!("{}", repin_off_note(true));
                 }
-                if written || new_text == text {
+                if written || new_text == on_disk {
                     eprintln!(
                         "saiife: the config pins chain {} ([account_rules]): run saiife account-rules {verb} again, or saiife account-rules disable to undo it",
                         short(&chain)
@@ -1202,11 +1245,14 @@ mod cmd {
             "Turn account rules off on this machine? The account's rules stop applying here",
             yes,
         )?;
-        let m = op(t, OP_ACCOUNT_RULES_DISABLE, json!({}))?;
+        // The config first: a locked daemon drops the layer only once the
+        // config no longer names `[account_rules]` (then the policy already
+        // ignores the account rules dir).
         if new_text != text {
             write_config(t.config(), &new_text)?;
-            reload(t)?;
         }
+        reload(t)?;
+        let m = op(t, OP_ACCOUNT_RULES_DISABLE, json!({}))?;
         outln!(
             "account rules are off ({} files removed)",
             m.get("removed").and_then(Value::as_u64).unwrap_or(0)
@@ -1287,6 +1333,7 @@ mod cmd {
     // -------------------------------------------------------- accept
 
     fn accept(t: &Target) -> Result<(), Stop> {
+        needs_root(t, "accept")?;
         let b = op(t, OP_ACCOUNT_RULES_ACCEPT_BEGIN, json!({}))?;
         let tr: TouchRequest = b
             .get("touch")
@@ -1417,12 +1464,7 @@ mod cmd {
         let (chain, v) = verified(&p)?;
         let head = v.chain.head;
         let seq = head.statement.seq;
-        if p.head.is_some_and(|h| h != seq) {
-            return Err(refused(format!(
-                "the hub sent the chain up to version {seq} of {}; this saiife signs only from the latest",
-                p.head.unwrap_or(seq)
-            )));
-        }
+        at_head(&p, seq, "signs only from")?;
         if let Some(b) = base_seq.filter(|b| *b != seq) {
             return Err(refused(format!(
                 "the draft was made on version {b}, the chain is at version {seq}: rebase your draft"
@@ -1514,6 +1556,42 @@ mod cmd {
             let mut short_doc = doc.as_ref().to_vec();
             short_doc.pop();
             assert!(recovery_of(&short_doc, &rng).is_err());
+        }
+
+        /// A repin whose reload after removing the old section failed
+        /// does not claim the rules are off: the daemon keeps them.
+        #[test]
+        fn account_rules_repin_note_says_what_holds() {
+            let n = repin_off_note(false);
+            assert!(n.contains("no longer names [account_rules]"), "{n}");
+            assert!(n.contains("until a reload succeeds"), "{n}");
+            assert!(n.contains("repin again"), "{n}");
+            assert!(!n.contains("off on this machine"), "{n}");
+            let n = repin_off_note(true);
+            assert!(n.contains("off on this machine now"), "{n}");
+            assert!(n.contains("repin again"), "{n}");
+        }
+
+        /// `enable`, `repin` and `sign` work only from the hub's head.
+        #[test]
+        fn account_rules_probe_must_reach_the_head() {
+            let p = |head| Probed {
+                org: String::new(),
+                chain: None,
+                head,
+                items: Vec::new(),
+            };
+            assert!(at_head(&p(Some(5)), 5, "pins").is_ok());
+            assert!(at_head(&p(None), 5, "pins").is_ok());
+            match at_head(&p(Some(5)), 3, "pins only") {
+                Err(Stop::Refused(m)) => {
+                    assert_eq!(
+                        m,
+                        ["the hub sent the chain up to version 3 of 5; this saiife pins only the latest"]
+                    );
+                }
+                _ => panic!("not refused"),
+            }
         }
 
         #[test]

@@ -8,8 +8,9 @@
 //!   processed statement, signed by the machine key over the poll's nonce
 //!   (`RULES_ACK_DOMAIN`), under a fresh id on each new connection and every
 //!   [`ACK_EVERY`] until the hub answers `rules_ack_ok`; and the texts of
-//!   waiting CLI requests ([`Rules::request`]). The link sends each id once
-//!   per connection.
+//!   waiting CLI requests ([`Rules::request`]; a probe's follow-up only
+//!   waits until [`Rules::probe`] gives it a want). The link sends each id
+//!   once per connection.
 //! - Hub (`workspace.hub.rules`): a `rules` page (or one chunk of it) runs
 //!   [`engine::step`] per statement in order, stopping at the first that does
 //!   not advance. Per statement the files are written in this order:
@@ -59,6 +60,63 @@ const RECENT_NONCES: usize = 8;
 pub const REQUEST_WAIT: Duration = Duration::from_secs(20);
 /// How long a probe answer may serve an `enable`.
 pub const PROBE_TTL: Duration = Duration::from_secs(15 * 60);
+/// The most `rules` messages (pages and chunks) one probe takes.
+pub const PROBE_MAX_PAGES: usize = 128;
+/// The most `rules_want`s one probe sends, the first included (the hub
+/// rate-limits them).
+pub const PROBE_MAX_WANTS: usize = 16;
+/// The most statements one probe takes.
+pub const PROBE_MAX_STATEMENTS: usize = 4096;
+/// The most statement and bundle bytes one probe takes (its answer fits the
+/// control answer frame as b64u).
+pub const PROBE_MAX_BYTES: usize = 8 << 20;
+/// How long one probe may take in all.
+pub const PROBE_DEADLINE: Duration = Duration::from_secs(120);
+/// How long a probe waits for the next chunk of a page before it sends a
+/// `rules_want` for the rest.
+pub const PROBE_QUIET: Duration = Duration::from_secs(2);
+
+/// A probe's caps (tests lower them).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeLimits {
+    pub pages: usize,
+    pub wants: usize,
+    pub statements: usize,
+    pub bytes: usize,
+    pub deadline: Duration,
+    pub quiet: Duration,
+}
+
+impl Default for ProbeLimits {
+    fn default() -> ProbeLimits {
+        ProbeLimits {
+            pages: PROBE_MAX_PAGES,
+            wants: PROBE_MAX_WANTS,
+            statements: PROBE_MAX_STATEMENTS,
+            bytes: PROBE_MAX_BYTES,
+            deadline: PROBE_DEADLINE,
+            quiet: PROBE_QUIET,
+        }
+    }
+}
+
+/// How a probe ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Probed {
+    /// The hub's answer: the chain up to its head as one `rules` page, or
+    /// its `rules_refused{op:"want"}`.
+    Answer(HubRules),
+    /// The hub did not answer in time.
+    NoAnswer,
+    /// The probe ran out of time (why); nothing of it counts.
+    Late(String),
+    /// The chain could not be read whole (why): a cap or a malformed
+    /// chain. Nothing of it counts, and asking again soon does not help.
+    Failed(String),
+    /// A newer probe replaced this one; nothing of it counts.
+    Replaced,
+}
 
 /// A probe's `rules` answer, kept for `enable`.
 #[derive(Debug, Clone)]
@@ -75,6 +133,11 @@ pub struct Probe {
 pub enum Wait {
     /// A `rules` page or `rules_refused{op:"want"}` (a probe).
     Want,
+    /// The rest of a probed chain: a `rules` page of the request's chain
+    /// whose first statement has seq `from`, or `rules_refused{op:"want"}`.
+    Next {
+        from: u64,
+    },
     Drafts,
     Draft,
     Submit,
@@ -83,14 +146,20 @@ pub enum Wait {
 impl Wait {
     fn op(self) -> &'static str {
         match self {
-            Wait::Want => "want",
+            Wait::Want | Wait::Next { .. } => "want",
             Wait::Drafts => "drafts",
             Wait::Draft => "draft",
             Wait::Submit => "submit",
         }
     }
 
-    fn answered_by(self, m: &HubRules) -> bool {
+    /// Part of a probe.
+    fn probe(self) -> bool {
+        matches!(self, Wait::Want | Wait::Next { .. })
+    }
+
+    /// Whether `m` answers a request of this kind for `of` (its chain).
+    fn answered_by(self, of: Option<&str>, m: &HubRules) -> bool {
         match (self, m) {
             (_, HubRules::Refused { op, .. }) => op == self.op(),
             // A probe asks from the genesis: the answer has no chain or
@@ -98,6 +167,13 @@ impl Wait {
             // the second chunk of a long page).
             (Wait::Want, HubRules::Rules { chain, items, .. }) => {
                 chain.is_none() || items.first().and_then(|i| peek_seq(&i.0)) == Some(0)
+            }
+            // Another chain's page, or one that does not start at `from`,
+            // is not the continuation.
+            (Wait::Next { from }, HubRules::Rules { chain, items, .. }) => {
+                chain.is_some()
+                    && chain.as_deref() == of
+                    && items.first().and_then(|i| peek_seq(&i.0)) == Some(from)
             }
             (Wait::Drafts, HubRules::Drafts { .. })
             | (Wait::Draft, HubRules::Draft { .. })
@@ -356,9 +432,68 @@ pub type Signer<'a> = &'a dyn Fn(&[u8]) -> Option<[u8; 64]>;
 
 struct Request {
     id: u64,
-    text: String,
+    /// The chain a [`Wait::Next`] continues.
+    chain: Option<String>,
+    /// The link message (`None`: it only waits, nothing goes out).
+    text: Option<String>,
     wait: Wait,
     tx: oneshot::Sender<HubRules>,
+}
+
+/// The most parked waits one probe holds: past it the probe fails.
+const PARKED_MAX: usize = PROBE_MAX_PAGES;
+
+/// The wait for the rest of a probe page short of the head, queued when
+/// the page was delivered (so a chunk right behind it is not lost before
+/// the probe asks for it). A chunk may answer a parked wait before the
+/// probe takes it: its receiver then holds that page, and the wait for
+/// the rest after it is parked too.
+struct Parked {
+    /// The request the page answered.
+    after: u64,
+    chain: String,
+    from: u64,
+    id: u64,
+    rx: oneshot::Receiver<HubRules>,
+}
+
+/// What a probe's wait got.
+enum Got {
+    Page(HubRules),
+    /// The request was dropped (a newer probe replaced it).
+    Gone,
+    Late,
+}
+
+async fn recv(rx: &mut oneshot::Receiver<HubRules>, d: Duration) -> Got {
+    match tokio::time::timeout(d, rx).await {
+        Ok(Ok(m)) => Got::Page(m),
+        Ok(Err(_)) => Got::Gone,
+        Err(_) => Got::Late,
+    }
+}
+
+/// The statement and bundle bytes of `items`.
+fn item_bytes(items: &[RulesItem]) -> usize {
+    items
+        .iter()
+        .map(|(s, b, _)| s.len() + b.as_ref().map_or(0, Vec::len))
+        .sum()
+}
+
+/// The (chain, next seq) a probe page short of the head continues at.
+fn continuation(m: &HubRules) -> Option<(String, u64)> {
+    let HubRules::Rules {
+        chain: Some(chain),
+        head: Some(head),
+        items,
+        ..
+    } = m
+    else {
+        return None;
+    };
+    let last = items.last().and_then(|i| peek_seq(&i.0))?;
+    (last < *head).then(|| (chain.clone(), last + 1))
 }
 
 #[derive(Default)]
@@ -376,6 +511,12 @@ struct Out {
     /// `rules_ack_ok` answer it.
     ack_given: bool,
     requests: Vec<Request>,
+    parked: Vec<Parked>,
+    /// More than [`PARKED_MAX`] waits were to be parked: the probe fails.
+    parked_over: bool,
+    /// Counts the probes: a probe whose generation is no longer current
+    /// was replaced.
+    gen: u64,
     /// The last `rules_refused` recorded: (op, reason).
     last_refused: Option<(String, String)>,
 }
@@ -388,6 +529,7 @@ pub struct Rules {
     probe: Mutex<Option<Probe>>,
     /// How long a CLI request waits for the hub, in ms.
     wait_ms: AtomicU64,
+    limits: Mutex<ProbeLimits>,
     next: AtomicU64,
     want_every: Duration,
     ack_every: Duration,
@@ -492,6 +634,7 @@ impl Rules {
             engine: tokio::sync::Mutex::new(None),
             probe: Mutex::default(),
             wait_ms: AtomicU64::new(REQUEST_WAIT.as_millis() as u64),
+            limits: Mutex::new(ProbeLimits::default()),
             next: AtomicU64::new(crate::activity::id_base()),
             want_every,
             ack_every,
@@ -632,21 +775,287 @@ impl Rules {
         );
     }
 
+    /// Test seam: a probe's caps.
+    #[doc(hidden)]
+    pub fn set_probe_limits(&self, l: ProbeLimits) {
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner()) = l;
+    }
+
+    fn request_wait(&self) -> Duration {
+        Duration::from_millis(self.wait_ms.load(Ordering::SeqCst))
+    }
+
+    /// Drops the requests whose callers gave up.
+    fn drop_closed(&self) {
+        self.lock().requests.retain(|r| !r.tx.is_closed());
+    }
+
     /// Queues `text` and waits for its answer: `None` when the hub did not
     /// answer in time (the request is dropped from the outbox).
     pub async fn ask(&self, text: String, wait: Wait) -> Option<HubRules> {
         let rx = self.request(text, wait);
-        let d = Duration::from_millis(self.wait_ms.load(Ordering::SeqCst));
-        let got = tokio::time::timeout(d, rx).await.ok().and_then(Result::ok);
+        let got = tokio::time::timeout(self.request_wait(), rx)
+            .await
+            .ok()
+            .and_then(Result::ok);
         if got.is_none() {
-            self.lock().requests.retain(|r| !r.tx.is_closed());
+            self.drop_closed();
         }
         got
     }
 
-    /// Keeps a probe's `rules` answer for `enable`.
-    pub(super) fn keep_probe(&self, p: Probe) {
+    /// Probes the account's chain with `text` (`rules_want{chain:null,
+    /// have:null}`) through to its head. The first page as any request; while
+    /// the pages end below the head, the next chunk is awaited
+    /// [`PROBE_QUIET`], then a `rules_want{chain, have: last}` asks for the
+    /// rest. Every further page must carry the first page's org, chain and
+    /// head and seqs contiguous from `last + 1`; a page of the chain that
+    /// does not start there is not the continuation (ignored). The caps
+    /// ([`PROBE_MAX_PAGES`], [`PROBE_MAX_WANTS`], [`PROBE_MAX_STATEMENTS`],
+    /// [`PROBE_MAX_BYTES`], [`PROBE_DEADLINE`]) and every mismatch fail the
+    /// probe. A `rules_refused{op:"want"}` at any point is the answer.
+    /// Also returns the probe's generation (see [`Rules::keep_probe`]).
+    pub async fn probe(&self, text: String) -> (u64, Probed) {
+        let (gen, cur, rx) = self.queue(None, Some(text), Wait::Want);
+        let got = self.probe_from(gen, cur, rx).await;
+        // The waits its pages parked end with it.
+        self.unpark(gen);
+        (gen, got)
+    }
+
+    async fn probe_from(
+        &self,
+        gen: u64,
+        mut cur: u64,
+        mut rx: oneshot::Receiver<HubRules>,
+    ) -> Probed {
+        let lim = *self.limits.lock().unwrap_or_else(|e| e.into_inner());
+        let end = Instant::now() + lim.deadline;
+        let left = || end.saturating_duration_since(Instant::now());
+        let late = || Probed::Late(format!("it took longer than {} s", lim.deadline.as_secs()));
+        let first = match recv(&mut rx, self.request_wait().min(left())).await {
+            Got::Page(m) => m,
+            Got::Gone => return Probed::Replaced,
+            Got::Late => {
+                drop(rx);
+                self.drop_closed();
+                return Probed::NoAnswer;
+            }
+        };
+        let Some((chain, mut from)) = continuation(&first) else {
+            return Probed::Answer(first);
+        };
+        let HubRules::Rules {
+            org, head, items, ..
+        } = first
+        else {
+            return Probed::Answer(first);
+        };
+        // A first page short of the head holds the chain from the genesis:
+        // seqs 0.. in order, or nothing after it can be trusted to follow.
+        if !items
+            .iter()
+            .enumerate()
+            .all(|(k, i)| peek_seq(&i.0) == Some(k as u64))
+        {
+            return Probed::Failed("the hub sent statements whose seqs are not contiguous".into());
+        }
+        let mut all = items;
+        let (mut pages, mut wants, mut bytes) = (1usize, 1usize, item_bytes(&all));
+        while head.is_some_and(|h| from <= h) {
+            let (id, mut rx) = match self.follow(gen, &chain, from, cur) {
+                Ok(f) => f,
+                Err(halt) => return halt,
+            };
+            cur = id;
+            let mut got = recv(&mut rx, lim.quiet.min(left())).await;
+            if matches!(got, Got::Late) {
+                if left().is_zero() || wants >= lim.wants {
+                    drop(rx);
+                    self.drop_closed();
+                    return if left().is_zero() {
+                        late()
+                    } else {
+                        Probed::Failed(format!(
+                            "the chain needs more than {} rules_want",
+                            lim.wants
+                        ))
+                    };
+                }
+                let Ok(t) = want_text(Some(&chain), Some(from - 1)) else {
+                    return Probed::Failed("cannot build rules_want".into());
+                };
+                // Under the state lock: a page delivered in between already
+                // answered the request (its receiver holds it).
+                match self.arm(gen, id, t) {
+                    Ok(Some(fresh)) => {
+                        cur = fresh;
+                        wants += 1;
+                    }
+                    Ok(None) => {}
+                    Err(halt) => return halt,
+                }
+                got = recv(&mut rx, self.request_wait().min(left())).await;
+            }
+            let m = match got {
+                Got::Page(m) => m,
+                Got::Gone => return Probed::Replaced,
+                Got::Late => {
+                    drop(rx);
+                    self.drop_closed();
+                    if left().is_zero() {
+                        return late();
+                    }
+                    return Probed::NoAnswer;
+                }
+            };
+            let HubRules::Rules {
+                org: o,
+                chain: c,
+                head: h,
+                items: page,
+            } = m
+            else {
+                // A `rules_refused{op:"want"}`.
+                return Probed::Answer(m);
+            };
+            if o != org || c.as_deref() != Some(chain.as_str()) || h != head {
+                return Probed::Failed("it moved while it was read; try again".into());
+            }
+            pages += 1;
+            if pages > lim.pages {
+                return Probed::Failed(format!("the chain takes more than {} pages", lim.pages));
+            }
+            let contiguous = page
+                .iter()
+                .enumerate()
+                .all(|(k, i)| peek_seq(&i.0) == Some(from + k as u64));
+            let past = from.saturating_add(page.len() as u64);
+            if page.is_empty() || !contiguous || head.is_some_and(|h| past > h.saturating_add(1)) {
+                return Probed::Failed(
+                    "the hub sent statements whose seqs are not contiguous".into(),
+                );
+            }
+            if all.len() + page.len() > lim.statements {
+                return Probed::Failed(format!(
+                    "the chain holds more than {} statements",
+                    lim.statements
+                ));
+            }
+            bytes += item_bytes(&page);
+            if bytes > lim.bytes {
+                return Probed::Failed(format!("the chain is larger than {} bytes", lim.bytes));
+            }
+            all.extend(page);
+            from = past;
+        }
+        Probed::Answer(HubRules::Rules {
+            org,
+            chain: Some(chain),
+            head,
+            items: all,
+        })
+    }
+
+    /// The wait for `chain`'s page from seq `from`, after the page request
+    /// `after` got: the one its delivery queued, else a new one. Wait-only:
+    /// nothing goes out until [`Rules::arm`]. `Err` ends probe `gen`: it
+    /// was replaced, or more chunks came than it may hold.
+    fn follow(
+        &self,
+        gen: u64,
+        chain: &str,
+        from: u64,
+        after: u64,
+    ) -> Result<(u64, oneshot::Receiver<HubRules>), Probed> {
+        let mut g = self.lock();
+        if g.gen != gen {
+            return Err(Probed::Replaced);
+        }
+        if g.parked_over {
+            return Err(Probed::Failed(format!(
+                "the chain takes more than {PARKED_MAX} pages"
+            )));
+        }
+        if let Some(i) = g
+            .parked
+            .iter()
+            .position(|p| p.after == after && p.chain == chain && p.from == from)
+        {
+            // The waits parked after it (chunks already behind) stay.
+            let p = g.parked.remove(i);
+            return Ok((p.id, p.rx));
+        }
+        // None continues `after`: the parked waits are stale.
+        let stale: Vec<u64> = g.parked.drain(..).map(|p| p.id).collect();
+        g.requests.retain(|r| !stale.contains(&r.id));
+        let (tx, rx) = oneshot::channel();
+        let id = self.next_id();
+        g.requests.retain(|r| !r.tx.is_closed());
+        g.requests.push(Request {
+            id,
+            chain: Some(chain.to_string()),
+            text: None,
+            wait: Wait::Next { from },
+            tx,
+        });
+        Ok((id, rx))
+    }
+
+    /// Gives the waiting request `id` of probe `gen` its link message,
+    /// under a fresh id (the link sends each id once per connection).
+    /// `Ok(None)` when it no longer waits: it was answered (its receiver
+    /// holds the answer) or dropped. `Err` when the probe was replaced.
+    fn arm(&self, gen: u64, id: u64, text: String) -> Result<Option<u64>, Probed> {
+        let fresh = self.next_id();
+        let mut g = self.lock();
+        if g.gen != gen {
+            return Err(Probed::Replaced);
+        }
+        let Some(r) = g
+            .requests
+            .iter_mut()
+            .find(|r| r.id == id && !r.tx.is_closed())
+        else {
+            return Ok(None);
+        };
+        r.text = Some(text);
+        r.id = fresh;
+        Ok(Some(fresh))
+    }
+
+    /// Drops the waits probe `gen` got parked (a probe that ends without
+    /// them); a newer probe's stay.
+    fn unpark(&self, gen: u64) {
+        let mut g = self.lock();
+        if g.gen != gen {
+            return;
+        }
+        let stale: Vec<u64> = g.parked.drain(..).map(|p| p.id).collect();
+        g.requests.retain(|r| !stale.contains(&r.id));
+        g.parked_over = false;
+    }
+
+    /// Keeps probe `gen`'s `rules` answer for `enable`; `false` (nothing
+    /// kept) when a newer probe replaced it.
+    pub(super) fn keep_probe(&self, gen: u64, p: Probe) -> bool {
+        let g = self.lock();
+        if g.gen != gen {
+            return false;
+        }
         *self.probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+        drop(g);
+        true
+    }
+
+    /// Drops the kept probe (probe `gen` failed or got no chain), unless a
+    /// newer probe replaced `gen`: what is kept is then the newer one's.
+    pub(super) fn drop_probe(&self, gen: u64) {
+        let g = self.lock();
+        if g.gen == gen {
+            *self.probe.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        drop(g);
     }
 
     /// The kept probe of `chain`, if fresh.
@@ -673,26 +1082,78 @@ impl Rules {
     /// replaces it. The text stays in the outbox until answered or until the
     /// receiver is dropped (the caller's timeout).
     pub fn request(&self, text: String, wait: Wait) -> oneshot::Receiver<HubRules> {
+        self.queue(None, Some(text), wait).2
+    }
+
+    /// [`Rules::request`] for `chain`'s [`Wait::Next`], or wait-only (no
+    /// `text`); also the probe generation and its id. A newer probe
+    /// replaces every wait of an older one (and its generation).
+    fn queue(
+        &self,
+        chain: Option<String>,
+        text: Option<String>,
+        wait: Wait,
+    ) -> (u64, u64, oneshot::Receiver<HubRules>) {
         let (tx, rx) = oneshot::channel();
         let id = self.next_id();
         let mut g = self.lock();
-        g.requests.retain(|r| r.wait != wait);
-        g.requests.push(Request { id, text, wait, tx });
-        rx
+        g.requests
+            .retain(|r| r.wait != wait && !(r.wait.probe() && wait.probe()));
+        if wait.probe() {
+            g.parked.clear();
+            g.parked_over = false;
+            g.gen = g.gen.wrapping_add(1);
+        }
+        g.requests.push(Request {
+            id,
+            chain,
+            text,
+            wait,
+            tx,
+        });
+        (g.gen, id, rx)
     }
 
-    /// Hands `m` to the request waiting for it; `true` when one was.
+    /// Hands `m` to the request waiting for it; `true` when one was. A
+    /// probe page short of the head queues the wait for its rest at once.
     fn deliver(&self, m: &HubRules) -> bool {
         let mut g = self.lock();
         let Some(i) = g
             .requests
             .iter()
-            .position(|r| r.wait.answered_by(m) && !r.tx.is_closed())
+            .position(|r| r.wait.answered_by(r.chain.as_deref(), m) && !r.tx.is_closed())
         else {
             return false;
         };
         let r = g.requests.remove(i);
-        r.tx.send(m.clone()).is_ok()
+        let probe = r.wait.probe();
+        if r.tx.send(m.clone()).is_err() {
+            return false;
+        }
+        if let Some((chain, from)) = continuation(m).filter(|_| probe) {
+            if g.parked.len() >= PARKED_MAX {
+                // Fail closed: the probe ends at its next follow.
+                g.parked_over = true;
+                return true;
+            }
+            let (tx, rx) = oneshot::channel();
+            let id = self.next_id();
+            g.requests.push(Request {
+                id,
+                chain: Some(chain.clone()),
+                text: None,
+                wait: Wait::Next { from },
+                tx,
+            });
+            g.parked.push(Parked {
+                after: r.id,
+                chain,
+                from,
+                id,
+                rx,
+            });
+        }
+        true
     }
 
     fn queue_want(&self) {
@@ -769,7 +1230,9 @@ impl Rules {
         g.requests.retain(|r| !r.tx.is_closed());
         if requests {
             for r in &g.requests {
-                v.push(json!({"id": r.id, "msg": r.text}));
+                if let Some(t) = &r.text {
+                    v.push(json!({"id": r.id, "msg": t}));
+                }
             }
         }
         Some(v)
@@ -1187,6 +1650,152 @@ mod tests {
         };
         assert!(r.deliver(&refused));
         assert_eq!(rx.try_recv().unwrap(), refused);
+    }
+
+    /// A `rules` page of `CHAIN` holding seqs `from..from + n`.
+    fn page_of(chain: &str, from: u64, n: u64, head: u64) -> HubRules {
+        HubRules::Rules {
+            org: "acct_x".into(),
+            chain: Some(chain.into()),
+            head: Some(head),
+            items: (from..from + n)
+                .map(|s| {
+                    let st = format!(r#"{{"statement":{{"seq":{s}}},"sigs":[]}}"#);
+                    (st.into_bytes(), None, None)
+                })
+                .collect(),
+        }
+    }
+
+    /// A wait-only follow-up sends nothing; arming it adds its want under a
+    /// fresh id. A page delivered before the arm is never lost: the arm
+    /// finds the request gone and the receiver holds the page.
+    #[tokio::test]
+    async fn probe_follow_up_arms_without_losing_a_page() {
+        let r = Rules::default();
+        let want = want_text(Some(CHAIN), Some(4)).unwrap();
+        let (id, mut rx) = r.follow(0, CHAIN, 5, 0).unwrap();
+        assert!(r.outbox(&[1; 32], MID, &sig, true).unwrap().is_empty());
+        // The page arrives before the arm.
+        let p = page_of(CHAIN, 5, 2, 6);
+        assert!(r.deliver(&p));
+        assert_eq!(r.arm(0, id, want.clone()), Ok(None));
+        assert_eq!(rx.try_recv().unwrap(), p);
+        assert!(r.outbox(&[1; 32], MID, &sig, true).unwrap().is_empty());
+        // Armed first: the want goes out under a fresh id, and only a page
+        // of the chain starting at `from` answers it.
+        let (id, mut rx) = r.follow(0, CHAIN, 7, 0).unwrap();
+        let fresh = r.arm(0, id, want.clone()).unwrap().unwrap();
+        assert_ne!(fresh, id);
+        let o = r.outbox(&[1; 32], MID, &sig, true).unwrap();
+        assert_eq!(ids(&o), [fresh]);
+        assert_eq!(o[0]["msg"], want);
+        let other = format!("sha256:{}", "cd".repeat(32));
+        assert!(!r.deliver(&page_of(&other, 7, 1, 7)));
+        assert!(!r.deliver(&page_of(CHAIN, 8, 1, 8)));
+        let p = page_of(CHAIN, 7, 1, 7);
+        assert!(r.deliver(&p));
+        assert_eq!(rx.try_recv().unwrap(), p);
+        assert!(r.outbox(&[1; 32], MID, &sig, true).unwrap().is_empty());
+    }
+
+    /// A probe page short of the head: the chunk right behind it is caught
+    /// before the probe asks for it.
+    #[tokio::test]
+    async fn probe_page_waits_for_its_next_chunk() {
+        let r = Rules::default();
+        let (gen, id0, mut rx0) = r.queue(None, Some(want_text(None, None).unwrap()), Wait::Want);
+        let a = page_of(CHAIN, 0, 10, 29);
+        let b = page_of(CHAIN, 10, 10, 29);
+        assert!(r.deliver(&a));
+        assert!(r.deliver(&b));
+        assert_eq!(rx0.try_recv().unwrap(), a);
+        let (id1, mut rx) = r.follow(gen, CHAIN, 10, id0).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), b);
+        // `b` ends below the head too: the wait for its rest is parked.
+        assert_eq!(r.lock().requests.len(), 1);
+        let (_, mut rx) = r.follow(gen, CHAIN, 20, id1).unwrap();
+        let c = page_of(CHAIN, 20, 10, 29);
+        assert!(r.deliver(&c));
+        assert_eq!(rx.try_recv().unwrap(), c);
+        assert!(r.lock().requests.is_empty());
+        assert!(r.lock().parked.is_empty());
+        // A failed probe drops the follow-ups its pages queued.
+        let (gen, _, _rx0) = r.queue(None, Some(want_text(None, None).unwrap()), Wait::Want);
+        assert!(r.deliver(&a));
+        assert!(r.deliver(&b));
+        assert_eq!(r.lock().parked.len(), 2);
+        assert_eq!(r.lock().requests.len(), 1);
+        r.unpark(gen);
+        assert!(r.lock().requests.is_empty());
+        assert!(r.lock().parked.is_empty());
+    }
+
+    /// More chunks than a probe may hold before it follows them: the
+    /// probe fails at its next follow.
+    #[tokio::test]
+    async fn probe_fails_past_the_parked_cap() {
+        let r = Rules::default();
+        let head = PARKED_MAX as u64 + 5;
+        let (gen, id0, _rx0) = r.queue(None, Some(want_text(None, None).unwrap()), Wait::Want);
+        for s in 0..=PARKED_MAX as u64 {
+            assert!(r.deliver(&page_of(CHAIN, s, 1, head)));
+        }
+        assert_eq!(r.lock().parked.len(), PARKED_MAX);
+        match r.follow(gen, CHAIN, 1, id0) {
+            Err(Probed::Failed(why)) => assert!(why.contains("pages"), "{why}"),
+            _ => panic!("the probe goes on past the cap"),
+        }
+        r.unpark(gen);
+        assert!(r.lock().requests.is_empty());
+        assert!(r.lock().parked.is_empty());
+    }
+
+    /// A probe a newer one replaced can neither take nor drop the newer
+    /// one's waits, nor keep or drop a probe answer.
+    #[tokio::test]
+    async fn probe_generation_guards_a_replaced_probe() {
+        let r = Rules::default();
+        let want = want_text(None, None).unwrap();
+        let a = page_of(CHAIN, 0, 10, 19);
+        let (g1, id1, _rx1) = r.queue(None, Some(want.clone()), Wait::Want);
+        assert!(r.deliver(&a));
+        let (g2, id2, mut rx2) = r.queue(None, Some(want.clone()), Wait::Want);
+        assert_ne!(g1, g2);
+        // The old probe's follow and arm say it was replaced; the newer
+        // probe's request stays as it was.
+        assert!(matches!(
+            r.follow(g1, CHAIN, 10, id1),
+            Err(Probed::Replaced)
+        ));
+        assert_eq!(r.arm(g1, id2, "x".into()), Err(Probed::Replaced));
+        {
+            let g = r.lock();
+            assert_eq!(g.requests.len(), 1);
+            assert_eq!(g.requests[0].id, id2);
+            assert_eq!(g.requests[0].text.as_deref(), Some(want.as_str()));
+        }
+        // The newer probe's parked wait outlives the old probe's unpark.
+        assert!(r.deliver(&a));
+        assert_eq!(rx2.try_recv().unwrap(), a);
+        r.unpark(g1);
+        assert_eq!(r.lock().parked.len(), 1);
+        assert!(r.follow(g2, CHAIN, 10, id2).is_ok());
+        // Only the current probe keeps or drops the probe answer.
+        let p = Probe {
+            org: "acct_x".into(),
+            chain: Some(CHAIN.into()),
+            head: Some(19),
+            items: Vec::new(),
+            at: Instant::now(),
+        };
+        assert!(!r.keep_probe(g1, p.clone()));
+        assert!(r.probe_of(CHAIN).is_none());
+        assert!(r.keep_probe(g2, p));
+        r.drop_probe(g1);
+        assert!(r.probe_of(CHAIN).is_some());
+        r.drop_probe(g2);
+        assert!(r.probe_of(CHAIN).is_none());
     }
 
     #[test]
