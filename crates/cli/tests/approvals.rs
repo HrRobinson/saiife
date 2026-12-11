@@ -2027,7 +2027,9 @@ fn interrupted_command_approval_revokes_its_grant() {
             std::time::SystemTime::now(),
         )
         .unwrap();
-    let key = saiife_daemon::grants::unhex(r.grant_key.as_deref().unwrap()).unwrap();
+    let call = saiife_daemon::grants::unhex(r.grant_key.as_deref().unwrap()).unwrap();
+    // The grant is kept in its slot: the request's folder and session.
+    let key = saiife_daemon::grants::slot_key(&call, &r.project, r.session.as_deref());
     w.ctx
         .grants
         .insert(

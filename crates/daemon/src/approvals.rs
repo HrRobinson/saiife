@@ -611,7 +611,8 @@ pub fn record_for(
 }
 
 /// Whether pending request `r` is the one `new` would create (decision 8):
-/// a command by its `grant_key`; a connector or MCP request by everything
+/// a command by its `grant_key`, folder (`project`) and session, as its
+/// grant is kept in that slot; a connector or MCP request by everything
 /// its approver is shown (service, operation, capability, params, body
 /// display and SHA-256, amount, headers, environment, project and
 /// session), and only when both displays are faithful (masking changed
@@ -624,7 +625,12 @@ fn same_request(r: &Request, new: &NewRequest) -> bool {
         return false;
     }
     match new.kind {
-        ApprovalType::Command => new.grant_key.is_some() && r.grant_key == new.grant_key,
+        ApprovalType::Command => {
+            new.grant_key.is_some()
+                && r.grant_key == new.grant_key
+                && r.project == new.project
+                && r.session == new.session
+        }
         ApprovalType::Connector | ApprovalType::Mcp => {
             r.display_faithful
                 && new.send.faithful

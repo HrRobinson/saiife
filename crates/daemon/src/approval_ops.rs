@@ -377,7 +377,8 @@ pub async fn handle(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         OP_APPROVAL_SHOW => show(ctx, &conn.peer, req).await,
         OP_APPROVAL_DECIDE => decide(ctx, conn, req).await,
         OP_GRANT_CONSUME => {
-            // The grant's key and scope, as `grant_consume` computes them.
+            // The grant's call key (not its slot) and scope, as
+            // `grant_consume` computes them: the co-signer checks the call.
             let used = call_fields(&req).ok().map(|f| crate::hooks::UsedGrant {
                 key: crate::grants::hex(&f.key(&conn.peer)),
                 project: f.key_project,
@@ -1581,7 +1582,8 @@ async fn grant_consume(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> (Value,
             None,
         );
     }
-    let key = f.key(peer);
+    // The grant's slot: this call in this folder and session.
+    let key = crate::grants::slot_key(&f.key(peer), &f.project, f.session.as_deref());
     let c = Arc::clone(ctx);
     let used = tokio::task::spawn_blocking(move || c.grants.consume(&key, now()))
         .await
@@ -1856,13 +1858,27 @@ async fn personal_command_class(ctx: &Arc<Ctx>, peer: &PeerCred) -> Option<&'sta
 /// on the approve screen: any program running as the user could approve.
 pub const WORKFLOW_AID: &str = "workflow aid, not a boundary";
 
+/// The grant slot of command request `r`: its call key (`grant_key`)
+/// bound to its folder (`project`, the cwd) and session
+/// (`grants::slot_key`). The only way the daemon finds a request's grant
+/// (keep, revoke). `None` when the request has no valid grant key: no
+/// grant (fail closed).
+fn slot_of(r: &ApprovalRequest) -> Option<[u8; 32]> {
+    let call = r.grant_key.as_deref().and_then(crate::grants::unhex)?;
+    Some(crate::grants::slot_key(
+        &call,
+        &r.project,
+        r.session.as_deref(),
+    ))
+}
+
 /// Keep the grant of approved command request `r` for `[approval]
 /// grant_ttl`, then move it to `sent` (its record says so). A grant that
 /// cannot be kept is `send_failed` (`grants_unavailable`); one kept while
 /// lockdown came on is revoked and `send_failed` (`lockdown`, see
 /// [`revoke_if_locked_down`]). `Err`: the code to answer and why.
 async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), (ErrorCode, String)> {
-    let Some(key) = r.grant_key.as_deref().and_then(crate::grants::unhex) else {
+    let Some(key) = slot_of(r) else {
         let why = "the request has no valid grant key";
         fail(ctx, r, "grant_invalid", why).await;
         return Err((ErrorCode::Internal, why.into()));
@@ -1899,8 +1915,8 @@ async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), (ErrorCode, St
     }
 }
 
-/// After the grant `key` of `r` is kept, lockdown is checked again: one
-/// that came on since [`apply_decision`] checked (and possibly after it
+/// After the grant of `r` is kept in its slot `key` ([`slot_of`]),
+/// lockdown is checked again: one that came on since [`apply_decision`] checked (and possibly after it
 /// dropped every grant) revokes it, and `r` fails with rule `lockdown`.
 /// Lockdown drops grants after its flag is set, and this runs after the
 /// grant is in, so no grant outlives a lockdown either way. A revocation
@@ -2446,7 +2462,7 @@ pub fn reconcile_interrupted(ctx: &Ctx) -> Vec<Record> {
         // A command's grant may or may not have been kept: revoke it, so
         // the command needs a new approval.
         if r.kind == ApprovalType::Command {
-            if let Some(key) = r.grant_key.as_deref().and_then(crate::grants::unhex) {
+            if let Some(key) = slot_of(&r) {
                 if let Err(e) = ctx.grants.revoke(&key) {
                     eprintln!(
                         "saiife: warning: cannot save the revoked grant of #{}: {e}",
@@ -4619,5 +4635,155 @@ pub(crate) mod touch_tests {
         assert_eq!(v["ok"], false, "{v}");
         assert_eq!(v["error"], "lockdown", "{v}");
         assert!(approval_records(&w, rid, "grant_used").is_empty());
+    }
+
+    /// [`command_args`] with the record's cwd and session given (the key's
+    /// project root stays `/w`).
+    fn command_args_at(cwd: &str, session: Option<&str>) -> Value {
+        let mut v = command_args();
+        v["rec"]["project"] = cwd.into();
+        if let Some(s) = session {
+            v["rec"]["session"] = s.into();
+        }
+        v
+    }
+
+    async fn create_at(w: &World, cwd: &str, session: Option<&str>) -> u64 {
+        let v = op(
+            &w.ctx,
+            OWN,
+            OP_APPROVAL_CREATE,
+            command_args_at(cwd, session),
+        )
+        .await;
+        assert_eq!(v["ok"], true, "{v}");
+        v["request"].as_u64().unwrap()
+    }
+
+    async fn consume_at(w: &World, cwd: &str, session: Option<&str>) -> Value {
+        let v = op(&w.ctx, OWN, OP_GRANT_CONSUME, command_args_at(cwd, session)).await;
+        assert_eq!(v["ok"], true, "{v}");
+        v
+    }
+
+    /// The call key of [`command_args`] for `OWN`.
+    fn call_key() -> [u8; 32] {
+        use sha2::Digest;
+        let cmd = "git push --force origin main";
+        let raw: [u8; 32] = sha2::Sha256::digest(cmd.as_bytes()).into();
+        crate::grants::grant_key(OWN, "claude", "/w", "Bash", cmd, &raw)
+    }
+
+    /// A grant is good only in the folder it was asked in: the same call
+    /// from the project root (inside the same scope) finds nothing, and
+    /// leaves the grant for its own folder.
+    #[tokio::test]
+    async fn grant_is_bound_to_cwd() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_at(&w, "/w/sub", None).await;
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(v["ok"], true, "{v}");
+        let v = consume_at(&w, "/w", None).await;
+        assert_eq!(v["granted"], false, "{v}");
+        assert_eq!(w.ctx.grants.len(), 1);
+        let v = consume_at(&w, "/w/sub", None).await;
+        assert_eq!(v["granted"], true, "{v}");
+        assert_eq!(v["approval"], rid, "{v}");
+    }
+
+    /// A grant is good only in the Claude session it was asked in: another
+    /// session, or none, finds nothing; its own session uses it once.
+    #[tokio::test]
+    async fn grant_is_bound_to_session() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_at(&w, "/w/sub", Some("s1")).await;
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(v["ok"], true, "{v}");
+        let v = consume_at(&w, "/w/sub", Some("s2")).await;
+        assert_eq!(v["granted"], false, "{v}");
+        let v = consume_at(&w, "/w/sub", None).await;
+        assert_eq!(v["granted"], false, "{v}");
+        assert_eq!(w.ctx.grants.len(), 1);
+        let v = consume_at(&w, "/w/sub", Some("s1")).await;
+        assert_eq!(v["granted"], true, "{v}");
+        assert_eq!(v["approval"], rid, "{v}");
+        let v = consume_at(&w, "/w/sub", Some("s1")).await;
+        assert_eq!(v["granted"], false, "{v}");
+    }
+
+    /// [`grant_kept_during_lockdown_is_revoked`] for a request with a
+    /// session: the slot the grant was kept in is the one revoked.
+    #[tokio::test]
+    async fn lockdown_revokes_the_slot() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_at(&w, "/w/sub", Some("s1")).await;
+        let r = w
+            .ctx
+            .approvals
+            .as_ref()
+            .unwrap()
+            .transition_by(
+                rid,
+                &[State::Pending],
+                State::Approved,
+                Some((OWN, None)),
+                None,
+                SystemTime::now(),
+            )
+            .unwrap();
+        lock_down(&w.ctx, saiife_broker::pipeline::LockScope::Connectors);
+        let (code, why) = grant(&w.ctx, &r).await.unwrap_err();
+        assert_eq!(code, ErrorCode::Lockdown, "{why}");
+        assert!(w.ctx.grants.is_empty());
+        assert_eq!(state(&w, rid), State::SendFailed);
+        w.ctx.lockdown.set(None).unwrap();
+        let v = consume_at(&w, "/w/sub", Some("s1")).await;
+        assert_eq!(v["granted"], false, "{v}");
+    }
+
+    /// At start, the grant of an interrupted command request is revoked in
+    /// its slot (cwd and session): the same call finds nothing.
+    #[tokio::test]
+    async fn interrupted_command_grant_slot_is_revoked() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_at(&w, "/w/sub", Some("s1")).await;
+        w.ctx
+            .approvals
+            .as_ref()
+            .unwrap()
+            .transition_by(
+                rid,
+                &[State::Pending],
+                State::Approved,
+                Some((OWN, None)),
+                None,
+                SystemTime::now(),
+            )
+            .unwrap();
+        let slot = crate::grants::slot_key(&call_key(), "/w/sub", Some("s1"));
+        w.ctx
+            .grants
+            .insert(slot, rid, SystemTime::now() + Duration::from_secs(600))
+            .unwrap();
+        let recs = reconcile_interrupted(&w.ctx);
+        assert_eq!(recs.len(), 1);
+        assert!(w.ctx.grants.is_empty());
+        let v = consume_at(&w, "/w/sub", Some("s1")).await;
+        assert_eq!(v["granted"], false, "{v}");
+    }
+
+    /// A pending command request is reused only for the same call from the
+    /// same folder and session; another session or folder makes a new one.
+    #[tokio::test]
+    async fn dedup_is_per_cwd_and_session() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_at(&w, "/w/sub", Some("s1")).await;
+        let other_session = create_at(&w, "/w/sub", Some("s2")).await;
+        assert_ne!(other_session, rid);
+        let no_session = create_at(&w, "/w/sub", None).await;
+        assert_ne!(no_session, rid);
+        let other_cwd = create_at(&w, "/w", Some("s1")).await;
+        assert_ne!(other_cwd, rid);
+        assert_eq!(create_at(&w, "/w/sub", Some("s1")).await, rid);
     }
 }
