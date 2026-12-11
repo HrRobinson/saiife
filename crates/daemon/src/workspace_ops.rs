@@ -2641,4 +2641,97 @@ mod tests {
         assert_eq!(c["error"], "forbidden", "{c}");
         assert_eq!(b["ok"], true);
     }
+
+    // ------------------------- marker seeding only for a missing file (1b)
+
+    /// The personal broker of alice with its touch store, marker and
+    /// Workspace on disk under `state`, the marker seeded as start does: a
+    /// daemon (re)start on that state.
+    fn personal_on(state: &std::path::Path) -> Fx {
+        let mut f = pfx();
+        let c = Arc::get_mut(&mut f.ctx).unwrap();
+        let touch = crate::touch::TouchState::open(state).0;
+        let (ws, warning) = crate::workspace::Workspace::open(crate::workspace::dir_in(state));
+        assert!(warning.is_none(), "{warning:?}");
+        let (marker, _) =
+            crate::touch_required::Marker::open(crate::touch_required::path_in(state));
+        crate::touch_required::seed(&marker, &touch, &ws, c.directory.as_ref(), (ALICE, "alice"));
+        c.touch = Arc::new(touch);
+        c.workspace = Arc::new(ws);
+        c.touch_required = Arc::new(marker);
+        f
+    }
+
+    /// alice paired a device and revoked it, on `state`.
+    async fn paired_and_revoked(state: &std::path::Path) {
+        let f = personal_on(state);
+        let d = first_pair(&f).await;
+        revoke_as_alice(&f, &d).await;
+        assert!(f.ctx.touch_required.is_set(ALICE));
+    }
+
+    /// Host recovery: alice's entry removed from the kept file holds
+    /// across a restart, though her revoked device is still on record.
+    #[tokio::test]
+    async fn uid_removed_from_the_file_stays_unmarked_after_restart() {
+        let s = tempfile::tempdir().unwrap();
+        paired_and_revoked(s.path()).await;
+        let p = crate::touch_required::path_in(s.path());
+        std::fs::write(&p, br#"{"v":1,"uids":[]}"#).unwrap();
+        let f = personal_on(s.path());
+        assert!(f.ctx.touch_required.closed().is_none());
+        assert!(!f.ctx.touch_required.is_set(ALICE));
+        assert_eq!(
+            f.ctx.workspace.devices()[0].state,
+            saiife_wire::device::DeviceState::Revoked
+        );
+        // The first pairing after recovery is touch-free again.
+        let (b, _) = offer(&f, ALICE).await;
+        let t = pair_touch(&f, ALICE, &b).await;
+        assert_eq!(t["needed"], false, "{t}");
+        let c = accept_with(&f, ALICE, &b, None).await;
+        assert_eq!(c["ok"], true, "{c}");
+    }
+
+    /// A deleted file is seeded again at start from the devices (revoked
+    /// ones too) and the credentials.
+    #[tokio::test]
+    async fn deleted_file_is_seeded_again() {
+        let s = tempfile::tempdir().unwrap();
+        paired_and_revoked(s.path()).await;
+        let p = crate::touch_required::path_in(s.path());
+        std::fs::remove_file(&p).unwrap();
+        let f = personal_on(s.path());
+        assert!(f.ctx.touch_required.is_set(ALICE));
+        assert!(!f.ctx.touch_required.is_set(BOB));
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("1000"), "written at start: {text}");
+        // From a credential alone, too.
+        std::fs::remove_file(&p).unwrap();
+        f.ctx
+            .touch
+            .add(
+                saiife_touch::soft::SoftAuthenticator::new_es256().credential(
+                    saiife_touch::LOCAL_RP_ID,
+                    BOB,
+                    "key",
+                ),
+            )
+            .unwrap();
+        let f = personal_on(s.path());
+        assert!(f.ctx.touch_required.is_set(BOB));
+    }
+
+    /// A corrupt file is set for everyone at start and not seeded over.
+    #[tokio::test]
+    async fn corrupt_file_is_not_seeded_over() {
+        let s = tempfile::tempdir().unwrap();
+        paired_and_revoked(s.path()).await;
+        let p = crate::touch_required::path_in(s.path());
+        std::fs::write(&p, b"{broken").unwrap();
+        let f = personal_on(s.path());
+        assert!(f.ctx.touch_required.is_set(ALICE));
+        assert!(f.ctx.touch_required.is_set(MALLORY));
+        assert_eq!(std::fs::read(&p).unwrap(), b"{broken");
+    }
 }

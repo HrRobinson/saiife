@@ -12,16 +12,18 @@
 //! `<state>/state/touch_required.json` (0600, written atomically) holds
 //! `{"v": 1, "uids": [...]}`. A file that cannot be read, is corrupt, or
 //! sits in an unsafe directory counts as set for every uid (fail closed),
-//! as does a seeding that failed at start. The daemon seeds it at every
-//! start with every uid that has a touch credential and every owner of a
-//! Workspace device, revoked ones included.
+//! as does a seeding that failed at start; such a file is never written
+//! over (it must be fixed or deleted on the host). When the file does not
+//! exist (the first start with this marker, or a deleted file), the daemon
+//! seeds it at start, before it serves: every uid that has a touch
+//! credential and every owner of a Workspace device, revoked ones
+//! included. An existing file is the record and is not seeded again.
 //!
-//! Host recovery (no IPC op clears it). With the daemon stopped, a user
-//! with host access (root for the locked daemon) deletes the uid's entry
-//! from this file, or the file itself. Because start seeds the mark again
-//! from credentials and devices, that uid's touch credentials (`touch
-//! remove`) and its entries in the Workspace devices file (revoked ones
-//! too) must go as well.
+//! Host recovery (no IPC op clears it): with the daemon stopped, the host
+//! user (root for the locked daemon) removes the uid from `uids` and keeps
+//! the file. That holds across restarts, whatever credentials or revoked
+//! devices remain. Deleting the file does not clear anything: the next
+//! start seeds it again.
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -47,6 +49,8 @@ struct State {
     uids: BTreeSet<u32>,
     /// Why the marker counts as set for everyone (fail closed).
     closed: Option<String>,
+    /// The file did not exist at open: [`seed`] fills and writes it.
+    missing: bool,
 }
 
 pub struct Marker {
@@ -59,15 +63,19 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Marker {
-    /// No file (tests that never restart).
+    /// No file (tests that never restart); [`seed`] fills it.
     pub fn memory() -> Marker {
         Marker {
             path: None,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                missing: true,
+                ..State::default()
+            }),
         }
     }
 
-    /// Reads the file. A missing file means no uid is marked. Anything else
+    /// Reads the file. A missing file means no uid is marked (until [`seed`]
+    /// fills it). Anything else
     /// that is not a valid marker counts as set for everyone, and the second
     /// value says why (for the start record).
     pub fn open(path: PathBuf) -> (Marker, Option<String>) {
@@ -75,11 +83,19 @@ impl Marker {
             .map_err(|e| format!("touch-required dir unsafe: {e}"))
             .and_then(|()| read(&path).map_err(|e| format!("touch-required file unreadable: {e}")));
         let (state, why) = match read {
-            Ok(uids) => (State { uids, closed: None }, None),
+            Ok(found) => (
+                State {
+                    missing: found.is_none(),
+                    uids: found.unwrap_or_default(),
+                    closed: None,
+                },
+                None,
+            ),
             Err(why) => (
                 State {
                     uids: BTreeSet::new(),
                     closed: Some(why.clone()),
+                    missing: false,
                 },
                 Some(why),
             ),
@@ -126,21 +142,28 @@ impl Marker {
         }
         let mut next = s.uids.clone();
         next.extend(uids);
-        if next == s.uids {
+        if next == s.uids && !s.missing {
             return Ok(());
         }
         if let Some(p) = &self.path {
             write(p, &next)?;
         }
         s.uids = next;
+        s.missing = false;
         Ok(())
+    }
+
+    /// Whether the file did not exist yet (seeding still to do).
+    fn missing(&self) -> bool {
+        lock(&self.state).missing
     }
 }
 
-fn read(path: &Path) -> io::Result<BTreeSet<u32>> {
+/// The marked uids; `None` when there is no file.
+fn read(path: &Path) -> io::Result<Option<BTreeSet<u32>>> {
     let f = match crate::vault::open_regular(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let mut b = Vec::new();
@@ -156,7 +179,7 @@ fn read(path: &Path) -> io::Result<BTreeSet<u32>> {
             format!("unknown version {}", f.v),
         ));
     }
-    Ok(f.uids)
+    Ok(Some(f.uids))
 }
 
 fn write(file: &Path, uids: &BTreeSet<u32>) -> io::Result<()> {
@@ -186,11 +209,13 @@ fn write(file: &Path, uids: &BTreeSet<u32>) -> io::Result<()> {
     crate::fsx::sync_dir(dir)
 }
 
-/// Seeds `marker` at start: every uid with a touch credential and every
-/// owner of a Workspace device (revoked ones included). An unreadable touch
-/// store or devices file, an owner name that cannot be resolved, or a
-/// failed write makes the marker set for everyone. Gives the reason then,
-/// for the warning and the start record.
+/// At start. When the marker file did not exist, seeds and writes it:
+/// every uid with a touch credential and every owner of a Workspace device
+/// (revoked ones included). An existing file is kept as it is (host
+/// recovery removes a uid there), and a broken one stays set for everyone.
+/// An unreadable touch store or devices file, an owner name that cannot be
+/// resolved while seeding, or a failed write makes the marker set for
+/// everyone. Gives the reason then, for the warning and the start record.
 pub fn seed(
     marker: &Marker,
     touch: &crate::touch::TouchState,
@@ -205,8 +230,12 @@ pub fn seed(
     if workspace.locked() {
         why.push("the Workspace devices cannot be read".into());
     }
-    let mut uids: BTreeSet<u32> = touch.all().iter().map(|c| c.owner_uid).collect();
-    for d in workspace.devices() {
+    let seeding = marker.missing();
+    let mut uids: BTreeSet<u32> = BTreeSet::new();
+    if seeding {
+        uids.extend(touch.all().iter().map(|c| c.owner_uid));
+    }
+    for d in workspace.devices().into_iter().filter(|_| seeding) {
         if d.owner_user == own.1 && !own.1.is_empty() {
             uids.insert(own.0);
             continue;
@@ -221,8 +250,10 @@ pub fn seed(
             )),
         }
     }
-    if let Err(e) = marker.set_all(uids) {
-        why.push(format!("cannot save the touch-required marker: {e}"));
+    if seeding {
+        if let Err(e) = marker.set_all(uids) {
+            why.push(format!("cannot save the touch-required marker: {e}"));
+        }
     }
     if let Some(c) = marker.closed() {
         why.push(c);
