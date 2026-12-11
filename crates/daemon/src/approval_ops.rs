@@ -587,19 +587,24 @@ pub(crate) fn effective_class(ctx: &Ctx, r: &ApprovalRequest) -> Option<TouchCla
 /// The touch class a REMOTE approval of `r` needs (the phone app or the
 /// browser Workspace). A connector request: its [`effective_class`], else
 /// [`TouchClass::Ask`] for a plain `ask`, so a remote approval always has
-/// a verified touch. A command or MCP request: its `effective_class`
-/// raised to at least `ask`, so a remote approval always needs user
-/// verification (a class that already needs it stays); one with no class
-/// gets none (it is not approved remotely). Local decisions and views keep
-/// `effective_class`: a local `saiife approvals approve` of a plain ask
-/// needs no touch.
+/// a verified touch. An MCP request: its `effective_class` raised to at
+/// least `ask`, so a remote approval always needs user verification (a
+/// class that already needs it stays); one with no class gets none (it is
+/// not approved remotely), in every mode. A command request in personal
+/// mode: the same, but one with no class gets `ask` too, never none, so
+/// the attested phone app can approve it with user verification. In any
+/// other mode a command request with no class gets none, as before. Local
+/// decisions and views keep `effective_class`: a local `saiife approvals
+/// approve` of a plain ask needs no touch.
 pub(crate) fn remote_class(ctx: &Ctx, r: &ApprovalRequest) -> Option<TouchClass> {
     let effective = effective_class(ctx, r);
+    let at_least_ask = |c| TouchClass::stronger(Some(c), Some(TouchClass::Ask)).unwrap_or(c);
     match r.kind {
         ApprovalType::Connector => effective.or(Some(TouchClass::Ask)),
-        ApprovalType::Command | ApprovalType::Mcp => {
-            effective.map(|c| TouchClass::stronger(Some(c), Some(TouchClass::Ask)).unwrap_or(c))
+        ApprovalType::Command if ctx.mode == crate::ops::Mode::Personal => {
+            Some(TouchClass::stronger(effective, Some(TouchClass::Ask)).unwrap_or(TouchClass::Ask))
         }
+        ApprovalType::Command | ApprovalType::Mcp => effective.map(at_least_ask),
     }
 }
 
@@ -3908,9 +3913,10 @@ pub(crate) mod touch_tests {
         let marked = ask(&w, "b", "objects:write").await;
         let m = w.ctx.approvals.as_ref().unwrap().get(marked).unwrap();
         assert_eq!(remote_class(&w.ctx, &m), Some(C::Deploy));
-        // Commands and MCP calls are not connector asks: no fallback.
+        // MCP calls are not connector asks: no fallback. A personal command
+        // with no class is `ask` (1B, intended change); never weaker.
         r.kind = ApprovalType::Command;
-        assert_eq!(remote_class(&w.ctx, &r), None);
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
         r.kind = ApprovalType::Mcp;
         assert_eq!(remote_class(&w.ctx, &r), None);
     }
@@ -4295,7 +4301,50 @@ pub(crate) mod touch_tests {
         assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
         r.touch_class = Some("deploy".into());
         assert_eq!(remote_class(&w.ctx, &r), Some(C::Deploy));
+        // Intended change (1B, personal mode): no stored class is `ask`, no
+        // longer none, so the attested phone app can approve it with UV.
         r.touch_class = None;
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
+    }
+
+    /// A personal command request that carries no class is remotely
+    /// approvable, with user verification: class `ask`, never none.
+    #[tokio::test]
+    async fn remote_class_of_a_command_without_class_is_ask() {
+        use saiife_touch::TouchClass as C;
+        let w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let mut r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        r.touch_class = None;
+        assert_eq!(effective_class(&w.ctx, &r), None);
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
+    }
+
+    /// Locked mode is unchanged: a command with no class is not remotely
+    /// approvable; one with a stored class still needs at least `ask`.
+    #[tokio::test]
+    async fn remote_class_of_a_locked_command_without_class_stays_none() {
+        use saiife_touch::TouchClass as C;
+        let mut w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let mut r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        Arc::get_mut(&mut w.ctx).unwrap().mode = crate::ops::Mode::Locked;
+        r.touch_class = None;
+        assert_eq!(remote_class(&w.ctx, &r), None);
+        r.touch_class = Some("egress:external".into());
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
+    }
+
+    /// An MCP request with no class stays none, in every mode.
+    #[tokio::test]
+    async fn remote_class_of_mcp_without_class_stays_none() {
+        let mut w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let mut r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        r.kind = ApprovalType::Mcp;
+        r.touch_class = None;
+        assert_eq!(remote_class(&w.ctx, &r), None);
+        Arc::get_mut(&mut w.ctx).unwrap().mode = crate::ops::Mode::Locked;
         assert_eq!(remote_class(&w.ctx, &r), None);
     }
 
