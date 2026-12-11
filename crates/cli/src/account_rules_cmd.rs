@@ -701,6 +701,17 @@ mod cmd {
         Ok((chain, v))
     }
 
+    /// Refused unless the verified chain (head `seq`) reaches the hub's
+    /// head: this saiife `doing` (e.g. "pins only") from the latest only.
+    fn at_head(p: &Probed, seq: u64, doing: &str) -> Result<(), Stop> {
+        match p.head.filter(|h| *h != seq) {
+            None => Ok(()),
+            Some(h) => Err(refused(format!(
+                "the hub sent the chain up to version {seq} of {h}; this saiife {doing} the latest"
+            ))),
+        }
+    }
+
     /// Whether two verified probes end at the same head of the same chain.
     fn same_head(a: &Head, b: &Head) -> bool {
         a.org_id == b.org_id && a.hash == b.hash
@@ -1075,6 +1086,7 @@ mod cmd {
         let p = probe(t)?;
         let (chain, v) = verified(&p)?;
         let head = &v.chain.head;
+        at_head(&p, head.statement.seq, "pins only")?;
         let new_text = set_account_rules(
             &text,
             &chain,
@@ -1127,7 +1139,9 @@ mod cmd {
         // The prompt may have waited long: probe again right before anything
         // changes, so the daemon holds a fresh probe and the hub still serves
         // the head the fingerprint was checked on (else nothing changes).
-        let (chain_now, v_now) = verified(&probe(t)?)?;
+        let p_now = probe(t)?;
+        let (chain_now, v_now) = verified(&p_now)?;
+        at_head(&p_now, v_now.chain.head.statement.seq, "pins only")?;
         if chain_now != chain || !same_head(&v_now.chain.head, head) {
             return Err(refused(
                 "the hub's rules chain moved while you confirmed; nothing was changed: run the command again",
@@ -1438,12 +1452,7 @@ mod cmd {
         let (chain, v) = verified(&p)?;
         let head = v.chain.head;
         let seq = head.statement.seq;
-        if p.head.is_some_and(|h| h != seq) {
-            return Err(refused(format!(
-                "the hub sent the chain up to version {seq} of {}; this saiife signs only from the latest",
-                p.head.unwrap_or(seq)
-            )));
-        }
+        at_head(&p, seq, "signs only from")?;
         if let Some(b) = base_seq.filter(|b| *b != seq) {
             return Err(refused(format!(
                 "the draft was made on version {b}, the chain is at version {seq}: rebase your draft"
@@ -1535,6 +1544,28 @@ mod cmd {
             let mut short_doc = doc.as_ref().to_vec();
             short_doc.pop();
             assert!(recovery_of(&short_doc, &rng).is_err());
+        }
+
+        /// `enable`, `repin` and `sign` work only from the hub's head.
+        #[test]
+        fn account_rules_probe_must_reach_the_head() {
+            let p = |head| Probed {
+                org: String::new(),
+                chain: None,
+                head,
+                items: Vec::new(),
+            };
+            assert!(at_head(&p(Some(5)), 5, "pins").is_ok());
+            assert!(at_head(&p(None), 5, "pins").is_ok());
+            match at_head(&p(Some(5)), 3, "pins only") {
+                Err(Stop::Refused(m)) => {
+                    assert_eq!(
+                        m,
+                        ["the hub sent the chain up to version 3 of 5; this saiife pins only the latest"]
+                    );
+                }
+                _ => panic!("not refused"),
+            }
         }
 
         #[test]

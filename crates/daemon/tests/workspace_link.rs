@@ -7111,6 +7111,231 @@ async fn account_rules_probe_times_out_cleanly() {
     assert_eq!(a["error"], "bad_request", "{a}");
 }
 
+// ---- probes longer than one page ----
+
+use saiife_daemon::account_rules::service::{ProbeLimits, PROBE_MAX_WANTS};
+
+/// Probe follow-ups wait `d` for a chunk before they send a want.
+fn probe_quiet(w: &World, d: Duration) {
+    w.ctx.account_rules.set_probe_limits(ProbeLimits {
+        quiet: d,
+        ..ProbeLimits::default()
+    });
+}
+
+/// `a`'s chain grown to `n` statements (the genesis `g` first), as page
+/// items.
+fn grow(a: &mut Acct, g: PageItem, n: usize) -> Vec<PageItem> {
+    let mut v = vec![g];
+    while v.len() < n {
+        v.push(a.next(None));
+    }
+    v
+}
+
+/// `rules_want{chain, have}` of `a`'s chain.
+fn want_from(a: &Acct, have: u64) -> Value {
+    json!({"t": "rules_want", "chain": a.chain, "have": have})
+}
+
+/// Runs `probe` while the hub answers each `rules_want` that reaches the
+/// outbox (once per id) with the messages `hub` returns for it, back to
+/// back. Returns the answer and the wants that went out, in order.
+async fn probe_paged(
+    w: &World,
+    link: &mut Link,
+    mut hub: impl FnMut(&Value) -> Vec<String>,
+) -> (Value, Vec<Value>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let done = AtomicBool::new(false);
+    let mut wants = Vec::new();
+    let ctl = async {
+        let a = control(w, OP_ACCOUNT_RULES_PROBE, json!({})).await;
+        done.store(true, Ordering::SeqCst);
+        a
+    };
+    let sim = async {
+        let mut seen = std::collections::HashSet::new();
+        while !done.load(Ordering::SeqCst) {
+            for (id, m) in rules_out(link, &[11u8; 32]).await {
+                if m["t"] == "rules_want" && seen.insert(id) {
+                    wants.push(m.clone());
+                    for text in hub(&m) {
+                        hub_says(link, &text).await;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let (a, ()) = tokio::join!(ctl, sim);
+    (a, wants)
+}
+
+/// A chain longer than a hub page: the probe asks on from the last seq it
+/// holds and answers the whole chain up to the head; a page that does not
+/// start right after it is not the continuation (ignored). `enable` pins
+/// the head.
+#[tokio::test]
+async fn account_rules_probe_pages_to_the_head() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let items = grow(&mut a, g, 70);
+    probe_quiet(&w, Duration::from_millis(50));
+    let (first, next) = (probe_want(), want_from(&a, 63));
+    let (p, wants) = probe_paged(&w, &mut link, |m| {
+        if *m == first {
+            vec![a.page(&items[..64], 69)]
+        } else if *m == next {
+            vec![a.page(&items[66..], 69), a.page(&items[64..], 69)]
+        } else {
+            Vec::new()
+        }
+    })
+    .await;
+    assert_eq!(p["ok"], true, "{p}");
+    assert_eq!((&p["t"], &p["head"]), (&json!("rules"), &json!(69)));
+    assert_eq!(p["statements"].as_array().unwrap().len(), 70);
+    assert_eq!(wants, [probe_want(), want_from(&a, 63)]);
+    write_config(&w, &a.chain, &a.head.hash(), "signed");
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["head"], 69, "{r}");
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    assert_eq!(store.chain.as_ref().unwrap().head.statement.seq, 69);
+}
+
+/// A page the link split in chunks: the probe takes the next chunk
+/// without another want.
+#[tokio::test]
+async fn account_rules_probe_takes_chunked_continuation() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let items = grow(&mut a, g, 20);
+    let first = probe_want();
+    let (p, wants) = probe_paged(&w, &mut link, |m| {
+        if *m == first {
+            vec![a.page(&items[..10], 19), a.page(&items[10..], 19)]
+        } else {
+            Vec::new()
+        }
+    })
+    .await;
+    assert_eq!(p["ok"], true, "{p}");
+    assert_eq!(p["head"], 19, "{p}");
+    assert_eq!(p["statements"].as_array().unwrap().len(), 20);
+    assert_eq!(wants, [probe_want()]);
+}
+
+/// A continuation with another head: the probe fails and keeps nothing.
+#[tokio::test]
+async fn account_rules_probe_refuses_a_moved_head() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let items = grow(&mut a, g, 21);
+    let first = probe_want();
+    let (p, _) = probe_paged(&w, &mut link, |m| {
+        if *m == first {
+            vec![a.page(&items[..10], 19), a.page(&items[10..], 20)]
+        } else {
+            Vec::new()
+        }
+    })
+    .await;
+    refused_with(&p, "unavailable", "moved");
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "probe first");
+}
+
+/// A continuation whose seqs have a gap: the probe fails and keeps
+/// nothing.
+#[tokio::test]
+async fn account_rules_probe_refuses_non_contiguous_page() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let items = grow(&mut a, g, 20);
+    let mut gap = vec![items[10].clone()];
+    gap.extend_from_slice(&items[12..]);
+    let first = probe_want();
+    let (p, _) = probe_paged(&w, &mut link, |m| {
+        if *m == first {
+            vec![a.page(&items[..10], 19), a.page(&gap, 19)]
+        } else {
+            Vec::new()
+        }
+    })
+    .await;
+    refused_with(&p, "unavailable", "contiguous");
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "probe first");
+}
+
+/// `enable` pins only a probe whose last statement is the hub's head.
+#[tokio::test]
+async fn account_rules_enable_needs_the_probe_at_the_head() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let items = grow(&mut a, g, 2);
+    probe(&w, &mut link, &a.page(&items, 0)).await;
+    write_config(&w, &a.chain, &a.head.hash(), "signed");
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "up to seq 1 of 0");
+    assert!(!rules_dir(&w).join("chain.json").exists());
+    assert!(!w.ctx.account_rules.enabled());
+}
+
+/// One statement per page: the probe stops once its wants are spent.
+#[tokio::test]
+async fn account_rules_probe_stops_at_the_caps() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let n = PROBE_MAX_WANTS + 2;
+    let items = grow(&mut a, g, n);
+    let head = n as u64 - 1;
+    probe_quiet(&w, Duration::from_millis(20));
+    let first = probe_want();
+    let (p, wants) = probe_paged(&w, &mut link, |m| {
+        if *m == first {
+            return vec![a.page(&items[..1], head)];
+        }
+        let have = m["have"].as_u64().unwrap() as usize;
+        vec![a.page(&items[have + 1..have + 2], head)]
+    })
+    .await;
+    refused_with(&p, "unavailable", "rules_want");
+    assert_eq!(wants.len(), PROBE_MAX_WANTS, "{wants:?}");
+    assert_eq!(
+        wants.last(),
+        Some(&want_from(&a, PROBE_MAX_WANTS as u64 - 2))
+    );
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "probe first");
+}
+
+/// The hub refuses a follow-up want: the probe answers that refusal and
+/// keeps nothing.
+#[tokio::test]
+async fn account_rules_probe_refused_want_mid_way() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let items = grow(&mut a, g, 20);
+    probe_quiet(&w, Duration::from_millis(20));
+    let (first, next) = (probe_want(), want_from(&a, 9));
+    let refused =
+        json!({"t": "rules_refused", "op": "want", "reason": "rate_limited", "head": null});
+    let (p, wants) = probe_paged(&w, &mut link, |m| {
+        if *m == first {
+            vec![a.page(&items[..10], 19)]
+        } else if *m == next {
+            vec![refused.to_string()]
+        } else {
+            Vec::new()
+        }
+    })
+    .await;
+    assert_eq!(p["ok"], true, "{p}");
+    assert_eq!(
+        (&p["t"], &p["reason"]),
+        (&json!("rules_refused"), &json!("rate_limited"))
+    );
+    assert_eq!(wants, [probe_want(), want_from(&a, 9)]);
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "probe first");
+}
+
 /// The hub's answer to a CLI request comes back as is (`t` names it).
 #[tokio::test]
 async fn account_rules_drafts_and_submit_return_the_hub_answer() {

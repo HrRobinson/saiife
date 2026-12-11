@@ -6,7 +6,9 @@
 //! - `probe`, `drafts`, `draft`, `submit` queue a link message
 //!   ([`Rules::ask`](super::Rules::ask)) and answer the hub's reply as JSON,
 //!   or `unavailable` ("try again") when none came in time. Nothing is
-//!   applied from them; a probe's `rules` answer is kept for `enable`.
+//!   applied from them. A probe reads the chain through to the hub's head
+//!   ([`Rules::probe`](super::Rules::probe)): only that whole answer is kept
+//!   for `enable`; a probe that fails or gets no chain keeps none.
 //! - `enable {chain, fingerprint}` pins the probed chain: every statement
 //!   from the genesis must verify (signatures, thresholds and kinds checked
 //!   at each statement's own `issued_at`: the acceptance window is for live
@@ -33,7 +35,9 @@
 //!   the grant and apply again.
 
 use super::engine::{self, Input, Outcome, Step};
-use super::service::{apply_write, compile_failed, step_record, Engine, Loader, Probe, Wait};
+use super::service::{
+    apply_write, compile_failed, step_record, Engine, Loader, Probe, Probed, Wait,
+};
 use super::store::{clear_dir, Accepted, Ack, State, Store};
 use crate::ops::{Ctx, Mode, VERSION};
 use crate::touch::{unix_now, IssueKey};
@@ -246,9 +250,25 @@ async fn probe(ctx: &Arc<Ctx>, id: u64) -> Value {
     let Ok(text) = want_text(None, None) else {
         return err(id, ErrorCode::Internal, "cannot build rules_want");
     };
-    let Some(m) = ctx.account_rules.ask(text, Wait::Want).await else {
-        return no_answer(id);
+    let m = match ctx.account_rules.probe(text).await {
+        Probed::Answer(m) => m,
+        Probed::NoAnswer => {
+            ctx.account_rules.drop_probe();
+            return no_answer(id);
+        }
+        Probed::Failed(why) => {
+            // Fail closed: no part of a chain serves an `enable`.
+            ctx.account_rules.drop_probe();
+            return err(
+                id,
+                ErrorCode::Unavailable,
+                &format!("the hub's rules chain could not be read whole: {why}"),
+            );
+        }
     };
+    if !matches!(m, HubRules::Rules { .. }) {
+        ctx.account_rules.drop_probe();
+    }
     if let HubRules::Rules {
         org,
         chain,
@@ -496,6 +516,17 @@ async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
     };
     let head = v.chain.head.clone();
     let v_recoveries = v.recoveries.clone();
+    // Only a probe through to the hub's head pins (the probe keeps no
+    // other; checked again here).
+    if let Some(h) = probe.head.filter(|h| *h != head.statement.seq) {
+        return bad(
+            id,
+            &format!(
+                "enable refused: the probe holds the chain up to seq {} of {h}: probe again",
+                head.statement.seq
+            ),
+        );
+    }
     if cfg.head != head.hash {
         return bad(
             id,
