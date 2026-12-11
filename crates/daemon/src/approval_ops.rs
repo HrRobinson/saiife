@@ -872,6 +872,10 @@ enum DecideErr {
 /// `approval` record (with the touch evidence and `workspace`, when
 /// given), failing an approval that is not on record, and then sending
 /// (connector, MCP) or keeping the grant (command). Returns the state name.
+///
+/// No approval comes out of a lockdown (either scope): an approval under
+/// it is refused (`lockdown`) before the state moves, so the request stays
+/// pending; a rejection still goes through.
 async fn apply_decision(
     ctx: &Arc<Ctx>,
     rid: u64,
@@ -881,6 +885,17 @@ async fn apply_decision(
     evidence: Option<&TouchEvidence>,
     workspace: Option<Value>,
 ) -> Result<&'static str, DecideErr> {
+    if approve {
+        if let Some(l) = ctx.lockdown.get() {
+            return Err(DecideErr::Other(
+                ErrorCode::Lockdown,
+                format!(
+                    "request #{rid} cannot be approved: {}",
+                    crate::lockdown::message(&l)
+                ),
+            ));
+        }
+    }
     let to = if approve {
         State::Approved
     } else {
@@ -943,11 +958,20 @@ async fn apply_decision(
     } else if approve {
         // A command: the grant is kept before the answer, so the command
         // can run as soon as the approver is told.
-        if let Err(why) = grant(ctx, &r).await {
-            return Err(DecideErr::Other(
-                ErrorCode::Internal,
-                format!("request #{rid} is approved, but its grant could not be kept: {why}"),
-            ));
+        match grant(ctx, &r).await {
+            Ok(()) => {}
+            Err((ErrorCode::Lockdown, why)) => {
+                return Err(DecideErr::Other(
+                    ErrorCode::Lockdown,
+                    format!("request #{rid} is approved, but lockdown came on: {why}"),
+                ))
+            }
+            Err((code, why)) => {
+                return Err(DecideErr::Other(
+                    code,
+                    format!("request #{rid} is approved, but its grant could not be kept: {why}"),
+                ))
+            }
         }
     }
     Ok(action)
@@ -1257,6 +1281,7 @@ pub(crate) async fn decide_remote(
             match code {
                 ErrorCode::Unrecorded => "unrecorded",
                 ErrorCode::Internal => "internal",
+                ErrorCode::Lockdown => "lockdown",
                 _ => "invalid",
             },
             m,
@@ -1513,6 +1538,13 @@ fn locked_down(ctx: &Ctx, id: u64) -> Option<Value> {
         .map(|l| err(id, ErrorCode::Lockdown, &crate::lockdown::message(&l)))
 }
 
+/// Any lockdown, `all` or `connectors`, answers `lockdown`.
+fn locked_down_any(ctx: &Ctx, id: u64) -> Option<Value> {
+    ctx.lockdown
+        .get()
+        .map(|l| err(id, ErrorCode::Lockdown, &crate::lockdown::message(&l)))
+}
+
 /// `grant.consume {rec}`: use up the caller's grant for this exact call.
 /// `{granted: true, approval}` once; `{granted: false}` when there is
 /// none (or it lapsed). A failure to save the use is an error: the call
@@ -1523,7 +1555,8 @@ async fn grant_consume(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> (Value,
         Ok(f) => f,
         Err(v) => return (v, None),
     };
-    if let Some(v) = locked_down(ctx, id) {
+    // Any lockdown (`connectors` too): no grant is used while it is on.
+    if let Some(v) = locked_down_any(ctx, id) {
         return (v, None);
     }
     if !project_ok(&f) {
@@ -1545,6 +1578,11 @@ async fn grant_consume(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> (Value,
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
     let mut m = Map::new();
+    // Lockdown came on during the use: the grant is spent, the call is
+    // still refused.
+    if let (Ok(Some(_)), Some(v)) = (&used, locked_down_any(ctx, id)) {
+        return (v, None);
+    }
     let granted = match used {
         Ok(Some(approval)) => {
             // The use is on record before the call is allowed.
@@ -1809,12 +1847,14 @@ pub const WORKFLOW_AID: &str = "workflow aid, not a boundary";
 
 /// Keep the grant of approved command request `r` for `[approval]
 /// grant_ttl`, then move it to `sent` (its record says so). A grant that
-/// cannot be kept is `send_failed` (`grants_unavailable`).
-async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), String> {
+/// cannot be kept is `send_failed` (`grants_unavailable`); one kept while
+/// lockdown came on is revoked and `send_failed` (`lockdown`, see
+/// [`revoke_if_locked_down`]). `Err`: the code to answer and why.
+async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), (ErrorCode, String)> {
     let Some(key) = r.grant_key.as_deref().and_then(crate::grants::unhex) else {
         let why = "the request has no valid grant key";
         fail(ctx, r, "grant_invalid", why).await;
-        return Err(why.into());
+        return Err((ErrorCode::Internal, why.into()));
     };
     let ttl = ctx
         .policy()
@@ -1828,6 +1868,7 @@ async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), String> {
         .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
     match kept {
         Ok(()) => {
+            revoke_if_locked_down(ctx, r, key).await?;
             let none = Detail {
                 rule: None,
                 reason: None,
@@ -1842,9 +1883,40 @@ async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), String> {
         Err(e) => {
             let why = format!("the grant could not be saved: {e}");
             fail(ctx, r, "grants_unavailable", &why).await;
-            Err(why)
+            Err((ErrorCode::Internal, why))
         }
     }
+}
+
+/// After the grant `key` of `r` is kept, lockdown is checked again: one
+/// that came on since [`apply_decision`] checked (and possibly after it
+/// dropped every grant) revokes it, and `r` fails with rule `lockdown`.
+/// Lockdown drops grants after its flag is set, and this runs after the
+/// grant is in, so no grant outlives a lockdown either way. A revocation
+/// that cannot be saved is gone from memory all the same.
+async fn revoke_if_locked_down(
+    ctx: &Arc<Ctx>,
+    r: &ApprovalRequest,
+    key: [u8; 32],
+) -> Result<(), (ErrorCode, String)> {
+    let Some(l) = ctx.lockdown.get() else {
+        return Ok(());
+    };
+    let c = Arc::clone(ctx);
+    let revoked = match tokio::task::spawn_blocking(move || c.grants.revoke(&key)).await {
+        Ok(r) => r,
+        // The blocking task did not finish: revoke here (fail closed).
+        Err(_) => ctx.grants.revoke(&key),
+    };
+    if let Err(e) = revoked {
+        eprintln!(
+            "saiife: warning: the grant of approval #{} is revoked, but that could not be saved: {e}",
+            r.id
+        );
+    }
+    let why = crate::lockdown::message(&l);
+    fail(ctx, r, "lockdown", &why).await;
+    Err((ErrorCode::Lockdown, why))
 }
 
 // ------------------------------------------------------------ send
@@ -4115,23 +4187,26 @@ pub(crate) mod touch_tests {
     /// `approval.create` by `OWN` for `git push --force origin main` in
     /// `/w/sub` (project root `/w`), as the developer hook sends it.
     async fn create_command(w: &World) -> u64 {
-        use sha2::Digest;
-        let cmd = "git push --force origin main";
-        let raw: [u8; 32] = sha2::Sha256::digest(cmd.as_bytes()).into();
-        let v = op(
-            &w.ctx,
-            OWN,
-            OP_APPROVAL_CREATE,
-            json!({
-                "rec": {"agent": "claude", "project": "/w/sub", "tool": "Bash",
-                        "input": cmd, "pack": "core.git", "rule_id": "force-push"},
-                "raw_sha256": crate::grants::hex(&raw),
-                "project": "/w",
-            }),
-        )
-        .await;
+        let v = op(&w.ctx, OWN, OP_APPROVAL_CREATE, command_args()).await;
         assert_eq!(v["ok"], true, "{v}");
         v["request"].as_u64().unwrap()
+    }
+
+    /// The hook's arguments for `git push --force origin main` in `/w/sub`
+    /// (`approval.create` and `grant.consume` take the same).
+    fn command_args() -> Value {
+        command_args_for("git push --force origin main")
+    }
+
+    fn command_args_for(cmd: &str) -> Value {
+        use sha2::Digest;
+        let raw: [u8; 32] = sha2::Sha256::digest(cmd.as_bytes()).into();
+        json!({
+            "rec": {"agent": "claude", "project": "/w/sub", "tool": "Bash",
+                    "input": cmd, "pack": "core.git", "rule_id": "force-push"},
+            "raw_sha256": crate::grants::hex(&raw),
+            "project": "/w",
+        })
     }
 
     /// First-run phase 2: with a key enrolled, a personal command request
@@ -4300,5 +4375,188 @@ pub(crate) mod touch_tests {
             .await
             .unwrap();
         assert_eq!(a["state"], "rejected", "{a}");
+    }
+
+    // ------------------------------------------------ lockdown (Fix 0, item 4)
+
+    fn lock_down(ctx: &Ctx, scope: saiife_broker::pipeline::LockScope) {
+        ctx.lockdown
+            .set(Some(saiife_broker::pipeline::Lockdown {
+                scope,
+                reason: "test".into(),
+                by_uid: OWN,
+                since: "t".into(),
+            }))
+            .unwrap();
+    }
+
+    const SCOPES: [saiife_broker::pipeline::LockScope; 2] = [
+        saiife_broker::pipeline::LockScope::All,
+        saiife_broker::pipeline::LockScope::Connectors,
+    ];
+
+    async fn consume(w: &World) -> Value {
+        op(&w.ctx, OWN, OP_GRANT_CONSUME, command_args()).await
+    }
+
+    /// Under any lockdown no approval goes through, locally or from the
+    /// Workspace: `lockdown`, the request stays pending, no grant is kept,
+    /// nothing is recorded approved. A rejection still works.
+    #[tokio::test]
+    async fn no_approval_under_lockdown() {
+        for scope in SCOPES {
+            let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+            let rid = create_command(&w).await;
+            // Another command: another request.
+            let v = op(
+                &w.ctx,
+                OWN,
+                OP_APPROVAL_CREATE,
+                command_args_for("git push --force origin dev"),
+            )
+            .await;
+            let other = v["request"].as_u64().unwrap();
+            assert_ne!(other, rid);
+            lock_down(&w.ctx, scope);
+            let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+            assert_eq!(v["ok"], false, "{scope:?}: {v}");
+            assert_eq!(v["error"], "lockdown", "{scope:?}: {v}");
+            assert_eq!(state(&w, rid), State::Pending, "{scope:?}");
+            assert!(w.ctx.grants.is_empty(), "{scope:?}");
+            assert!(approval_records(&w, rid, "approved").is_empty());
+            let e = decide_remote(
+                &w.ctx,
+                OWN,
+                "agent",
+                rid,
+                true,
+                None,
+                Some(evidence("app", true)),
+                &device(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e.rule, "lockdown", "{scope:?}: {e:?}");
+            assert_eq!(e.code, ErrorCode::Lockdown, "{scope:?}");
+            assert_eq!(state(&w, rid), State::Pending, "{scope:?}");
+            assert!(w.ctx.grants.is_empty(), "{scope:?}");
+            assert!(approval_records(&w, rid, "approved").is_empty());
+            // Rejections still work, locally and remotely.
+            let v = decide_with(&w.ctx, OWN, rid, "reject", None).await;
+            assert_eq!(v["state"], "rejected", "{scope:?}: {v}");
+            let a = decide_remote(&w.ctx, OWN, "agent", other, false, None, None, &device())
+                .await
+                .unwrap();
+            assert_eq!(a["state"], "rejected", "{scope:?}: {a}");
+        }
+    }
+
+    /// Turning lockdown on drops every grant: after it is off again the
+    /// approved command needs approval again.
+    #[tokio::test]
+    async fn lockdown_on_drops_grants() {
+        for scope in ["all", "connectors"] {
+            let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+            let rid = create_command(&w).await;
+            let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(w.ctx.grants.len(), 1);
+            let v = op(
+                &w.ctx,
+                OWN,
+                saiife_ipc::msg::OP_LOCKDOWN_SET,
+                json!({"on": true, "scope": scope}),
+            )
+            .await;
+            assert_eq!(v["ok"], true, "{scope}: {v}");
+            assert!(w.ctx.grants.is_empty(), "{scope}");
+            let v = op(
+                &w.ctx,
+                OWN,
+                saiife_ipc::msg::OP_LOCKDOWN_SET,
+                json!({"on": false}),
+            )
+            .await;
+            assert_eq!(v["ok"], true, "{scope}: {v}");
+            assert!(w.ctx.lockdown.get().is_none());
+            let v = consume(&w).await;
+            assert_eq!(v["ok"], true, "{scope}: {v}");
+            assert_eq!(v["granted"], false, "{scope}: {v}");
+        }
+    }
+
+    /// Widening `connectors` to `all` drops grants kept meanwhile too.
+    #[tokio::test]
+    async fn widening_lockdown_drops_grants() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        lock_down(&w.ctx, saiife_broker::pipeline::LockScope::Connectors);
+        let key = crate::grants::grant_key(OWN, "a", "/w", "Bash", "x", &[0; 32]);
+        w.ctx
+            .grants
+            .insert(key, 1, SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        let v = op(
+            &w.ctx,
+            OWN,
+            saiife_ipc::msg::OP_LOCKDOWN_SET,
+            json!({"on": true, "scope": "all"}),
+        )
+        .await;
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(w.ctx.grants.is_empty());
+    }
+
+    /// A lockdown that comes on between the approval's check and the grant
+    /// being kept: the re-check after keeping it revokes the grant and the
+    /// request fails (`lockdown`), never `sent`.
+    #[tokio::test]
+    async fn grant_kept_during_lockdown_is_revoked() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_command(&w).await;
+        // The decision's transition, past the lockdown check.
+        let r = w
+            .ctx
+            .approvals
+            .as_ref()
+            .unwrap()
+            .transition_by(
+                rid,
+                &[State::Pending],
+                State::Approved,
+                Some((OWN, None)),
+                None,
+                SystemTime::now(),
+            )
+            .unwrap();
+        lock_down(&w.ctx, saiife_broker::pipeline::LockScope::Connectors);
+        let (code, why) = grant(&w.ctx, &r).await.unwrap_err();
+        assert_eq!(code, ErrorCode::Lockdown, "{why}");
+        assert!(w.ctx.grants.is_empty());
+        assert_eq!(state(&w, rid), State::SendFailed);
+        let failed = approval_records(&w, rid, "send_failed");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["rule"], "lockdown", "{}", failed[0]);
+        assert!(approval_records(&w, rid, "sent").is_empty());
+        // Even with lockdown off again, the command needs a new approval.
+        w.ctx.lockdown.set(None).unwrap();
+        let v = consume(&w).await;
+        assert_eq!(v["granted"], false, "{v}");
+    }
+
+    /// `grant.consume` refuses under a `connectors` lockdown too (and
+    /// leaves the grant unused).
+    #[tokio::test]
+    async fn grant_consume_refuses_under_connectors_lockdown() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_command(&w).await;
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(v["ok"], true, "{v}");
+        // Straight into the flag, as no grant must be usable even if one
+        // survived the drop.
+        lock_down(&w.ctx, saiife_broker::pipeline::LockScope::Connectors);
+        let v = consume(&w).await;
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["error"], "lockdown", "{v}");
+        assert!(approval_records(&w, rid, "grant_used").is_empty());
     }
 }

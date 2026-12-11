@@ -519,8 +519,9 @@ pub enum ErrorCode {
     UpstreamFailed,
     /// The change was made, but its audit record could not be written.
     Unrecorded,
-    /// Lockdown (scope `all`) is on: the hook's record was written and the
-    /// call is denied; `message` says why.
+    /// Lockdown is on: a hook call under scope `all` (its record was
+    /// written and the call is denied), or a grant use or an approval
+    /// under either scope; `message` says why.
     Lockdown,
 }
 

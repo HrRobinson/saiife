@@ -218,6 +218,15 @@ impl Grants {
         self.save(&cur)
     }
 
+    /// Drop every grant (lockdown coming on). `Err`: the empty set could
+    /// not be saved; memory is emptied all the same, so no grant is usable
+    /// while the daemon runs.
+    pub fn clear(&self) -> io::Result<()> {
+        let mut cur = lock(&self.cur);
+        cur.clear();
+        self.save(&cur)
+    }
+
     /// How many `consume` calls were made since start.
     pub fn consume_count(&self) -> u64 {
         self.consumes.load(Ordering::Relaxed)
@@ -393,6 +402,38 @@ mod tests {
         g.revoke(&key(UID, CMD)).unwrap();
         assert!(g.is_empty());
         assert!(Grants::open(p, t0()).0.is_empty());
+    }
+
+    #[test]
+    fn clear_drops_every_grant() {
+        let d = crate::fsx::TestDir::new();
+        let p = path_in(d.path());
+        let (g, _) = Grants::open(p.clone(), t0());
+        g.insert(key(UID, CMD), 42, t0() + ttl()).unwrap();
+        g.insert(key(UID, "git push -f"), 43, t0() + ttl()).unwrap();
+        g.clear().unwrap();
+        assert!(g.is_empty());
+        assert_eq!(g.consume(&key(UID, CMD), t0()).unwrap(), None);
+        assert_eq!(g.consume(&key(UID, "git push -f"), t0()).unwrap(), None);
+        // The file is empty too: a restart brings none back.
+        assert!(Grants::open(p, t0()).0.is_empty());
+    }
+
+    /// A clear that cannot be saved still empties memory: no grant stays
+    /// usable while the daemon runs.
+    #[test]
+    fn failed_clear_still_empties_memory() {
+        let d = crate::fsx::TestDir::new();
+        let p = path_in(d.path());
+        let (g, _) = Grants::open(p.clone(), t0());
+        g.insert(key(UID, CMD), 42, t0() + ttl()).unwrap();
+        // A directory where the staged file goes: the save fails.
+        let staged = p.parent().unwrap().join(format!(".{FILE_NAME}.tmp"));
+        std::fs::create_dir(&staged).unwrap();
+        let r = g.clear();
+        assert!(r.is_err(), "the save must fail");
+        assert!(g.is_empty());
+        assert_eq!(g.consume(&key(UID, CMD), t0()).unwrap(), None);
     }
 
     #[test]
