@@ -1025,13 +1025,25 @@ async fn act(
                 }
                 _ => Vec::new(),
             };
-            Ok(json!({
+            let mut who = json!({
                 "device_id": v.device_id,
                 "label": label,
                 "owner_user": v.owner_user,
                 "passkeys": passkeys,
                 "touch_key": touch_key,
-            }))
+            });
+            // The touch instance the phone binds a signed action to. An
+            // unreadable touch store has only a random one: not named.
+            if !ctx.touch.is_unreadable() {
+                let id: String = ctx
+                    .touch
+                    .instance_id()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                who["touch_instance"] = json!(id);
+            }
+            Ok(who)
         }
         a::BOX_OVERVIEW => {
             only(args, &[])?;

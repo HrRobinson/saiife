@@ -171,6 +171,13 @@ pub struct Request {
     /// existed and for an unmarked one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touch_class: Option<String>,
+    /// The tool a command request is for (`Bash`), as the hook named it.
+    /// Absent in a request stored before it existed and for a connector one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// The machine's name the command request was asked on. Same absence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// Base64 of the sealed exact request.
     pub request_sealed: Option<String>,
     pub state: State,
@@ -208,6 +215,10 @@ pub struct NewRequest {
     pub ask_rule: Option<String>,
     /// [`Request::touch_class`].
     pub touch_class: Option<String>,
+    /// [`Request::tool`].
+    pub tool: Option<String>,
+    /// [`Request::host`].
+    pub host: Option<String>,
     /// The send's display fields ([`Request::body_display`] ...); empty
     /// (`Default`) for a command request.
     pub send: SendDisplay,
@@ -484,11 +495,17 @@ pub fn action_record(
                 ("input", &r.input),
                 ("scope", &r.scope),
                 ("ask_rule", &r.ask_rule),
+                ("tool", &r.tool),
+                ("host", &r.host),
             ];
             for (k, v) in opt {
                 if let Some(v) = v {
                     f.insert(k.into(), v.clone());
                 }
+            }
+            // The agent is always stored; never the session.
+            if !r.agent.is_empty() {
+                f.insert("agent".into(), r.agent.clone());
             }
             // The input is the exact command (its hash is checked when the
             // request is made) and every field is whole (M4: an allowlist).
@@ -957,6 +974,8 @@ impl Store {
             target: req.send.target,
             display_faithful: req.send.faithful,
             touch_class: req.touch_class,
+            tool: req.tool,
+            host: req.host,
             request_sealed: sealed.map(|s| b64().encode(s)),
             state: State::Pending,
             decided_by: None,
@@ -1406,6 +1425,7 @@ mod tests {
             ("input", "git push --force"),
             ("scope", "/p"),
             ("ask_rule", "core.git/push-force"),
+            ("agent", "claude"),
             ("shown", "all"),
         ]
         .into_iter()
@@ -1590,6 +1610,100 @@ mod tests {
         );
     }
 
+    fn command_with_tool_json() -> serde_json::Value {
+        let mut v = command_json();
+        v["tool"] = "Bash".into();
+        v["host"] = "laptop".into();
+        v["session"] = "s-1".into();
+        v
+    }
+
+    #[test]
+    fn command_record_carries_tool_agent_and_host() {
+        let r = from_json(command_with_tool_json());
+        assert!(r.session.is_some());
+        let a = rec(&r);
+        let want: BTreeMap<String, String> = [
+            ("type", "command"),
+            ("project", "/p"),
+            ("input", "git push --force"),
+            ("scope", "/p"),
+            ("ask_rule", "core.git/push-force"),
+            ("tool", "Bash"),
+            ("agent", "claude"),
+            ("host", "laptop"),
+            ("shown", "all"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(a.fields, want);
+        assert!(!a.fields.contains_key("session"));
+    }
+
+    #[test]
+    fn old_command_request_has_no_tool_or_host() {
+        let r = from_json(command_json());
+        assert_eq!((r.tool.as_deref(), r.host.as_deref()), (None, None));
+        let f = rec(&r).fields;
+        assert!(!f.contains_key("tool") && !f.contains_key("host"));
+    }
+
+    /// The remote command vector
+    /// (`crates/wire/tests/vectors/remote-command-v1.json`) is what this
+    /// daemon builds for a command request approved remotely, byte for byte.
+    #[test]
+    fn action_record_matches_the_remote_command_vector() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../wire/tests/vectors/remote-command-v1.json"
+        ))
+        .unwrap();
+        for (entry, host) in [
+            ("approval_command", "laptop"),
+            ("approval_command_unsignable_host", "b\u{fc}ro"),
+        ] {
+            let mut j = command_json();
+            j["id"] = 11.into();
+            j["project"] = "/home/dev/shop/api".into();
+            j["input"] = "git push --force origin main".into();
+            j["scope"] = "/home/dev/shop".into();
+            j["ask_rule"] = "core.git/force-push".into();
+            j["tool"] = "Bash".into();
+            j["host"] = host.into();
+            j["session"] = "s-1".into();
+            let r = from_json(j);
+            let rec = action_record(
+                &r,
+                saiife_touch::TouchClass::Ask,
+                std::array::from_fn(|i| i as u8),
+                [0xb7; 32],
+                1_800_000_000,
+            );
+            let e = &v[entry];
+            assert_eq!(
+                e["canonical"].as_str().unwrap(),
+                rec.canonical_action(),
+                "{entry}"
+            );
+            assert_eq!(e["app_signable"], rec.signable(), "{entry}");
+            assert_eq!(
+                e["signed_action"],
+                serde_json::to_value(rec.signed_action()).unwrap(),
+                "{entry}"
+            );
+            assert_eq!(
+                e["challenge_hex"].as_str().unwrap(),
+                crate::grants::hex(&saiife_touch::challenge(&rec)),
+                "{entry}"
+            );
+            assert_eq!(
+                e["short_code"].as_str().unwrap(),
+                saiife_touch::short_code(&saiife_touch::challenge(&rec)),
+                "{entry}"
+            );
+        }
+    }
+
     #[test]
     fn action_record_tracks_the_request() {
         use saiife_touch::challenge;
@@ -1654,6 +1768,8 @@ mod tests {
             scope: None,
             ask_rule: None,
             touch_class: None,
+            tool: None,
+            host: None,
             send: SendDisplay::default(),
         }
     }

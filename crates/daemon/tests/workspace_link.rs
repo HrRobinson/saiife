@@ -542,7 +542,8 @@ async fn reads_are_not_recorded() {
     let who = send(&w, &mut link, &d, "workspace.whoami", json!({})).await;
     assert_eq!(
         who["result"],
-        json!({"device_id": d.device_id(), "label": "phone", "owner_user": ME, "passkeys": [], "touch_key": null})
+        json!({"device_id": d.device_id(), "label": "phone", "owner_user": ME, "passkeys": [], "touch_key": null,
+            "touch_instance": hex16(&w.ctx.touch.instance_id())})
     );
     let inbox = send(&w, &mut link, &d, "box.inbox", json!({})).await;
     let items = inbox["result"]["items"].as_array().unwrap();
@@ -1684,6 +1685,40 @@ async fn whoami_lists_the_passkeys_the_daemon_holds() {
     assert_eq!(who["result"]["passkeys"], json!([]), "{who}");
 }
 
+fn hex16(b: &[u8; 16]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The phone learns which touch store it is talking to: `whoami` names the
+/// touch instance, the one its action records carry.
+#[tokio::test]
+async fn whoami_names_the_touch_instance() {
+    let (w, mut link, d) = paired().await;
+    let who = send(&w, &mut link, &d, "workspace.whoami", json!({})).await;
+    let got = who["result"]["touch_instance"].as_str().expect("{who}");
+    assert_eq!(got, hex16(&w.ctx.touch.instance_id()), "{who}");
+    assert_eq!(got.len(), 32);
+    assert!(got.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+}
+
+/// An unreadable touch store makes its instance id a random one: not
+/// named (fail closed, B6).
+#[tokio::test]
+async fn whoami_leaves_out_an_unreliable_instance() {
+    let (w, link, d) = paired().await;
+    drop(link);
+    let touch_dir = w.state.join("state").join("touch");
+    std::fs::remove_dir_all(&touch_dir).unwrap();
+    std::fs::write(&touch_dir, b"not a directory").unwrap();
+    let w2 = world_in(Some(w.state.clone())).await;
+    assert!(w2.ctx.touch.is_unreadable());
+    let mut link2 = Link::open(&w2).await;
+    let who = send(&w2, &mut link2, &d, "workspace.whoami", json!({})).await;
+    assert_eq!(who["ok"], true, "{who}");
+    assert!(who["result"].get("touch_instance").is_none(), "{who}");
+    assert_eq!(who["result"]["owner_user"], ME, "{who}");
+}
+
 fn begin_args(action: &str, args: Value) -> Value {
     json!({"action": action, "args": args})
 }
@@ -1935,6 +1970,8 @@ fn new_connector(touch_class: Option<&str>) -> saiife_daemon::approvals::NewRequ
         scope: None,
         ask_rule: None,
         touch_class: touch_class.map(String::from),
+        tool: None,
+        host: None,
         // As the daemon stores a request whose display masking left alone.
         send: saiife_daemon::approvals::SendDisplay {
             faithful: true,
@@ -1964,6 +2001,8 @@ fn new_command(touch_class: Option<&str>) -> saiife_daemon::approvals::NewReques
         scope: Some("/w".into()),
         ask_rule: None,
         touch_class: touch_class.map(String::from),
+        tool: None,
+        host: None,
         send: Default::default(),
     }
 }

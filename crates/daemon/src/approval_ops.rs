@@ -209,6 +209,8 @@ pub(crate) async fn create(ctx: &Arc<Ctx>, p: &PendingCall, agent: &str) -> Resu
         scope: None,
         ask_rule: None,
         touch_class,
+        tool: None,
+        host: None,
         send: SendDisplay {
             body_display: p.body_display.clone(),
             body_sha256: p.body_sha256.clone(),
@@ -266,6 +268,8 @@ pub(crate) async fn create_mcp(
         scope: None,
         ask_rule: None,
         touch_class: None,
+        tool: None,
+        host: None,
         send: SendDisplay {
             body_display: Some(p.display.clone()),
             body_sha256: Some(p.stored.arguments_sha256.clone()),
@@ -1792,6 +1796,8 @@ async fn command_create(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value 
         scope: Some(f.key_project.clone()),
         ask_rule: f.ask(),
         touch_class,
+        tool: Some(f.tool.clone()),
+        host: Some(crate::signals::hostname()),
         send: SendDisplay::default(),
     };
     match store_new(ctx, new, None, sys.approval.timeout).await {
@@ -2989,6 +2995,8 @@ mod tests {
             scope: None,
             ask_rule: None,
             touch_class: None,
+            tool: None,
+            host: None,
             send: SendDisplay::default(),
         };
         let rid = ctx
@@ -3131,6 +3139,8 @@ mod tests {
             scope: None,
             ask_rule: None,
             touch_class: None,
+            tool: None,
+            host: None,
             send: SendDisplay::default(),
         };
         let rid = ctx
@@ -4032,6 +4042,8 @@ pub(crate) mod touch_tests {
             scope: None,
             ask_rule: None,
             touch_class: Some("deploy".into()),
+            tool: None,
+            host: None,
             send: Default::default(),
         };
         w.ctx
