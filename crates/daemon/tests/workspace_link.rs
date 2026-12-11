@@ -5442,10 +5442,11 @@ async fn hub_outbox_needs_a_device_or_pairing_right() {
 /// (its id is in `rule_id`).
 const FORCE_PUSH: &str = r"^git\s+push\b.*(?:--force\b|(?:^|\s)-f(?:\s|$))";
 
-/// An audit line: `v` over a base record whose strings would all leak.
+/// An audit line: `v` over a base record whose strings would all leak,
+/// written now (after the activity owner was set).
 fn activity_line(v: Value) -> bytes::Bytes {
     let mut base = json!({
-        "v": 2, "ts": "2025-12-09T11:34:56.789Z", "uid": me(), "agent": "claude",
+        "v": 2, "ts": ops::now_ts(), "uid": me(), "agent": "claude",
         "project": "/home/u/zqproj", "tool": "Bash", "input": "zqcmd --token zqtok",
         "decision": "allow", "saiife": "1.0.0",
     });
@@ -5464,6 +5465,7 @@ fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<A
         to: b.to,
         canonical: canonical_items(&b.items).unwrap(),
         items: b.items,
+        owner,
     };
     let rx = w.ctx.activity.put(p.clone());
     (p, rx)
@@ -5785,6 +5787,7 @@ async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
         .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": 5}))
         .await;
     assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "not_activity_owner", "{a}");
     assert_eq!(w.ctx.activity.pending(), Some(p));
 }
 
@@ -5814,6 +5817,7 @@ async fn activity_batch_only_for_the_device_owner() {
     ] {
         let a = link.call(OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
         assert_eq!(a["error"], "forbidden", "{ack} {a}");
+        assert_eq!(a["rule"], "not_activity_owner", "{ack} {a}");
     }
     assert_eq!(w.ctx.activity.pending(), Some(p.clone()));
     assert!(rx.try_recv().is_err());
@@ -5836,6 +5840,7 @@ async fn activity_batch_only_for_the_device_owner() {
         )
         .await;
     assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "not_activity_owner", "{a}");
     assert_eq!(w2.ctx.activity.pending(), Some(p2));
     // The owner gets the batch and acks it.
     w.users.set(ME, me());
@@ -5971,6 +5976,7 @@ async fn no_batch_for(w: &World, link: &mut Link) {
     ] {
         let a = link.call(OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
         assert_eq!(a["error"], "forbidden", "{ack} {a}");
+        assert_eq!(a["rule"], "not_activity_owner", "{ack} {a}");
     }
     assert_eq!(w.ctx.activity.pending(), Some(p));
     assert!(rx.try_recv().is_err());
@@ -6029,6 +6035,7 @@ async fn approver_who_pairs_a_device_gets_no_activity() {
     ] {
         let a = link_as(&w, other, OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
         assert_eq!(a["error"], "forbidden", "{ack} {a}");
+        assert_eq!(a["rule"], "not_activity_owner", "{ack} {a}");
     }
     assert_eq!(w.ctx.activity.pending(), Some(p.clone()));
     assert!(rx.try_recv().is_err());
@@ -6067,8 +6074,56 @@ async fn no_marker_no_activity() {
         .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
         .await;
     assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "not_activity_owner", "{a}");
     assert_eq!(w.ctx.activity.pending(), Some(p));
     assert!(rx.try_recv().is_err());
+}
+
+/// A batch built for another activity owner than the current one (here:
+/// the same user, but owner since another time) is never served or acked
+/// by the current owner's link: it is dropped and its transport told to
+/// build it again.
+#[tokio::test]
+async fn a_batch_of_another_owner_is_neither_served_nor_acked() {
+    let (w, mut link, _d) = paired_via_hub().await;
+    let lines = [activity_line(
+        json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
+    )];
+    let stale = |w: &World| {
+        let (mut p, _) = put_batch(w, &lines);
+        let o = w.ctx.workspace.activity_owner().unwrap();
+        p.owner = Some(saiife_daemon::workspace::ActivityOwner {
+            since: o.since.saturating_sub(1),
+            ..o
+        });
+        let rx = w.ctx.activity.put(p.clone());
+        (p, rx)
+    };
+    let nonce = json!({"nonce": b64::enc(&[11u8; 32])});
+    let (_p, mut rx) = stale(&w);
+    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["events"], Value::Null, "{a}");
+    assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
+    assert_eq!(w.ctx.activity.pending(), None);
+    for ack in [json!({"to": 5}), json!({"after": 1})] {
+        let (p, mut rx) = stale(&w);
+        let mut args = ack.clone();
+        args["batch"] = p.id.into();
+        let a = link.call(OP_WORKSPACE_HUB_EVENTS, args).await;
+        assert_eq!(a["ok"], true, "{ack} {a}");
+        assert_eq!(rx.try_recv(), Ok(Answer::Rebuild), "{ack}");
+        assert_eq!(w.ctx.activity.pending(), None, "{ack}");
+    }
+    // Built for the current owner: served and acked.
+    let (p, mut rx) = put_batch(&w, &lines);
+    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
+    assert_eq!(a["events"]["id"], p.id, "{a}");
+    let a = link
+        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
 }
 
 // ---- account rules over the hub link ----

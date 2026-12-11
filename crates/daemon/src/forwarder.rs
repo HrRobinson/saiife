@@ -19,7 +19,9 @@
 //! - A target whose config changes (a new address, say) keeps its cursor
 //!   and goes on where it was: the new destination does not get the older
 //!   records. To send the whole log to it, give the target a new name (a
-//!   new name has no cursor and starts at the oldest line).
+//!   new name has no cursor and starts at the oldest line). The exception
+//!   is a target that becomes `hub` (see below): it never resumes another
+//!   type's cursor.
 //! - A failing send is retried forever, with a backoff from 1 s to 60 s.
 //!   The state changes are `forward` records (`connected`, `failing` after
 //!   an outage of more than 30 s, `recovered`, `backlog_dropped`); batches
@@ -32,11 +34,15 @@
 //!   current end of the log instead of at the oldest line.
 //! - A `hub` target sends only activity from while it is configured: its
 //!   worker writes `state/forward-<name>.hub` (a marker) with its first
-//!   cursor, and when the target is removed (a reload, or an edit while the
-//!   daemon was stopped, seen at the next start) its cursor and marker are
-//!   deleted, so adding it again starts at the end of the log. Known limit:
-//!   removed and added again while the daemon was stopped, it keeps the
-//!   old cursor.
+//!   cursor, and resumes only a cursor that has its marker. A `hub` target
+//!   that starts without the marker (new, or retyped from another type now
+//!   or while the daemon was stopped) has its old cursor deleted and starts
+//!   at the end of the log; a cursor whose delete failed is still ignored.
+//!   When the target is removed (a reload, or an edit while the daemon was
+//!   stopped, seen at the next start) its cursor and marker are deleted, so
+//!   adding it again starts at the end of the log. Known limit: removed and
+//!   added again while the daemon was stopped, it keeps the old cursor and
+//!   marker and goes on where it was.
 //! - Records are lost only when retention deleted the month file holding
 //!   the cursor's next `seq`: the worker goes on at the oldest line left
 //!   and records `backlog_dropped` with `from_seq`/`to_seq`.

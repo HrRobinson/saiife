@@ -116,9 +116,12 @@ pub struct ActivityOwner {
 }
 
 impl ActivityOwner {
-    /// `uid` equal and, when `self.sid` is set, `sid` equal.
+    /// The same principal as [`crate::ops::same_principal`]: by SID when
+    /// both sides have one (on Windows the uid is only a label that changes
+    /// with elevation), by uid when neither has, and never when only one
+    /// side has a SID.
     pub fn is(&self, uid: u32, sid: Option<&str>) -> bool {
-        self.uid == uid && self.sid.as_deref().is_none_or(|s| sid == Some(s))
+        crate::ops::same_principal(self.uid, self.sid.as_deref(), uid, sid)
     }
 }
 
@@ -662,8 +665,8 @@ impl Workspace {
     /// release or fake its confirmation, and a stale one does not count.
     ///
     /// A confirmed release also ends the activity owner: its file is
-    /// removed, then the memory copy. When the file cannot be removed the
-    /// owner stays (in memory and on disk, so a restart agrees) and a
+    /// removed, then the memory copy. When the removal fails the owner
+    /// stays in memory, and on disk when the file itself remains, and a
     /// warning is logged: a leftover marker only keeps the old owner, which
     /// refuses every other user's hub claim, never grants anyone activity.
     /// The next confirmed release tries again.
@@ -1497,11 +1500,23 @@ mod tests {
         // An accept with no accepter while an owner exists: no claim either.
         let (o, _) = finish_as(&ws, "bob", Some("S3"));
         assert_eq!(accept_by(&ws, &o, None).1, ClaimOutcome::RefusedOtherOwner);
-        // The owner was set with no SID (unix): the uid alone decides, so a
-        // SID on the accepter changes nothing.
-        let (o, _) = finish_as(&ws, "alice", Some("S4"));
+        // The owner was set with no SID: an accepter with a SID is another
+        // principal, even with the owner's uid.
+        let (o, _) = finish_as(&ws, "alice", Some("S5"));
         let (_, outcome) = accept_by(&ws, &o, Some((1000, Some("S-1-5-21-9".into()))));
-        assert_eq!(outcome, ClaimOutcome::Queued, "no SID kept: uid decides");
+        assert_eq!(
+            outcome,
+            ClaimOutcome::RefusedOtherOwner,
+            "a SID on only one side is not the same principal"
+        );
+        // The owner's uid with no SID: the same principal.
+        let (o, _) = finish_as(&ws, "alice", Some("S4"));
+        let (_, outcome) = accept_by(&ws, &o, Some((1000, None)));
+        assert_eq!(
+            outcome,
+            ClaimOutcome::Queued,
+            "no SID on either side: uid decides"
+        );
         let sessions: Vec<String> = ws
             .hub_claims(NOW)
             .into_iter()
@@ -1543,9 +1558,12 @@ mod tests {
         assert!(o.is(1000, Some("S-1-5-21-1")));
         assert!(!o.is(1000, Some("S-1-5-21-2")));
         assert!(!o.is(1000, None));
-        assert!(!o.is(1001, Some("S-1-5-21-1")));
+        // The SID decides: the uid is an elevation-dependent label there.
+        assert!(o.is(0, Some("S-1-5-21-1")));
         assert!(alice_owner().is(1000, None));
         assert!(!alice_owner().is(1001, None));
+        // A SID on one side only is never the same principal.
+        assert!(!alice_owner().is(1000, Some("S-1-5-21-1")));
     }
 
     #[test]
@@ -1586,7 +1604,10 @@ mod tests {
         assert_eq!(again.activity_owner(), None);
         drop(again);
         // A new owner, then a release whose file cannot be removed: the
-        // owner stays (fail closed: it keeps refusing other users' claims).
+        // owner stays in memory (fail closed: it keeps refusing other
+        // users' claims), and on disk only when the file itself remains
+        // (here a directory took its place, which a restart reads as no
+        // owner).
         let (o, _) = finish_as(&ws, "bob", Some("S2"));
         assert_eq!(
             accept_by(&ws, &o, Some((1001, None))).1,

@@ -1341,10 +1341,11 @@ async fn release_is_machine_signed_and_confirmed_by_the_hub() {
 
 // ---- activity batches (plan T-R1 Task 6) ---------------------------------------------------
 
-/// An audit line of the daemon's activity vocabulary, with `v` merged in.
+/// An audit line of the daemon's activity vocabulary, with `v` merged in,
+/// written now (after the activity owner was set).
 fn activity_line(v: Value) -> bytes::Bytes {
     let mut base = json!({
-        "v": 2, "ts": "2025-12-09T11:34:56.789Z", "uid": me(), "agent": "claude",
+        "v": 2, "ts": saiife_daemon::ops::now_ts(), "uid": me(), "agent": "claude",
         "project": "/home/u/zqproj", "tool": "Bash", "input": "zqcmd --token zqtok",
         "decision": "allow", "saiife": "1.0.0",
     });
@@ -1370,6 +1371,7 @@ fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<A
         to: b.to,
         canonical: canonical_items(&b.items).unwrap(),
         items: b.items,
+        owner,
     };
     let rx = w.ctx.activity.put(p.clone());
     (p, rx)

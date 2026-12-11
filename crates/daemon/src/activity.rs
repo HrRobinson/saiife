@@ -19,6 +19,13 @@
 //! (and Windows SID) the daemon stamped from the appending peer. Another
 //! user's denies are not sent and not counted as dropped.
 //!
+//! The timeline is the current owner's only: with no owner no record of any
+//! kind is an event, and neither is a record from before the owner accepted
+//! the hub pairing (`ts` below [`ActivityOwner::since`]), so an earlier
+//! owner's records never reach a later owner's hub account. A batch is
+//! bound to the owner it was built for ([`Pending::owner`]): it is served
+//! and acked only while that is still the owner, else built again.
+//!
 //! [`HubTransport`] is the `type = "hub"` forward target: it hands each
 //! batch to the [`Outbox`], where the hub link fetches it (signed by the
 //! machine key, `workspace.hub.outbox`) and reports the hub's answer
@@ -388,9 +395,13 @@ fn event_kind(kind: Option<&str>, decision: Option<&str>) -> bool {
 
 /// The activity item of one record (contract 1.3). `own_target` is the hub
 /// target's own name: its `forward` records are not events. A guard deny
-/// is an event only when the daemon stamped `owner`'s uid (and, when the
-/// owner has one, sid) on it: any local user can append guard records, so
-/// another user's are not this timeline's, and no owner means none are.
+/// is an event only when the daemon stamped `owner`'s principal (uid, or
+/// on Windows SID) on it: any local user can append guard records, so
+/// another user's are not this timeline's. No owner means no record of any
+/// kind is an event, and neither is one from before `owner.since` (its
+/// `ts`, in unix seconds, below it): the timeline starts when the current
+/// owner accepted the hub pairing, so an earlier owner's (or no owner's)
+/// records never reach the current owner's hub account.
 pub fn to_activity(rec: &Record, own_target: &str, owner: Option<&ActivityOwner>) -> Mapped {
     let kind = rec.kind();
     // First what is an event at all, then its time (a bad `ts` drops only
@@ -419,9 +430,15 @@ pub fn to_activity(rec: &Record, own_target: &str, owner: Option<&ActivityOwner>
     if !event {
         return Mapped::NotEvent;
     }
+    let Some(owner) = owner else {
+        return Mapped::NotEvent;
+    };
     let Some(t) = ts_unix(&rec.ts) else {
         return Mapped::Dropped;
     };
+    if t < owner.since {
+        return Mapped::NotEvent;
+    }
     let minute = t - t % 60;
     match kind {
         "guard" => Mapped::Item(Item::new(
@@ -577,6 +594,21 @@ pub struct Pending {
     /// are hashed into the signed message and sent as `items`.
     pub canonical: Vec<u8>,
     pub items: Value,
+    /// The activity owner the batch was built for; `None` with no owner.
+    /// It is served and acked only while that is still the owner
+    /// ([`Pending::is_for`]).
+    pub owner: Option<ActivityOwner>,
+}
+
+impl Pending {
+    /// Whether the batch was built for `owner`: the same principal
+    /// ([`ActivityOwner::is`]) under the same name, owner since the same
+    /// time. A batch built with no owner is for nobody.
+    pub fn is_for(&self, owner: &ActivityOwner) -> bool {
+        self.owner.as_ref().is_some_and(|b| {
+            b.is(owner.uid, owner.sid.as_deref()) && b.user == owner.user && b.since == owner.since
+        })
+    }
 }
 
 /// The hub's answer to a batch, as the link reports it.
@@ -586,6 +618,10 @@ pub enum Answer {
     Ok(u64),
     /// `events_later`: retry the same batch after this many seconds.
     Later(u64),
+    /// Not the hub's: the batch was built for another activity owner than
+    /// the current one, so it is never sent or acked; the transport builds
+    /// it again for the current owner at once.
+    Rebuild,
 }
 
 /// The one batch the hub link sends next, and its waiting transport.
@@ -650,30 +686,53 @@ impl Outbox {
         rx
     }
 
-    /// The batch the link sends next, if any.
+    /// The pending batch, if any, whoever it was built for.
     pub fn pending(&self) -> Option<Pending> {
         self.lock().as_ref().map(|(p, _)| p.clone())
     }
 
-    /// The hub answered batch `id`. Counts only for the pending batch, and
-    /// an `Ok` only with that batch's `to`; `true` when it counted (the
-    /// batch is then no longer pending).
-    pub fn answer(&self, id: u64, a: Answer) -> bool {
+    /// The batch the link of `owner` (the current activity owner) sends
+    /// next, if any. A pending batch built for another owner is never
+    /// served: it is dropped and its transport told to build it again for
+    /// the current owner ([`Answer::Rebuild`]).
+    pub fn pending_for(&self, owner: &ActivityOwner) -> Option<Pending> {
+        let mut g = self.lock();
+        let (p, _) = g.as_ref()?;
+        if p.is_for(owner) {
+            return Some(p.clone());
+        }
+        if let Some((_, tx)) = g.take() {
+            let _ = tx.send(Answer::Rebuild);
+        }
+        None
+    }
+
+    /// The hub answered batch `id`, reported by the link of `owner` (the
+    /// current activity owner). Counts only for the pending batch, and an
+    /// `Ok` only with that batch's `to`, and only when the batch was built
+    /// for `owner`; `true` when it counted (the batch is then no longer
+    /// pending). A matching answer for a batch built for another owner
+    /// acks nothing: the batch is dropped and its transport told to build
+    /// it again ([`Answer::Rebuild`]). [`Answer::Rebuild`] itself never
+    /// counts.
+    pub fn answer(&self, id: u64, a: Answer, owner: &ActivityOwner) -> bool {
         let mut g = self.lock();
         let fits = g.as_ref().is_some_and(|(p, _)| {
             p.id == id
                 && match a {
                     Answer::Ok(to) => to == p.to,
                     Answer::Later(_) => true,
+                    Answer::Rebuild => false,
                 }
         });
         if !fits {
             return false;
         }
+        let ours = g.as_ref().is_some_and(|(p, _)| p.is_for(owner));
         if let Some((_, tx)) = g.take() {
-            let _ = tx.send(a);
+            let _ = tx.send(if ours { a } else { Answer::Rebuild });
         }
-        true
+        ours
     }
 
     /// Drops batch `id` if it is still pending (its transport stopped
@@ -837,6 +896,7 @@ impl HubTransport {
             to: b.to,
             canonical,
             items: b.items,
+            owner,
         });
         let _clear = ClearOnDrop(&self.outbox, id);
         let answer = tokio::select! {
@@ -846,7 +906,10 @@ impl HubTransport {
         let mut st = self.state();
         match answer {
             Some(a) => {
-                st.backoff = NO_ANSWER_FIRST;
+                // Only the hub's answers reset the backoff.
+                if a != Answer::Rebuild {
+                    st.backoff = NO_ANSWER_FIRST;
+                }
                 match a {
                     Answer::Ok(_) => {
                         st.retry = false;
@@ -858,6 +921,16 @@ impl HubTransport {
                             after: Duration::from_secs(
                                 n.clamp(*LATER_SECS.start(), *LATER_SECS.end()),
                             ),
+                            wake_on_append: false,
+                        })
+                    }
+                    // Built for an owner that is no longer the owner: read
+                    // the same lines again and build them for the current
+                    // one, not held (the worker waits its poll interval).
+                    Answer::Rebuild => {
+                        st.retry = true;
+                        Err(SendError::Wait {
+                            after: Duration::ZERO,
                             wake_on_append: false,
                         })
                     }
@@ -1204,7 +1277,7 @@ mod tests {
         }
     }
 
-    /// L4: a guard deny is the owner's activity only when the daemon
+    /// A guard deny is the owner's activity only when the daemon
     /// stamped the owner's uid on it; another local user's appends (which
     /// can name any catalogue id) are not events, and not drops either.
     #[test]
@@ -1234,15 +1307,17 @@ mod tests {
             "pack": "core.git", "rule": "lockdown", "rule_id": "force-push",
             "lockdown": true});
         assert_eq!(map_with(locked, Some(&o)), Mapped::NotEvent);
-        // Approval and lockdown records are unchanged by the owner filter (Q8).
+        // Approval and lockdown records of any uid are the owner's timeline,
+        // but with no owner there is no activity at all.
         let created = approval(json!({"action": "created", "uid": 1001}));
         assert!(matches!(
             map_with(created.clone(), Some(&o)),
             Mapped::Item(_)
         ));
-        assert!(matches!(map_with(created, None), Mapped::Item(_)));
+        assert_eq!(map_with(created, None), Mapped::NotEvent);
         let l = json!({"kind": "lockdown", "action": "on", "uid": 1001});
-        assert!(matches!(map_with(l, None), Mapped::Item(_)));
+        assert!(matches!(map_with(l.clone(), Some(&o)), Mapped::Item(_)));
+        assert_eq!(map_with(l, None), Mapped::NotEvent);
         // In a batch: 50 other-uid denies and one of the owner's give one
         // item of count 1 and no drops.
         let mut lines: Vec<Bytes> = (1..=50)
@@ -1286,9 +1361,22 @@ mod tests {
             map_with(deny(Some("S-1-5-21-1")), Some(&o)),
             Mapped::Item(_)
         ));
-        // An owner without a sid takes the uid alone.
+        // The SID decides, not the uid (an elevation-dependent label there).
         assert!(matches!(
+            map_with(
+                json!({"kind": "guard", "decision": "deny", "uid": 0, "sid": "S-1-5-21-1",
+                    "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
+                Some(&o)
+            ),
+            Mapped::Item(_)
+        ));
+        // An owner without a SID: a record with one is another principal.
+        assert_eq!(
             map_with(deny(Some("S-1-5-21-2")), Some(&owner())),
+            Mapped::NotEvent
+        );
+        assert!(matches!(
+            map_with(deny(None), Some(&owner())),
             Mapped::Item(_)
         ));
     }
@@ -1920,6 +2008,7 @@ mod tests {
             to,
             canonical: b"[]".to_vec(),
             items: json!([]),
+            owner: Some(owner()),
         }
     }
 
@@ -1965,18 +2054,18 @@ mod tests {
         let o = Outbox::default();
         let (a, b) = (o.next_id(), o.next_id());
         assert!(b > a);
-        assert!(!o.answer(a, Answer::Ok(5)), "nothing pending");
+        assert!(!o.answer(a, Answer::Ok(5), &owner()), "nothing pending");
         let mut rx = o.put(pending(a, 5));
         assert_eq!(o.pending(), Some(pending(a, 5)));
-        assert!(!o.answer(b, Answer::Ok(5)), "another id");
-        assert!(!o.answer(b, Answer::Later(5)), "another id");
-        assert!(!o.answer(a, Answer::Ok(4)), "another to");
-        assert!(!o.answer(a, Answer::Ok(6)), "another to");
+        assert!(!o.answer(b, Answer::Ok(5), &owner()), "another id");
+        assert!(!o.answer(b, Answer::Later(5), &owner()), "another id");
+        assert!(!o.answer(a, Answer::Ok(4), &owner()), "another to");
+        assert!(!o.answer(a, Answer::Ok(6), &owner()), "another to");
         assert!(rx.try_recv().is_err());
-        assert!(o.answer(a, Answer::Ok(5)));
+        assert!(o.answer(a, Answer::Ok(5), &owner()));
         assert_eq!(rx.try_recv(), Ok(Answer::Ok(5)));
         assert_eq!(o.pending(), None);
-        assert!(!o.answer(a, Answer::Ok(5)), "answered once only");
+        assert!(!o.answer(a, Answer::Ok(5), &owner()), "answered once only");
         // A newer batch replaces the pending one: the older waiter hears
         // nothing and its id no longer counts.
         let mut old = o.put(pending(a, 5));
@@ -1985,8 +2074,8 @@ mod tests {
             old.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
-        assert!(!o.answer(a, Answer::Later(3)));
-        assert!(o.answer(b, Answer::Later(3)));
+        assert!(!o.answer(a, Answer::Later(3), &owner()));
+        assert!(o.answer(b, Answer::Later(3), &owner()));
         assert_eq!(new.try_recv(), Ok(Answer::Later(3)));
         // `clear` drops only its own batch.
         let _rx = o.put(pending(b, 9));
@@ -2059,7 +2148,7 @@ mod tests {
             tokio::pin!(send);
             loop {
                 if let Some(p) = self.o.pending() {
-                    assert!(self.o.answer(p.id, f(&p)));
+                    assert!(self.o.answer(p.id, f(&p), &owner()));
                     return (send.await, p);
                 }
                 // A send that ends without handing over a batch fails the
@@ -2159,6 +2248,144 @@ mod tests {
         assert_eq!(h.t.send(&denies(2, 1)).await, wait(5 * MINUTE, true));
         tokio::time::advance(5 * MINUTE).await;
         assert_eq!(h.t.send(&denies(2, 1)).await, wait(5 * MINUTE, false));
+    }
+
+    #[test]
+    fn outbox_serves_and_acks_a_batch_only_for_its_owner() {
+        let o = Outbox::default();
+        let bob = ActivityOwner {
+            user: "bob".into(),
+            uid: 1001,
+            ..owner()
+        };
+        let resealed = ActivityOwner {
+            since: 7,
+            ..owner()
+        };
+        let with_sid = ActivityOwner {
+            sid: Some("S-1-5-21-1".into()),
+            ..owner()
+        };
+        let a = o.next_id();
+        let p = pending(a, 5);
+        assert!(p.is_for(&owner()));
+        for other in [&bob, &resealed, &with_sid] {
+            assert!(!p.is_for(other), "{other:?}");
+        }
+        // Built with no owner: for nobody.
+        assert!(!Pending {
+            owner: None,
+            ..pending(a, 5)
+        }
+        .is_for(&owner()));
+        // Another owner's link is not served the batch: it is dropped and
+        // its transport rebuilds it.
+        let mut rx = o.put(pending(a, 5));
+        assert_eq!(o.pending_for(&owner()), Some(pending(a, 5)));
+        assert_eq!(o.pending_for(&resealed), None);
+        assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
+        assert_eq!(o.pending(), None);
+        // Another owner's ack acks nothing: the batch is dropped and its
+        // transport rebuilds it.
+        let mut rx = o.put(pending(a, 5));
+        assert!(!o.answer(a, Answer::Ok(5), &bob));
+        assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
+        assert_eq!(o.pending(), None);
+        let mut rx = o.put(pending(a, 5));
+        assert!(!o.answer(a, Answer::Later(3), &with_sid));
+        assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
+        // An answer that does not fit the batch changes nothing.
+        let mut rx = o.put(pending(a, 5));
+        assert!(!o.answer(a, Answer::Ok(4), &bob));
+        assert!(rx.try_recv().is_err());
+        // Rebuild is never an answer.
+        assert!(!o.answer(a, Answer::Rebuild, &owner()));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(o.pending(), Some(pending(a, 5)));
+        assert!(o.answer(a, Answer::Ok(5), &owner()));
+        assert_eq!(rx.try_recv(), Ok(Answer::Ok(5)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hub_transport_rebuilds_a_batch_of_another_owner_at_once() {
+        let h = hub();
+        let lines = denies(1, 1);
+        let bob = ActivityOwner {
+            user: "bob".into(),
+            uid: 1001,
+            ..owner()
+        };
+        // The first send's batch is built for the host's owner.
+        let send = h.t.send(&lines);
+        tokio::pin!(send);
+        let p = loop {
+            if let Some(p) = h.o.pending() {
+                break p;
+            }
+            tokio::select! {
+                biased;
+                r = &mut send => panic!("the send ended without a batch: {r:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+        };
+        assert_eq!(p.owner, Some(owner()));
+        // Another owner's link: not served, and the send ends at once
+        // (no answer wait) to be read again.
+        let start = tokio::time::Instant::now();
+        assert_eq!(h.o.pending_for(&bob), None);
+        assert_eq!(send.await, wait(Duration::ZERO, false));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        // The resend is built again (a new id) and not held.
+        let q = h.send_ok(&lines).await;
+        assert!(q.id > p.id);
+        assert_eq!((q.from, q.to, q.owner), (1, 1, Some(owner())));
+    }
+
+    #[test]
+    fn nothing_from_before_the_owner_is_an_event() {
+        let ts = ts_unix(TS).unwrap();
+        let since = |s: u64| ActivityOwner {
+            since: s,
+            ..owner()
+        };
+        let records = [
+            json!({"kind": "guard", "decision": "deny", "pack": "core.git",
+                "rule": FORCE_PUSH, "rule_id": "force-push"}),
+            approval(json!({"action": "created", "decision": "ask"})),
+            json!({"kind": "lockdown", "action": "on"}),
+            json!({"kind": "forward", "event": "failing", "target": "siem"}),
+        ];
+        for r in &records {
+            // At the owner's `since` (same second): an event.
+            assert!(
+                matches!(map_with(r.clone(), Some(&since(ts))), Mapped::Item(_)),
+                "{r}"
+            );
+            // A second before: not an event, and not counted as dropped.
+            assert_eq!(
+                map_with(r.clone(), Some(&since(ts + 1))),
+                Mapped::NotEvent,
+                "{r}"
+            );
+            // No owner: nothing at all.
+            assert_eq!(map_with(r.clone(), None), Mapped::NotEvent, "{r}");
+            // A bad ts under an owner is still dropped (counted).
+            let mut bad = r.clone();
+            bad["ts"] = json!("yesterday");
+            assert_eq!(map_with(bad, Some(&since(ts + 1))), Mapped::Dropped, "{r}");
+        }
+        // In a batch: the old records are neither items nor drops.
+        let lines: Vec<Bytes> = records
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let mut r = r.clone();
+                r["seq"] = json!(i + 1);
+                line(r)
+            })
+            .collect();
+        let b = build_batch(&lines, "hub", NOW, Some(&since(ts + 1))).unwrap();
+        assert_eq!((b.from, b.to, b.items, b.dropped), (1, 4, json!([]), 0));
     }
 
     #[tokio::test(start_paused = true)]

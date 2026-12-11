@@ -14,7 +14,7 @@
 //! Successful reads are not recorded, nor a box source's error on a read.
 
 use crate::ops::{Conn, Ctx};
-use crate::workspace::SignPurpose;
+use crate::workspace::{ActivityOwner, SignPurpose};
 use saiife_audit::{DecisionKind, Record};
 use saiife_ipc::msg::{
     err, err_with, ok, ErrorCode, Request, LINK_OPS, OP_HELLO, OP_WORKSPACE_FRAME,
@@ -1304,20 +1304,28 @@ async fn may_hold_hub_link(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// (`events` in the outbox, `workspace.hub.events`): only the activity
 /// owner ([`crate::workspace::ActivityOwner`]), the uid (and, on Windows,
 /// the SID) that accepted the hub pairing it began, recorded when the
-/// pairing was accepted and kept until a confirmed hub release. The
-/// marker's user must still resolve to its uid (a reused uid under another
-/// name inherits nothing), and that user must still own an active device.
+/// pairing was accepted and kept until a confirmed hub release. The peer
+/// is matched as [`crate::ops::same_principal`] (by SID on Windows). The
+/// marker's user must still be its principal's name: on Windows its SID
+/// must resolve to that name, elsewhere the name must resolve to its uid
+/// (a reused uid or SID under another name inherits nothing). That user
+/// must still own an active device.
 /// No marker, no activity (fail closed). Being allowed to pair, or owning
 /// a device paired on the machine, is not enough: another local admin or
 /// approver can neither read a batch nor ack it away (security review of
-/// 92841e79), not even after pairing a device of their own.
-async fn may_send_activity(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
-    let Some(o) = ctx.workspace.activity_owner() else {
-        return false;
+/// 92841e79), not even after pairing a device of their own. Returns the
+/// owner it checked, so the batch is matched against that very owner.
+async fn may_send_activity(ctx: &Arc<Ctx>, conn: &Conn) -> Option<ActivityOwner> {
+    let o = ctx.workspace.activity_owner()?;
+    if !o.is(conn.peer.uid, conn.peer.sid.as_deref()) {
+        return None;
+    }
+    let named = match o.sid.as_deref() {
+        // The uid is only a label there: the name comes from the SID.
+        Some(sid) => ctx.principal_name(o.uid, Some(sid)).await.as_deref() == Some(&o.user),
+        None => uid_of(ctx, &o.user).await == Some(o.uid),
     };
-    o.is(conn.peer.uid, conn.peer.sid.as_deref())
-        && uid_of(ctx, &o.user).await == Some(o.uid)
-        && owns_active_device(ctx, conn.peer.uid).await
+    (named && owns_active_device(ctx, conn.peer.uid).await).then_some(o)
 }
 
 /// Whether the peer's link passes the account rules (the outbox's `rules`,
@@ -1336,8 +1344,9 @@ async fn may_pass_rules(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// device proved the offer's secret and that the owner then accepted; the
 /// peer gets the claims of offers its own user began. `events` is the
 /// pending activity batch (`{id, msg}`, `msg` the whole signed `events`
-/// text), only for a peer that [`may_send_activity`]; null otherwise or
-/// with no batch. `rules` is the account rules' `[{id, msg}]`, for a peer
+/// text), only for a peer that [`may_send_activity`] and only when the
+/// batch was built for the current owner (one built for another owner is
+/// built again); null otherwise or with no batch. `rules` is the account rules' `[{id, msg}]`, for a peer
 /// that [`may_pass_rules`] only, empty otherwise (a
 /// `rules_want`, a `rules_ack` signed under `RULES_ACK_DOMAIN` over `nonce`,
 /// and the CLI's requests only for an admin's link). Never recorded (the
@@ -1397,10 +1406,10 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         },
         None => (Value::Null, Value::Null),
     };
-    let pending = if may_send_activity(ctx, conn).await {
-        ctx.activity.pending()
-    } else {
-        None
+    // Only a batch built for the current owner (another is built again).
+    let pending = match may_send_activity(ctx, conn).await {
+        Some(o) => ctx.activity.pending_for(&o),
+        None => None,
     };
     let events = match pending {
         Some(p) => match hub_events_msg(ctx, &nonce, &mid, &p) {
@@ -1475,10 +1484,11 @@ fn hub_events_msg(
 /// answered the outbox's activity batch (`batch` = the outbox's
 /// `events.id`; `id` is the request's own) with `events_ok` (`to`) or
 /// `events_later` (`after` seconds). Exactly one of `to` and `after`, all
-/// integers. Only a peer that [`may_send_activity`] (else `forbidden`, as
-/// `workspace.hub.released`); an answer for another batch than the
+/// integers. Only a peer that [`may_send_activity`] (else `forbidden`,
+/// rule `not_activity_owner`); an answer for another batch than the
 /// pending one (or an `events_ok` with another `to`) is ignored, still
-/// `{}`. Never recorded.
+/// `{}`, and so is one for a batch built for another owner (that batch is
+/// built again). Never recorded.
 async fn hub_events(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     const KEYS: [&str; 3] = ["batch", "to", "after"];
     if let Some(k) = req.args.keys().find(|k| !KEYS.contains(&k.as_str())) {
@@ -1493,14 +1503,14 @@ async fn hub_events(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         (None, Some(Some(after))) => crate::activity::Answer::Later(after),
         _ => return bad("exactly one of to and after, an integer").answer(req.id),
     };
-    if !may_send_activity(ctx, conn).await {
+    let Some(owner) = may_send_activity(ctx, conn).await else {
         return forbidden(
-            "no_active_device",
-            "only the link of a paired device's owner reports the hub's answers",
+            "not_activity_owner",
+            "only the activity owner's link can acknowledge activity",
         )
         .answer(req.id);
-    }
-    ctx.activity.answer(batch, answer);
+    };
+    ctx.activity.answer(batch, answer, &owner);
     ok(req.id, Map::new())
 }
 
