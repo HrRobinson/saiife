@@ -4377,7 +4377,7 @@ pub(crate) mod touch_tests {
         assert_eq!(a["state"], "rejected", "{a}");
     }
 
-    // ------------------------------------------------ lockdown (Fix 0, item 4)
+    // ------------------------------------------------------------- lockdown
 
     fn lock_down(ctx: &Ctx, scope: saiife_broker::pipeline::LockScope) {
         ctx.lockdown

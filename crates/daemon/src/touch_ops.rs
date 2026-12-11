@@ -456,7 +456,8 @@ fn enrol_checked(
                 rule: "touch_required_marker",
                 reason: "you paired or enrolled a touch device before, so a new one needs a \
                          touch of an enrolled security key; with none left, host recovery \
-                         by root clears the requirement"
+                         clears the requirement (with the daemon stopped, remove the uid \
+                         from state/touch_required.json)"
                     .into(),
             });
         }

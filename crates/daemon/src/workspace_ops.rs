@@ -563,7 +563,8 @@ impl PairOffer<'_> {
 /// The text of a `pairing_needs_key` refusal.
 const NEEDS_KEY: &str = "pairing a device needs a touch of a security key enrolled on this \
      machine, and a paired device cannot approve a new one: pair with an enrolled security key; \
-     if none can be used, host recovery by root clears the requirement";
+     if none can be used, host recovery clears the requirement (with the daemon stopped, \
+     remove your uid from state/touch_required.json)";
 
 /// Whether pairing a device for `peer` needs a touch of one of its local
 /// security keys (the personal broker only: there the user's own account
@@ -2139,7 +2140,7 @@ mod tests {
         assert!(line.contains("was not paired"), "{line}");
     }
 
-    // ---------------------------------------- personal pairing touch (R3)
+    // --------------------------------------------- personal pairing touch
 
     /// The personal broker of `alice` (uid 1000): she is its own user.
     fn pfx() -> Fx {
