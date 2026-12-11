@@ -218,13 +218,33 @@ impl Grants {
         self.save(&cur)
     }
 
-    /// Drop every grant (lockdown coming on). `Err`: the empty set could
-    /// not be saved; memory is emptied all the same, so no grant is usable
-    /// while the daemon runs.
+    /// Drop every grant (lockdown coming on). When the empty set cannot be
+    /// saved the file is removed instead (a missing file is no grants).
+    /// `Err`: neither worked, so a restart could load the old grants;
+    /// memory is emptied all the same, so no grant is usable while the
+    /// daemon runs.
     pub fn clear(&self) -> io::Result<()> {
         let mut cur = lock(&self.cur);
         cur.clear();
-        self.save(&cur)
+        let Err(saved) = self.save(&cur) else {
+            return Ok(());
+        };
+        let Some(p) = &self.path else {
+            return Err(saved);
+        };
+        match std::fs::remove_file(p) {
+            Ok(()) => {
+                if let Some(dir) = p.parent() {
+                    let _ = crate::fsx::sync_dir(dir);
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!("{saved}; removing the file failed too: {e}"),
+            )),
+        }
     }
 
     /// How many `consume` calls were made since start.
@@ -419,10 +439,10 @@ mod tests {
         assert!(Grants::open(p, t0()).0.is_empty());
     }
 
-    /// A clear that cannot be saved still empties memory: no grant stays
-    /// usable while the daemon runs.
+    /// A clear whose empty set cannot be saved removes the file instead:
+    /// a restart loads no grant.
     #[test]
-    fn failed_clear_still_empties_memory() {
+    fn clear_that_cannot_save_removes_the_file() {
         let d = crate::fsx::TestDir::new();
         let p = path_in(d.path());
         let (g, _) = Grants::open(p.clone(), t0());
@@ -430,8 +450,29 @@ mod tests {
         // A directory where the staged file goes: the save fails.
         let staged = p.parent().unwrap().join(format!(".{FILE_NAME}.tmp"));
         std::fs::create_dir(&staged).unwrap();
+        g.clear().unwrap();
+        assert!(g.is_empty());
+        assert!(!p.exists());
+        std::fs::remove_dir(&staged).unwrap();
+        assert!(Grants::open(p, t0()).0.is_empty());
+    }
+
+    /// A clear that can neither save nor remove the file is an error, and
+    /// still empties memory: no grant stays usable while the daemon runs.
+    #[test]
+    fn failed_clear_still_empties_memory() {
+        let d = crate::fsx::TestDir::new();
+        let p = path_in(d.path());
+        let (g, _) = Grants::open(p.clone(), t0());
+        g.insert(key(UID, CMD), 42, t0() + ttl()).unwrap();
+        let staged = p.parent().unwrap().join(format!(".{FILE_NAME}.tmp"));
+        std::fs::create_dir(&staged).unwrap();
+        // The file itself a non-empty directory: it cannot be removed.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        std::fs::write(p.join("x"), b"x").unwrap();
         let r = g.clear();
-        assert!(r.is_err(), "the save must fail");
+        assert!(r.is_err(), "neither the save nor the removal can work");
         assert!(g.is_empty());
         assert_eq!(g.consume(&key(UID, CMD), t0()).unwrap(), None);
     }

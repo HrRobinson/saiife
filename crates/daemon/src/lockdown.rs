@@ -410,7 +410,7 @@ pub(crate) async fn set_remote_on(
         since: now_ts(),
     };
     let c = Arc::clone(ctx);
-    let (r, not_dropped) = tokio::task::spawn_blocking(move || {
+    let joined = tokio::task::spawn_blocking(move || {
         let r = c
             .lockdown
             .set_if(Some(next), |cur| free_change(cur, Some(LockScope::All)));
@@ -418,11 +418,17 @@ pub(crate) async fn set_remote_on(
         (r, drop_grants(&c))
     })
     .await
-    .map_err(|e| {
-        // The flag may or may not be on: drop the grants anyway.
-        drop_grants(ctx);
-        RemoteOnError::NotSaved(e.to_string())
-    })?;
+    .map_err(|e| (drop_grants(ctx), e));
+    let (r, not_dropped) = match joined {
+        Ok(x) => x,
+        Err((not_dropped, e)) => {
+            // The flag may or may not be on: the grants were dropped anyway.
+            if let Some(m) = not_dropped {
+                record_grants_not_saved(ctx, m).await;
+            }
+            return Err(RemoteOnError::NotSaved(e.to_string()));
+        }
+    };
     if let Some(m) = not_dropped {
         record_grants_not_saved(ctx, m).await;
     }

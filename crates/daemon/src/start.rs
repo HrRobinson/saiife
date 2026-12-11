@@ -1053,22 +1053,13 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
     if let Some(why) = &tokens_reset {
         eprintln!("saiife: warning: gateway tokens reset: {why}");
     }
-    // The lockdown flag; an unreadable file is `all` (fail closed) and a
-    // `lockdown_unreadable` record.
-    let (lockdown, lockdown_unreadable) =
-        crate::lockdown::Store::open(crate::lockdown::path_in(&state_dir));
-    if let Some(why) = &lockdown_unreadable {
-        eprintln!("saiife: warning: {why}: lockdown is on for all hooks and connectors");
-    }
-    // The command grants; an unusable file is no grants (each command
-    // needs approval again) and a `grants_unreadable` record.
-    let (grants, grants_unreadable) = crate::grants::Grants::open(
-        crate::grants::path_in(&state_dir),
-        crate::import_backup::now(),
-    );
-    if let Some(why) = &grants_unreadable {
-        eprintln!("saiife: warning: {why}: approved commands need approval again");
-    }
+    let StartLockdown {
+        lockdown,
+        lockdown_unreadable,
+        grants,
+        grants_unreadable,
+        grants_not_dropped,
+    } = open_lockdown_and_grants(&state_dir, crate::import_backup::now());
     // The MCP tool pins; an unusable file withholds every gateway tool (and
     // a `mcp_pins_unavailable` record).
     let (mcp_pins, mcp_pins_unavailable) =
@@ -1247,6 +1238,7 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
         ("tokens_reset", tokens_reset),
         ("lockdown_unreadable", lockdown_unreadable),
         ("grants_unreadable", grants_unreadable),
+        ("grants_not_dropped", grants_not_dropped),
         ("touch_unreadable", touch_unreadable),
         ("mcp_pins_unavailable", mcp_pins_unavailable),
     ]
@@ -1759,6 +1751,52 @@ impl OneAtATime {
 /// `(event, reason, fields)` (`ca_refused`, `tokens_reset`,
 /// `limits_rebuild_failed`, `limits_rebuild_capped`), then one
 /// `approval`/`expired` record per request the start sweep expired.
+/// The lockdown flag and the command grants as a start opens them, with
+/// the reasons for their start records.
+struct StartLockdown {
+    lockdown: crate::lockdown::Store,
+    lockdown_unreadable: Option<String>,
+    grants: crate::grants::Grants,
+    grants_unreadable: Option<String>,
+    grants_not_dropped: Option<String>,
+}
+
+/// The lockdown flag (an unreadable file is `all`, fail closed, and a
+/// `lockdown_unreadable` record) and the command grants (an unusable file
+/// is no grants and a `grants_unreadable` record). Lockdown on at start
+/// drops every grant loaded, as turning it on does: no grant outlives a
+/// lockdown across a restart. A drop that cannot be saved still empties
+/// memory and is a `grants_not_dropped` record.
+fn open_lockdown_and_grants(state_dir: &Path, now: std::time::SystemTime) -> StartLockdown {
+    let (lockdown, lockdown_unreadable) =
+        crate::lockdown::Store::open(crate::lockdown::path_in(state_dir));
+    if let Some(why) = &lockdown_unreadable {
+        eprintln!("saiife: warning: {why}: lockdown is on for all hooks and connectors");
+    }
+    let (grants, grants_unreadable) =
+        crate::grants::Grants::open(crate::grants::path_in(state_dir), now);
+    if let Some(why) = &grants_unreadable {
+        eprintln!("saiife: warning: {why}: approved commands need approval again");
+    }
+    let grants_not_dropped = match lockdown.get() {
+        Some(_) => grants.clear().err().map(|e| {
+            let why = format!(
+                "lockdown is on and the command grants are dropped, but the empty set could not be saved ({e})"
+            );
+            eprintln!("saiife: warning: {why}");
+            why
+        }),
+        None => None,
+    };
+    StartLockdown {
+        lockdown,
+        lockdown_unreadable,
+        grants,
+        grants_unreadable,
+        grants_not_dropped,
+    }
+}
+
 fn start_notes(
     ctx: &Ctx,
     notes: Vec<(&'static str, String, serde_json::Map<String, Value>)>,
@@ -2545,6 +2583,52 @@ mod windows_start_tests {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    fn grants_with_one(state: &Path, now: std::time::SystemTime) {
+        let (g, _) = crate::grants::Grants::open(crate::grants::path_in(state), now);
+        let key = crate::grants::grant_key(1000, "claude", "/w", "Bash", "x", &[0; 32]);
+        g.insert(key, 1, now + std::time::Duration::from_secs(600))
+            .unwrap();
+    }
+
+    /// A lockdown on at start (a flag file, or one that cannot be read)
+    /// drops the grants loaded from disk, there and in the file; with no
+    /// lockdown they are kept.
+    #[test]
+    fn lockdown_at_start_drops_grants() {
+        let now = std::time::SystemTime::now();
+        // Persisted flag.
+        let d = tempfile::tempdir().unwrap();
+        grants_with_one(d.path(), now);
+        let (l, _) = crate::lockdown::Store::open(crate::lockdown::path_in(d.path()));
+        l.set(Some(saiife_broker::pipeline::Lockdown {
+            scope: saiife_broker::pipeline::LockScope::Connectors,
+            reason: "r".into(),
+            by_uid: 1000,
+            since: "t".into(),
+        }))
+        .unwrap();
+        drop(l);
+        let s = open_lockdown_and_grants(d.path(), now);
+        assert!(s.lockdown.get().is_some());
+        assert!(s.grants.is_empty());
+        assert!(s.grants_not_dropped.is_none());
+        let (again, _) = crate::grants::Grants::open(crate::grants::path_in(d.path()), now);
+        assert!(again.is_empty(), "the file is emptied too");
+        // An unreadable flag file is lockdown `all`: dropped as well.
+        let d = tempfile::tempdir().unwrap();
+        grants_with_one(d.path(), now);
+        std::fs::write(crate::lockdown::path_in(d.path()), b"{not json").unwrap();
+        let s = open_lockdown_and_grants(d.path(), now);
+        assert!(s.lockdown_unreadable.is_some());
+        assert!(s.grants.is_empty());
+        // No lockdown: the grant is kept.
+        let d = tempfile::tempdir().unwrap();
+        grants_with_one(d.path(), now);
+        let s = open_lockdown_and_grants(d.path(), now);
+        assert!(s.lockdown.get().is_none());
+        assert_eq!(s.grants.len(), 1);
+    }
 
     #[test]
     fn vault_key_file_name_per_platform() {
