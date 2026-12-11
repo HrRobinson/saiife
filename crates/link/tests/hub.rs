@@ -323,6 +323,24 @@ fn pair_request(pair_id: &str, secret: &[u8; 32], d: &TestDevice) -> Value {
 
 /// A device paired over link.sock and confirmed on the control side.
 async fn paired(w: &World) -> TestDevice {
+    paired_with(w, None).await
+}
+
+/// A local security key of this test's uid, enrolled directly (as the
+/// user's first host-approved `touch enrol`): once one device is paired,
+/// the personal broker pairs another only with its touch.
+fn local_key(w: &World) -> saiife_touch::soft::SoftAuthenticator {
+    let k = saiife_touch::soft::SoftAuthenticator::new_es256();
+    w.ctx
+        .touch
+        .add(k.credential(saiife_touch::LOCAL_RP_ID, me(), "security key"))
+        .unwrap();
+    k
+}
+
+/// [`paired`], touching with `key` when the daemon asks for a touch.
+async fn paired_with(w: &World, key: Option<&saiife_touch::soft::SoftAuthenticator>) -> TestDevice {
+    use saiife_touch::Touch as _;
     let (pair_id, secret) = offer(w).await;
     let d = TestDevice::generate();
     let mut req = pair_request(&pair_id, &secret, &d);
@@ -332,12 +350,21 @@ async fn paired(w: &World) -> TestDevice {
         .call(OP_WORKSPACE_PAIR_FINISH, args(req))
         .await
         .unwrap();
-    let c = control(
-        w,
-        OP_WORKSPACE_PAIR_CONFIRM,
-        json!({"pair_id": pair_id, "accept": true}),
-    )
-    .await;
+    let mut confirm = json!({"pair_id": pair_id, "accept": true});
+    if let Some(key) = key {
+        let t = control(
+            w,
+            saiife_ipc::msg::OP_TOUCH_BEGIN,
+            json!({"purpose": "pair", "pair_id": pair_id}),
+        )
+        .await;
+        assert_eq!(t["ok"], true, "{t}");
+        if t["needed"] == true {
+            let tr: saiife_touch::TouchRequest = serde_json::from_value(t).unwrap();
+            confirm["touch"] = serde_json::to_value(key.request(&tr).unwrap()).unwrap();
+        }
+    }
+    let c = control(w, OP_WORKSPACE_PAIR_CONFIRM, confirm).await;
     assert_eq!(c["ok"], true, "{c}");
     d
 }
@@ -650,8 +677,10 @@ async fn ninth_session_is_refused() {
 #[tokio::test]
 async fn hub_frame_carries_channel_device() {
     let (w, _hub, mut c) = up().await;
-    let a_dev = paired(&w).await;
-    let b_dev = paired(&w).await;
+    // Two devices of one user: the local key's touch pairs them.
+    let key = local_key(&w);
+    let a_dev = paired_with(&w, Some(&key)).await;
+    let b_dev = paired_with(&w, Some(&key)).await;
     let mut bc = c.device_session(&w, "a", &a_dev).await;
     let a = c
         .ask(
@@ -678,8 +707,10 @@ async fn hub_frame_carries_channel_device() {
 #[tokio::test]
 async fn seal_signature_names_the_device() {
     let (w, _hub, mut c) = up().await;
-    let a_dev = paired(&w).await;
-    let b_dev = paired(&w).await;
+    // Two devices of one user: the local key's touch pairs them.
+    let key = local_key(&w);
+    let a_dev = paired_with(&w, Some(&key)).await;
+    let b_dev = paired_with(&w, Some(&key)).await;
     for (s, expect) in [
         ("s1", SealBinding::Device(b_dev.device_id())),
         ("s2", SealBinding::Pair("p-any".into())),

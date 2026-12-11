@@ -320,7 +320,10 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         Err(e) => return e,
     };
     let now = ctx.workspace.now();
-    if !who.admin
+    // The personal broker's own user counts as an admin; the offer must
+    // still be its own (the pairing touch is bound to the caller's uid).
+    let personal = ctx.mode == crate::ops::Mode::Personal;
+    if (!who.admin || personal)
         && ctx
             .workspace
             .offer_owner(&pair_id, now)
@@ -390,6 +393,27 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     } else {
         None
     };
+    // The personal broker marks the uid "touch required" before any device
+    // or passkey is saved: a later pairing or first enrolment then needs a
+    // local key's touch even if every device is revoked. Not saved: refused.
+    if accept && personal {
+        let (c, uid) = (Arc::clone(ctx), conn.peer.uid);
+        let marked = tokio::task::spawn_blocking(move || c.touch_required.set(uid))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+        if let Err(e) = marked {
+            return refuse(
+                ctx,
+                conn,
+                id,
+                action,
+                ErrorCode::Unavailable,
+                "touch_required_not_saved",
+                &format!("the touch-required marker could not be saved ({e}); nothing is paired"),
+            )
+            .await;
+        }
+    }
     // The prompt can take minutes: an offer that expired meanwhile is gone.
     let now = ctx.workspace.now();
     // The held passkey is stored first (in a blocking task: it writes the
@@ -537,19 +561,21 @@ impl PairOffer<'_> {
 }
 
 /// The text of a `pairing_needs_key` refusal.
-const NEEDS_KEY: &str = "you have touch credentials but no security key enrolled on this \
-     machine, and a paired device cannot approve a new one: pair with an enrolled security key, \
-     or revoke the existing devices first";
+const NEEDS_KEY: &str = "pairing a device needs a touch of a security key enrolled on this \
+     machine, and a paired device cannot approve a new one: pair with an enrolled security key; \
+     if none can be used, host recovery by root clears the requirement";
 
 /// Whether pairing a device for `peer` needs a touch of one of its local
 /// security keys (the personal broker only: there the user's own account
 /// is all the other checks see, so an agent running as the user could pair
 /// its own device). `Ok(None)`: no touch (the locked daemon, whose path is
-/// re-authentication; or no touch credential at all, where host access is
-/// the proof, as for the first `touch enrol`). `Ok(Some(local))`: the uid
-/// has a credential, and `local` are its `fido2` keys of [`LOCAL_RP_ID`]
-/// (a paired device's credential never counts; empty means none can
-/// approve). `Err`: the touch store cannot tell, so the pairing is refused.
+/// re-authentication; or a uid with no touch credential that never paired
+/// or enrolled, where host access is the proof, as for the first `touch
+/// enrol`). `Ok(Some(local))`: the uid has a credential or is marked
+/// "touch required" (`crate::touch_required`), and `local` are its `fido2`
+/// keys of [`LOCAL_RP_ID`] (a paired device's credential never counts;
+/// empty means none can approve). `Err`: the touch store cannot tell, so
+/// the pairing is refused.
 async fn pair_touch_needed(ctx: &Arc<Ctx>, peer: &PeerCred) -> Result<Option<Vec<Credential>>, ()> {
     if ctx.mode != crate::ops::Mode::Personal {
         return Ok(None);
@@ -559,10 +585,12 @@ async fn pair_touch_needed(ctx: &Arc<Ctx>, peer: &PeerCred) -> Result<Option<Vec
     }
     let c = Arc::clone(ctx);
     let uid = peer.uid;
-    let all = tokio::task::spawn_blocking(move || c.touch.credentials_of(uid))
-        .await
-        .map_err(|_| ())?;
-    if all.is_empty() {
+    let (all, marked) = tokio::task::spawn_blocking(move || {
+        (c.touch.credentials_of(uid), c.touch_required.is_set(uid))
+    })
+    .await
+    .map_err(|_| ())?;
+    if all.is_empty() && !marked {
         return Ok(None);
     }
     Ok(Some(
@@ -758,7 +786,7 @@ pub(crate) async fn begin_pair_touch(ctx: &Arc<Ctx>, conn: &Conn, req: &Request)
         _ => return err(id, ErrorCode::Internal, "cannot encode the touch request"),
     };
     m.insert("needed".into(), true.into());
-    m.insert("class".into(), "enrol".into());
+    m.insert("class".into(), TouchClass::Enrol.name().into());
     m.insert("expires_at".into(), rec.expires_at.into());
     ok(id, m)
 }
@@ -2135,6 +2163,8 @@ mod tests {
         let state = dir.path().join("state");
         before(&state);
         c.touch = Arc::new(crate::touch::TouchState::open(&state).0);
+        c.touch_required =
+            Arc::new(crate::touch_required::Marker::open(crate::touch_required::path_in(&state)).0);
         Fx {
             ctx,
             reauth: fake,
@@ -2243,7 +2273,7 @@ mod tests {
         let t = pair_touch(&f, ALICE, &b).await;
         assert_eq!(t["ok"], true, "{t}");
         assert_eq!(t["needed"], true, "{t}");
-        assert_eq!(t["class"], "enrol", "{t}");
+        assert_eq!(t["class"], "touch_enrol", "{t}");
         assert!(t["expires_at"].as_u64().is_some(), "{t}");
         let tr: saiife_touch::TouchRequest = serde_json::from_value(t.clone()).unwrap();
         assert_eq!(tr.rp_id, saiife_touch::LOCAL_RP_ID);
@@ -2278,6 +2308,7 @@ mod tests {
         let (b2, _) = offer(&f, ALICE).await;
         let c = accept_with(&f, ALICE, &b2, Some(&asr)).await;
         assert_eq!(c["ok"], false, "{c}");
+        assert!(c["rule"].as_str().unwrap().starts_with("touch_"), "{c}");
         assert_eq!(f.ctx.workspace.devices().len(), 1);
     }
 
@@ -2325,7 +2356,10 @@ mod tests {
         let t = pair_touch(&f, ALICE, &b).await;
         refused_with(&t, "pairing_needs_key");
         let m = t["message"].as_str().unwrap();
-        assert!(m.contains("security key") && m.contains("revoke"), "{t}");
+        assert!(
+            m.contains("security key") && m.contains("host recovery") && !m.contains("revoke"),
+            "{t}"
+        );
         let c = accept_with(&f, ALICE, &b, None).await;
         refused_with(&c, "pairing_needs_key");
         let asr = web.assert_webauthn("localhost", ORIGIN, &[9; 32]);
@@ -2385,5 +2419,226 @@ mod tests {
         assert_eq!(c["ok"], true, "{c}");
         assert_eq!(f.reauth.calls.lock().unwrap().as_slice(), [PAIR_DETAIL]);
         assert_eq!(f.ctx.workspace.devices().len(), 1);
+    }
+
+    // ------------------------------ the touch-required marker (fix round 1)
+
+    async fn touch_call(f: &Fx, op: &str, args: Value) -> Value {
+        crate::touch_ops::handle(&f.ctx, &conn(ALICE), req(op, args)).await
+    }
+
+    /// A whole `touch.begin enrol` + `touch.enrol` of `soft` (no approval).
+    async fn enrol_op(f: &Fx, soft: &saiife_touch::soft::SoftAuthenticator) -> Value {
+        use saiife_touch::Touch as _;
+        let b = touch_call(
+            f,
+            saiife_ipc::msg::OP_TOUCH_BEGIN,
+            json!({"purpose": "enrol", "label": "key"}),
+        )
+        .await;
+        assert_eq!(b["ok"], true, "{b}");
+        let er: saiife_touch::EnrolRequest = serde_json::from_value(b.clone()).unwrap();
+        let auth_data = soft.enrol(&er).unwrap();
+        let tr: saiife_touch::TouchRequest = serde_json::from_value(b["touch"].clone()).unwrap();
+        let proof = soft.request(&tr).unwrap();
+        touch_call(
+            f,
+            saiife_ipc::msg::OP_TOUCH_ENROL,
+            json!({"label": "key", "auth_data": b64::enc(&auth_data), "proof": proof}),
+        )
+        .await
+    }
+
+    /// Pairs a device without a passkey and no touch (the first pairing).
+    async fn first_pair(f: &Fx) -> TestDevice {
+        let (b, d) = offer(f, ALICE).await;
+        let c = accept_with(f, ALICE, &b, None).await;
+        assert_eq!(c["ok"], true, "{c}");
+        d
+    }
+
+    async fn revoke_as_alice(f: &Fx, d: &TestDevice) {
+        let r = call(
+            f,
+            ALICE,
+            OP_WORKSPACE_REVOKE,
+            json!({"device_id": d.device_id()}),
+        )
+        .await;
+        assert_eq!(r["ok"], true, "{r}");
+    }
+
+    /// Revoking every device does not make the next pairing a first one.
+    #[tokio::test]
+    async fn revoke_all_then_pair_is_refused() {
+        let f = pfx();
+        let d = first_pair(&f).await;
+        assert!(f.ctx.touch_required.is_set(ALICE));
+        revoke_as_alice(&f, &d).await;
+        assert!(f.ctx.touch.credentials_of(ALICE).is_empty());
+        let (b, _) = offer(&f, ALICE).await;
+        refused_with(&pair_touch(&f, ALICE, &b).await, "pairing_needs_key");
+        refused_with(&accept_with(&f, ALICE, &b, None).await, "pairing_needs_key");
+        let devs = f.ctx.workspace.devices();
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].state, saiife_wire::device::DeviceState::Revoked);
+        // And the marker survives a restart (it is on disk).
+        let (m, why) = crate::touch_required::Marker::open(crate::touch_required::path_in(
+            &f.dir.path().join("state"),
+        ));
+        assert!(why.is_none(), "{why:?}");
+        assert!(m.is_set(ALICE));
+    }
+
+    /// A device paired without a passkey stores no credential, yet the
+    /// second pairing needs the local key's touch.
+    #[tokio::test]
+    async fn second_pairing_after_a_device_without_passkey_needs_a_touch() {
+        use saiife_touch::Touch as _;
+        let f = pfx();
+        first_pair(&f).await;
+        assert!(f.ctx.touch.credentials_of(ALICE).is_empty());
+        let (b, _) = offer(&f, ALICE).await;
+        refused_with(&accept_with(&f, ALICE, &b, None).await, "pairing_needs_key");
+        let soft = local_key(&f, ALICE);
+        refused_with(
+            &accept_with(&f, ALICE, &b, None).await,
+            "pair_touch_required",
+        );
+        let t = pair_touch(&f, ALICE, &b).await;
+        let tr: saiife_touch::TouchRequest = serde_json::from_value(t.clone()).unwrap();
+        let c = accept_with(&f, ALICE, &b, Some(&soft.request(&tr).unwrap())).await;
+        assert_eq!(c["ok"], true, "{c}");
+        assert_eq!(f.ctx.workspace.devices().len(), 2);
+    }
+
+    /// The first enrolment without any device is host-approved and marks
+    /// the uid; once marked, the host bootstrap is refused even with every
+    /// device revoked, and nothing is enrolled.
+    #[tokio::test]
+    async fn enrol_bootstrap_needs_an_unmarked_uid() {
+        let f = pfx();
+        let v = enrol_op(&f, &saiife_touch::soft::SoftAuthenticator::new_es256()).await;
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["approved_by"], "host", "{v}");
+        assert!(f.ctx.touch_required.is_set(ALICE));
+
+        let f = pfx();
+        let d = first_pair(&f).await;
+        revoke_as_alice(&f, &d).await;
+        let v = enrol_op(&f, &saiife_touch::soft::SoftAuthenticator::new_es256()).await;
+        refused_with(&v, "touch_required_marker");
+        assert!(f.ctx.touch.credentials_of(ALICE).is_empty());
+        assert!(f.ctx.touch.all().is_empty());
+    }
+
+    /// `touch.remove` of the last key leaves the uid marked: no host
+    /// bootstrap and no touch-free pairing after it.
+    #[tokio::test]
+    async fn touch_remove_leaves_the_marker_set() {
+        use saiife_touch::Touch as _;
+        let f = pfx();
+        let soft = saiife_touch::soft::SoftAuthenticator::new_es256();
+        assert_eq!(enrol_op(&f, &soft).await["ok"], true);
+        let id = b64::enc(&soft.credential_id());
+        let b = touch_call(
+            &f,
+            saiife_ipc::msg::OP_TOUCH_BEGIN,
+            json!({"purpose": "remove", "credential": id}),
+        )
+        .await;
+        let tr: saiife_touch::TouchRequest = serde_json::from_value(b.clone()).unwrap();
+        let v = touch_call(
+            &f,
+            saiife_ipc::msg::OP_TOUCH_REMOVE,
+            json!({"credential": id, "assertion": soft.request(&tr).unwrap()}),
+        )
+        .await;
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(f.ctx.touch.credentials_of(ALICE).is_empty());
+        assert!(f.ctx.touch_required.is_set(ALICE));
+        let (b, _) = offer(&f, ALICE).await;
+        refused_with(&accept_with(&f, ALICE, &b, None).await, "pairing_needs_key");
+        let v = enrol_op(&f, &saiife_touch::soft::SoftAuthenticator::new_es256()).await;
+        refused_with(&v, "touch_required_marker");
+    }
+
+    /// A corrupt or unreadable marker file is set for everyone.
+    #[tokio::test]
+    async fn unreadable_marker_is_set() {
+        for bad in [&b"{oops"[..], b"\x00\x01"] {
+            let f = pfx_with(|state| {
+                let p = crate::touch_required::path_in(state);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, bad).unwrap();
+            });
+            assert!(f.ctx.touch_required.is_set(ALICE));
+            let (b, _) = offer(&f, ALICE).await;
+            refused_with(&accept_with(&f, ALICE, &b, None).await, "pairing_needs_key");
+            let v = enrol_op(&f, &saiife_touch::soft::SoftAuthenticator::new_es256()).await;
+            refused_with(&v, "touch_required_marker");
+            assert!(f.ctx.workspace.devices().is_empty());
+        }
+    }
+
+    /// A marker that cannot be saved refuses the pairing: nothing is paired.
+    #[tokio::test]
+    async fn marker_write_failure_refuses_the_pairing() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().as_raw() == 0 {
+            return; // root writes through a read-only directory
+        }
+        let f = pfx();
+        let (b, _) = offer(&f, ALICE).await;
+        let dir = f.dir.path().join("state").join("state");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let c = accept_with(&f, ALICE, &b, None).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(c["ok"], false, "{c}");
+        assert_eq!(c["rule"], "touch_required_not_saved", "{c}");
+        assert!(f.ctx.workspace.devices().is_empty());
+        assert!(!f.ctx.touch_required.is_set(ALICE));
+        assert!(audit_text(&f).contains("touch_required_not_saved"));
+    }
+
+    /// Start seeds the marker from the credentials and from the devices,
+    /// revoked ones included; an owner it cannot resolve sets it for all.
+    #[tokio::test]
+    async fn seeding_marks_credential_and_device_owners() {
+        let f = pfx();
+        let d = first_pair(&f).await;
+        revoke_as_alice(&f, &d).await;
+        local_key(&f, BOB);
+        let m = crate::touch_required::Marker::memory();
+        let dir = saiife_policy::FixedDirectory::from_text(PASSWD, "");
+        let why =
+            crate::touch_required::seed(&m, &f.ctx.touch, &f.ctx.workspace, &dir, (4242, "nobody"));
+        assert!(why.is_none(), "{why:?}");
+        assert!(m.is_set(ALICE), "from the revoked device");
+        assert!(m.is_set(BOB), "from the credential");
+        assert!(!m.is_set(MALLORY));
+        // The owner name is unknown to the directory: set for everyone.
+        let m = crate::touch_required::Marker::memory();
+        let empty = saiife_policy::FixedDirectory::from_text("", "");
+        let why = crate::touch_required::seed(
+            &m,
+            &f.ctx.touch,
+            &f.ctx.workspace,
+            &empty,
+            (4242, "nobody"),
+        );
+        assert!(why.is_some());
+        assert!(m.is_set(MALLORY));
+    }
+
+    /// In the personal broker the offer must be the caller's own, even
+    /// though its own user counts as an admin.
+    #[tokio::test]
+    async fn personal_confirm_needs_the_callers_own_offer() {
+        let f = pfx();
+        let b = call(&f, ALICE, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
+        let c = accept_with(&f, ALICE, &json!({"pair_id": "AAAAAAAAAAA"}), None).await;
+        assert_eq!(c["error"], "forbidden", "{c}");
+        assert_eq!(b["ok"], true);
     }
 }

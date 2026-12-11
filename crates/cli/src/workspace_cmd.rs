@@ -803,7 +803,7 @@ mod imp {
             };
             let mut answer = serde_json::to_value(&tr).unwrap();
             answer["needed"] = json!(true);
-            answer["class"] = json!("enrol");
+            answer["class"] = json!("touch_enrol");
             answer["expires_at"] = json!(99);
             let mut calls = Vec::new();
             let mut asked = Vec::new();
@@ -818,7 +818,10 @@ mod imp {
             let (done, text) = r;
             assert_eq!(done.ok().as_deref(), Some("d-1"));
             assert_eq!(asked, vec![tr]);
-            assert!(text.contains("touch needed (enrol); code 654321"), "{text}");
+            assert!(
+                text.contains("touch needed (touch_enrol); code 654321"),
+                "{text}"
+            );
             let ops: Vec<&str> = calls.iter().map(|(o, _)| o.as_str()).collect();
             assert_eq!(
                 ops,

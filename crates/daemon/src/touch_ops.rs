@@ -415,7 +415,16 @@ struct EnrolArgs {
 /// one of them approves over the same challenge (its counter is saved);
 /// then the credential is added, with the proof's counter. Gives the new
 /// credential and who approved it (`"host"` for the first device).
-fn enrol_checked(t: &TouchState, e: EnrolArgs, now: u64) -> Result<(Credential, String), Failure> {
+///
+/// `required` (the personal broker): a first device is host-approved only
+/// while the uid is not marked "touch required", and the uid is marked
+/// before the credential is added (a failed mark adds nothing).
+fn enrol_checked(
+    t: &TouchState,
+    e: EnrolArgs,
+    required: Option<&crate::touch_required::Marker>,
+    now: u64,
+) -> Result<(Credential, String), Failure> {
     let entry = t.take(&IssueKey::Enrol(e.uid), e.uid)?;
     let record = admin_record(t.instance_id(), &entry);
     if entry.fields.get("label") != Some(&e.label) {
@@ -442,6 +451,15 @@ fn enrol_checked(t: &TouchState, e: EnrolArgs, now: u64) -> Result<(Credential, 
         return Err(Failure::failed("already enrolled"));
     }
     let approved_by = if t.credentials_of(e.uid).is_empty() {
+        if required.is_some_and(|m| m.is_set(e.uid)) {
+            return Err(Failure {
+                rule: "touch_required_marker",
+                reason: "you paired or enrolled a touch device before, so a new one needs a \
+                         touch of an enrolled security key; with none left, host recovery \
+                         by root clears the requirement"
+                    .into(),
+            });
+        }
         // The first device: host access is the proof (§8.4).
         "host".to_string()
     } else {
@@ -454,6 +472,11 @@ fn enrol_checked(t: &TouchState, e: EnrolArgs, now: u64) -> Result<(Credential, 
         t.verify_counted(e.uid, &record, a, LOCAL_RP_ID, now)?
             .credential_id
     };
+    if let Some(m) = required {
+        m.set(e.uid).map_err(|err| {
+            Failure::failed(format!("cannot save the touch-required marker: {err}"))
+        })?;
+    }
     t.add(new.clone()).map_err(Failure::failed)?;
     Ok((new, approved_by))
 }
@@ -548,9 +571,15 @@ async fn enrol(ctx: &Arc<Ctx>, peer: &PeerCred, req: &Request) -> Value {
         approval,
         created: crate::approvals::ts(crate::import_backup::now()),
     };
-    let done = blocking(ctx, move |t| enrol_checked(t, args, unix_now()))
-        .await
-        .unwrap_or_else(|| Err(TouchError::Unavailable.into()));
+    // The personal broker: a uid that paired or enrolled before has no
+    // host-approved first enrolment (`crate::touch_required`).
+    let required =
+        (ctx.mode == crate::ops::Mode::Personal).then(|| Arc::clone(&ctx.touch_required));
+    let done = blocking(ctx, move |t| {
+        enrol_checked(t, args, required.as_deref(), unix_now())
+    })
+    .await
+    .unwrap_or_else(|| Err(TouchError::Unavailable.into()));
     let (c, by) = match done {
         Ok(x) => x,
         Err(f) => return fail(ctx, peer, id, "enrol", f).await,

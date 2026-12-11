@@ -1131,6 +1131,22 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
     if let Some(why) = &workspace_warning {
         eprintln!("saiife: warning: {why}: the Workspace trusts no device");
     }
+    // The "touch required" marker, seeded from the credentials and the
+    // devices (revoked ones too); anything it cannot tell sets it for every
+    // user (a `touch_required_unavailable` record).
+    let (touch_required, touch_required_open) =
+        crate::touch_required::Marker::open(crate::touch_required::path_in(&state_dir));
+    let touch_required_unavailable = crate::touch_required::seed(
+        &touch_required,
+        &touch,
+        &workspace,
+        directory.as_ref(),
+        (euid, &name),
+    )
+    .or(touch_required_open);
+    if let Some(why) = &touch_required_unavailable {
+        eprintln!("saiife: warning: {why}");
+    }
     #[cfg(feature = "fake-boxes")]
     let fake_demo: Option<Arc<dyn saiife_wire::BoxSource>> =
         if std::env::var("SAIIFE_WORKSPACE_FAKE_BOXES").is_ok_and(|v| v == "1") {
@@ -1209,6 +1225,7 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
         lockdown,
         grants,
         touch,
+        touch_required: Arc::new(touch_required),
         mcp,
         mcp_pins: Arc::new(mcp_pins),
         refuse_own_uid_peers: mode == Mode::Locked
@@ -1288,6 +1305,7 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
         ("grants_unreadable", grants_unreadable),
         ("grants_not_dropped", grants_not_dropped),
         ("touch_unreadable", touch_unreadable),
+        ("touch_required_unavailable", touch_required_unavailable),
         ("mcp_pins_unavailable", mcp_pins_unavailable),
         ("account_rules_unavailable", account_rules_unavailable),
     ]

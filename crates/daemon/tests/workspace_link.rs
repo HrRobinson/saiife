@@ -364,6 +364,16 @@ async fn paired() -> (World, Link, TestDevice) {
     (w, link, d)
 }
 
+/// [`paired`] for a user whose local key is enrolled first, so more
+/// devices can be paired (each needs its touch once one is paired).
+async fn paired_with_key() -> (World, Link, TestDevice) {
+    let w = world().await;
+    enrol_local_key(&w);
+    let mut link = Link::open(&w).await;
+    let d = pair_device(&w, &mut link).await;
+    (w, link, d)
+}
+
 #[tokio::test]
 async fn overview_over_link_sock() {
     let (w, mut link, d) = paired().await;
@@ -968,7 +978,7 @@ async fn frame_envelope_is_strict() {
 
 #[tokio::test]
 async fn hub_frame_for_another_device_is_refused() {
-    let (w, mut link, d) = paired().await;
+    let (w, mut link, d) = paired_with_key().await;
     let other = pair_device(&w, &mut link).await;
     let sf = frame_for(&w.ctx.workspace, &d, "box.stop", json!({"id": "b-run"}));
     let a = link
@@ -1211,7 +1221,7 @@ async fn wake_needs_a_device_or_pairing_right() {
 
 #[tokio::test]
 async fn seal_signature_is_bound_to_its_device() {
-    let (w, mut link, a_dev) = paired().await;
+    let (w, mut link, a_dev) = paired_with_key().await;
     let b_dev = pair_device(&w, &mut link).await;
     let (mh, data) = handshake();
     let a = sign(
@@ -1258,7 +1268,7 @@ async fn seal_needs_exactly_one_binding() {
 
 #[tokio::test]
 async fn seal_refuses_revoked_and_pending_devices() {
-    let (w, mut link, d) = paired().await;
+    let (w, mut link, d) = paired_with_key().await;
     // A second device stays pending: finished, never confirmed.
     let b = control(&w, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
     let (pair_id, secret, _, _) = pair::parse_fragment(b["fragment"].as_str().unwrap()).unwrap();
@@ -1508,7 +1518,7 @@ async fn sign_returns_device_pub_for_own_device() {
 
 #[tokio::test]
 async fn sign_refuses_other_owners_device() {
-    let (w, mut link, d) = paired().await;
+    let (w, mut link, d) = paired_with_key().await;
     // A second device whose owner is another account.
     let other = pair_device(&w, &mut link).await;
     let path = dir_in(&w.state).join(saiife_daemon::workspace::DEVICES_FILE);
