@@ -12,7 +12,8 @@
 //! `<state>/state/touch_required.json` (0600, written atomically) holds
 //! `{"v": 1, "uids": [...]}`. A file that cannot be read, is corrupt, or
 //! sits in an unsafe directory counts as set for every uid (fail closed),
-//! as does a seeding that failed at start; such a file is never written
+//! as does a seeding that failed at start (which writes no file, so the
+//! next start seeds again); a broken file is never written
 //! over (it must be fixed or deleted on the host). When the file does not
 //! exist (the first start with this marker, or a deleted file), the daemon
 //! seeds it at start, before it serves: every uid that has a touch
@@ -215,7 +216,9 @@ fn write(file: &Path, uids: &BTreeSet<u32>) -> io::Result<()> {
 /// recovery removes a uid there), and a broken one stays set for everyone.
 /// An unreadable touch store or devices file, an owner name that cannot be
 /// resolved while seeding, or a failed write makes the marker set for
-/// everyone. Gives the reason then, for the warning and the start record.
+/// everyone; a seeding with any such failure writes nothing, so the file
+/// stays missing and the next start seeds again. Gives the reason then,
+/// for the warning and the start record.
 pub fn seed(
     marker: &Marker,
     touch: &crate::touch::TouchState,
@@ -245,12 +248,20 @@ pub fn seed(
                 uids.insert(u.uid);
             }
             None => why.push(format!(
-                "the owner {:?} of device {:?} cannot be resolved",
-                d.owner_user, d.id
+                "the owner {:?} of device {:?} cannot be resolved (as root, with the daemon \
+                 stopped, remove or fix that stale owner entry in {}, or fix the user lookup)",
+                d.owner_user,
+                d.id,
+                crate::workspace::DEVICES_FILE
             )),
         }
     }
-    if seeding {
+    // Only a seeding whose every source could be read is written: a
+    // partial one would be taken as the record by the next start, and a uid
+    // it missed would stay unmarked for good. On any failure nothing is
+    // written (the file stays missing, so the next start seeds again) and
+    // the marker is set for everyone below.
+    if seeding && why.is_empty() {
         if let Err(e) = marker.set_all(uids) {
             why.push(format!("cannot save the touch-required marker: {e}"));
         }

@@ -2651,8 +2651,8 @@ mod tests {
         let mut f = pfx();
         let c = Arc::get_mut(&mut f.ctx).unwrap();
         let touch = crate::touch::TouchState::open(state).0;
-        let (ws, warning) = crate::workspace::Workspace::open(crate::workspace::dir_in(state));
-        assert!(warning.is_none(), "{warning:?}");
+        // A warning (a locked Workspace) is the seeding's to handle.
+        let (ws, _) = crate::workspace::Workspace::open(crate::workspace::dir_in(state));
         let (marker, _) =
             crate::touch_required::Marker::open(crate::touch_required::path_in(state));
         crate::touch_required::seed(&marker, &touch, &ws, c.directory.as_ref(), (ALICE, "alice"));
@@ -2733,5 +2733,157 @@ mod tests {
         assert!(f.ctx.touch_required.is_set(ALICE));
         assert!(f.ctx.touch_required.is_set(MALLORY));
         assert_eq!(std::fs::read(&p).unwrap(), b"{broken");
+    }
+
+    // ------------------- a failed seeding writes nothing (fix round 2)
+
+    fn devices_path(state: &std::path::Path) -> std::path::PathBuf {
+        crate::workspace::dir_in(state).join(crate::workspace::DEVICES_FILE)
+    }
+
+    /// After a failed seeding: no file, everyone marked, alice's pairing
+    /// and host-approved first enrolment refused.
+    async fn failed_seeding_refuses(f: &Fx, state: &std::path::Path, pair_rule: Option<&str>) {
+        assert!(!crate::touch_required::path_in(state).exists());
+        assert!(f.ctx.touch_required.closed().is_some());
+        assert!(f.ctx.touch_required.is_set(ALICE) && f.ctx.touch_required.is_set(MALLORY));
+        match pair_rule {
+            Some(rule) => {
+                let (b, _) = offer(f, ALICE).await;
+                refused_with(&accept_with(f, ALICE, &b, None).await, rule);
+            }
+            // A locked Workspace opens no offer at all.
+            None => {
+                let b = call(f, ALICE, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
+                assert_eq!(b["ok"], false, "{b}");
+            }
+        }
+        assert!(f
+            .ctx
+            .workspace
+            .devices()
+            .iter()
+            .all(|d| d.state == saiife_wire::device::DeviceState::Revoked));
+        let v = enrol_op(f, &saiife_touch::soft::SoftAuthenticator::new_es256()).await;
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["error"], "forbidden", "{v}");
+        assert!(f.ctx.touch.credentials_of(ALICE).is_empty());
+        // Still nothing written after the refusals.
+        assert!(!crate::touch_required::path_in(state).exists());
+    }
+
+    /// A later clean start seeds fully and writes the file.
+    fn clean_start_seeds(state: &std::path::Path) {
+        let f = personal_on(state);
+        assert!(f.ctx.touch_required.closed().is_none());
+        assert!(f.ctx.touch_required.is_set(ALICE));
+        assert!(!f.ctx.touch_required.is_set(MALLORY));
+        let text = std::fs::read_to_string(crate::touch_required::path_in(state)).unwrap();
+        assert!(text.contains("1000"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn seeding_with_an_unreadable_touch_store_writes_nothing() {
+        let s = tempfile::tempdir().unwrap();
+        paired_and_revoked(s.path()).await;
+        std::fs::remove_file(crate::touch_required::path_in(s.path())).unwrap();
+        let creds = s
+            .path()
+            .join("state")
+            .join("touch")
+            .join("credentials.json");
+        std::fs::write(&creds, "{").unwrap();
+        let f = personal_on(s.path());
+        assert!(f.ctx.touch.is_unreadable());
+        failed_seeding_refuses(&f, s.path(), Some("pair_touch_required")).await;
+        std::fs::remove_file(&creds).unwrap();
+        clean_start_seeds(s.path());
+    }
+
+    #[tokio::test]
+    async fn seeding_with_unreadable_devices_writes_nothing() {
+        let s = tempfile::tempdir().unwrap();
+        paired_and_revoked(s.path()).await;
+        std::fs::remove_file(crate::touch_required::path_in(s.path())).unwrap();
+        let devices = devices_path(s.path());
+        let good = std::fs::read(&devices).unwrap();
+        std::fs::write(&devices, b"{ not json").unwrap();
+        let f = personal_on(s.path());
+        assert!(f.ctx.workspace.locked());
+        failed_seeding_refuses(&f, s.path(), None).await;
+        std::fs::write(&devices, good).unwrap();
+        clean_start_seeds(s.path());
+    }
+
+    #[tokio::test]
+    async fn seeding_with_an_unresolvable_owner_writes_nothing() {
+        let s = tempfile::tempdir().unwrap();
+        paired_and_revoked(s.path()).await;
+        std::fs::remove_file(crate::touch_required::path_in(s.path())).unwrap();
+        let devices = devices_path(s.path());
+        let good = std::fs::read(&devices).unwrap();
+        let mut list: Value = serde_json::from_slice(&good).unwrap();
+        for d in list["devices"].as_array_mut().unwrap() {
+            d["owner_user"] = "ghost".into();
+        }
+        std::fs::write(&devices, serde_json::to_vec(&list).unwrap()).unwrap();
+        let f = personal_on(s.path());
+        assert!(!f.ctx.workspace.locked());
+        let why = crate::touch_required::seed(
+            &crate::touch_required::Marker::memory(),
+            &f.ctx.touch,
+            &f.ctx.workspace,
+            f.ctx.directory.as_ref(),
+            (ALICE, "alice"),
+        )
+        .unwrap();
+        assert!(
+            why.contains("\"ghost\"")
+                && why.contains("stale owner entry")
+                && why.contains("as root"),
+            "the start warning names the remedy: {why}"
+        );
+        failed_seeding_refuses(&f, s.path(), Some("pairing_needs_key")).await;
+        std::fs::write(&devices, good).unwrap();
+        clean_start_seeds(s.path());
+    }
+
+    /// A pairing made while the marker is closed and its file missing (with
+    /// a local key's touch) writes no file; the next healthy start marks
+    /// the uid from what that pairing left.
+    #[tokio::test]
+    async fn pairing_while_closed_is_marked_by_the_next_healthy_start() {
+        use saiife_touch::Touch as _;
+        let s = tempfile::tempdir().unwrap();
+        paired_and_revoked(s.path()).await;
+        std::fs::remove_file(crate::touch_required::path_in(s.path())).unwrap();
+        // A stale entry: the revoked device's owner is unknown.
+        let devices = devices_path(s.path());
+        let mut list: Value = serde_json::from_slice(&std::fs::read(&devices).unwrap()).unwrap();
+        for d in list["devices"].as_array_mut().unwrap() {
+            d["owner_user"] = "ghost".into();
+        }
+        std::fs::write(&devices, serde_json::to_vec(&list).unwrap()).unwrap();
+        let f = personal_on(s.path());
+        assert!(f.ctx.touch_required.closed().is_some());
+        let soft = local_key(&f, ALICE);
+        let (b, d) = offer(&f, ALICE).await;
+        let t = pair_touch(&f, ALICE, &b).await;
+        let tr: saiife_touch::TouchRequest = serde_json::from_value(t.clone()).unwrap();
+        let c = accept_with(&f, ALICE, &b, Some(&soft.request(&tr).unwrap())).await;
+        assert_eq!(c["ok"], true, "{c}");
+        assert!(!crate::touch_required::path_in(s.path()).exists());
+        // Root removes the stale entry; the new device stays.
+        let mut list: Value = serde_json::from_slice(&std::fs::read(&devices).unwrap()).unwrap();
+        list["devices"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|e| e["owner_user"] != "ghost");
+        assert_eq!(list["devices"][0]["id"], d.device_id());
+        std::fs::write(&devices, serde_json::to_vec(&list).unwrap()).unwrap();
+        let f = personal_on(s.path());
+        assert!(f.ctx.touch_required.closed().is_none());
+        assert!(f.ctx.touch_required.is_set(ALICE));
+        assert!(crate::touch_required::path_in(s.path()).exists());
     }
 }
