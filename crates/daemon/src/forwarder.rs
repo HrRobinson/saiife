@@ -306,6 +306,9 @@ pub trait Host: Send + Sync + 'static {
     fn append_forward_record(&self, rec: Record);
     /// Queue the `forward_failing` notification.
     fn notify_forward_failing(&self, target: &str, summary: &str);
+    /// The local user whose guard denies are activity (the hub-claim
+    /// owner); `None` when there is none.
+    fn activity_owner(&self) -> Option<crate::workspace::ActivityOwner>;
 }
 
 impl Host for crate::ops::Ctx {
@@ -324,6 +327,10 @@ impl Host for crate::ops::Ctx {
 
     fn notify_forward_failing(&self, _target: &str, summary: &str) {
         self.notify(Event::ForwardFailing, None, None, None, None, summary);
+    }
+
+    fn activity_owner(&self) -> Option<crate::workspace::ActivityOwner> {
+        self.workspace.activity_owner()
     }
 }
 
@@ -1513,6 +1520,10 @@ mod tests {
 
         fn notify_forward_failing(&self, target: &str, _summary: &str) {
             lock(&self.notes).push(target.to_string());
+        }
+
+        fn activity_owner(&self) -> Option<crate::workspace::ActivityOwner> {
+            None
         }
     }
 

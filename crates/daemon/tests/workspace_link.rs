@@ -5445,7 +5445,7 @@ const FORCE_PUSH: &str = r"^git\s+push\b.*(?:--force\b|(?:^|\s)-f(?:\s|$))";
 /// An audit line: `v` over a base record whose strings would all leak.
 fn activity_line(v: Value) -> bytes::Bytes {
     let mut base = json!({
-        "v": 2, "ts": "2025-12-09T11:34:56.789Z", "agent": "claude",
+        "v": 2, "ts": "2025-12-09T11:34:56.789Z", "uid": me(), "agent": "claude",
         "project": "/home/u/zqproj", "tool": "Bash", "input": "zqcmd --token zqtok",
         "decision": "allow", "saiife": "1.0.0",
     });
@@ -5456,7 +5456,8 @@ fn activity_line(v: Value) -> bytes::Bytes {
 }
 
 fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<Answer>) {
-    let b = build_batch(lines, "hub", now_secs()).unwrap();
+    let owner = w.ctx.workspace.activity_owner();
+    let b = build_batch(lines, "hub", now_secs(), owner.as_ref()).unwrap();
     let p = Pending {
         id: w.ctx.activity.next_id(),
         from: b.from,
@@ -5888,6 +5889,63 @@ fn pair_on_machine(w: &World, user: &str) {
     ws.finish_pair(&req, now).unwrap();
     let dev = ws.confirm_pair(&o.pair_id, true, now).unwrap().unwrap();
     assert_eq!(dev.owner_user, user);
+}
+
+/// Another local uid's `audit.append` guard denies never become activity,
+/// even when the record claims the owner's uid (the daemon stamps the
+/// peer's): 50 forged denies and one of the owner's give one item, count 1.
+#[tokio::test]
+async fn audit_append_from_other_uid_never_reaches_a_batch() {
+    let (w, _link, _d) = paired_via_hub().await;
+    let other = me().wrapping_add(1);
+    let rec = json!({"v": 2, "uid": me(), "agent": "claude", "project": "/p", "tool": "Bash",
+        "input": "git push -f", "decision": "deny", "pack": "core.git", "rule": "x",
+        "rule_id": "force-push", "saiife": "1.0.0"});
+    let append = |uid: u32| {
+        let peer = PeerCred {
+            uid,
+            gid: uid,
+            pid: std::process::id(),
+            sid: None,
+            group_sids: Vec::new(),
+        };
+        let req = Request {
+            id: 1,
+            op: saiife_ipc::msg::OP_AUDIT_APPEND.into(),
+            args: json!({"rec": rec.clone()}).as_object().unwrap().clone(),
+        };
+        let ctx = Arc::clone(&w.ctx);
+        async move { ops::dispatch(&ctx, &peer, req).await }
+    };
+    for _ in 0..50 {
+        let a = append(other).await;
+        assert_eq!(a["ok"], true, "{a}");
+    }
+    let a = append(me()).await;
+    assert_eq!(a["ok"], true, "{a}");
+    let all = saiife_audit::store::read_all(&w.audit).records;
+    let guards: Vec<_> = all.iter().filter(|r| r.kind() == "guard").collect();
+    assert_eq!(guards.len(), 51);
+    assert_eq!(guards.iter().filter(|r| r.uid == Some(other)).count(), 50);
+    let lines: Vec<bytes::Bytes> = all
+        .iter()
+        .map(|r| bytes::Bytes::from(serde_json::to_vec(r).unwrap()))
+        .collect();
+    let host: &dyn Host = w.ctx.as_ref();
+    let owner = host.activity_owner().expect("an activity owner");
+    assert_eq!(owner.uid, me());
+    let b = build_batch(&lines, "hub", now_secs(), Some(&owner)).unwrap();
+    let denied: Vec<&Value> = b
+        .items
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "guard_denied")
+        .collect();
+    assert_eq!(denied.len(), 1, "{}", b.items);
+    assert_eq!(denied[0]["count"], 1, "{}", b.items);
+    assert_eq!(denied[0]["attrs"]["rule"], "core.git/force-push");
+    assert_eq!(b.dropped, 0);
 }
 
 /// The link of this test's uid is given no batch and cannot ack it; the

@@ -13,12 +13,19 @@
 //! record of an event kind that cannot be expressed in the vocabulary is
 //! dropped and counted, never approximated with free text.
 //!
+//! Guard denies count only for the activity owner (the local user who
+//! accepted the hub pairing, [`crate::workspace::ActivityOwner`]): any
+//! local user can append a guard record, so a deny is matched on the uid
+//! (and Windows SID) the daemon stamped from the appending peer. Another
+//! user's denies are not sent and not counted as dropped.
+//!
 //! [`HubTransport`] is the `type = "hub"` forward target: it hands each
 //! batch to the [`Outbox`], where the hub link fetches it (signed by the
 //! machine key, `workspace.hub.outbox`) and reports the hub's answer
 //! (`workspace.hub.events`).
 
 use crate::forwarder::{Clock, Host, SendError, SendFuture, Transport};
+use crate::workspace::ActivityOwner;
 use bytes::Bytes;
 use saiife_audit::{DecisionKind, Record};
 use saiife_wire::events::{validate_item, BUILTIN_PACKS, MAX_ITEMS, RULES_REASONS};
@@ -380,13 +387,19 @@ fn event_kind(kind: Option<&str>, decision: Option<&str>) -> bool {
 }
 
 /// The activity item of one record (contract 1.3). `own_target` is the hub
-/// target's own name: its `forward` records are not events.
-pub fn to_activity(rec: &Record, own_target: &str) -> Mapped {
+/// target's own name: its `forward` records are not events. A guard deny
+/// is an event only when the daemon stamped `owner`'s uid (and, when the
+/// owner has one, sid) on it: any local user can append guard records, so
+/// another user's are not this timeline's, and no owner means none are.
+pub fn to_activity(rec: &Record, own_target: &str, owner: Option<&ActivityOwner>) -> Mapped {
     let kind = rec.kind();
     // First what is an event at all, then its time (a bad `ts` drops only
-    // an event).
+    // an event, so another uid's record is never counted as dropped).
     let event = match kind {
-        "guard" => rec.decision == DecisionKind::Deny,
+        "guard" => {
+            rec.decision == DecisionKind::Deny
+                && owner.is_some_and(|o| rec.uid.is_some_and(|u| o.is(u, rec.sid.as_deref())))
+        }
         "approval" | "box" => true,
         "lockdown" => {
             rec.decision == DecisionKind::Allow
@@ -471,7 +484,12 @@ fn push_rolled(items: &mut Vec<Item>, it: Item) {
 /// lowest and highest `seq`. An unparsable line is skipped, counted as
 /// dropped only when it is of an event kind. Every item is validated as
 /// the hub validates it at `now`; a failing one is dropped and counted.
-pub fn build_batch(lines: &[Bytes], own_target: &str, now: u64) -> Option<Built> {
+pub fn build_batch(
+    lines: &[Bytes],
+    own_target: &str,
+    now: u64,
+    owner: Option<&ActivityOwner>,
+) -> Option<Built> {
     let mut range: Option<(u64, u64)> = None;
     let mut seen = |s: u64| {
         range = Some(range.map_or((s, s), |(a, b)| (a.min(s), b.max(s))));
@@ -484,7 +502,7 @@ pub fn build_batch(lines: &[Bytes], own_target: &str, now: u64) -> Option<Built>
                 if let Some(s) = rec.seq {
                     seen(s);
                 }
-                match to_activity(&rec, own_target) {
+                match to_activity(&rec, own_target, owner) {
                     Mapped::Item(it) => push_rolled(&mut items, it),
                     Mapped::NotEvent => {}
                     Mapped::Dropped => dropped += 1,
@@ -775,7 +793,9 @@ impl HubTransport {
     }
 
     async fn send_batch(&self, lines: &[Bytes]) -> Result<(), SendError> {
-        let Some(b) = build_batch(lines, &self.target, (self.unix_now)()) else {
+        // Read once per batch; a gone host has no owner (nothing counted).
+        let owner = self.host.upgrade().and_then(|h| h.activity_owner());
+        let Some(b) = build_batch(lines, &self.target, (self.unix_now)(), owner.as_ref()) else {
             return Ok(());
         };
         let now = self.clock.now();
@@ -887,9 +907,9 @@ mod tests {
 
     fn raw(v: Value) -> Value {
         let mut base = json!({
-            "v": 2, "ts": TS, "agent": "claude", "project": "/home/u/secret-proj",
-            "tool": "Bash", "input": "rm -rf /home/u/secret-proj", "decision": "allow",
-            "saiife": "1.0.0",
+            "v": 2, "ts": TS, "uid": OWNER_UID, "agent": "claude",
+            "project": "/home/u/secret-proj", "tool": "Bash",
+            "input": "rm -rf /home/u/secret-proj", "decision": "allow", "saiife": "1.0.0",
         });
         for (k, x) in v.as_object().unwrap() {
             base[k] = x.clone();
@@ -901,8 +921,29 @@ mod tests {
         serde_json::from_value(raw(v)).unwrap()
     }
 
+    /// The test records' uid: the activity owner's.
+    const OWNER_UID: u32 = 1000;
+
+    fn owner() -> ActivityOwner {
+        ActivityOwner {
+            v: 1,
+            user: "alice".into(),
+            uid: OWNER_UID,
+            sid: None,
+            since: 0,
+        }
+    }
+
+    fn map_with(v: Value, owner: Option<&ActivityOwner>) -> Mapped {
+        to_activity(&rec(v), "hub", owner)
+    }
+
     fn map(v: Value) -> Mapped {
-        to_activity(&rec(v), "hub")
+        map_with(v, Some(&owner()))
+    }
+
+    fn batch(lines: &[Bytes], own_target: &str) -> Option<Built> {
+        build_batch(lines, own_target, NOW, Some(&owner()))
     }
 
     fn item(v: Value) -> Value {
@@ -1163,6 +1204,95 @@ mod tests {
         }
     }
 
+    /// L4: a guard deny is the owner's activity only when the daemon
+    /// stamped the owner's uid on it; another local user's appends (which
+    /// can name any catalogue id) are not events, and not drops either.
+    #[test]
+    fn other_uid_guard_deny_is_not_counted() {
+        let o = owner();
+        let deny = |uid: Option<u32>| {
+            json!({"kind": "guard", "decision": "deny", "uid": uid,
+                "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"})
+        };
+        assert!(matches!(
+            map_with(deny(Some(1000)), Some(&o)),
+            Mapped::Item(_)
+        ));
+        assert_eq!(map_with(deny(Some(1001)), Some(&o)), Mapped::NotEvent);
+        assert_eq!(map_with(deny(None), Some(&o)), Mapped::NotEvent);
+        assert_eq!(map_with(deny(Some(1000)), None), Mapped::NotEvent);
+        let ssh = json!({"kind": "guard", "decision": "deny", "uid": 1001,
+            "pack": "core.secrets", "rule": "x", "rule_id": "ssh-key"});
+        assert_eq!(map_with(ssh, Some(&o)), Mapped::NotEvent);
+        // Another uid's record with a bad ts is not dropped: it never was
+        // the owner's event.
+        let mut bad = deny(Some(1001));
+        bad["ts"] = json!("yesterday");
+        assert_eq!(map_with(bad, Some(&o)), Mapped::NotEvent);
+        // A lockdown-rewritten deny of another uid: not counted either.
+        let locked = json!({"kind": "guard", "decision": "deny", "uid": 1001,
+            "pack": "core.git", "rule": "lockdown", "rule_id": "force-push",
+            "lockdown": true});
+        assert_eq!(map_with(locked, Some(&o)), Mapped::NotEvent);
+        // Approval and lockdown records are unchanged by the owner filter (Q8).
+        let created = approval(json!({"action": "created", "uid": 1001}));
+        assert!(matches!(
+            map_with(created.clone(), Some(&o)),
+            Mapped::Item(_)
+        ));
+        assert!(matches!(map_with(created, None), Mapped::Item(_)));
+        let l = json!({"kind": "lockdown", "action": "on", "uid": 1001});
+        assert!(matches!(map_with(l, None), Mapped::Item(_)));
+        // In a batch: 50 other-uid denies and one of the owner's give one
+        // item of count 1 and no drops.
+        let mut lines: Vec<Bytes> = (1..=50)
+            .map(|seq| {
+                let mut d = deny(Some(1001));
+                d["seq"] = json!(seq);
+                line(d)
+            })
+            .collect();
+        let mut mine = deny(Some(1000));
+        mine["seq"] = json!(51);
+        lines.push(line(mine));
+        let b = batch(&lines, "hub").unwrap();
+        assert_eq!(
+            b.items,
+            json!([{"kind": "guard_denied", "at": HOUR, "count": 1,
+                "attrs": {"rule": "core.git/force-push", "agent": "claude"}}])
+        );
+        assert_eq!((b.from, b.to, b.dropped), (1, 51, 0));
+        // No owner: nothing.
+        let b = build_batch(&lines, "hub", NOW, None).unwrap();
+        assert_eq!((b.items, b.dropped), (json!([]), 0));
+    }
+
+    #[test]
+    fn owner_sid_must_match_when_set() {
+        let o = ActivityOwner {
+            sid: Some("S-1-5-21-1".into()),
+            ..owner()
+        };
+        let deny = |sid: Option<&str>| {
+            json!({"kind": "guard", "decision": "deny", "uid": 1000, "sid": sid,
+                "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"})
+        };
+        assert_eq!(
+            map_with(deny(Some("S-1-5-21-2")), Some(&o)),
+            Mapped::NotEvent
+        );
+        assert_eq!(map_with(deny(None), Some(&o)), Mapped::NotEvent);
+        assert!(matches!(
+            map_with(deny(Some("S-1-5-21-1")), Some(&o)),
+            Mapped::Item(_)
+        ));
+        // An owner without a sid takes the uid alone.
+        assert!(matches!(
+            map_with(deny(Some("S-1-5-21-2")), Some(&owner())),
+            Mapped::Item(_)
+        ));
+    }
+
     fn approval(extra: Value) -> Value {
         let mut v = json!({"kind": "approval", "tool": "approval", "input": "#7 erp payments.create",
             "user": "alice", "session": "s-secret", "id": 7, "approval": 7, "type": "connector",
@@ -1399,7 +1529,7 @@ mod tests {
             deny_at(2, "2025-12-09T11:34:56.789Z"),
             deny_at(3, "2025-12-09T11:59:59.999Z"),
         ];
-        let b = build_batch(&lines, "hub", NOW).unwrap();
+        let b = batch(&lines, "hub").unwrap();
         assert_eq!(
             b.items,
             json!([{"kind": "guard_denied", "at": HOUR, "count": 3,
@@ -1410,7 +1540,7 @@ mod tests {
         lines.push(deny_at(4, "2025-12-09T10:59:59.000Z"));
         lines.push(line(json!({"seq": 5, "decision": "deny", "agent": "codex",
             "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"})));
-        let b = build_batch(&lines, "hub", NOW).unwrap();
+        let b = batch(&lines, "hub").unwrap();
         let a = b.items.as_array().unwrap();
         assert_eq!(a.len(), 3, "{}", b.items);
         assert_eq!(a[0]["count"], 3);
@@ -1457,7 +1587,7 @@ mod tests {
             Bytes::from_static(b"{\"seq\": 12, \"kind\": \"approval\", \"ts\": 5}"),
             line(json!({"seq": 13, "decision": "allow"})),
         ];
-        let b = build_batch(&lines, "hub", NOW).unwrap();
+        let b = batch(&lines, "hub").unwrap();
         assert_eq!((b.from, b.to), (10, 13));
         assert_eq!(b.items, json!([]));
         // The unparsable approval line counts as dropped.
@@ -1466,13 +1596,13 @@ mod tests {
 
     #[test]
     fn no_seq_lines_give_none() {
-        assert_eq!(build_batch(&[], "hub", NOW), None);
+        assert_eq!(batch(&[], "hub"), None);
         let lines = vec![
             line(json!({"decision": "deny"})),
             Bytes::from_static(b"not json"),
             Bytes::from_static(b"{\"kind\": \"approval\"}"),
         ];
-        assert_eq!(build_batch(&lines, "hub", NOW), None);
+        assert_eq!(batch(&lines, "hub"), None);
     }
 
     #[test]
@@ -1484,7 +1614,7 @@ mod tests {
             Bytes::from_static(b"{\"seq\": 4, \"kind\": \"lockdown\"}"),
             Bytes::from_static(b"garbage"),
         ];
-        let b = build_batch(&lines, "hub", NOW).unwrap();
+        let b = batch(&lines, "hub").unwrap();
         assert_eq!((b.from, b.to, b.dropped), (1, 4, 2));
     }
 
@@ -1492,7 +1622,7 @@ mod tests {
     fn approvals_make_a_batch_urgent_and_invalid_items_are_dropped() {
         let mut created = approval(json!({"action": "created"}));
         created["seq"] = json!(1);
-        let b = build_batch(&[line(created)], "hub", NOW).unwrap();
+        let b = batch(&[line(created)], "hub").unwrap();
         assert!(b.urgent);
         assert_eq!(b.items.as_array().unwrap().len(), 1);
         // From the future (beyond now + 300) or before 1600000000: dropped.
@@ -1501,7 +1631,7 @@ mod tests {
             deny_at(2, "2001-01-01T00:00:00.000Z"),
             deny_at(3, "2001-01-01T00:10:00.000Z"),
         ];
-        let b = build_batch(&lines, "hub", NOW).unwrap();
+        let b = batch(&lines, "hub").unwrap();
         assert_eq!(b.items, json!([]));
         assert_eq!(b.dropped, 3);
         assert!(!b.urgent);
@@ -1583,7 +1713,7 @@ mod tests {
     fn rand_record(r: &mut Rng, all: &mut Vec<String>, seq: u64) -> Value {
         let mut m = |r: &mut Rng| marker(r, all);
         let mut v = json!({
-            "v": 2, "seq": seq, "saiife": "1.0.0",
+            "v": 2, "seq": seq, "saiife": "1.0.0", "uid": OWNER_UID,
             "input": m(r), "project": m(r), "user": m(r), "session": m(r),
             "reason": m(r), "tool": m(r), "host": m(r),
             "service": m(r), "operation": m(r), "note": m(r), "dataset": m(r),
@@ -1746,7 +1876,7 @@ mod tests {
                     Bytes::from(serde_json::to_vec(&v).unwrap())
                 })
                 .collect();
-            let b = build_batch(&lines, "hub-own", NOW).expect("lines have a seq");
+            let b = batch(&lines, "hub-own").expect("lines have a seq");
             let text = serde_json::to_string(&b.items).unwrap();
             for m in &all {
                 assert!(
@@ -1893,6 +2023,9 @@ mod tests {
             self.0.lock().unwrap().push(rec);
         }
         fn notify_forward_failing(&self, _target: &str, _summary: &str) {}
+        fn activity_owner(&self) -> Option<ActivityOwner> {
+            Some(owner())
+        }
     }
 
     struct Hub {
@@ -2076,7 +2209,10 @@ mod tests {
         assert_eq!(notes.len(), 2);
         assert_eq!(notes[1].extra["count"], 1);
         // The note is not an event of its own target.
-        assert_eq!(to_activity(&notes[1], "hub"), Mapped::NotEvent);
+        assert_eq!(
+            to_activity(&notes[1], "hub", Some(&owner())),
+            Mapped::NotEvent
+        );
     }
 
     /// TR1-2: a batch is at most 256 lines, so its message stays under the

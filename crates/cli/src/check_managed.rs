@@ -2156,8 +2156,17 @@ mod imp {
             m.insert("user".into(), "alice".into());
             let line = saiife_daemon::rejudge::Bytes::from(serde_json::to_vec(&v).unwrap());
             // 2026-12-10T10:20:00Z.
-            let b = saiife_daemon::activity::build_batch(&[line], "hub", 1_796_898_000)
-                .expect("the line has a seq");
+            // The activity owner: alice, who accepted the hub pairing.
+            let owner = saiife_daemon::workspace::ActivityOwner {
+                v: 1,
+                user: "alice".into(),
+                uid: 1000,
+                sid: None,
+                since: 0,
+            };
+            let b =
+                saiife_daemon::activity::build_batch(&[line], "hub", 1_796_898_000, Some(&owner))
+                    .expect("the line has a seq");
             (j, b)
         }
 

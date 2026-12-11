@@ -1344,7 +1344,7 @@ async fn release_is_machine_signed_and_confirmed_by_the_hub() {
 /// An audit line of the daemon's activity vocabulary, with `v` merged in.
 fn activity_line(v: Value) -> bytes::Bytes {
     let mut base = json!({
-        "v": 2, "ts": "2025-12-09T11:34:56.789Z", "agent": "claude",
+        "v": 2, "ts": "2025-12-09T11:34:56.789Z", "uid": me(), "agent": "claude",
         "project": "/home/u/zqproj", "tool": "Bash", "input": "zqcmd --token zqtok",
         "decision": "allow", "saiife": "1.0.0",
     });
@@ -1356,7 +1356,14 @@ fn activity_line(v: Value) -> bytes::Bytes {
 
 /// Makes a batch the daemon's pending one, as its hub transport does.
 fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<Answer>) {
-    let b = build_batch(lines, "hub", saiife_daemon::workspace::now_secs()).unwrap();
+    let owner = w.ctx.workspace.activity_owner();
+    let b = build_batch(
+        lines,
+        "hub",
+        saiife_daemon::workspace::now_secs(),
+        owner.as_ref(),
+    )
+    .unwrap();
     let p = Pending {
         id: w.ctx.activity.next_id(),
         from: b.from,
