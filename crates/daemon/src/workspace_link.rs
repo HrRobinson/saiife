@@ -1301,13 +1301,32 @@ async fn may_hold_hub_link(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 }
 
 /// Whether the peer's link gets and answers the machine's activity batches
-/// (`events` in the outbox, `workspace.hub.events`): only a user who owns
-/// an active paired device, as the hub's owner of this machine. Being
-/// allowed to pair is not enough, so another local admin or approver can
-/// neither read a batch nor ack it away (security review of 92841e79).
-/// Devices do not record whether they paired over the hub, so this is the
-/// owner of any active device.
+/// (`events` in the outbox, `workspace.hub.events`): only the activity
+/// owner ([`crate::workspace::ActivityOwner`]), the uid (and, on Windows,
+/// the SID) that accepted the hub pairing it began, recorded when the
+/// pairing was accepted and kept until a confirmed hub release. The
+/// marker's user must still resolve to its uid (a reused uid under another
+/// name inherits nothing), and that user must still own an active device.
+/// No marker, no activity (fail closed). Being allowed to pair, or owning
+/// a device paired on the machine, is not enough: another local admin or
+/// approver can neither read a batch nor ack it away (security reviews of
+/// 92841e79 and 2026-12-10, L1).
 async fn may_send_activity(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
+    let Some(o) = ctx.workspace.activity_owner() else {
+        return false;
+    };
+    o.is(conn.peer.uid, conn.peer.sid.as_deref())
+        && uid_of(ctx, &o.user).await == Some(o.uid)
+        && owns_active_device(ctx, conn.peer.uid).await
+}
+
+/// Whether the peer's link passes the account rules (the outbox's `rules`,
+/// `workspace.hub.rules`): only a user who owns an active paired device.
+/// Being allowed to pair is not enough, so another local admin or approver
+/// can neither clear the ack nor answer the CLI's requests. This is the
+/// gate the account rules shipped with; it is not the activity owner's
+/// ([`may_send_activity`]).
+async fn may_pass_rules(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
     owns_active_device(ctx, conn.peer.uid).await
 }
 
@@ -1319,7 +1338,7 @@ async fn may_send_activity(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// pending activity batch (`{id, msg}`, `msg` the whole signed `events`
 /// text), only for a peer that [`may_send_activity`]; null otherwise or
 /// with no batch. `rules` is the account rules' `[{id, msg}]`, for a peer
-/// that [`may_send_activity`] only, empty otherwise (a
+/// that [`may_pass_rules`] only, empty otherwise (a
 /// `rules_want`, a `rules_ack` signed under `RULES_ACK_DOMAIN` over `nonce`,
 /// and the CLI's requests only for an admin's link). Never recorded (the
 /// accept and the release request are).
@@ -1393,13 +1412,13 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     // Account rules: the want, the ack signed over this nonce, the
     // CLI's requests.
     let sign = |msg: &[u8]| ctx.workspace.sign(SignPurpose::RulesAck, msg).ok();
-    // Only the link of a paired device's owner, as the activity batch: an
+    // Only the link of a paired device's owner ([`may_pass_rules`]): an
     // approver or another admin can neither read the CLI's requests nor
     // see (and so answer away) the ack.
     // The CLI's requests (and so their answers) only over an admin's link:
     // a non-admin device owner could otherwise forge the drafts, the
     // submit result or the probe the admin is shown.
-    let rules = if may_send_activity(ctx, conn).await {
+    let rules = if may_pass_rules(ctx, conn).await {
         let requests = ctx.peer_is_admin(&conn.peer).await;
         let Some(rules) = ctx.account_rules.outbox(&nonce, &mid, &sign, requests) else {
             return locked().answer(id);
@@ -1488,7 +1507,7 @@ async fn hub_events(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
 /// `workspace.hub.rules {msg}` -> `{}`: a hub text of the account-rules
 /// family (`saiife_wire::rules::RULES_TYPES`), as the link got it (a long
 /// `rules` page in consecutive chunks). Only a peer that
-/// [`may_send_activity`] (else `forbidden`, nothing changes); a text that is
+/// [`may_pass_rules`] (else `forbidden`, nothing changes); a text that is
 /// not exactly a contract shape is `bad_request` and nothing happens. Account rules that are off (and no
 /// CLI request waiting) ignore it, still `{}`. It answers a waiting CLI
 /// request only over an admin's link (the only link that got the request).
@@ -1499,10 +1518,10 @@ async fn hub_rules(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let Some(text) = req.args.get("msg").and_then(Value::as_str) else {
         return bad("msg is the hub's text").answer(req.id);
     };
-    // As `workspace.hub.events`: only the owner of a paired device. An
+    // Only the owner of a paired device ([`may_pass_rules`]). An
     // approver or another admin could otherwise clear or replace the ack,
     // spend statements or answer the CLI's requests (fail closed).
-    if !may_send_activity(ctx, conn).await {
+    if !may_pass_rules(ctx, conn).await {
         return forbidden(
             "no_active_device",
             "only the link of a paired device's owner passes the hub's account-rules messages",

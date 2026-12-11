@@ -340,11 +340,36 @@ fn local_key(w: &World) -> saiife_touch::soft::SoftAuthenticator {
 
 /// [`paired`], touching with `key` when the daemon asks for a touch.
 async fn paired_with(w: &World, key: Option<&saiife_touch::soft::SoftAuthenticator>) -> TestDevice {
+    paired_over(w, key, None).await.0
+}
+
+/// [`paired`] as link reports a request that came over the hub pairing
+/// session `S-hub`, accepted through the op by the user who began it: this
+/// test's uid becomes the activity owner, and the claim for `S-hub` is
+/// queued. Returns the device and its pair id.
+async fn paired_via_hub(w: &World) -> (TestDevice, String) {
+    let (d, pair_id) = paired_over(w, None, Some("S-hub")).await;
+    assert_eq!(
+        w.ctx.workspace.activity_owner().map(|o| o.uid),
+        Some(me()),
+        "the accepter owns the activity"
+    );
+    (d, pair_id)
+}
+
+async fn paired_over(
+    w: &World,
+    key: Option<&saiife_touch::soft::SoftAuthenticator>,
+    hub_session: Option<&str>,
+) -> (TestDevice, String) {
     use saiife_touch::Touch as _;
     let (pair_id, secret) = offer(w).await;
     let d = TestDevice::generate();
     let mut req = pair_request(&pair_id, &secret, &d);
     req.as_object_mut().unwrap().remove("t");
+    if let Some(s) = hub_session {
+        req["hub_session"] = s.into();
+    }
     let daemon = Daemon::new(w.run.clone(), me());
     daemon
         .call(OP_WORKSPACE_PAIR_FINISH, args(req))
@@ -366,7 +391,7 @@ async fn paired_with(w: &World, key: Option<&saiife_touch::soft::SoftAuthenticat
     }
     let c = control(w, OP_WORKSPACE_PAIR_CONFIRM, confirm).await;
     assert_eq!(c["ok"], true, "{c}");
-    d
+    (d, pair_id)
 }
 
 /// A world, a fake hub and the link connected to it.
@@ -1387,8 +1412,10 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     let daemon = Daemon::new(w.run.clone(), me());
     tokio::spawn(hub::run(hub.config(&ca.roots, claim_opts()), daemon));
     let mut c = hub.next().await;
-    // Only the owner of a paired device is given the batch.
-    paired(&w).await;
+    // Only the activity owner (who accepted the hub pairing) is given the
+    // batch; its claim goes first.
+    let (_, pair_id) = paired_via_hub(&w).await;
+    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
     let (p, mut rx) = put_batch(
         &w,
         &[
@@ -1413,6 +1440,7 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     c.ws.send(Message::Close(Some(1000))).await.unwrap();
     drop(c);
     let mut c2 = hub.next().await;
+    expect_claim(&mut c2, &w, "S-hub", &pair_id).await;
     expect_events(&mut c2, &w, &p).await;
     quiet_for(&mut c2, Duration::from_millis(300)).await;
     // Answers that do not fit are not reported: another `to`, a float, an
@@ -1442,7 +1470,8 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
 #[tokio::test]
 async fn events_later_reaches_the_daemon() {
     let (w, _hub, mut c, _) = up_with(claim_opts()).await;
-    paired(&w).await;
+    let (_, pair_id) = paired_via_hub(&w).await;
+    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
     let (p, rx) = put_batch(
         &w,
         &[activity_line(

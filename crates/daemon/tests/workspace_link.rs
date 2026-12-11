@@ -285,22 +285,32 @@ impl Link {
 
 /// Pairs a new device through the control ops and `link.sock`.
 async fn pair_device(w: &World, link: &mut Link) -> TestDevice {
+    pair_device_over(w, link, None).await
+}
+
+/// [`pair_device`] over the hub pairing session `S-hub`, as link reports a
+/// request that came over the hub: accepted through the op by the user who
+/// began it, so this test's uid becomes the activity owner.
+async fn pair_device_via_hub(w: &World, link: &mut Link) -> TestDevice {
+    pair_device_over(w, link, Some("S-hub")).await
+}
+
+async fn pair_device_over(w: &World, link: &mut Link, hub_session: Option<&str>) -> TestDevice {
     let b = control(w, OP_WORKSPACE_PAIR_BEGIN, json!({"label": "laptop"})).await;
     assert_eq!(b["ok"], true, "{b}");
     let (pair_id, secret, _, _) = pair::parse_fragment(b["fragment"].as_str().unwrap()).unwrap();
     let d = TestDevice::generate();
     let pubkey = d.public_raw();
-    let f = link
-        .call(
-            OP_WORKSPACE_PAIR_FINISH,
-            json!({
-                "pair_id": pair_id,
-                "device_pub": b64::enc(&pubkey),
-                "label": "phone",
-                "proof": b64::enc(&pair::proof(&secret, &pair_id, &pubkey)),
-            }),
-        )
-        .await;
+    let mut args = json!({
+        "pair_id": pair_id,
+        "device_pub": b64::enc(&pubkey),
+        "label": "phone",
+        "proof": b64::enc(&pair::proof(&secret, &pair_id, &pubkey)),
+    });
+    if let Some(s) = hub_session {
+        args["hub_session"] = s.into();
+    }
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
     assert_eq!(f["ok"], true, "{f}");
     assert_eq!(f["device_id"], d.device_id());
     assert_eq!(f["short_code"].as_str().unwrap().len(), 7, "{f}");
@@ -378,6 +388,16 @@ async fn paired() -> (World, Link, TestDevice) {
     let w = world().await;
     let mut link = Link::open(&w).await;
     let d = pair_device(&w, &mut link).await;
+    (w, link, d)
+}
+
+/// [`paired`] over the hub: this test's uid is the activity owner.
+async fn paired_via_hub() -> (World, Link, TestDevice) {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let d = pair_device_via_hub(&w, &mut link).await;
+    let o = w.ctx.workspace.activity_owner().expect("an activity owner");
+    assert_eq!((o.user.as_str(), o.uid), (ME, me()));
     (w, link, d)
 }
 
@@ -5458,7 +5478,7 @@ fn exact_keys(v: &Value, keys: &[&str]) -> bool {
 /// connection's nonce; `workspace.sign` cannot sign one. Never recorded.
 #[tokio::test]
 async fn hub_outbox_signs_events_over_nonce() {
-    let (w, mut link, _d) = paired().await;
+    let (w, mut link, _d) = paired_via_hub().await;
     let before = records(&w).len();
     let raw = [3u8; 32];
     let nonce = b64::enc(&raw);
@@ -5544,7 +5564,7 @@ async fn hub_outbox_signs_events_over_nonce() {
 /// vocabulary, and the hub's `events_ok` ends the send.
 #[tokio::test]
 async fn events_message_carries_no_free_text() {
-    let (w, mut link, _d) = paired().await;
+    let (w, mut link, _d) = paired_via_hub().await;
     let markers = [
         "zqcmd",
         "zqtok",
@@ -5701,7 +5721,7 @@ async fn events_message_carries_no_free_text() {
 /// that may hold the hub link.
 #[tokio::test]
 async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
-    let (w, mut link, _d) = paired().await;
+    let (w, mut link, _d) = paired_via_hub().await;
     let before = records(&w).len();
     let (p, mut rx) = put_batch(
         &w,
@@ -5768,12 +5788,13 @@ async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
 }
 
 /// Security review of 92841e79: only the owner of an active paired device
-/// gets the activity batch and may answer it. A local user who may pair
+/// (who is also the activity owner, 2026-12-10 L1) gets the activity batch
+/// and may answer it. A local user who may pair
 /// (here the broker's own admin uid once the device's owner names another
 /// uid) gets `events: null` and cannot ack the batch away.
 #[tokio::test]
 async fn activity_batch_only_for_the_device_owner() {
-    let (w, mut link, _d) = paired().await;
+    let (w, mut link, _d) = paired_via_hub().await;
     let (p, mut rx) = put_batch(
         &w,
         &[activity_line(
@@ -5825,6 +5846,114 @@ async fn activity_batch_only_for_the_device_owner() {
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
     assert_eq!(w.ctx.activity.pending(), None);
+}
+
+/// A link connection of another local uid (a peer this process cannot be
+/// on the socket), straight into the link dispatcher.
+async fn link_as(w: &World, uid: u32, op: &str, args: Value) -> Value {
+    let conn = ops::Conn::new(
+        PeerCred {
+            uid,
+            gid: uid,
+            pid: std::process::id(),
+            sid: None,
+            group_sids: Vec::new(),
+        },
+        None,
+    );
+    let req = Request {
+        id: 1,
+        op: op.into(),
+        args: args.as_object().unwrap().clone(),
+    };
+    saiife_daemon::workspace_ops::dispatch_link(&w.ctx, &conn, req).await
+}
+
+/// Security review 2026-12-10, L1: owning an active device is not enough.
+/// The owner hub-paired, so the activity is theirs; another local user who
+/// may pair pairs a device of their own (not over the hub) and so owns an
+/// active device too. That user's link gets `events: null`, cannot ack the
+/// batch, and the batch stays for the owner, whose link then gets and acks it.
+#[tokio::test]
+async fn approver_who_pairs_a_device_gets_no_activity() {
+    let (w, mut link, _d) = paired_via_hub().await;
+    let other = me().wrapping_add(1);
+    w.users.set(ALICE, other);
+    // alice's own device, paired on the machine (no hub session).
+    let ws = &w.ctx.workspace;
+    let d = TestDevice::generate();
+    let now = ws.now();
+    let o = ws.begin_pair(ALICE, None, now).unwrap();
+    let pubkey = d.public_raw();
+    let req = saiife_wire::pair::PairRequest {
+        pair_id: o.pair_id.clone(),
+        device_pub: b64::enc(&pubkey),
+        label: "phone".into(),
+        proof: b64::enc(&pair::proof(&o.secret, &o.pair_id, &pubkey)),
+        passkey: None,
+        app_key: None,
+        read_key: None,
+    };
+    ws.finish_pair(&req, now).unwrap();
+    let dev = ws.confirm_pair(&o.pair_id, true, now).unwrap().unwrap();
+    assert_eq!(dev.owner_user, ALICE);
+    assert_eq!(ws.activity_owner().unwrap().uid, me());
+    let (p, mut rx) = put_batch(
+        &w,
+        &[activity_line(
+            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
+        )],
+    );
+    let nonce = json!({"nonce": b64::enc(&[8u8; 32])});
+    let a = link_as(&w, other, OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["events"], Value::Null, "{a}");
+    for ack in [
+        json!({"batch": p.id, "to": p.to}),
+        json!({"batch": p.id, "after": 1}),
+    ] {
+        let a = link_as(&w, other, OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
+        assert_eq!(a["error"], "forbidden", "{ack} {a}");
+    }
+    assert_eq!(w.ctx.activity.pending(), Some(p.clone()));
+    assert!(rx.try_recv().is_err());
+    // The owner's link gets the batch and acks it.
+    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
+    assert_eq!(a["events"]["id"], p.id, "{a}");
+    let a = link
+        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
+    assert_eq!(w.ctx.activity.pending(), None);
+}
+
+/// No activity owner (a device paired on the machine, never over the hub):
+/// the device's owner gets `events: null` and cannot ack (fail closed).
+#[tokio::test]
+async fn no_marker_no_activity() {
+    let (w, mut link, _d) = paired().await;
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    let (p, mut rx) = put_batch(
+        &w,
+        &[activity_line(
+            json!({"seq": 1, "kind": "lockdown", "action": "on"}),
+        )],
+    );
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_OUTBOX,
+            json!({"nonce": b64::enc(&[9u8; 32])}),
+        )
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["events"], Value::Null, "{a}");
+    let a = link
+        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
+        .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(w.ctx.activity.pending(), Some(p));
+    assert!(rx.try_recv().is_err());
 }
 
 // ---- account rules over the hub link ----
