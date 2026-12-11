@@ -147,7 +147,10 @@ pub fn locked_disable_allowed(has_account_rules: Result<bool, String>) -> Result
     match has_account_rules {
         Ok(false) => Ok(()),
         Ok(true) => Err(format!("the config still names [account_rules]: {HOW}")),
-        Err(m) => Err(format!("{m}: {HOW}")),
+        Err(m) => Err(format!(
+            "{m}: on a locked host, fix the config as root so that it loads without \
+             [account_rules], then run saiife account-rules disable again"
+        )),
     }
 }
 
@@ -230,6 +233,15 @@ pub fn hub_json(m: &HubRules) -> Map<String, Value> {
     }
 }
 
+/// A newer probe replaced this one.
+fn replaced(id: u64) -> Value {
+    err(
+        id,
+        ErrorCode::Unavailable,
+        "the hub's rules chain could not be read whole: a newer probe replaced this one; try again",
+    )
+}
+
 fn no_answer(id: u64) -> Value {
     err(
         id,
@@ -250,25 +262,34 @@ async fn probe(ctx: &Arc<Ctx>, id: u64) -> Value {
     let Ok(text) = want_text(None, None) else {
         return err(id, ErrorCode::Internal, "cannot build rules_want");
     };
-    let m = match ctx.account_rules.probe(text).await {
+    let (gen, got) = ctx.account_rules.probe(text).await;
+    let unread = |code, why: &str| {
+        err(
+            id,
+            code,
+            &format!("the hub's rules chain could not be read whole: {why}"),
+        )
+    };
+    let m = match got {
         Probed::Answer(m) => m,
         Probed::NoAnswer => {
-            ctx.account_rules.drop_probe();
+            ctx.account_rules.drop_probe(gen);
             return no_answer(id);
         }
-        Probed::Failed(why) => {
-            // Fail closed: no part of a chain serves an `enable`.
-            ctx.account_rules.drop_probe();
-            return err(
-                id,
-                ErrorCode::Unavailable,
-                &format!("the hub's rules chain could not be read whole: {why}"),
-            );
+        // Fail closed: no part of a chain serves an `enable`. Only time
+        // running out is worth a retry soon; a cap or a malformed chain
+        // is not.
+        Probed::Late(why) => {
+            ctx.account_rules.drop_probe(gen);
+            return unread(ErrorCode::Unavailable, &format!("{why}; try again"));
         }
+        Probed::Failed(why) => {
+            ctx.account_rules.drop_probe(gen);
+            return unread(ErrorCode::BadRequest, &why);
+        }
+        // What is kept is the newer probe's.
+        Probed::Replaced => return replaced(id),
     };
-    if !matches!(m, HubRules::Rules { .. }) {
-        ctx.account_rules.drop_probe();
-    }
     if let HubRules::Rules {
         org,
         chain,
@@ -276,13 +297,21 @@ async fn probe(ctx: &Arc<Ctx>, id: u64) -> Value {
         items,
     } = &m
     {
-        ctx.account_rules.keep_probe(Probe {
-            org: org.clone(),
-            chain: chain.clone(),
-            head: *head,
-            items: items.clone(),
-            at: std::time::Instant::now(),
-        });
+        let kept = ctx.account_rules.keep_probe(
+            gen,
+            Probe {
+                org: org.clone(),
+                chain: chain.clone(),
+                head: *head,
+                items: items.clone(),
+                at: std::time::Instant::now(),
+            },
+        );
+        if !kept {
+            return replaced(id);
+        }
+    } else {
+        ctx.account_rules.drop_probe(gen);
     }
     let mut a = hub_json(&m);
     if let HubRules::Rules { items, .. } = &m {
@@ -1097,6 +1126,12 @@ mod tests {
         assert!(m.contains("[account_rules]") && m.contains("remove"), "{m}");
         let m = locked_disable_allowed(Err("the config does not load: bad".into())).unwrap_err();
         assert!(m.contains("does not load"), "{m}");
-        assert!(m.contains("[account_rules]") && m.contains("remove"), "{m}");
+        // The way out: a config that loads without the section (the
+        // disable command itself cannot get there from a broken config).
+        assert!(
+            m.contains("[account_rules]") && m.contains("loads without"),
+            "{m}"
+        );
+        assert!(!m.contains("disable does it"), "{m}");
     }
 }

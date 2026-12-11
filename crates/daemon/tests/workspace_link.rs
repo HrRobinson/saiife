@@ -7080,6 +7080,68 @@ async fn account_rules_locked_disable_needs_config_without_account_rules() {
     assert_eq!(rules_records(&w).last().unwrap()["action"], "disable");
 }
 
+/// A locked host moves from chain A to chain B as root does it: `disable`
+/// is refused while the config names A; the config without
+/// `[account_rules]`, a reload, and root's `disable` goes through; then the
+/// config naming B, a reload, a probe and root's `enable` of B pin B.
+#[tokio::test]
+async fn account_rules_locked_moves_to_another_chain() {
+    let (w, (chain_a, _)) = locked_rules_world().await;
+    let root = cred(0);
+    let a = op_as(&w, &root, OP_ACCOUNT_RULES_DISABLE, json!({})).await;
+    refused_with(&a, "forbidden", "[account_rules]");
+    assert!(w.ctx.account_rules.enabled());
+    write_locked_config(&w, None);
+    let r = op_as(&w, &root, saiife_ipc::msg::OP_POLICY_RELOAD, json!({})).await;
+    assert_eq!(r["result"], "loaded", "{r}");
+    let a = op_as(&w, &root, OP_ACCOUNT_RULES_DISABLE, json!({})).await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert!(!w.ctx.account_rules.enabled());
+    assert!(!rules_dir(&w).join("chain.json").exists());
+    // Chain B.
+    let soft = SoftAuthenticator::new_es256();
+    let mut rpub = vec![7u8; 65];
+    rpub[0] = 0x04;
+    let g = genesis(
+        RULES_ORG,
+        soft.credential(RP_CLI, 0, "k"),
+        b64::enc(&rpub),
+        now_secs(),
+    );
+    let item: PageItem = (sign_stmt(g.clone(), &soft), None, None);
+    let b = Acct {
+        soft,
+        chain: g.hash(),
+        head: g,
+    };
+    assert_ne!(b.chain, chain_a);
+    write_locked_config(&w, Some((&b.chain, &b.head.hash())));
+    let r = op_as(&w, &root, saiife_ipc::msg::OP_POLICY_RELOAD, json!({})).await;
+    assert_eq!(r["result"], "loaded", "{r}");
+    // The probe, answered as the hub would over an admin's link.
+    let page = saiife_wire::rules::parse_hub_rules(&b.page(&[item], 0)).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let ctl = async {
+        let p = op_as(&w, &root, OP_ACCOUNT_RULES_PROBE, json!({})).await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        p
+    };
+    let hub = async {
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            w.ctx.account_rules.hub(&w.ctx, page.clone(), true).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let (p, ()) = tokio::join!(ctl, hub);
+    assert_eq!(p["ok"], true, "{p}");
+    assert_eq!((&p["t"], &p["chain"]), (&json!("rules"), &json!(b.chain)));
+    let e = op_as(&w, &root, OP_ACCOUNT_RULES_ENABLE, enable_args(&b)).await;
+    assert_eq!(e["ok"], true, "{e}");
+    assert!(w.ctx.account_rules.enabled());
+    let store = RulesStore::open(rules_dir(&w), false).unwrap();
+    assert_eq!(store.chain.as_ref().unwrap().head.org_id, b.chain);
+}
+
 /// No answer from the hub: the op says "try again" after its wait, and the
 /// request leaves the outbox.
 #[tokio::test]
@@ -7225,6 +7287,75 @@ async fn account_rules_probe_takes_chunked_continuation() {
     assert_eq!(wants, [probe_want()]);
 }
 
+/// Two chunks of a page arrive back to back before the probe follows the
+/// first: the second is not lost (no extra want for it), and the want for
+/// the rest goes out from where it ends.
+#[tokio::test]
+async fn account_rules_probe_keeps_chunks_that_arrive_back_to_back() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let items = grow(&mut a, g, 30);
+    probe_quiet(&w, Duration::from_millis(50));
+    let (first, next) = (probe_want(), want_from(&a, 19));
+    let chunk = |r: std::ops::Range<usize>| {
+        saiife_wire::rules::parse_hub_rules(&a.page(&items[r], 29)).unwrap()
+    };
+    let (c1, c2) = (chunk(0..10), chunk(10..20));
+    let done = AtomicBool::new(false);
+    let mut wants = Vec::new();
+    let ctl = async {
+        let p = control(&w, OP_ACCOUNT_RULES_PROBE, json!({})).await;
+        done.store(true, Ordering::SeqCst);
+        p
+    };
+    let sim = async {
+        let mut seen = std::collections::HashSet::new();
+        while !done.load(Ordering::SeqCst) {
+            for (id, m) in rules_out(&mut link, &[11u8; 32]).await {
+                if m["t"] != "rules_want" || !seen.insert(id) {
+                    continue;
+                }
+                wants.push(m.clone());
+                if m == first {
+                    // Both chunks land before the probe task runs again.
+                    w.ctx.account_rules.hub(&w.ctx, c1.clone(), true).await;
+                    w.ctx.account_rules.hub(&w.ctx, c2.clone(), true).await;
+                } else if m == next {
+                    hub_says(&mut link, &a.page(&items[20..], 29)).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let (p, ()) = tokio::join!(ctl, sim);
+    assert_eq!(p["ok"], true, "{p}");
+    assert_eq!(p["head"], 29, "{p}");
+    assert_eq!(p["statements"].as_array().unwrap().len(), 30);
+    assert_eq!(wants, [probe_want(), want_from(&a, 19)]);
+}
+
+/// A first page that needs paging must hold seqs 0.. in order: a gap
+/// fails the probe and nothing is kept.
+#[tokio::test]
+async fn account_rules_probe_refuses_a_gap_in_the_first_page() {
+    let (w, mut a, g, mut link) = unpinned_world().await;
+    let items = grow(&mut a, g, 6);
+    probe_quiet(&w, Duration::from_millis(20));
+    let gap = vec![items[0].clone(), items[1].clone(), items[3].clone()];
+    let first = probe_want();
+    let (p, _) = probe_paged(&w, &mut link, |m| {
+        if *m == first {
+            vec![a.page(&gap, 5)]
+        } else {
+            vec![a.page(&items[4..], 5)]
+        }
+    })
+    .await;
+    refused_with(&p, "bad_request", "contiguous");
+    let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
+    refused_with(&r, "bad_request", "probe first");
+}
+
 /// A continuation with another head: the probe fails and keeps nothing.
 #[tokio::test]
 async fn account_rules_probe_refuses_a_moved_head() {
@@ -7239,7 +7370,7 @@ async fn account_rules_probe_refuses_a_moved_head() {
         }
     })
     .await;
-    refused_with(&p, "unavailable", "moved");
+    refused_with(&p, "bad_request", "moved");
     let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     refused_with(&r, "bad_request", "probe first");
 }
@@ -7261,7 +7392,7 @@ async fn account_rules_probe_refuses_non_contiguous_page() {
         }
     })
     .await;
-    refused_with(&p, "unavailable", "contiguous");
+    refused_with(&p, "bad_request", "contiguous");
     let r = control(&w, OP_ACCOUNT_RULES_ENABLE, enable_args(&a)).await;
     refused_with(&r, "bad_request", "probe first");
 }
@@ -7296,7 +7427,7 @@ async fn account_rules_probe_stops_at_the_caps() {
         vec![a.page(&items[have + 1..have + 2], head)]
     })
     .await;
-    refused_with(&p, "unavailable", "rules_want");
+    refused_with(&p, "bad_request", "rules_want");
     assert_eq!(wants.len(), PROBE_MAX_WANTS, "{wants:?}");
     assert_eq!(
         wants.last(),
