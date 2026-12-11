@@ -2001,8 +2001,8 @@ fn new_command(touch_class: Option<&str>) -> saiife_daemon::approvals::NewReques
         scope: Some("/w".into()),
         ask_rule: None,
         touch_class: touch_class.map(String::from),
-        tool: None,
-        host: None,
+        tool: Some("Bash".into()),
+        host: Some("laptop".into()),
         send: Default::default(),
     }
 }

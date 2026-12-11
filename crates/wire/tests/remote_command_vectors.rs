@@ -98,6 +98,20 @@ fn refuse_records_are_compact_sorted_json() {
             "{}",
             s(r, "name")
         );
+        // Each refuse record differs from the good one only by its named
+        // defect.
+        let mut want: Value =
+            serde_json::from_str(&s(&v["approval_command"], "canonical")).unwrap();
+        let f = want["fields"].as_object_mut().unwrap();
+        match s(r, "name").as_str() {
+            "refuse_no_tool" => drop(f.remove("tool")),
+            "refuse_no_host" => drop(f.remove("host")),
+            "refuse_no_agent" => drop(f.remove("agent")),
+            "refuse_shown_missing" => drop(f.remove("shown")),
+            "refuse_extra_session" => drop(f.insert("session".into(), "s-1".into())),
+            n => panic!("unknown refuse record {n}"),
+        }
+        assert_eq!(parsed, want, "{}", s(r, "name"));
     }
 }
 
