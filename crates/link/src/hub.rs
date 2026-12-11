@@ -991,8 +991,8 @@ fn events_report(sent: Option<(u64, u64)>, m: &HubMsg) -> Option<(u64, &'static 
 
 /// Reports the hub's answer to activity batch `batch` (`key` = `to` or
 /// `after`) to the daemon, without blocking the connection. A refusal
-/// (`forbidden` for a user who owns no paired device) is one warning, never
-/// retried.
+/// (`forbidden` for a link that is not the activity owner's) is one
+/// warning, never retried.
 fn report_events(daemon: &Daemon, batch: u64, key: &'static str, n: u64) {
     let d = daemon.clone();
     tokio::spawn(async move {

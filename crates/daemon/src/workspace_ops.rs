@@ -10,6 +10,7 @@
 
 use crate::ops::{Conn, Ctx};
 use crate::touch::{unix_now, IssueKey, Issued};
+use crate::workspace::ClaimOutcome;
 // Task 4, link.sock (`crate::workspace_link`).
 pub use crate::workspace_link::{dispatch_link, execute, Refused, Via, HANDLED, LATER};
 use saiife_audit::{DecisionKind, Record};
@@ -32,6 +33,15 @@ pub const PAIR_DETAIL: &str = "workspace pair";
 pub const REVOKE_DETAIL: &str = "workspace revoke";
 /// The longest label a person gives an offer (as the wire's device labels).
 const MAX_LABEL_CHARS: usize = 40;
+/// A hub pairing accepted while the activity-owner marker could not be
+/// saved (the answer's `warning` and the record's reason; no path).
+pub const OWNER_NOT_SAVED: &str = "the device is paired on this machine, but the hub claim \
+     was not sent: the activity owner could not be saved; pair over the hub again once \
+     the daemon's state dir is writable";
+/// A hub pairing accepted while another local user owns the hub claim.
+pub const CLAIM_OF_ANOTHER_USER: &str = "the device is paired on this machine, but the hub \
+     claim was not sent: this machine's hub claim belongs to another local user; release \
+     it first (admin: saiife workspace hub release)";
 
 /// `workspace.pair.begin | .pair.status | .pair.confirm | workspace.devices |
 /// workspace.revoke` on the control socket.
@@ -293,6 +303,10 @@ async fn status(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
 /// re-authentication; an accept does (an approver passes `may_turn_off`),
 /// and in the personal broker, once the user has a touch credential, also
 /// `touch`: a touch of a local security key (see [`pair_touch_needed`]).
+/// A hub pairing accepted by the user who began it makes that uid the
+/// activity owner ([`crate::workspace::ActivityOwner`]); when the marker is
+/// not saved, or another local user owns the hub claim, the device pairs
+/// locally only and the answer adds `hub_claim: "not_sent"` and `warning`.
 async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
     let pair_id = match str_arg(&req, "pair_id") {
@@ -416,6 +430,11 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     }
     // The prompt can take minutes: an offer that expired meanwhile is gone.
     let now = ctx.workspace.now();
+    // Read before the confirm spends the offer: only the user who began it
+    // can become the activity owner (the accepting uid of its hub claim).
+    let accepter = (accept
+        && ctx.workspace.offer_owner(&pair_id, now).as_deref() == Some(who.name.as_str()))
+    .then(|| (conn.peer.uid, conn.peer.sid.clone()));
     // The held passkey is stored first (in a blocking task: it writes the
     // touch files); a device save that fails takes it out again.
     let added: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
@@ -428,8 +447,11 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
             Arc::clone(&not_saved),
         );
         tokio::task::spawn_blocking(move || {
-            ctx.workspace
-                .confirm_pair_with(&pair_id, accept, now, &|c| match ctx.touch.add(c.clone()) {
+            ctx.workspace.confirm_pair_with(
+                &pair_id,
+                accept,
+                now,
+                &|c| match ctx.touch.add(c.clone()) {
                     Ok(()) => {
                         *added.lock().unwrap_or_else(|e| e.into_inner()) = Some(c.id.clone());
                         Ok(())
@@ -438,7 +460,9 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
                         *not_saved.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
                         Err(e)
                     }
-                })
+                },
+                accepter,
+            )
         })
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
@@ -459,8 +483,9 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
             }
         }
     }
-    let device = match confirmed {
-        Ok(d) => d,
+    let (device, claim) = match confirmed {
+        Ok(Some((d, c))) => (Some(d), c),
+        Ok(None) => (None, ClaimOutcome::NotHub),
         Err(e) => {
             let rule = if ctx.workspace.locked() {
                 "workspace_locked"
@@ -510,9 +535,24 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     if let Err(e) = ctx.writer.append(rec).await {
         return unrecorded(id, &format!("the device is {state}"), &e);
     }
+    let hub_warning = match claim {
+        ClaimOutcome::OwnerNotSaved => {
+            let mut rec = record(ctx, conn, "activity_owner_not_saved").await;
+            rec.extra.insert("device".into(), device_id.clone().into());
+            rec.reason = Some(OWNER_NOT_SAVED.into());
+            append(ctx, rec).await;
+            Some(OWNER_NOT_SAVED)
+        }
+        ClaimOutcome::RefusedOtherOwner => Some(CLAIM_OF_ANOTHER_USER),
+        ClaimOutcome::NotHub | ClaimOutcome::Queued | ClaimOutcome::OwnerSet => None,
+    };
     let mut m = Map::new();
     m.insert("device_id".into(), device_id.into());
     m.insert("state".into(), state.into());
+    if let Some(w) = hub_warning {
+        m.insert("hub_claim".into(), "not_sent".into());
+        m.insert("warning".into(), w.into());
+    }
     if let Some(p) = passkey {
         m.insert("passkey".into(), p.into());
     } else if let Some(why) = reason {
@@ -2080,13 +2120,101 @@ mod tests {
         let r = f
             .ctx
             .workspace
-            .confirm_pair_with(b["pair_id"].as_str().unwrap(), true, at, &|_| {
-                panic!("a lapsed offer's passkey must not be stored")
-            })
+            .confirm_pair_with(
+                b["pair_id"].as_str().unwrap(),
+                true,
+                at,
+                &|_| panic!("a lapsed offer's passkey must not be stored"),
+                Some((ADMIN, None)),
+            )
             .unwrap();
         assert!(r.is_none());
         assert!(f.ctx.touch.all().is_empty());
         assert!(f.ctx.workspace.devices().is_empty());
+    }
+
+    /// [`fx`] with a Workspace in a dir of its own (`activity-owner.json`).
+    fn fx_on_disk() -> (Fx, std::path::PathBuf) {
+        let mut f = fx("deny", ReauthResult::Authorized);
+        let dir = f.dir.path().join("ws");
+        let (ws, _) = crate::workspace::Workspace::open(dir.clone());
+        Arc::get_mut(&mut f.ctx).unwrap().workspace = Arc::new(ws);
+        (f, dir)
+    }
+
+    /// A device answers `b`'s offer over the hub pairing session `session`.
+    fn finish_via_hub(f: &Fx, b: &Value, session: &str) -> TestDevice {
+        let d = TestDevice::generate();
+        let now = f.ctx.workspace.now();
+        f.ctx
+            .workspace
+            .finish_pair_via(&device_request(b, &d, "phone"), None, Some(session), now)
+            .unwrap();
+        d
+    }
+
+    /// The user who began a hub pairing and
+    /// accepts it owns the activity; a later hub pairing of another user is
+    /// paired locally, its claim is not sent and the answer says why.
+    #[tokio::test]
+    async fn hub_pairing_sets_the_activity_owner_once() {
+        let (f, dir) = fx_on_disk();
+        let b = begin(&f).await;
+        finish_via_hub(&f, &b, "S1");
+        let c = confirm_accept(&f, &b).await;
+        assert_eq!(c["ok"], true, "{c}");
+        assert!(
+            c.get("warning").is_none() && c.get("hub_claim").is_none(),
+            "{c}"
+        );
+        let o = f.ctx.workspace.activity_owner().unwrap();
+        assert_eq!((o.uid, o.user.as_str(), o.sid), (ADMIN, "root", None));
+        assert!(dir.join(crate::workspace::ACTIVITY_OWNER_FILE).exists());
+        // alice's offer, accepted by the admin (not its owner): no claim.
+        let b2 = call(&f, ALICE, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
+        assert_eq!(b2["ok"], true, "{b2}");
+        let d2 = finish_via_hub(&f, &b2, "S2");
+        let c = confirm_accept(&f, &b2).await;
+        assert_eq!(c["ok"], true, "{c}");
+        assert_eq!(c["state"], "active", "{c}");
+        assert_eq!(c["hub_claim"], "not_sent", "{c}");
+        assert_eq!(c["warning"], CLAIM_OF_ANOTHER_USER, "{c}");
+        assert!(f.ctx.workspace.device(&d2.device_id()).is_some());
+        let now = f.ctx.workspace.now();
+        let sessions: Vec<String> = f
+            .ctx
+            .workspace
+            .hub_claims(now)
+            .into_iter()
+            .map(|c| c.pair_session)
+            .collect();
+        assert_eq!(sessions, ["S1"]);
+        assert_eq!(f.ctx.workspace.activity_owner().unwrap().uid, ADMIN);
+    }
+
+    /// The marker cannot be saved: the device is paired, no claim is sent,
+    /// a `workspace` record says so (no path) and the answer warns.
+    #[tokio::test]
+    async fn activity_owner_not_saved_is_recorded_and_answered() {
+        let (f, dir) = fx_on_disk();
+        let b = begin(&f).await;
+        let d = finish_via_hub(&f, &b, "S1");
+        let blocker = dir.join(format!(".{}.tmp", crate::workspace::ACTIVITY_OWNER_FILE));
+        std::fs::create_dir(&blocker).unwrap();
+        let c = confirm_accept(&f, &b).await;
+        assert_eq!(c["ok"], true, "{c}");
+        assert_eq!(c["hub_claim"], "not_sent", "{c}");
+        assert_eq!(c["warning"], OWNER_NOT_SAVED, "{c}");
+        assert!(f.ctx.workspace.device(&d.device_id()).is_some());
+        assert!(f.ctx.workspace.hub_claims(f.ctx.workspace.now()).is_empty());
+        assert_eq!(f.ctx.workspace.activity_owner(), None);
+        let text = audit_text(&f);
+        let line = text
+            .lines()
+            .find(|l| l.contains("\"activity_owner_not_saved\""))
+            .unwrap_or_else(|| panic!("no record: {text}"));
+        assert!(line.contains(OWNER_NOT_SAVED), "{line}");
+        assert!(!line.contains(dir.to_str().unwrap()), "{line}");
     }
 
     #[tokio::test]

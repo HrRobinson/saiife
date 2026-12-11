@@ -285,22 +285,32 @@ impl Link {
 
 /// Pairs a new device through the control ops and `link.sock`.
 async fn pair_device(w: &World, link: &mut Link) -> TestDevice {
+    pair_device_over(w, link, None).await
+}
+
+/// [`pair_device`] over the hub pairing session `S-hub`, as link reports a
+/// request that came over the hub: accepted through the op by the user who
+/// began it, so this test's uid becomes the activity owner.
+async fn pair_device_via_hub(w: &World, link: &mut Link) -> TestDevice {
+    pair_device_over(w, link, Some("S-hub")).await
+}
+
+async fn pair_device_over(w: &World, link: &mut Link, hub_session: Option<&str>) -> TestDevice {
     let b = control(w, OP_WORKSPACE_PAIR_BEGIN, json!({"label": "laptop"})).await;
     assert_eq!(b["ok"], true, "{b}");
     let (pair_id, secret, _, _) = pair::parse_fragment(b["fragment"].as_str().unwrap()).unwrap();
     let d = TestDevice::generate();
     let pubkey = d.public_raw();
-    let f = link
-        .call(
-            OP_WORKSPACE_PAIR_FINISH,
-            json!({
-                "pair_id": pair_id,
-                "device_pub": b64::enc(&pubkey),
-                "label": "phone",
-                "proof": b64::enc(&pair::proof(&secret, &pair_id, &pubkey)),
-            }),
-        )
-        .await;
+    let mut args = json!({
+        "pair_id": pair_id,
+        "device_pub": b64::enc(&pubkey),
+        "label": "phone",
+        "proof": b64::enc(&pair::proof(&secret, &pair_id, &pubkey)),
+    });
+    if let Some(s) = hub_session {
+        args["hub_session"] = s.into();
+    }
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
     assert_eq!(f["ok"], true, "{f}");
     assert_eq!(f["device_id"], d.device_id());
     assert_eq!(f["short_code"].as_str().unwrap().len(), 7, "{f}");
@@ -378,6 +388,16 @@ async fn paired() -> (World, Link, TestDevice) {
     let w = world().await;
     let mut link = Link::open(&w).await;
     let d = pair_device(&w, &mut link).await;
+    (w, link, d)
+}
+
+/// [`paired`] over the hub: this test's uid is the activity owner.
+async fn paired_via_hub() -> (World, Link, TestDevice) {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let d = pair_device_via_hub(&w, &mut link).await;
+    let o = w.ctx.workspace.activity_owner().expect("an activity owner");
+    assert_eq!((o.user.as_str(), o.uid), (ME, me()));
     (w, link, d)
 }
 
@@ -5418,10 +5438,15 @@ async fn hub_outbox_needs_a_device_or_pairing_right() {
 
 // ---- activity batches over the hub link (plan T-R1 Task 5) ----
 
-/// An audit line: `v` over a base record whose strings would all leak.
+/// core.git's `force-push` pattern: what a guard record's `rule` holds
+/// (its id is in `rule_id`).
+const FORCE_PUSH: &str = r"^git\s+push\b.*(?:--force\b|(?:^|\s)-f(?:\s|$))";
+
+/// An audit line: `v` over a base record whose strings would all leak,
+/// written now (after the activity owner was set).
 fn activity_line(v: Value) -> bytes::Bytes {
     let mut base = json!({
-        "v": 2, "ts": "2025-12-09T11:34:56.789Z", "agent": "claude",
+        "v": 2, "ts": ops::now_ts(), "uid": me(), "agent": "claude",
         "project": "/home/u/zqproj", "tool": "Bash", "input": "zqcmd --token zqtok",
         "decision": "allow", "saiife": "1.0.0",
     });
@@ -5432,13 +5457,15 @@ fn activity_line(v: Value) -> bytes::Bytes {
 }
 
 fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<Answer>) {
-    let b = build_batch(lines, "hub", now_secs()).unwrap();
+    let owner = w.ctx.workspace.activity_owner();
+    let b = build_batch(lines, "hub", now_secs(), owner.as_ref()).unwrap();
     let p = Pending {
         id: w.ctx.activity.next_id(),
         from: b.from,
         to: b.to,
         canonical: canonical_items(&b.items).unwrap(),
         items: b.items,
+        owner,
     };
     let rx = w.ctx.activity.put(p.clone());
     (p, rx)
@@ -5454,7 +5481,7 @@ fn exact_keys(v: &Value, keys: &[&str]) -> bool {
 /// connection's nonce; `workspace.sign` cannot sign one. Never recorded.
 #[tokio::test]
 async fn hub_outbox_signs_events_over_nonce() {
-    let (w, mut link, _d) = paired().await;
+    let (w, mut link, _d) = paired_via_hub().await;
     let before = records(&w).len();
     let raw = [3u8; 32];
     let nonce = b64::enc(&raw);
@@ -5466,7 +5493,7 @@ async fn hub_outbox_signs_events_over_nonce() {
         &w,
         &[
             activity_line(
-                json!({"seq": 7, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+                json!({"seq": 7, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
             ),
             activity_line(json!({"seq": 9, "kind": "lockdown", "action": "on"})),
         ],
@@ -5488,6 +5515,13 @@ async fn hub_outbox_signs_events_over_nonce() {
     assert_eq!((m["from"].as_u64(), m["to"].as_u64()), (Some(7), Some(9)));
     assert_eq!(m["items"], p.items);
     assert_eq!(m["items"].as_array().unwrap().len(), 2);
+    let guard = m["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "guard_denied")
+        .unwrap();
+    assert_eq!(guard["attrs"]["rule"], "core.git/force-push", "{m}");
     // `items` is sent as the very bytes that were hashed.
     let canon = std::str::from_utf8(&p.canonical).unwrap();
     assert!(text.contains(&format!("\"items\":{canon},")), "{text}");
@@ -5533,7 +5567,7 @@ async fn hub_outbox_signs_events_over_nonce() {
 /// vocabulary, and the hub's `events_ok` ends the send.
 #[tokio::test]
 async fn events_message_carries_no_free_text() {
-    let (w, mut link, _d) = paired().await;
+    let (w, mut link, _d) = paired_via_hub().await;
     let markers = [
         "zqcmd",
         "zqtok",
@@ -5576,11 +5610,13 @@ async fn events_message_carries_no_free_text() {
         lines.push(activity_line(v));
     };
     add(
-        json!({"decision": "deny", "pack": "zqpack", "rule": "zqrule",
+        json!({"decision": "deny", "pack": "zqpack", "rule": "zqrule", "rule_id": "zqrule",
         "reason": "zqreason AKIAZZZZZZZZZZZZZZZZ"}),
     );
-    add(json!({"decision": "deny", "pack": "core.git", "rule": "force-push"}));
-    add(json!({"decision": "deny", "pack": "acct.zqpack", "rule": "zqrule"}));
+    add(
+        json!({"decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
+    );
+    add(json!({"decision": "deny", "pack": "acct.zqpack", "rule": "zqrule", "rule_id": "zqrule"}));
     add(
         json!({"kind": "approval", "action": "created", "decision": "ask", "id": 7,
         "approval": 7, "type": "connector", "service": "zqservice",
@@ -5595,7 +5631,9 @@ async fn events_message_carries_no_free_text() {
     add(json!({"kind": "lockdown", "action": "on"}));
     add(json!({"kind": "forward", "event": "failing", "target": "zqtarget"}));
     add(json!({"kind": "blind_reveal", "dataset": "zqdataset", "column": "zqcolumn"}));
-    add(json!({"decision": "deny", "ts": "zqts", "pack": "core.git", "rule": "force-push"}));
+    add(
+        json!({"decision": "deny", "ts": "zqts", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
+    );
     let ctx_host: Arc<dyn Host> = w.ctx.clone();
     let t = HubTransport::new(
         Arc::clone(&w.ctx.activity),
@@ -5669,6 +5707,16 @@ async fn events_message_carries_no_free_text() {
     ] {
         assert!(kinds.contains(&k), "{k} missing from {kinds:?}");
     }
+    let mut rules: Vec<&str> = m["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "guard_denied")
+        .map(|i| i["attrs"]["rule"].as_str().unwrap())
+        .collect();
+    rules.sort();
+    rules.dedup();
+    assert_eq!(rules, ["acct", "core.git/force-push", "user"], "{text}");
 }
 
 /// `workspace.hub.events`: exact keys, integers, exactly one of `to` and
@@ -5676,12 +5724,12 @@ async fn events_message_carries_no_free_text() {
 /// that may hold the hub link.
 #[tokio::test]
 async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
-    let (w, mut link, _d) = paired().await;
+    let (w, mut link, _d) = paired_via_hub().await;
     let before = records(&w).len();
     let (p, mut rx) = put_batch(
         &w,
         &[activity_line(
-            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
         )],
     );
     let id = p.id;
@@ -5732,27 +5780,29 @@ async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
     let (p, _rx) = put_batch(
         &w,
         &[activity_line(
-            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
         )],
     );
     let a = link
         .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": 5}))
         .await;
     assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "not_activity_owner", "{a}");
     assert_eq!(w.ctx.activity.pending(), Some(p));
 }
 
 /// Security review of 92841e79: only the owner of an active paired device
-/// gets the activity batch and may answer it. A local user who may pair
+/// (who is also the activity owner) gets the activity batch
+/// and may answer it. A local user who may pair
 /// (here the broker's own admin uid once the device's owner names another
 /// uid) gets `events: null` and cannot ack the batch away.
 #[tokio::test]
 async fn activity_batch_only_for_the_device_owner() {
-    let (w, mut link, _d) = paired().await;
+    let (w, mut link, _d) = paired_via_hub().await;
     let (p, mut rx) = put_batch(
         &w,
         &[activity_line(
-            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
         )],
     );
     let nonce = json!({"nonce": b64::enc(&[6u8; 32])});
@@ -5767,6 +5817,7 @@ async fn activity_batch_only_for_the_device_owner() {
     ] {
         let a = link.call(OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
         assert_eq!(a["error"], "forbidden", "{ack} {a}");
+        assert_eq!(a["rule"], "not_activity_owner", "{ack} {a}");
     }
     assert_eq!(w.ctx.activity.pending(), Some(p.clone()));
     assert!(rx.try_recv().is_err());
@@ -5789,6 +5840,7 @@ async fn activity_batch_only_for_the_device_owner() {
         )
         .await;
     assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "not_activity_owner", "{a}");
     assert_eq!(w2.ctx.activity.pending(), Some(p2));
     // The owner gets the batch and acks it.
     w.users.set(ME, me());
@@ -5800,6 +5852,278 @@ async fn activity_batch_only_for_the_device_owner() {
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
     assert_eq!(w.ctx.activity.pending(), None);
+}
+
+/// A link connection of another local uid (a peer this process cannot be
+/// on the socket), straight into the link dispatcher.
+async fn link_as(w: &World, uid: u32, op: &str, args: Value) -> Value {
+    let conn = ops::Conn::new(
+        PeerCred {
+            uid,
+            gid: uid,
+            pid: std::process::id(),
+            sid: None,
+            group_sids: Vec::new(),
+        },
+        None,
+    );
+    let req = Request {
+        id: 1,
+        op: op.into(),
+        args: args.as_object().unwrap().clone(),
+    };
+    saiife_daemon::workspace_ops::dispatch_link(&w.ctx, &conn, req).await
+}
+
+/// An active device of `user`, paired on the machine (no hub session).
+fn pair_on_machine(w: &World, user: &str) {
+    let ws = &w.ctx.workspace;
+    let d = TestDevice::generate();
+    let now = ws.now();
+    let o = ws.begin_pair(user, None, now).unwrap();
+    let pubkey = d.public_raw();
+    let req = saiife_wire::pair::PairRequest {
+        pair_id: o.pair_id.clone(),
+        device_pub: b64::enc(&pubkey),
+        label: "phone".into(),
+        proof: b64::enc(&pair::proof(&o.secret, &o.pair_id, &pubkey)),
+        passkey: None,
+        app_key: None,
+        read_key: None,
+    };
+    ws.finish_pair(&req, now).unwrap();
+    let dev = ws.confirm_pair(&o.pair_id, true, now).unwrap().unwrap();
+    assert_eq!(dev.owner_user, user);
+}
+
+/// Another local uid's `audit.append` guard denies never become activity,
+/// even when the record claims the owner's uid (the daemon stamps the
+/// peer's): 50 forged denies and one of the owner's give one item, count 1.
+#[tokio::test]
+async fn audit_append_from_other_uid_never_reaches_a_batch() {
+    let (w, _link, _d) = paired_via_hub().await;
+    let other = me().wrapping_add(1);
+    let rec = json!({"v": 2, "uid": me(), "agent": "claude", "project": "/p", "tool": "Bash",
+        "input": "git push -f", "decision": "deny", "pack": "core.git", "rule": "x",
+        "rule_id": "force-push", "saiife": "1.0.0"});
+    let append = |uid: u32| {
+        let peer = PeerCred {
+            uid,
+            gid: uid,
+            pid: std::process::id(),
+            sid: None,
+            group_sids: Vec::new(),
+        };
+        let req = Request {
+            id: 1,
+            op: saiife_ipc::msg::OP_AUDIT_APPEND.into(),
+            args: json!({"rec": rec.clone()}).as_object().unwrap().clone(),
+        };
+        let ctx = Arc::clone(&w.ctx);
+        async move { ops::dispatch(&ctx, &peer, req).await }
+    };
+    for _ in 0..50 {
+        let a = append(other).await;
+        assert_eq!(a["ok"], true, "{a}");
+    }
+    let a = append(me()).await;
+    assert_eq!(a["ok"], true, "{a}");
+    let all = saiife_audit::store::read_all(&w.audit).records;
+    let guards: Vec<_> = all.iter().filter(|r| r.kind() == "guard").collect();
+    assert_eq!(guards.len(), 51);
+    assert_eq!(guards.iter().filter(|r| r.uid == Some(other)).count(), 50);
+    let lines: Vec<bytes::Bytes> = all
+        .iter()
+        .map(|r| bytes::Bytes::from(serde_json::to_vec(r).unwrap()))
+        .collect();
+    let host: &dyn Host = w.ctx.as_ref();
+    let owner = host.activity_owner().expect("an activity owner");
+    assert_eq!(owner.uid, me());
+    let b = build_batch(&lines, "hub", now_secs(), Some(&owner)).unwrap();
+    let denied: Vec<&Value> = b
+        .items
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "guard_denied")
+        .collect();
+    assert_eq!(denied.len(), 1, "{}", b.items);
+    assert_eq!(denied[0]["count"], 1, "{}", b.items);
+    assert_eq!(denied[0]["attrs"]["rule"], "core.git/force-push");
+    assert_eq!(b.dropped, 0);
+}
+
+/// The link of this test's uid is given no batch and cannot ack it; the
+/// batch stays pending.
+async fn no_batch_for(w: &World, link: &mut Link) {
+    let (p, mut rx) = put_batch(
+        w,
+        &[activity_line(
+            json!({"seq": 1, "kind": "lockdown", "action": "on"}),
+        )],
+    );
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_OUTBOX,
+            json!({"nonce": b64::enc(&[10u8; 32])}),
+        )
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["events"], Value::Null, "{a}");
+    for ack in [
+        json!({"batch": p.id, "to": p.to}),
+        json!({"batch": p.id, "after": 1}),
+    ] {
+        let a = link.call(OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
+        assert_eq!(a["error"], "forbidden", "{ack} {a}");
+        assert_eq!(a["rule"], "not_activity_owner", "{ack} {a}");
+    }
+    assert_eq!(w.ctx.activity.pending(), Some(p));
+    assert!(rx.try_recv().is_err());
+}
+
+/// The marker's uid and SID match the peer, and the peer owns an active
+/// device, but the marker's user name now resolves to another uid (the uid
+/// was reused under another name): no activity.
+#[tokio::test]
+async fn activity_owner_whose_name_moved_to_another_uid_gets_nothing() {
+    let (w, mut link, _d) = paired_via_hub().await;
+    w.users.set(ME, me().wrapping_add(7));
+    w.users.set(ALICE, me());
+    pair_on_machine(&w, ALICE);
+    let o = w.ctx.workspace.activity_owner().unwrap();
+    assert_eq!((o.user.as_str(), o.uid), (ME, me()));
+    no_batch_for(&w, &mut link).await;
+}
+
+/// A valid marker whose user no longer owns an active device (it was
+/// revoked): no activity.
+#[tokio::test]
+async fn activity_owner_without_an_active_device_gets_nothing() {
+    let (w, mut link, d) = paired_via_hub().await;
+    assert!(w.ctx.workspace.revoke(&d.device_id()).unwrap());
+    assert_eq!(w.ctx.workspace.activity_owner().unwrap().uid, me());
+    no_batch_for(&w, &mut link).await;
+}
+
+/// Owning an active device is not enough.
+/// The owner hub-paired, so the activity is theirs; another local user who
+/// may pair pairs a device of their own (not over the hub) and so owns an
+/// active device too. That user's link gets `events: null`, cannot ack the
+/// batch, and the batch stays for the owner, whose link then gets and acks it.
+#[tokio::test]
+async fn approver_who_pairs_a_device_gets_no_activity() {
+    let (w, mut link, _d) = paired_via_hub().await;
+    let other = me().wrapping_add(1);
+    w.users.set(ALICE, other);
+    // alice's own device, paired on the machine (no hub session).
+    pair_on_machine(&w, ALICE);
+    assert_eq!(w.ctx.workspace.activity_owner().unwrap().uid, me());
+    let (p, mut rx) = put_batch(
+        &w,
+        &[activity_line(
+            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
+        )],
+    );
+    let nonce = json!({"nonce": b64::enc(&[8u8; 32])});
+    let a = link_as(&w, other, OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["events"], Value::Null, "{a}");
+    for ack in [
+        json!({"batch": p.id, "to": p.to}),
+        json!({"batch": p.id, "after": 1}),
+    ] {
+        let a = link_as(&w, other, OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
+        assert_eq!(a["error"], "forbidden", "{ack} {a}");
+        assert_eq!(a["rule"], "not_activity_owner", "{ack} {a}");
+    }
+    assert_eq!(w.ctx.activity.pending(), Some(p.clone()));
+    assert!(rx.try_recv().is_err());
+    // The owner's link gets the batch and acks it.
+    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
+    assert_eq!(a["events"]["id"], p.id, "{a}");
+    let a = link
+        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
+    assert_eq!(w.ctx.activity.pending(), None);
+}
+
+/// No activity owner (a device paired on the machine, never over the hub):
+/// the device's owner gets `events: null` and cannot ack (fail closed).
+#[tokio::test]
+async fn no_marker_no_activity() {
+    let (w, mut link, _d) = paired().await;
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    let (p, mut rx) = put_batch(
+        &w,
+        &[activity_line(
+            json!({"seq": 1, "kind": "lockdown", "action": "on"}),
+        )],
+    );
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_OUTBOX,
+            json!({"nonce": b64::enc(&[9u8; 32])}),
+        )
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["events"], Value::Null, "{a}");
+    let a = link
+        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
+        .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "not_activity_owner", "{a}");
+    assert_eq!(w.ctx.activity.pending(), Some(p));
+    assert!(rx.try_recv().is_err());
+}
+
+/// A batch built for another activity owner than the current one (here:
+/// the same user, but owner since another time) is never served or acked
+/// by the current owner's link: it is dropped and its transport told to
+/// build it again.
+#[tokio::test]
+async fn a_batch_of_another_owner_is_neither_served_nor_acked() {
+    let (w, mut link, _d) = paired_via_hub().await;
+    let lines = [activity_line(
+        json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
+    )];
+    let stale = |w: &World| {
+        let (mut p, _) = put_batch(w, &lines);
+        let o = w.ctx.workspace.activity_owner().unwrap();
+        p.owner = Some(saiife_daemon::workspace::ActivityOwner {
+            since: o.since.saturating_sub(1),
+            ..o
+        });
+        let rx = w.ctx.activity.put(p.clone());
+        (p, rx)
+    };
+    let nonce = json!({"nonce": b64::enc(&[11u8; 32])});
+    let (_p, mut rx) = stale(&w);
+    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["events"], Value::Null, "{a}");
+    assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
+    assert_eq!(w.ctx.activity.pending(), None);
+    for ack in [json!({"to": 5}), json!({"after": 1})] {
+        let (p, mut rx) = stale(&w);
+        let mut args = ack.clone();
+        args["batch"] = p.id.into();
+        let a = link.call(OP_WORKSPACE_HUB_EVENTS, args).await;
+        assert_eq!(a["ok"], true, "{ack} {a}");
+        assert_eq!(rx.try_recv(), Ok(Answer::Rebuild), "{ack}");
+        assert_eq!(w.ctx.activity.pending(), None, "{ack}");
+    }
+    // Built for the current owner: served and acked.
+    let (p, mut rx) = put_batch(&w, &lines);
+    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
+    assert_eq!(a["events"]["id"], p.id, "{a}");
+    let a = link
+        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
 }
 
 // ---- account rules over the hub link ----
