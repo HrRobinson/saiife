@@ -112,9 +112,9 @@ mod world {
         }
         let w = rules_world(true);
         let before = fs::read(w.path().join("etc/config.toml")).unwrap();
-        for verb in ["enable", "repin", "disable", "create"] {
+        for verb in ["enable", "repin", "disable", "create", "accept"] {
             let args: &[&str] = match verb {
-                "create" => &[verb],
+                "create" | "accept" => &[verb],
                 "disable" => &[verb, "--yes"],
                 _ => &[verb, "--yes", "--fingerprint", "aaaaa-aaaaa-aaaaa-aaaaa"],
             };
@@ -156,7 +156,13 @@ mod world {
         let w = rules_world(true);
         let o = rules(&w, &["accept"]);
         assert_eq!(o.status.code(), Some(2), "{}", all(&o));
-        assert!(all(&o).contains("not enabled"), "{}", all(&o));
+        // Accept needs root on a locked host, before the daemon is asked.
+        let want = if is_root() {
+            "not enabled"
+        } else {
+            "sudo saiife account-rules accept"
+        };
+        assert!(all(&o).contains(want), "{}", all(&o));
     }
 
     /// No hub link: the bundle is read, then the probe times out (exit 5,

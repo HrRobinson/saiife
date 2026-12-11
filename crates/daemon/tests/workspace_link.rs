@@ -42,13 +42,24 @@ use tokio::sync::oneshot;
 
 const ME: &str = "me";
 
-/// `user(name)` from a table the test can change; no groups.
+/// `user(name)` and `groups_of(name)` from tables the test can change (no
+/// groups unless set).
 #[derive(Default)]
-struct Users(Mutex<HashMap<String, u32>>);
+struct Users(
+    Mutex<HashMap<String, u32>>,
+    Mutex<HashMap<String, Vec<String>>>,
+);
 
 impl Users {
     fn set(&self, name: &str, uid: u32) {
         self.0.lock().unwrap().insert(name.into(), uid);
+    }
+
+    fn set_groups(&self, name: &str, groups: &[&str]) {
+        self.1.lock().unwrap().insert(
+            name.into(),
+            groups.iter().map(|g| (*g).to_string()).collect(),
+        );
     }
 }
 
@@ -71,8 +82,14 @@ impl Directory for Dir {
     fn group(&self, _name: &str) -> Option<GroupEntry> {
         None
     }
-    fn groups_of(&self, _user: &str) -> Vec<String> {
-        Vec::new()
+    fn groups_of(&self, user: &str) -> Vec<String> {
+        self.0
+             .1
+            .lock()
+            .unwrap()
+            .get(user)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -6909,6 +6926,158 @@ async fn account_rules_ops_are_for_admins_only() {
         }
         assert!(!w.state.join("account-rules").exists());
     }
+}
+
+/// A user in `[admin] groups` who is not root.
+const ALICE: &str = "alice";
+
+fn cred(uid: u32) -> PeerCred {
+    PeerCred {
+        uid,
+        gid: uid,
+        pid: std::process::id(),
+        sid: None,
+        group_sids: Vec::new(),
+    }
+}
+
+/// The locked daemon's config: `[admin] groups = ["staff"]` and, when
+/// given, `[account_rules]` naming `(chain, head)`.
+fn write_locked_config(w: &World, rules: Option<(&str, &str)>) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut text = "version = 2\n\n[admin]\ngroups = [\"staff\"]\n".to_string();
+    if let Some((chain, head)) = rules {
+        text.push_str(&format!(
+            "\n[account_rules]\nchain = \"{chain}\"\nhead = \"{head}\"\nloosen = \"local\"\n"
+        ));
+    }
+    let config = w.state.join("config.toml");
+    std::fs::write(&config, text).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// A locked daemon whose config names `[admin] groups = ["staff"]`, with
+/// alice (not root) in `staff`, and `[account_rules]` following a freshly
+/// pinned chain, its account rules opened as the start does. Returns the
+/// world and the chain's (id, head hash).
+async fn locked_rules_world() -> (World, (String, String)) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = scratch();
+    let state = tmp.path().join("state");
+    let (ws, _) = Workspace::open(dir_in(&state));
+    let w = build_as(tmp, state, ws, DaemonMode::Locked, me()).await;
+    std::fs::set_permissions(&w.state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    w.users.set(ALICE, me() + 1);
+    w.users.set_groups(ALICE, &["staff"]);
+    let soft = SoftAuthenticator::new_es256();
+    let mut rpub = vec![7u8; 65];
+    rpub[0] = 0x04;
+    let now = now_secs();
+    let g = genesis(
+        RULES_ORG,
+        soft.credential(RP_CLI, 0, "k"),
+        b64::enc(&rpub),
+        now,
+    );
+    let signed: SignedStatement = serde_json::from_slice(&sign_stmt(g, &soft)).unwrap();
+    let head = verify_genesis(&signed, now).unwrap();
+    write_locked_config(&w, Some((&head.org_id, &head.hash)));
+    w.ctx.policy.lock().unwrap().admin_groups = vec!["staff".into()];
+    let mut store = RulesStore::open(rules_dir(&w), true).unwrap();
+    store.save_chain(&Chain::new(head.clone())).unwrap();
+    w.ctx.account_rules.open(&w.ctx).await.unwrap();
+    assert!(w.ctx.account_rules.enabled());
+    (w, (head.org_id, head.hash))
+}
+
+async fn op_as(w: &World, peer: &PeerCred, op: &str, args: Value) -> Value {
+    let req = Request {
+        id: 1,
+        op: op.into(),
+        args: args.as_object().unwrap().clone(),
+    };
+    ops::dispatch(&w.ctx, peer, req).await
+}
+
+/// The account rules dir's files and their bytes.
+fn dir_snapshot(w: &World) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    let mut v: Vec<_> = std::fs::read_dir(rules_dir(w))
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (e.file_name(), std::fs::read(e.path()).unwrap())
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// On a locked host `enable` and `accept` change root's system config: an
+/// `[admin] groups` member who is not root gets `forbidden` and nothing in
+/// the account rules dir changes; root gets past the check.
+#[tokio::test]
+async fn account_rules_locked_enable_and_accept_need_root() {
+    let (w, (chain, _)) = locked_rules_world().await;
+    let alice = cred(me() + 1);
+    assert_ne!(alice.uid, 0);
+    // Alice is an admin: status is hers.
+    let s = op_as(&w, &alice, OP_ACCOUNT_RULES_STATUS, json!({})).await;
+    assert_eq!(s["ok"], true, "{s}");
+    let before = dir_snapshot(&w);
+    let fp = "aaaaa-aaaaa-aaaaa-aaaaa";
+    for (op, args) in [
+        (
+            OP_ACCOUNT_RULES_ENABLE,
+            json!({"chain": chain, "fingerprint": fp}),
+        ),
+        (OP_ACCOUNT_RULES_ACCEPT_BEGIN, json!({})),
+        (OP_ACCOUNT_RULES_ACCEPT_COMMIT, json!({"assertion": {}})),
+    ] {
+        let a = op_as(&w, &alice, op, args.clone()).await;
+        refused_with(&a, "forbidden", "run it as root");
+        assert!(a["message"].as_str().unwrap().contains(op), "{a}");
+        // Root is past the check (refused later, for other reasons).
+        let a = op_as(&w, &cred(0), op, args).await;
+        assert_ne!(a["error"], "forbidden", "{op} {a}");
+    }
+    assert_eq!(dir_snapshot(&w), before);
+    assert!(w.ctx.account_rules.enabled());
+}
+
+/// On a locked host `disable` drops the layer only once root removed
+/// `[account_rules]` from the config: with it (or with a config that does
+/// not load) `disable` is `forbidden`, for root too, and the files and the
+/// engine stay; without it an admin's `disable` removes the files.
+#[tokio::test]
+async fn account_rules_locked_disable_needs_config_without_account_rules() {
+    let (w, (chain, head)) = locked_rules_world().await;
+    let alice = cred(me() + 1);
+    let before = dir_snapshot(&w);
+    for p in [&alice, &cred(0)] {
+        let a = op_as(&w, p, OP_ACCOUNT_RULES_DISABLE, json!({})).await;
+        refused_with(&a, "forbidden", "[account_rules]");
+        assert!(a["message"].as_str().unwrap().contains("remove"), "{a}");
+        assert!(w.ctx.account_rules.enabled());
+        assert_eq!(dir_snapshot(&w), before);
+    }
+    // A config that does not load: refused.
+    std::fs::write(w.state.join("config.toml"), "version = [[[\n").unwrap();
+    let a = op_as(&w, &alice, OP_ACCOUNT_RULES_DISABLE, json!({})).await;
+    refused_with(&a, "forbidden", "does not load");
+    assert!(w.ctx.account_rules.enabled());
+    assert_eq!(dir_snapshot(&w), before);
+    assert!(rules_records(&w).iter().all(|r| r["action"] != "disable"));
+    // The section back, then removed: disable goes through.
+    write_locked_config(&w, Some((&chain, &head)));
+    let a = op_as(&w, &alice, OP_ACCOUNT_RULES_DISABLE, json!({})).await;
+    refused_with(&a, "forbidden", "[account_rules]");
+    write_locked_config(&w, None);
+    let a = op_as(&w, &alice, OP_ACCOUNT_RULES_DISABLE, json!({})).await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["reload"], "loaded", "{a}");
+    assert!(!w.ctx.account_rules.enabled());
+    assert!(!rules_dir(&w).join("chain.json").exists());
+    assert_eq!(rules_records(&w).last().unwrap()["action"], "disable");
 }
 
 /// No answer from the hub: the op says "try again" after its wait, and the

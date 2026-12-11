@@ -1134,13 +1134,30 @@ mod cmd {
             ));
         }
         let disabled = repin && on;
+        // The config as it is on disk from here on.
+        let mut on_disk = text.clone();
         if disabled {
-            op(t, OP_ACCOUNT_RULES_DISABLE, json!({}))?;
+            // The old chain's section goes first: a locked daemon drops the
+            // layer only once the config no longer names it.
+            let off = remove_account_rules(&text).map_err(refused)?;
+            if off != text {
+                write_config(t.config(), &off)?;
+                on_disk = off;
+            }
+            let dropped = reload(t).and_then(|()| op(t, OP_ACCOUNT_RULES_DISABLE, json!({})));
+            if let Err(e) = dropped {
+                if on_disk != text {
+                    eprintln!(
+                        "saiife: account rules are off on this machine now: run saiife account-rules repin again"
+                    );
+                }
+                return Err(e);
+            }
         }
         let mut written = false;
         let done = (|| {
             prepare_dir(t)?;
-            if new_text != text {
+            if new_text != on_disk {
                 write_config(t.config(), &new_text)?;
                 written = true;
             }
@@ -1159,7 +1176,7 @@ mod cmd {
                         "saiife: account rules are off on this machine now: run saiife account-rules repin again"
                     );
                 }
-                if written || new_text == text {
+                if written || new_text == on_disk {
                     eprintln!(
                         "saiife: the config pins chain {} ([account_rules]): run saiife account-rules {verb} again, or saiife account-rules disable to undo it",
                         short(&chain)
@@ -1202,11 +1219,14 @@ mod cmd {
             "Turn account rules off on this machine? The account's rules stop applying here",
             yes,
         )?;
-        let m = op(t, OP_ACCOUNT_RULES_DISABLE, json!({}))?;
+        // The config first: a locked daemon drops the layer only once the
+        // config no longer names `[account_rules]` (then the policy already
+        // ignores the account rules dir).
         if new_text != text {
             write_config(t.config(), &new_text)?;
-            reload(t)?;
         }
+        reload(t)?;
+        let m = op(t, OP_ACCOUNT_RULES_DISABLE, json!({}))?;
         outln!(
             "account rules are off ({} files removed)",
             m.get("removed").and_then(Value::as_u64).unwrap_or(0)
@@ -1287,6 +1307,7 @@ mod cmd {
     // -------------------------------------------------------- accept
 
     fn accept(t: &Target) -> Result<(), Stop> {
+        needs_root(t, "accept")?;
         let b = op(t, OP_ACCOUNT_RULES_ACCEPT_BEGIN, json!({}))?;
         let tr: TouchRequest = b
             .get("touch")

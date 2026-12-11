@@ -22,7 +22,12 @@
 //! - `status` also answers `fingerprint`: `pin::fingerprint` of this
 //!   machine's own verified head (seq `head`), what another machine's admin
 //!   types to enable.
-//! - `disable` removes the files (not the dir) and reloads the policy.
+//! - `disable` removes the files (not the dir) and reloads the policy. On a
+//!   locked host only once the config loads without `[account_rules]`
+//!   (root removed it); else `forbidden`, nothing changed, root included.
+//! - On a locked host `enable` and `accept.*` are root's (`forbidden` for
+//!   other `[admin] groups` members): they pin or loosen what root's
+//!   config allows.
 //! - `accept.begin`/`accept.commit` take a local touch (class
 //!   `rules_loosen`) bound to the version and the sorted item hashes, store
 //!   the grant and apply again.
@@ -79,6 +84,16 @@ pub async fn handle(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value {
             ),
         );
     }
+    if ctx.mode == Mode::Locked && locked_root_only(&req.op) && !peer_is_root(peer) {
+        return err(
+            req.id,
+            ErrorCode::Forbidden,
+            &format!(
+                "{} changes root's system config on a locked host: run it as root",
+                req.op
+            ),
+        );
+    }
     match req.op.as_str() {
         OP_ACCOUNT_RULES_PROBE => probe(ctx, req.id).await,
         OP_ACCOUNT_RULES_ENABLE => enable(ctx, &req).await,
@@ -100,6 +115,35 @@ pub async fn handle(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value {
             ErrorCode::UnknownOp,
             &format!("unknown op {other:?}"),
         ),
+    }
+}
+
+/// The ops a locked host keeps for root: they pin a chain or loosen the
+/// rules in force, which only root's system config may do. Every other op
+/// stays with `[admin] groups`.
+pub fn locked_root_only(op: &str) -> bool {
+    matches!(
+        op,
+        OP_ACCOUNT_RULES_ENABLE | OP_ACCOUNT_RULES_ACCEPT_BEGIN | OP_ACCOUNT_RULES_ACCEPT_COMMIT
+    )
+}
+
+/// The peer is root: uid 0 on Unix. A Windows label is never root.
+pub fn peer_is_root(peer: &PeerCred) -> bool {
+    peer.sid.is_none() && peer.uid == 0
+}
+
+/// Whether a locked host's `disable` may drop the layer, given whether the
+/// local config names `[account_rules]` (or why it does not load). Only a
+/// config that loads without it: then the policy already ignores the
+/// account rules dir, and `disable` only clears the files.
+pub fn locked_disable_allowed(has_account_rules: Result<bool, String>) -> Result<(), String> {
+    const HOW: &str = "on a locked host, remove [account_rules] from the config first \
+         (sudo saiife account-rules disable does it)";
+    match has_account_rules {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!("the config still names [account_rules]: {HOW}")),
+        Err(m) => Err(format!("{m}: {HOW}")),
     }
 }
 
@@ -619,9 +663,24 @@ async fn enable(ctx: &Arc<Ctx>, req: &Request) -> Value {
 async fn disable(ctx: &Arc<Ctx>, id: u64) -> Value {
     let rules = &ctx.account_rules;
     let mut eg = rules.engine.lock().await;
+    let loader = Loader::of(ctx);
+    if loader.mode == Mode::Locked {
+        // Root's config decides: the layer goes only once `[account_rules]`
+        // is gone from it. Checked before anything changes.
+        let l = loader.clone();
+        let has = tokio::task::spawn_blocking(move || l.local())
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
+            .map(|c| c.account_rules.is_some())
+            .map_err(|e| format!("the config does not load: {e}"));
+        if let Err(m) = locked_disable_allowed(has) {
+            return err(id, ErrorCode::Forbidden, &m);
+        }
+    }
     let chain = eg.as_ref().map(|e| e.chain.clone());
     rules.set(&mut eg, None);
-    let dir = Loader::of(ctx).rules_dir();
+    let dir = loader.rules_dir();
     let removed = tokio::task::spawn_blocking(move || clear_dir(&dir))
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
@@ -957,4 +1016,56 @@ async fn accept_commit(ctx: &Arc<Ctx>, peer: &PeerCred, req: &Request) -> Value 
     m.insert("outcome".into(), step.outcome.as_str().into());
     m.insert("pending_loosen".into(), step.pending_loosen().into());
     ok(id, m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cred(uid: u32, sid: Option<&str>) -> PeerCred {
+        PeerCred {
+            uid,
+            gid: uid,
+            pid: 1,
+            sid: sid.map(str::to_string),
+            group_sids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn locked_root_only_ops() {
+        for op in [
+            OP_ACCOUNT_RULES_ENABLE,
+            OP_ACCOUNT_RULES_ACCEPT_BEGIN,
+            OP_ACCOUNT_RULES_ACCEPT_COMMIT,
+        ] {
+            assert!(locked_root_only(op), "{op}");
+        }
+        for op in [
+            OP_ACCOUNT_RULES_PROBE,
+            OP_ACCOUNT_RULES_STATUS,
+            OP_ACCOUNT_RULES_DRAFTS,
+            OP_ACCOUNT_RULES_DRAFT,
+            OP_ACCOUNT_RULES_SUBMIT,
+            OP_ACCOUNT_RULES_DISABLE,
+            "account_rules.other",
+        ] {
+            assert!(!locked_root_only(op), "{op}");
+        }
+        assert!(peer_is_root(&cred(0, None)));
+        assert!(!peer_is_root(&cred(1000, None)));
+        // A Windows label of 0 is not root.
+        assert!(!peer_is_root(&cred(0, Some("S-1-5-18"))));
+        assert!(!peer_is_root(&cred(1000, Some("S-1-5-21-1"))));
+    }
+
+    #[test]
+    fn locked_disable_needs_the_config_without_account_rules() {
+        assert_eq!(locked_disable_allowed(Ok(false)), Ok(()));
+        let m = locked_disable_allowed(Ok(true)).unwrap_err();
+        assert!(m.contains("[account_rules]") && m.contains("remove"), "{m}");
+        let m = locked_disable_allowed(Err("the config does not load: bad".into())).unwrap_err();
+        assert!(m.contains("does not load"), "{m}");
+        assert!(m.contains("[account_rules]") && m.contains("remove"), "{m}");
+    }
 }
