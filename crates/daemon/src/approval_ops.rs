@@ -581,16 +581,30 @@ pub(crate) fn effective_class(ctx: &Ctx, r: &ApprovalRequest) -> Option<TouchCla
 }
 
 /// The touch class a REMOTE approval of `r` needs (the phone app or the
-/// browser Workspace): its [`effective_class`], else [`TouchClass::Ask`]
-/// for a plain `ask` connector request (owner decision 2026-12-04), so a
-/// remote approval always has a verified touch. Command and MCP requests
-/// get no fallback. Local decisions and views keep `effective_class`: a
-/// local `saiife approvals approve` of a plain ask needs no touch.
+/// browser Workspace). A connector request: its [`effective_class`], else
+/// [`TouchClass::Ask`] for a plain `ask`, so a remote approval always has
+/// a verified touch. A command or MCP request: its `effective_class`
+/// raised to at least `ask`, so a remote approval always needs user
+/// verification (a class that already needs it stays); one with no class
+/// gets none (it is not approved remotely). Local decisions and views keep
+/// `effective_class`: a local `saiife approvals approve` of a plain ask
+/// needs no touch.
 pub(crate) fn remote_class(ctx: &Ctx, r: &ApprovalRequest) -> Option<TouchClass> {
-    effective_class(ctx, r).or(match r.kind {
-        ApprovalType::Connector => Some(TouchClass::Ask),
-        ApprovalType::Command | ApprovalType::Mcp => None,
-    })
+    let effective = effective_class(ctx, r);
+    match r.kind {
+        ApprovalType::Connector => effective.or(Some(TouchClass::Ask)),
+        ApprovalType::Command | ApprovalType::Mcp => {
+            effective.map(|c| TouchClass::stronger(Some(c), Some(TouchClass::Ask)).unwrap_or(c))
+        }
+    }
+}
+
+/// Whether `ev` may approve a command request remotely: a touch of the
+/// paired phone app's key (`via` "app") with user verification, which
+/// `verify` sets only for an attested key whose authData has the UV bit.
+/// A browser passkey, or an app key without credible UV, does not.
+pub(crate) fn command_evidence_ok(ev: &TouchEvidence) -> bool {
+    ev.via == "app" && ev.user_verified
 }
 
 /// The class name of connector request `r` under the current policy.
@@ -858,6 +872,10 @@ enum DecideErr {
 /// `approval` record (with the touch evidence and `workspace`, when
 /// given), failing an approval that is not on record, and then sending
 /// (connector, MCP) or keeping the grant (command). Returns the state name.
+///
+/// No approval comes out of a lockdown (either scope): an approval under
+/// it is refused (`lockdown`) before the state moves, so the request stays
+/// pending; a rejection still goes through.
 async fn apply_decision(
     ctx: &Arc<Ctx>,
     rid: u64,
@@ -867,6 +885,17 @@ async fn apply_decision(
     evidence: Option<&TouchEvidence>,
     workspace: Option<Value>,
 ) -> Result<&'static str, DecideErr> {
+    if approve {
+        if let Some(l) = ctx.lockdown.get() {
+            return Err(DecideErr::Other(
+                ErrorCode::Lockdown,
+                format!(
+                    "request #{rid} cannot be approved: {}",
+                    crate::lockdown::message(&l)
+                ),
+            ));
+        }
+    }
     let to = if approve {
         State::Approved
     } else {
@@ -929,11 +958,20 @@ async fn apply_decision(
     } else if approve {
         // A command: the grant is kept before the answer, so the command
         // can run as soon as the approver is told.
-        if let Err(why) = grant(ctx, &r).await {
-            return Err(DecideErr::Other(
-                ErrorCode::Internal,
-                format!("request #{rid} is approved, but its grant could not be kept: {why}"),
-            ));
+        match grant(ctx, &r).await {
+            Ok(()) => {}
+            Err((ErrorCode::Lockdown, why)) => {
+                return Err(DecideErr::Other(
+                    ErrorCode::Lockdown,
+                    format!("request #{rid} is approved, but lockdown came on: {why}"),
+                ))
+            }
+            Err((code, why)) => {
+                return Err(DecideErr::Other(
+                    code,
+                    format!("request #{rid} is approved, but its grant could not be kept: {why}"),
+                ))
+            }
         }
     }
     Ok(action)
@@ -1085,6 +1123,13 @@ pub(crate) async fn list_remote(
         .collect())
 }
 
+/// The rule of a remote command approval without an attested app touch.
+pub(crate) const COMMAND_NEEDS_APP: &str = "command_needs_app";
+/// Why [`COMMAND_NEEDS_APP`] refused.
+pub(crate) const COMMAND_NEEDS_APP_WHY: &str = "a command is approved on the machine or with the \
+     paired phone app (an attested key with fingerprint or face unlock); browser passkeys \
+     cannot approve commands";
+
 /// An `approval`/`refused` record of a decision from the Workspace, and the
 /// refusal that answers it.
 async fn refuse_remote(
@@ -1211,6 +1256,21 @@ pub(crate) async fn decide_remote(
             format!("approving request #{rid} needs a touch"),
         ));
     }
+    if approve
+        && r.kind == ApprovalType::Command
+        && !evidence.as_ref().is_some_and(command_evidence_ok)
+    {
+        return Err(refuse_remote(
+            ctx,
+            &r,
+            &owner,
+            device,
+            forbid,
+            COMMAND_NEEDS_APP,
+            COMMAND_NEEDS_APP_WHY,
+        )
+        .await);
+    }
     let ws = json!({"device": device.id, "label": device.label});
     match apply_decision(ctx, rid, approve, &owner, note, evidence.as_ref(), Some(ws)).await {
         Ok(action) => Ok(json!({"request": rid, "state": action})),
@@ -1221,6 +1281,7 @@ pub(crate) async fn decide_remote(
             match code {
                 ErrorCode::Unrecorded => "unrecorded",
                 ErrorCode::Internal => "internal",
+                ErrorCode::Lockdown => "lockdown",
                 _ => "invalid",
             },
             m,
@@ -1477,6 +1538,13 @@ fn locked_down(ctx: &Ctx, id: u64) -> Option<Value> {
         .map(|l| err(id, ErrorCode::Lockdown, &crate::lockdown::message(&l)))
 }
 
+/// Any lockdown, `all` or `connectors`, answers `lockdown`.
+fn locked_down_any(ctx: &Ctx, id: u64) -> Option<Value> {
+    ctx.lockdown
+        .get()
+        .map(|l| err(id, ErrorCode::Lockdown, &crate::lockdown::message(&l)))
+}
+
 /// `grant.consume {rec}`: use up the caller's grant for this exact call.
 /// `{granted: true, approval}` once; `{granted: false}` when there is
 /// none (or it lapsed). A failure to save the use is an error: the call
@@ -1487,7 +1555,8 @@ async fn grant_consume(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> (Value,
         Ok(f) => f,
         Err(v) => return (v, None),
     };
-    if let Some(v) = locked_down(ctx, id) {
+    // Any lockdown (`connectors` too): no grant is used while it is on.
+    if let Some(v) = locked_down_any(ctx, id) {
         return (v, None);
     }
     if !project_ok(&f) {
@@ -1509,6 +1578,11 @@ async fn grant_consume(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> (Value,
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
     let mut m = Map::new();
+    // Lockdown came on during the use: the grant is spent, the call is
+    // still refused.
+    if let (Ok(Some(_)), Some(v)) = (&used, locked_down_any(ctx, id)) {
+        return (v, None);
+    }
     let granted = match used {
         Ok(Some(approval)) => {
             // The use is on record before the call is allowed.
@@ -1773,12 +1847,14 @@ pub const WORKFLOW_AID: &str = "workflow aid, not a boundary";
 
 /// Keep the grant of approved command request `r` for `[approval]
 /// grant_ttl`, then move it to `sent` (its record says so). A grant that
-/// cannot be kept is `send_failed` (`grants_unavailable`).
-async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), String> {
+/// cannot be kept is `send_failed` (`grants_unavailable`); one kept while
+/// lockdown came on is revoked and `send_failed` (`lockdown`, see
+/// [`revoke_if_locked_down`]). `Err`: the code to answer and why.
+async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), (ErrorCode, String)> {
     let Some(key) = r.grant_key.as_deref().and_then(crate::grants::unhex) else {
         let why = "the request has no valid grant key";
         fail(ctx, r, "grant_invalid", why).await;
-        return Err(why.into());
+        return Err((ErrorCode::Internal, why.into()));
     };
     let ttl = ctx
         .policy()
@@ -1792,6 +1868,7 @@ async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), String> {
         .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
     match kept {
         Ok(()) => {
+            revoke_if_locked_down(ctx, r, key).await?;
             let none = Detail {
                 rule: None,
                 reason: None,
@@ -1806,9 +1883,40 @@ async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), String> {
         Err(e) => {
             let why = format!("the grant could not be saved: {e}");
             fail(ctx, r, "grants_unavailable", &why).await;
-            Err(why)
+            Err((ErrorCode::Internal, why))
         }
     }
+}
+
+/// After the grant `key` of `r` is kept, lockdown is checked again: one
+/// that came on since [`apply_decision`] checked (and possibly after it
+/// dropped every grant) revokes it, and `r` fails with rule `lockdown`.
+/// Lockdown drops grants after its flag is set, and this runs after the
+/// grant is in, so no grant outlives a lockdown either way. A revocation
+/// that cannot be saved is gone from memory all the same.
+async fn revoke_if_locked_down(
+    ctx: &Arc<Ctx>,
+    r: &ApprovalRequest,
+    key: [u8; 32],
+) -> Result<(), (ErrorCode, String)> {
+    let Some(l) = ctx.lockdown.get() else {
+        return Ok(());
+    };
+    let c = Arc::clone(ctx);
+    let revoked = match tokio::task::spawn_blocking(move || c.grants.revoke(&key)).await {
+        Ok(r) => r,
+        // The blocking task did not finish: revoke here (fail closed).
+        Err(_) => ctx.grants.revoke(&key),
+    };
+    if let Err(e) = revoked {
+        eprintln!(
+            "saiife: warning: the grant of approval #{} is revoked, but that could not be saved: {e}",
+            r.id
+        );
+    }
+    let why = crate::lockdown::message(&l);
+    fail(ctx, r, "lockdown", &why).await;
+    Err((ErrorCode::Lockdown, why))
 }
 
 // ------------------------------------------------------------ send
@@ -4079,23 +4187,26 @@ pub(crate) mod touch_tests {
     /// `approval.create` by `OWN` for `git push --force origin main` in
     /// `/w/sub` (project root `/w`), as the developer hook sends it.
     async fn create_command(w: &World) -> u64 {
-        use sha2::Digest;
-        let cmd = "git push --force origin main";
-        let raw: [u8; 32] = sha2::Sha256::digest(cmd.as_bytes()).into();
-        let v = op(
-            &w.ctx,
-            OWN,
-            OP_APPROVAL_CREATE,
-            json!({
-                "rec": {"agent": "claude", "project": "/w/sub", "tool": "Bash",
-                        "input": cmd, "pack": "core.git", "rule_id": "force-push"},
-                "raw_sha256": crate::grants::hex(&raw),
-                "project": "/w",
-            }),
-        )
-        .await;
+        let v = op(&w.ctx, OWN, OP_APPROVAL_CREATE, command_args()).await;
         assert_eq!(v["ok"], true, "{v}");
         v["request"].as_u64().unwrap()
+    }
+
+    /// The hook's arguments for `git push --force origin main` in `/w/sub`
+    /// (`approval.create` and `grant.consume` take the same).
+    fn command_args() -> Value {
+        command_args_for("git push --force origin main")
+    }
+
+    fn command_args_for(cmd: &str) -> Value {
+        use sha2::Digest;
+        let raw: [u8; 32] = sha2::Sha256::digest(cmd.as_bytes()).into();
+        json!({
+            "rec": {"agent": "claude", "project": "/w/sub", "tool": "Bash",
+                    "input": cmd, "pack": "core.git", "rule_id": "force-push"},
+            "raw_sha256": crate::grants::hex(&raw),
+            "project": "/w",
+        })
     }
 
     /// First-run phase 2: with a key enrolled, a personal command request
@@ -4155,5 +4266,297 @@ pub(crate) mod touch_tests {
         assert_eq!(refused_rule(&v), "touch_unavailable");
         assert_eq!(state(&w, rid), State::Pending);
         assert!(approval_records(&w, rid, "approved").is_empty());
+    }
+
+    /// A remote approval of a command needs user verification: its class
+    /// is raised to at least `ask`; a stronger stored class stays; a
+    /// command with no class still needs no touch (and is refused remotely).
+    #[tokio::test]
+    async fn remote_class_of_a_command_needs_uv() {
+        use saiife_touch::TouchClass as C;
+        let w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let mut r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(r.kind, ApprovalType::Command);
+        assert_eq!(r.touch_class.as_deref(), Some("egress:external"));
+        assert_eq!(effective_class(&w.ctx, &r), Some(C::EgressExternal));
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
+        r.touch_class = Some("deploy".into());
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Deploy));
+        r.touch_class = None;
+        assert_eq!(remote_class(&w.ctx, &r), None);
+    }
+
+    /// The same floor for an MCP request; none stays none.
+    #[tokio::test]
+    async fn remote_class_of_mcp_needs_uv() {
+        use saiife_touch::TouchClass as C;
+        let w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let mut r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        r.kind = ApprovalType::Mcp;
+        r.touch_class = Some("egress:external".into());
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
+        r.touch_class = None;
+        assert_eq!(remote_class(&w.ctx, &r), None);
+    }
+
+    /// Touch evidence as `verify` would make it, from `via` with `uv`.
+    fn evidence(via: &'static str, uv: bool) -> TouchEvidence {
+        TouchEvidence {
+            credential_id: "cred".into(),
+            kind: if via == "local" { "fido2" } else { "webauthn" },
+            user_verified: uv,
+            sign_count: 1,
+            challenge_hex: String::new(),
+            label: "key".into(),
+            via,
+            flags: if uv { 0x05 } else { 0x01 },
+            auth_data: Vec::new(),
+            client_data: None,
+            client_data_hash: [0; 32],
+            signature: Vec::new(),
+            preimage_hex: String::new(),
+            action: String::new(),
+        }
+    }
+
+    /// Only an attested app key with user verification approves a command
+    /// remotely.
+    #[test]
+    fn command_evidence_needs_an_attested_app_key() {
+        assert!(!command_evidence_ok(&evidence("web", true)));
+        assert!(!command_evidence_ok(&evidence("web", false)));
+        assert!(!command_evidence_ok(&evidence("local", true)));
+        assert!(!command_evidence_ok(&evidence("app", false)));
+        assert!(command_evidence_ok(&evidence("app", true)));
+    }
+
+    /// A browser touch, or an app touch without (credible) user
+    /// verification, does not approve a command remotely: refused
+    /// `command_needs_app`, recorded, and the request stays pending. A
+    /// rejection needs no touch, and an attested app touch approves.
+    #[tokio::test]
+    async fn decide_remote_refuses_a_browser_touch_for_a_command() {
+        let w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        for ev in [evidence("web", true), evidence("app", false)] {
+            let e = decide_remote(&w.ctx, OWN, "agent", rid, true, None, Some(ev), &device())
+                .await
+                .unwrap_err();
+            assert_eq!(e.rule, "command_needs_app", "{e:?}");
+            assert_eq!(state(&w, rid), State::Pending);
+        }
+        let refused = approval_records(&w, rid, "refused");
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        for rec in &refused {
+            assert_eq!(rec["rule"], "command_needs_app", "{rec}");
+            assert_eq!(rec["workspace"]["device"], "dev-1", "{rec}");
+        }
+        assert!(approval_records(&w, rid, "approved").is_empty());
+        // The attested app key with UV approves; the grant is kept.
+        let a = decide_remote(
+            &w.ctx,
+            OWN,
+            "agent",
+            rid,
+            true,
+            None,
+            Some(evidence("app", true)),
+            &device(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(a["state"], "approved", "{a}");
+        assert_eq!(approval_records(&w, rid, "approved").len(), 1);
+        // A rejection still needs no touch.
+        let other = create_command(&w).await;
+        let a = decide_remote(&w.ctx, OWN, "agent", other, false, None, None, &device())
+            .await
+            .unwrap();
+        assert_eq!(a["state"], "rejected", "{a}");
+    }
+
+    // ------------------------------------------------------------- lockdown
+
+    fn lock_down(ctx: &Ctx, scope: saiife_broker::pipeline::LockScope) {
+        ctx.lockdown
+            .set(Some(saiife_broker::pipeline::Lockdown {
+                scope,
+                reason: "test".into(),
+                by_uid: OWN,
+                since: "t".into(),
+            }))
+            .unwrap();
+    }
+
+    const SCOPES: [saiife_broker::pipeline::LockScope; 2] = [
+        saiife_broker::pipeline::LockScope::All,
+        saiife_broker::pipeline::LockScope::Connectors,
+    ];
+
+    async fn consume(w: &World) -> Value {
+        op(&w.ctx, OWN, OP_GRANT_CONSUME, command_args()).await
+    }
+
+    /// Under any lockdown no approval goes through, locally or from the
+    /// Workspace: `lockdown`, the request stays pending, no grant is kept,
+    /// nothing is recorded approved. A rejection still works.
+    #[tokio::test]
+    async fn no_approval_under_lockdown() {
+        for scope in SCOPES {
+            let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+            let rid = create_command(&w).await;
+            // Another command: another request.
+            let v = op(
+                &w.ctx,
+                OWN,
+                OP_APPROVAL_CREATE,
+                command_args_for("git push --force origin dev"),
+            )
+            .await;
+            let other = v["request"].as_u64().unwrap();
+            assert_ne!(other, rid);
+            lock_down(&w.ctx, scope);
+            let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+            assert_eq!(v["ok"], false, "{scope:?}: {v}");
+            assert_eq!(v["error"], "lockdown", "{scope:?}: {v}");
+            assert_eq!(state(&w, rid), State::Pending, "{scope:?}");
+            assert!(w.ctx.grants.is_empty(), "{scope:?}");
+            assert!(approval_records(&w, rid, "approved").is_empty());
+            let e = decide_remote(
+                &w.ctx,
+                OWN,
+                "agent",
+                rid,
+                true,
+                None,
+                Some(evidence("app", true)),
+                &device(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e.rule, "lockdown", "{scope:?}: {e:?}");
+            assert_eq!(e.code, ErrorCode::Lockdown, "{scope:?}");
+            assert_eq!(state(&w, rid), State::Pending, "{scope:?}");
+            assert!(w.ctx.grants.is_empty(), "{scope:?}");
+            assert!(approval_records(&w, rid, "approved").is_empty());
+            // Rejections still work, locally and remotely.
+            let v = decide_with(&w.ctx, OWN, rid, "reject", None).await;
+            assert_eq!(v["state"], "rejected", "{scope:?}: {v}");
+            let a = decide_remote(&w.ctx, OWN, "agent", other, false, None, None, &device())
+                .await
+                .unwrap();
+            assert_eq!(a["state"], "rejected", "{scope:?}: {a}");
+        }
+    }
+
+    /// Turning lockdown on drops every grant: after it is off again the
+    /// approved command needs approval again.
+    #[tokio::test]
+    async fn lockdown_on_drops_grants() {
+        for scope in ["all", "connectors"] {
+            let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+            let rid = create_command(&w).await;
+            let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(w.ctx.grants.len(), 1);
+            let v = op(
+                &w.ctx,
+                OWN,
+                saiife_ipc::msg::OP_LOCKDOWN_SET,
+                json!({"on": true, "scope": scope}),
+            )
+            .await;
+            assert_eq!(v["ok"], true, "{scope}: {v}");
+            assert!(w.ctx.grants.is_empty(), "{scope}");
+            let v = op(
+                &w.ctx,
+                OWN,
+                saiife_ipc::msg::OP_LOCKDOWN_SET,
+                json!({"on": false}),
+            )
+            .await;
+            assert_eq!(v["ok"], true, "{scope}: {v}");
+            assert!(w.ctx.lockdown.get().is_none());
+            let v = consume(&w).await;
+            assert_eq!(v["ok"], true, "{scope}: {v}");
+            assert_eq!(v["granted"], false, "{scope}: {v}");
+        }
+    }
+
+    /// Widening `connectors` to `all` drops grants kept meanwhile too.
+    #[tokio::test]
+    async fn widening_lockdown_drops_grants() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        lock_down(&w.ctx, saiife_broker::pipeline::LockScope::Connectors);
+        let key = crate::grants::grant_key(OWN, "a", "/w", "Bash", "x", &[0; 32]);
+        w.ctx
+            .grants
+            .insert(key, 1, SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        let v = op(
+            &w.ctx,
+            OWN,
+            saiife_ipc::msg::OP_LOCKDOWN_SET,
+            json!({"on": true, "scope": "all"}),
+        )
+        .await;
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(w.ctx.grants.is_empty());
+    }
+
+    /// A lockdown that comes on between the approval's check and the grant
+    /// being kept: the re-check after keeping it revokes the grant and the
+    /// request fails (`lockdown`), never `sent`.
+    #[tokio::test]
+    async fn grant_kept_during_lockdown_is_revoked() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_command(&w).await;
+        // The decision's transition, past the lockdown check.
+        let r = w
+            .ctx
+            .approvals
+            .as_ref()
+            .unwrap()
+            .transition_by(
+                rid,
+                &[State::Pending],
+                State::Approved,
+                Some((OWN, None)),
+                None,
+                SystemTime::now(),
+            )
+            .unwrap();
+        lock_down(&w.ctx, saiife_broker::pipeline::LockScope::Connectors);
+        let (code, why) = grant(&w.ctx, &r).await.unwrap_err();
+        assert_eq!(code, ErrorCode::Lockdown, "{why}");
+        assert!(w.ctx.grants.is_empty());
+        assert_eq!(state(&w, rid), State::SendFailed);
+        let failed = approval_records(&w, rid, "send_failed");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["rule"], "lockdown", "{}", failed[0]);
+        assert!(approval_records(&w, rid, "sent").is_empty());
+        // Even with lockdown off again, the command needs a new approval.
+        w.ctx.lockdown.set(None).unwrap();
+        let v = consume(&w).await;
+        assert_eq!(v["granted"], false, "{v}");
+    }
+
+    /// `grant.consume` refuses under a `connectors` lockdown too (and
+    /// leaves the grant unused).
+    #[tokio::test]
+    async fn grant_consume_refuses_under_connectors_lockdown() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_command(&w).await;
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(v["ok"], true, "{v}");
+        // Straight into the flag, as no grant must be usable even if one
+        // survived the drop.
+        lock_down(&w.ctx, saiife_broker::pipeline::LockScope::Connectors);
+        let v = consume(&w).await;
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["error"], "lockdown", "{v}");
+        assert!(approval_records(&w, rid, "grant_used").is_empty());
     }
 }

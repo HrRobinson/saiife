@@ -323,6 +323,31 @@ pub(crate) fn off_refusal(r: &Refusal, what: &str) -> (&'static str, String) {
     }
 }
 
+/// Drop every command grant: lockdown is on, and no approval given before
+/// it may be used during it or after it is off again. A failure to save the
+/// empty set is logged and returned (for [`record_grants_not_saved`]),
+/// never a failed lockdown: the grants are gone from memory all the same.
+/// File I/O: call it off the runtime thread.
+pub(crate) fn drop_grants(ctx: &Ctx) -> Option<String> {
+    let e = ctx.grants.clear().err()?;
+    let m = format!(
+        "lockdown is on and the command grants are dropped, but the empty set could not be saved ({e})"
+    );
+    eprintln!("saiifed: warning: {m}");
+    Some(m)
+}
+
+/// The record of a [`drop_grants`] that could not be saved.
+async fn record_grants_not_saved(ctx: &Ctx, m: String) {
+    let mut rec = ctx.record("grants", "clear");
+    rec.decision = DecisionKind::Deny;
+    rec.rule = Some("grants_not_saved".into());
+    rec.reason = Some(m);
+    if let Err(e) = ctx.writer.append(rec).await {
+        eprintln!("saiifed: warning: cannot write grants record: {e}");
+    }
+}
+
 /// Why a remote `lockdown.on` failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RemoteOnError {
@@ -385,12 +410,28 @@ pub(crate) async fn set_remote_on(
         since: now_ts(),
     };
     let c = Arc::clone(ctx);
-    let r = tokio::task::spawn_blocking(move || {
-        c.lockdown
-            .set_if(Some(next), |cur| free_change(cur, Some(LockScope::All)))
+    let joined = tokio::task::spawn_blocking(move || {
+        let r = c
+            .lockdown
+            .set_if(Some(next), |cur| free_change(cur, Some(LockScope::All)));
+        // Lockdown is `all` now, changed or not: no grant survives it.
+        (r, drop_grants(&c))
     })
     .await
-    .map_err(|e| RemoteOnError::NotSaved(e.to_string()))?;
+    .map_err(|e| (drop_grants(ctx), e));
+    let (r, not_dropped) = match joined {
+        Ok(x) => x,
+        Err((not_dropped, e)) => {
+            // The flag may or may not be on: the grants were dropped anyway.
+            if let Some(m) = not_dropped {
+                record_grants_not_saved(ctx, m).await;
+            }
+            return Err(RemoteOnError::NotSaved(e.to_string()));
+        }
+    };
+    if let Some(m) = not_dropped {
+        record_grants_not_saved(ctx, m).await;
+    }
     let Some(saved) = r else {
         // Already `all`: nothing changed.
         return Ok(());
@@ -489,7 +530,7 @@ pub async fn set(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     // it is applied; if the flag moved meanwhile (or the change was never
     // free) it needs re-authentication like `off`.
     let mut reauthed = admin;
-    let saved = loop {
+    let (saved, not_dropped) = loop {
         if !reauthed && !free_change(ctx.lockdown.get().as_ref(), next_scope) {
             let (detail, what) = if on {
                 (CHANGE_DETAIL, "narrowing or replacing an active lockdown")
@@ -519,15 +560,31 @@ pub async fn set(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         let n = next.clone();
         let free = reauthed;
         let r = tokio::task::spawn_blocking(move || {
-            c.lockdown
-                .set_if(n, |cur| free || free_change(cur, next_scope))
+            let r = c
+                .lockdown
+                .set_if(n, |cur| free || free_change(cur, next_scope));
+            // On (in memory at least, also when only widened): no grant
+            // survives it.
+            let dropped = match (&r, on) {
+                (Some(_), true) => drop_grants(&c),
+                _ => None,
+            };
+            (r, dropped)
         })
         .await
-        .unwrap_or_else(|e| Some(Err(io::Error::other(e.to_string()))));
-        if let Some(r) = r {
-            break r;
+        .unwrap_or_else(|e| {
+            // The change may or may not have been made: drop the grants
+            // anyway when turning on (fail closed).
+            let dropped = on.then(|| drop_grants(ctx)).flatten();
+            (Some(Err(io::Error::other(e.to_string()))), dropped)
+        });
+        if let (Some(r), d) = r {
+            break (r, d);
         }
     };
+    if let Some(m) = not_dropped {
+        record_grants_not_saved(ctx, m).await;
+    }
     // The flag is changed (or not) before the record, as for `secret.*`.
     let mut problem = None;
     if let Err(e) = &saved {
@@ -695,5 +752,40 @@ mod tests {
     fn reasons_lose_control_characters_and_are_cut() {
         assert_eq!(clean_reason("a\u{1b}[2Jb\nc"), "a [2Jb c");
         assert_eq!(clean_reason(&"x".repeat(1000)).chars().count(), 256);
+    }
+
+    /// `lockdown.on` from a Workspace device drops every command grant,
+    /// as the control socket's `lockdown.set` does.
+    #[tokio::test]
+    async fn remote_lockdown_on_drops_grants() {
+        let d = tmp();
+        let (mut ctx, _join) = crate::ops::test_ctx(d.path(), crate::ops::Mode::Personal, 1000);
+        Arc::get_mut(&mut ctx).unwrap().directory =
+            Arc::new(saiife_policy::FixedDirectory::from_text(
+                "alice:x:1000:1000::/home/alice:/bin/sh\n",
+                "alice:x:1000:\n",
+            ));
+        let key = crate::grants::grant_key(1000, "claude", "/w", "Bash", "x", &[0; 32]);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        ctx.grants.insert(key, 1, later).unwrap();
+        let device = saiife_wire::device::Device {
+            id: "dev-1".into(),
+            label: "phone".into(),
+            owner_user: "alice".into(),
+            public_key: String::new(),
+            state: saiife_wire::device::DeviceState::Active,
+            added_at: 0,
+            touch_credentials: Vec::new(),
+            read_key: None,
+            touch_key: None,
+        };
+        set_remote_on(&ctx, &device, String::new()).await.unwrap();
+        assert_eq!(ctx.lockdown.get().unwrap().scope, LockScope::All);
+        assert!(ctx.grants.is_empty());
+        // Already `all`: the flag is unchanged, but grants are dropped all
+        // the same (none should exist; none may survive a lockdown.on).
+        ctx.grants.insert(key, 2, later).unwrap();
+        set_remote_on(&ctx, &device, String::new()).await.unwrap();
+        assert!(ctx.grants.is_empty());
     }
 }

@@ -181,9 +181,10 @@ mod imp {
     use crate::secret_cmd::linux::{call_to, Stop};
     use crate::text::sanitize;
     use saiife_ipc::msg::{
-        OP_WORKSPACE_DEVICES, OP_WORKSPACE_HUB_RELEASE, OP_WORKSPACE_PAIR_BEGIN,
+        OP_TOUCH_BEGIN, OP_WORKSPACE_DEVICES, OP_WORKSPACE_HUB_RELEASE, OP_WORKSPACE_PAIR_BEGIN,
         OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_STATUS, OP_WORKSPACE_REVOKE,
     };
+    use saiife_touch::TouchRequest;
     use serde_json::{json, Map, Value};
     use std::io::{BufRead, IsTerminal, Write};
     use std::path::PathBuf;
@@ -274,6 +275,7 @@ mod imp {
         let mut call = caller(t);
         let mut out = std::io::stdout();
         let mut input = stdin.lock();
+        let mut touch = touch_with_local_key;
         let mut io = PairIo {
             out: &mut out,
             input: &mut input,
@@ -281,6 +283,7 @@ mod imp {
             now: &now_secs,
             sleep: &|| std::thread::sleep(Duration::from_secs(1)),
             cancel: &cancel,
+            touch: &mut touch,
         };
         let id = pair_flow(&mut call, &mut io, label, local, port)?;
         // From here a Ctrl-C leaves a finished pairing: exit 0.
@@ -308,6 +311,18 @@ mod imp {
             }
         }
         Ok(())
+    }
+
+    /// The touch of a local security key over `r` (the one
+    /// `approvals_cmd` uses), as the assertion's JSON. A touch error stops
+    /// here: nothing is paired.
+    fn touch_with_local_key(r: &TouchRequest) -> Result<Value, Stop> {
+        let key = crate::touch_cmd::pick().map_err(Stop::Unavailable)?;
+        let asr = key
+            .request(r)
+            .map_err(|e| Stop::Refused(format!("the touch failed: {e}; nothing is paired")))?;
+        serde_json::to_value(asr)
+            .map_err(|e| Stop::Unavailable(format!("cannot encode the touch: {e}")))
     }
 
     /// The opt-in question after a hosted pairing: an empty answer is yes,
@@ -430,6 +445,10 @@ mod imp {
         /// One poll interval.
         pub sleep: &'a dyn Fn(),
         pub cancel: &'a Cancel,
+        /// A touch of one of the user's local security keys over the
+        /// request, as the assertion's JSON (asked only when the daemon
+        /// says a pairing needs it).
+        pub touch: &'a mut dyn FnMut(&TouchRequest) -> Result<Value, Stop>,
     }
 
     /// The prompt shown when a browser asks to pair. The label is the
@@ -516,6 +535,9 @@ mod imp {
         a.insert("pair_id".into(), json!(pair_id));
         a.insert("accept".into(), json!(accept));
         if accept {
+            if let Some(t) = pair_touch(call, io, &pair_id)? {
+                a.insert("touch".into(), t);
+            }
             io.cancel.committing.store(true, Ordering::SeqCst);
         }
         let done = call(OP_WORKSPACE_PAIR_CONFIRM, a);
@@ -525,6 +547,36 @@ mod imp {
             return Err(Stop::Refused("pairing rejected; nothing is paired".into()));
         }
         text(&done, "device_id")
+    }
+
+    /// Whether the daemon needs a touch of a local security key to pair
+    /// (`touch.begin {purpose: "pair"}`; the personal broker, once you have
+    /// a touch credential), and that touch when it does.
+    fn pair_touch(
+        call: &mut Call<'_>,
+        io: &mut PairIo<'_>,
+        pair_id: &str,
+    ) -> Result<Option<Value>, Stop> {
+        let mut a = Map::new();
+        a.insert("purpose".into(), json!("pair"));
+        a.insert("pair_id".into(), json!(pair_id));
+        let b = call(OP_TOUCH_BEGIN, a)?;
+        if b.get("needed").and_then(Value::as_bool) != Some(true) {
+            return Ok(None);
+        }
+        let class = sanitize(b.get("class").and_then(Value::as_str).unwrap_or_default());
+        let r: TouchRequest = serde_json::from_value(Value::Object(b)).map_err(|e| {
+            Stop::Unavailable(format!(
+                "the saiife daemon sent a touch answer this saiife cannot read: {e}"
+            ))
+        })?;
+        let _ = writeln!(
+            io.out,
+            "saiife: touch needed ({class}); code {}; check that the same code shows wherever you started this",
+            sanitize(&r.short_code)
+        );
+        let _ = io.out.flush();
+        (io.touch)(&r).map(Some)
     }
 
     fn devices(t: &Target) -> Result<(), Stop> {
@@ -666,6 +718,9 @@ mod imp {
                 let mut out = Vec::new();
                 let mut input = std::io::Cursor::new(Vec::new());
                 let cancel = Cancel::default();
+                let mut touch = |_: &TouchRequest| -> Result<Value, Stop> {
+                    panic!("no touch before a device asked to pair")
+                };
                 let mut io = PairIo {
                     out: &mut out,
                     input: &mut input,
@@ -673,6 +728,7 @@ mod imp {
                     now: &|| 0,
                     sleep: &|| {},
                     cancel: &cancel,
+                    touch: &mut touch,
                 };
                 assert!(pair_flow(&mut call, &mut io, None, local, 47810).is_err());
                 let text = String::from_utf8(out).unwrap();
@@ -692,6 +748,135 @@ mod imp {
                 }
             }
             assert_eq!(calls[0], OP_WORKSPACE_PAIR_BEGIN);
+        }
+
+        /// A daemon that has a device waiting and answers `touch.begin`
+        /// with `touch`; records every call with its args.
+        fn waiting_daemon(
+            touch: Value,
+            calls: &mut Vec<(String, Map<String, Value>)>,
+        ) -> impl FnMut(&str, Map<String, Value>) -> Result<Map<String, Value>, Stop> + '_ {
+            move |op: &str, a: Map<String, Value>| {
+                calls.push((op.to_string(), a));
+                let v = match op {
+                    OP_WORKSPACE_PAIR_BEGIN => {
+                        json!({"pair_id": "p1", "fragment": "frag", "expires_at": 10})
+                    }
+                    OP_WORKSPACE_PAIR_STATUS => json!({"state": "requested", "label": "phone",
+                        "short_code": "123 456", "device_id": "d-1"}),
+                    OP_TOUCH_BEGIN => touch.clone(),
+                    _ => json!({"device_id": "d-1", "state": "active"}),
+                };
+                Ok(v.as_object().unwrap().clone())
+            }
+        }
+
+        fn run_flow(
+            call: &mut Call<'_>,
+            touch: &mut dyn FnMut(&TouchRequest) -> Result<Value, Stop>,
+        ) -> (Result<String, Stop>, String) {
+            let mut out = Vec::new();
+            let mut input = std::io::Cursor::new(b"y\n".to_vec());
+            let cancel = Cancel::default();
+            let mut io = PairIo {
+                out: &mut out,
+                input: &mut input,
+                tty: false,
+                now: &|| 0,
+                sleep: &|| {},
+                cancel: &cancel,
+                touch,
+            };
+            let r = pair_flow(call, &mut io, None, true, 47810);
+            (r, String::from_utf8(out).unwrap())
+        }
+
+        #[test]
+        fn pair_flow_sends_the_touch_when_needed() {
+            let tr = TouchRequest {
+                rp_id: "saiife.local".into(),
+                challenge: [7; 32],
+                allow: vec![vec![1, 2, 3]],
+                uv: true,
+                summary: "pair device 123 456".into(),
+                short_code: "654321".into(),
+            };
+            let mut answer = serde_json::to_value(&tr).unwrap();
+            answer["needed"] = json!(true);
+            answer["class"] = json!("touch_enrol");
+            answer["expires_at"] = json!(99);
+            let mut calls = Vec::new();
+            let mut asked = Vec::new();
+            let r = {
+                let mut call = waiting_daemon(answer, &mut calls);
+                let mut touch = |r: &TouchRequest| -> Result<Value, Stop> {
+                    asked.push(r.clone());
+                    Ok(json!({"the": "assertion"}))
+                };
+                run_flow(&mut call, &mut touch)
+            };
+            let (done, text) = r;
+            assert_eq!(done.ok().as_deref(), Some("d-1"));
+            assert_eq!(asked, vec![tr]);
+            assert!(
+                text.contains("touch needed (touch_enrol); code 654321"),
+                "{text}"
+            );
+            let ops: Vec<&str> = calls.iter().map(|(o, _)| o.as_str()).collect();
+            assert_eq!(
+                ops,
+                [
+                    OP_WORKSPACE_PAIR_BEGIN,
+                    OP_WORKSPACE_PAIR_STATUS,
+                    OP_TOUCH_BEGIN,
+                    OP_WORKSPACE_PAIR_CONFIRM
+                ]
+            );
+            assert_eq!(calls[2].1["purpose"], "pair");
+            assert_eq!(calls[2].1["pair_id"], "p1");
+            assert_eq!(calls[3].1["touch"], json!({"the": "assertion"}));
+            assert_eq!(calls[3].1["accept"], true);
+        }
+
+        #[test]
+        fn pair_flow_skips_the_touch_when_not_needed() {
+            let mut calls = Vec::new();
+            let r = {
+                let mut call = waiting_daemon(json!({"needed": false}), &mut calls);
+                let mut touch = |_: &TouchRequest| -> Result<Value, Stop> {
+                    panic!("no touch when the daemon needs none")
+                };
+                run_flow(&mut call, &mut touch)
+            };
+            assert_eq!(r.0.ok().as_deref(), Some("d-1"));
+            let confirm = &calls.last().unwrap();
+            assert_eq!(confirm.0, OP_WORKSPACE_PAIR_CONFIRM);
+            assert!(confirm.1.get("touch").is_none(), "{:?}", confirm.1);
+            assert!(!r.1.contains("touch needed"), "{}", r.1);
+        }
+
+        #[test]
+        fn pair_flow_stops_when_the_touch_fails() {
+            let mut answer = serde_json::to_value(TouchRequest {
+                rp_id: "saiife.local".into(),
+                challenge: [7; 32],
+                allow: vec![vec![1]],
+                uv: true,
+                summary: "pair device 123 456".into(),
+                short_code: "654321".into(),
+            })
+            .unwrap();
+            answer["needed"] = json!(true);
+            let mut calls = Vec::new();
+            let r = {
+                let mut call = waiting_daemon(answer, &mut calls);
+                let mut touch = |_: &TouchRequest| -> Result<Value, Stop> {
+                    Err(Stop::Refused("the touch failed".into()))
+                };
+                run_flow(&mut call, &mut touch)
+            };
+            assert!(r.0.is_err());
+            assert!(calls.iter().all(|(o, _)| o != OP_WORKSPACE_PAIR_CONFIRM));
         }
 
         #[test]

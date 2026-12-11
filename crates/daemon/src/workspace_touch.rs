@@ -313,6 +313,22 @@ pub(crate) async fn begin(ctx: &Arc<Ctx>, v: &Verified) -> Result<Value, Refused
     let (class, summary, fields) =
         bind(ctx, owner_uid, &v.owner_user, &src, &action, &inner).await?;
     let creds = device_passkeys(ctx, owner_uid, device.touch_credentials).await?;
+    // A command is approved remotely only by the paired phone app's
+    // attested key (`decide_remote` refuses any other touch too): no
+    // challenge is issued for a browser passkey or an unattested app key.
+    // `fields` are the daemon's own binding of the stored request.
+    if action == a::APPROVAL_APPROVE
+        && fields.get("type").map(String::as_str) == Some("command")
+        && !creds
+            .iter()
+            .any(|c| c.rp_id == saiife_touch::APP_RP_ID && saiife_touch::app::uv_credible(c))
+    {
+        return Err(Refused::new(
+            ErrorCode::Forbidden,
+            crate::approval_ops::COMMAND_NEEDS_APP,
+            crate::approval_ops::COMMAND_NEEDS_APP_WHY,
+        ));
+    }
     let Some(rp_id) = creds.first().map(|c| c.rp_id.clone()) else {
         return Err(Refused::new(
             ErrorCode::Unavailable,

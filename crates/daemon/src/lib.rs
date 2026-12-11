@@ -83,6 +83,7 @@ pub use start::VAULT_KEY_FILE;
 pub mod tokens;
 pub mod touch;
 pub mod touch_ops;
+pub mod touch_required;
 pub mod vault;
 pub mod workspace;
 // Workspace (plan 29): link.sock and frame execution.

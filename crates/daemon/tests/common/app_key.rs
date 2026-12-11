@@ -50,9 +50,20 @@ pub fn app_key_with(pair_id: &str, d: &TestDevice, kp: &EcdsaKeyPair) -> (pair::
 /// zero counter; clientDataJSON compact in the app's key order; a DER
 /// signature over authData ‖ SHA-256(clientDataJSON).
 pub fn app_proof(kp: &EcdsaKeyPair, origin: &str, rid: &str, ch: &[u8; 32]) -> Value {
+    app_proof_flags(kp, origin, rid, ch, 0x05)
+}
+
+/// [`app_proof`] with authData flags `flags` (UP is 0x01, UV 0x04).
+pub fn app_proof_flags(
+    kp: &EcdsaKeyPair,
+    origin: &str,
+    rid: &str,
+    ch: &[u8; 32],
+    flags: u8,
+) -> Value {
     let sha = |b: &[u8]| ring::digest::digest(&ring::digest::SHA256, b);
     let mut auth = sha(saiife_touch::APP_RP_ID.as_bytes()).as_ref().to_vec();
-    auth.push(0x05);
+    auth.push(flags);
     auth.extend_from_slice(&0u32.to_be_bytes());
     let cdj = format!(
         "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"{origin}\"}}",

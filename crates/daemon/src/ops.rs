@@ -375,6 +375,8 @@ pub struct Ctx {
     pub grants: crate::grants::Grants,
     /// The touch devices, the instance id and the live touch challenges.
     pub touch: Arc<crate::touch::TouchState>,
+    /// The per-uid "touch required" marker (`crate::touch_required`).
+    pub touch_required: Arc<crate::touch_required::Marker>,
     /// The Workspace's web touches: request ids, spent challenges and steer
     /// windows (plan 31).
     pub web_touch: Arc<crate::workspace_touch::WebTouches>,
@@ -472,6 +474,9 @@ pub struct CtxInit {
     pub grants: crate::grants::Grants,
     /// The touch state (`<state>/state/touch`).
     pub touch: Arc<crate::touch::TouchState>,
+    /// The "touch required" marker. `minimal` opens it under `state_dir`
+    /// (not seeded).
+    pub touch_required: Arc<crate::touch_required::Marker>,
     /// The MCP gateway (plan 17, Task 6); attached to the context by
     /// [`Ctx::new`]'s caller once the context is shared.
     pub mcp: Arc<crate::mcp_gateway::Gateway>,
@@ -547,6 +552,9 @@ impl CtxInit {
             )
             .0,
             touch: Arc::new(crate::touch::TouchState::open(state_dir).0),
+            touch_required: Arc::new(
+                crate::touch_required::Marker::open(crate::touch_required::path_in(state_dir)).0,
+            ),
             mcp: Arc::new(crate::mcp_gateway::Gateway::new(
                 crate::mcp_gateway::GatewaySetup::in_state(state_dir),
             )),
@@ -790,6 +798,7 @@ impl Ctx {
             reauth_cooldowns: Mutex::default(),
             grants: i.grants,
             touch: i.touch,
+            touch_required: i.touch_required,
             web_touch: Arc::new(crate::workspace_touch::WebTouches::new()),
             signals: Default::default(),
             reloads: tokio::sync::Mutex::new(()),

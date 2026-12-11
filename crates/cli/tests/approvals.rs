@@ -1301,8 +1301,9 @@ fn show_displays_amount_masked_body_and_its_hash() {
     assert!(hits[0].1.contains(r#""memo":"thanks""#));
 }
 
-/// Review focus 4: a pending request approved during a lockdown is not
-/// sent: `send_failed`, `rule = lockdown`.
+/// Review focus 4: a pending request is not sent during a lockdown. Any
+/// lockdown refuses the approval itself (`lockdown`); the request stays
+/// pending and nothing is sent.
 #[test]
 fn lockdown_at_send_send_failed() {
     let w = world();
@@ -1316,9 +1317,10 @@ fn lockdown_at_send_send_failed() {
             since: "now".into(),
         }))
         .unwrap();
-    assert_eq!(w.decide(BOSS, id, "approve")["ok"], true);
-    w.wait_state(id, State::SendFailed);
-    assert_eq!(w.wait_record(id, "send_failed")["rule"], "lockdown");
+    let d = w.decide(BOSS, id, "approve");
+    assert_eq!(d["ok"], false, "{d}");
+    assert_eq!(d["error"], "lockdown", "{d}");
+    assert_eq!(w.state(id), Some(State::Pending));
     assert!(w.m.hits().is_empty());
 }
 
