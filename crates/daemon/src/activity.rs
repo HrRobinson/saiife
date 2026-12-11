@@ -5,9 +5,10 @@
 //! Privacy is by construction: an item is built only from fixed labels
 //! (string literals in this file), integers, booleans and a built-in
 //! `<pack>/<rule>` whose pack is in [`BUILTIN_PACKS`] and whose rule id
-//! passes a strict check. No record string (command, path, project, user,
-//! service, dataset, column, reason, label, ...) is ever copied into an
-//! item. Every item is re-validated with
+//! (the record's `rule_id`, never its pattern) passes a strict check and is
+//! in the compiled built-in catalogue. No record string (command, path,
+//! project, user, service, dataset, column, reason, label, ...) is ever
+//! copied into an item. Every item is re-validated with
 //! [`saiife_wire::events::validate_item`] before it leaves (TR1-5); a
 //! record of an event kind that cannot be expressed in the vocabulary is
 //! dropped and counted, never approximated with free text.
@@ -176,12 +177,16 @@ fn is_rule_id(s: &str) -> bool {
 }
 
 /// The `rule` label of a guard deny: `acct` for an account pack, the
-/// built-in `<pack>/<rule>`, else `user` (R-A3, R-A4).
-fn rule_label(pack: Option<&str>, rule: Option<&str>) -> String {
+/// built-in `<pack>/<rule_id>` when `rule_id` (the record's `rule_id`,
+/// never its `rule` pattern) is a `[[deny]]` id of that built-in pack,
+/// else `user` (R-A3, R-A4).
+fn rule_label(pack: Option<&str>, rule_id: Option<&str>) -> String {
     match pack {
         Some(p) if p.starts_with("acct.") => "acct".to_string(),
-        Some(p) if BUILTIN_PACKS.contains(&p) => match rule {
-            Some(r) if is_rule_id(r) => format!("{p}/{r}"),
+        Some(p) if BUILTIN_PACKS.contains(&p) => match rule_id {
+            Some(r) if is_rule_id(r) && saiifeguard::builtins::is_builtin_rule_id(p, r) => {
+                format!("{p}/{r}")
+            }
             _ => "user".to_string(),
         },
         _ => "user".to_string(),
@@ -412,7 +417,9 @@ pub fn to_activity(rec: &Record, own_target: &str) -> Mapped {
             vec![
                 (
                     "rule",
-                    AttrVal::Str(rule_label(rec.pack.as_deref(), rec.rule.as_deref())),
+                    // `rule_id`, never `rule`: the pattern of a deny (or
+                    // `lockdown`) is not an id, and `would_have` is not read.
+                    AttrVal::Str(rule_label(rec.pack.as_deref(), extra_str(rec, "rule_id"))),
                 ),
                 ("agent", AttrVal::label(agent_label(&rec.agent))),
             ],
@@ -874,6 +881,9 @@ mod tests {
     const TS: &str = "2025-12-09T11:34:56.789Z";
     const MIN: u64 = 1_765_280_040;
     const HOUR: u64 = 1_765_278_000;
+    /// core.git's `force-push` pattern: what a guard record's `rule` holds
+    /// (its id is in `rule_id`).
+    const FORCE_PUSH: &str = r"^git\s+push\b.*(?:--force\b|(?:^|\s)-f(?:\s|$))";
 
     fn raw(v: Value) -> Value {
         let mut base = json!({
@@ -942,15 +952,17 @@ mod tests {
     #[test]
     fn maps_guard_denied() {
         let v = item(json!({"kind": "guard", "decision": "deny",
-            "pack": "core.git", "rule": "force-push", "reason": "pushes over history"}));
+            "pack": "core.git", "rule": FORCE_PUSH,
+            "rule_id": "force-push", "reason": "pushes over history"}));
         assert_eq!(
             v,
             json!({"kind": "guard_denied", "at": HOUR, "count": 1,
                 "attrs": {"rule": "core.git/force-push", "agent": "claude"}})
         );
         // A v1 line without `kind` is a guard record.
-        let v = item(json!({"decision": "deny", "pack": "db.postgres", "rule": "drop-db"}));
-        assert_eq!(v["attrs"]["rule"], "db.postgres/drop-db");
+        let v = item(json!({"decision": "deny", "pack": "db.postgres",
+            "rule": r"(?i)^(?:sudo\s+)?dropdb\b", "rule_id": "dropdb"}));
+        assert_eq!(v["attrs"]["rule"], "db.postgres/dropdb");
     }
 
     #[test]
@@ -966,6 +978,9 @@ mod tests {
         ] {
             let v = item(json!({"decision": "deny", "pack": pack, "rule": rule}));
             assert_eq!(v["attrs"]["rule"], "user", "{pack} {rule}");
+            let v = item(json!({"decision": "deny", "pack": pack, "rule": "x",
+                "rule_id": rule}));
+            assert_eq!(v["attrs"]["rule"], "user", "{pack} rule_id {rule}");
         }
     }
 
@@ -1039,6 +1054,67 @@ mod tests {
         ));
         assert!(!v.to_string().contains("sha256"), "{v}");
         assert!(event_kind(Some("account_rules"), None));
+    }
+
+    #[test]
+    fn rule_label_comes_from_rule_id_not_the_pattern() {
+        let v = item(
+            json!({"kind": "guard", "decision": "deny", "pack": "core.git",
+            "rule": FORCE_PUSH, "rule_id": "force-push"}),
+        );
+        assert_eq!(v["attrs"]["rule"], "core.git/force-push");
+        // A plain-word pattern is never sent as an id.
+        let v = item(
+            json!({"kind": "guard", "decision": "deny", "pack": "core.git",
+            "rule": "force-push"}),
+        );
+        assert_eq!(v["attrs"]["rule"], "user");
+    }
+
+    #[test]
+    fn rule_label_refuses_ids_outside_the_catalogue() {
+        for (pack, id) in [
+            ("core.git", "secret-word"),
+            ("core.secrets", "ssh-key"),
+            ("core.git", "drop-db"),
+            ("core.git", "dropdb"),
+        ] {
+            let v = item(json!({"kind": "guard", "decision": "deny", "pack": pack,
+                "rule": "x", "rule_id": id}));
+            assert_eq!(v["attrs"]["rule"], "user", "{pack}/{id}");
+        }
+        // Not a string: no id.
+        let v = item(
+            json!({"kind": "guard", "decision": "deny", "pack": "core.git",
+            "rule": "x", "rule_id": ["force-push"]}),
+        );
+        assert_eq!(v["attrs"]["rule"], "user");
+    }
+
+    #[test]
+    fn rule_label_builtin_without_id_is_user() {
+        let v = item(
+            json!({"kind": "guard", "decision": "deny", "pack": "core.secrets",
+            "rule": "**/.ssh/id_*"}),
+        );
+        assert_eq!(v["attrs"]["rule"], "user");
+    }
+
+    #[test]
+    fn lockdown_rewritten_deny_maps_from_rule_id() {
+        let v = item(
+            json!({"kind": "guard", "decision": "deny", "pack": "core.git",
+            "rule": "lockdown", "rule_id": "force-push", "lockdown": true,
+            "would_have": {"decision": "deny", "pack": "core.git", "rule": "zzz"}}),
+        );
+        assert_eq!(v["attrs"]["rule"], "core.git/force-push");
+        // Without a rule id: `user`, whatever `would_have` says.
+        let v = item(
+            json!({"kind": "guard", "decision": "deny", "pack": "core.git",
+            "rule": "lockdown",
+            "would_have": {"decision": "deny", "pack": "core.git", "rule": "force-push"}}),
+        );
+        assert_eq!(v["attrs"]["rule"], "user");
     }
 
     #[test]
@@ -1312,7 +1388,7 @@ mod tests {
     fn deny_at(seq: u64, ts: &str) -> Bytes {
         line(
             json!({"seq": seq, "ts": ts, "decision": "deny", "pack": "core.git",
-            "rule": "force-push"}),
+            "rule": FORCE_PUSH, "rule_id": "force-push"}),
         )
     }
 
@@ -1333,7 +1409,7 @@ mod tests {
         let mut lines = lines;
         lines.push(deny_at(4, "2025-12-09T10:59:59.000Z"));
         lines.push(line(json!({"seq": 5, "decision": "deny", "agent": "codex",
-            "pack": "core.git", "rule": "force-push"})));
+            "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"})));
         let b = build_batch(&lines, "hub", NOW).unwrap();
         let a = b.items.as_array().unwrap();
         assert_eq!(a.len(), 3, "{}", b.items);
@@ -1542,6 +1618,13 @@ mod tests {
         } else {
             marker(r, all).into()
         };
+        if r.chance(60) {
+            v["rule_id"] = if r.chance(30) {
+                (*r.pick(&["force-push", "dropdb", "drop-db", "ssh-key"])).into()
+            } else {
+                marker(r, all).into()
+            };
+        }
         v["ts"] = rand_ts(r, all);
         let mut m = |r: &mut Rng| marker(r, all);
         let kind = *r.pick(&[
@@ -1966,7 +2049,7 @@ mod tests {
         let secret = "zqSECRET-/home/u/.env";
         let bad = |seq: u64| {
             line(json!({"seq": seq, "decision": "deny", "ts": secret,
-                "pack": "core.git", "rule": "force-push", "reason": secret}))
+                "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push", "reason": secret}))
         };
         let lines = vec![deny_at(1, TS), bad(2), bad(3)];
         // Unanswered, then resent: still one note for the batch.

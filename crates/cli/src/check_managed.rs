@@ -2111,6 +2111,82 @@ mod imp {
                 );
             }
         }
+
+        /// The guard record a managed hook writes for `command`, judged with
+        /// the built-in packs only, as the daemon stores it, and the
+        /// activity batch of it: `(judged, batch)`.
+        fn hook_deny_batch(command: &str) -> (Judged, saiife_daemon::activity::Built) {
+            let payload = serde_json::json!({
+                "session_id": "s", "cwd": "/home/alice/proj",
+                "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": command},
+            })
+            .to_string();
+            // A locked config with no packs of its own: the default-on built-ins.
+            let cfg: SystemConfig = toml::from_str("version = 2\n").unwrap();
+            let (packs, _) = policy_with(&cfg, None, &OwnEnv).unwrap();
+            let req = EvalRequest {
+                payload: payload.clone(),
+                packs,
+                budget_ms: cfg.guard.budget_ms,
+                locked: None,
+                event: None,
+                ask: Vec::new(),
+                agent: Some("claude".into()),
+                view: eval::View::Host,
+                vars: None,
+                user_packs: Vec::new(),
+            };
+            // A worker's environment (`account_env`), for a fixed account.
+            let env: Vec<(OsString, OsString)> = vec![
+                ("HOME".into(), "/home/alice".into()),
+                ("USER".into(), "alice".into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("LANG".into(), "C".into()),
+            ];
+            let j = Judged::from_answer(eval::answer(&req, Some(&env)));
+            let ctx = context_from_hook_json_bounded(&payload, PARSE_MAX_BYTES);
+            let mut v = record("claude", &ctx, "policy", &j, None);
+            // What `audit.append` stamps; everything else as the hook wrote it.
+            let m = v.as_object_mut().unwrap();
+            m.insert("seq".into(), 7.into());
+            m.insert("ts".into(), "2026-12-10T10:11:12.000Z".into());
+            m.insert("kind".into(), "guard".into());
+            m.insert("uid".into(), 1000.into());
+            m.insert("user".into(), "alice".into());
+            let line = saiife_daemon::rejudge::Bytes::from(serde_json::to_vec(&v).unwrap());
+            // 2026-12-10T10:20:00Z.
+            let b = saiife_daemon::activity::build_batch(&[line], "hub", 1_796_898_000)
+                .expect("the line has a seq");
+            (j, b)
+        }
+
+        /// M2: a real hook record carries the rule's pattern in `rule` and
+        /// its id in `rule_id`; the activity item names the id.
+        #[test]
+        fn real_hook_deny_record_maps_to_its_builtin_label() {
+            let (j, b) = hook_deny_batch("git push --force origin main");
+            assert_eq!(j.decision, DecisionKind::Deny);
+            assert_eq!(j.pack.as_deref(), Some("core.git"));
+            assert_eq!(j.rule_id.as_deref(), Some("force-push"));
+            let rule = j.rule.as_deref().unwrap();
+            assert_ne!(rule, "force-push");
+            assert!(rule.starts_with("^git"), "{rule}");
+            assert_eq!(b.dropped, 0);
+            assert_eq!(b.items.as_array().unwrap().len(), 1, "{}", b.items);
+            assert_eq!(b.items[0]["kind"], "guard_denied");
+            assert_eq!(b.items[0]["attrs"]["rule"], "core.git/force-push");
+
+            // A built-in deny by a rule without an id: `user`, never the rule.
+            let (j, b) = hook_deny_batch("cat ~/.ssh/id_ed25519");
+            assert_eq!(j.decision, DecisionKind::Deny);
+            assert_eq!(j.pack.as_deref(), Some("core.secrets"));
+            assert_eq!(j.rule_id, None);
+            assert_eq!(b.dropped, 0);
+            assert_eq!(b.items.as_array().unwrap().len(), 1, "{}", b.items);
+            assert_eq!(b.items[0]["kind"], "guard_denied");
+            assert_eq!(b.items[0]["attrs"]["rule"], "user");
+        }
     }
 }
 

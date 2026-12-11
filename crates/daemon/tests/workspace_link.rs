@@ -5419,6 +5419,10 @@ async fn hub_outbox_needs_a_device_or_pairing_right() {
 // ---- activity batches over the hub link (plan T-R1 Task 5) ----
 
 /// An audit line: `v` over a base record whose strings would all leak.
+/// core.git's `force-push` pattern: what a guard record's `rule` holds
+/// (its id is in `rule_id`).
+const FORCE_PUSH: &str = r"^git\s+push\b.*(?:--force\b|(?:^|\s)-f(?:\s|$))";
+
 fn activity_line(v: Value) -> bytes::Bytes {
     let mut base = json!({
         "v": 2, "ts": "2025-12-09T11:34:56.789Z", "agent": "claude",
@@ -5466,7 +5470,7 @@ async fn hub_outbox_signs_events_over_nonce() {
         &w,
         &[
             activity_line(
-                json!({"seq": 7, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+                json!({"seq": 7, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
             ),
             activity_line(json!({"seq": 9, "kind": "lockdown", "action": "on"})),
         ],
@@ -5488,6 +5492,13 @@ async fn hub_outbox_signs_events_over_nonce() {
     assert_eq!((m["from"].as_u64(), m["to"].as_u64()), (Some(7), Some(9)));
     assert_eq!(m["items"], p.items);
     assert_eq!(m["items"].as_array().unwrap().len(), 2);
+    let guard = m["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "guard_denied")
+        .unwrap();
+    assert_eq!(guard["attrs"]["rule"], "core.git/force-push", "{m}");
     // `items` is sent as the very bytes that were hashed.
     let canon = std::str::from_utf8(&p.canonical).unwrap();
     assert!(text.contains(&format!("\"items\":{canon},")), "{text}");
@@ -5576,11 +5587,13 @@ async fn events_message_carries_no_free_text() {
         lines.push(activity_line(v));
     };
     add(
-        json!({"decision": "deny", "pack": "zqpack", "rule": "zqrule",
+        json!({"decision": "deny", "pack": "zqpack", "rule": "zqrule", "rule_id": "zqrule",
         "reason": "zqreason AKIAZZZZZZZZZZZZZZZZ"}),
     );
-    add(json!({"decision": "deny", "pack": "core.git", "rule": "force-push"}));
-    add(json!({"decision": "deny", "pack": "acct.zqpack", "rule": "zqrule"}));
+    add(
+        json!({"decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
+    );
+    add(json!({"decision": "deny", "pack": "acct.zqpack", "rule": "zqrule", "rule_id": "zqrule"}));
     add(
         json!({"kind": "approval", "action": "created", "decision": "ask", "id": 7,
         "approval": 7, "type": "connector", "service": "zqservice",
@@ -5595,7 +5608,9 @@ async fn events_message_carries_no_free_text() {
     add(json!({"kind": "lockdown", "action": "on"}));
     add(json!({"kind": "forward", "event": "failing", "target": "zqtarget"}));
     add(json!({"kind": "blind_reveal", "dataset": "zqdataset", "column": "zqcolumn"}));
-    add(json!({"decision": "deny", "ts": "zqts", "pack": "core.git", "rule": "force-push"}));
+    add(
+        json!({"decision": "deny", "ts": "zqts", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
+    );
     let ctx_host: Arc<dyn Host> = w.ctx.clone();
     let t = HubTransport::new(
         Arc::clone(&w.ctx.activity),
@@ -5669,6 +5684,16 @@ async fn events_message_carries_no_free_text() {
     ] {
         assert!(kinds.contains(&k), "{k} missing from {kinds:?}");
     }
+    let mut rules: Vec<&str> = m["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "guard_denied")
+        .map(|i| i["attrs"]["rule"].as_str().unwrap())
+        .collect();
+    rules.sort();
+    rules.dedup();
+    assert_eq!(rules, ["acct", "core.git/force-push", "user"], "{text}");
 }
 
 /// `workspace.hub.events`: exact keys, integers, exactly one of `to` and
@@ -5681,7 +5706,7 @@ async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
     let (p, mut rx) = put_batch(
         &w,
         &[activity_line(
-            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
         )],
     );
     let id = p.id;
@@ -5732,7 +5757,7 @@ async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
     let (p, _rx) = put_batch(
         &w,
         &[activity_line(
-            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
         )],
     );
     let a = link
@@ -5752,7 +5777,7 @@ async fn activity_batch_only_for_the_device_owner() {
     let (p, mut rx) = put_batch(
         &w,
         &[activity_line(
-            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
+            json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
         )],
     );
     let nonce = json!({"nonce": b64::enc(&[6u8; 32])});

@@ -1392,13 +1392,19 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     let (p, mut rx) = put_batch(
         &w,
         &[
-            activity_line(
-                json!({"seq": 7, "decision": "deny", "pack": "core.git", "rule": "force-push"}),
-            ),
+            activity_line(json!({"seq": 7, "decision": "deny", "pack": "core.git",
+                    "rule": r"^git\s+push\b.*(?:--force\b|(?:^|\s)-f(?:\s|$))",
+                    "rule_id": "force-push"})),
             activity_line(json!({"seq": 9, "kind": "lockdown", "action": "on"})),
         ],
     );
     assert_eq!((p.from, p.to), (7, 9));
+    assert_eq!(p.items[0]["kind"], "guard_denied", "{}", p.items);
+    assert_eq!(
+        p.items[0]["attrs"]["rule"], "core.git/force-push",
+        "{}",
+        p.items
+    );
     expect_events(&mut c, &w, &p).await;
     // Once per connection, though every poll signs it anew.
     quiet_for(&mut c, Duration::from_millis(300)).await;
