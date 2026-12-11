@@ -6,6 +6,9 @@
 //!   `O_EXCL`; an existing file is never overwritten, not even when it does
 //!   not parse.
 //! - `devices.json`: the paired devices, replaced atomically.
+//! - `activity-owner.json`: the local user whose hub link owns the
+//!   machine's activity ([`ActivityOwner`]), replaced atomically; removed
+//!   by a confirmed hub release.
 //!
 //! A file that cannot be used leaves the Workspace *locked*: no device is
 //! trusted, pairing is refused and nothing is written, so the file the owner
@@ -27,6 +30,7 @@ use saiife_wire::{b64, WireError};
 
 pub const KEY_FILE: &str = "machine.p256";
 pub const DEVICES_FILE: &str = "devices.json";
+pub const ACTIVITY_OWNER_FILE: &str = "activity-owner.json";
 /// Far more than a person's devices; a larger file is not ours.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -92,6 +96,50 @@ pub struct HubClaim {
     pub until: u64,
 }
 
+/// The local user whose hub link owns the machine's activity: the uid that
+/// accepted a hub pairing it began itself. Only that uid (and, on Windows,
+/// that SID) reads or acks the activity batches. The first accepted hub
+/// pairing sets it; only a confirmed hub release clears it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityOwner {
+    /// Always 1.
+    pub v: u32,
+    /// The offer's owner (the device's `owner_user`).
+    pub user: String,
+    pub uid: u32,
+    /// Windows: the accepting token's user SID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+    /// When the hub pairing was accepted (seconds since the epoch).
+    pub since: u64,
+}
+
+impl ActivityOwner {
+    /// `uid` equal and, when `self.sid` is set, `sid` equal.
+    pub fn is(&self, uid: u32, sid: Option<&str>) -> bool {
+        self.uid == uid && self.sid.as_deref().is_none_or(|s| sid == Some(s))
+    }
+}
+
+/// What an accepted pairing did about the hub claim
+/// ([`Workspace::confirm_pair_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    /// Not a hub pairing: no claim.
+    NotHub,
+    /// The claim is queued; the activity owner did not change.
+    Queued,
+    /// The accepter became the activity owner, then the claim was queued.
+    OwnerSet,
+    /// Another local user owns the machine's hub claim: no claim is sent.
+    /// The device is paired locally only.
+    RefusedOtherOwner,
+    /// The activity-owner marker could not be saved: no claim is sent. The
+    /// device is paired locally only.
+    OwnerNotSaved,
+}
+
 /// A release of the hub claim waiting for the hub link.
 #[derive(Debug, Clone)]
 struct HubRelease {
@@ -140,6 +188,8 @@ struct Inner {
     hub_release: Option<HubRelease>,
     /// Releases the hub confirmed, since this opened.
     hub_releases: u64,
+    /// The local user whose hub link owns the activity (`activity-owner.json`).
+    activity_owner: Option<ActivityOwner>,
 }
 
 pub struct Workspace {
@@ -188,7 +238,9 @@ impl Workspace {
                 Err(why) => locked = Some(why),
             }
         }
+        let owner = load_activity_owner(&dir.join(ACTIVITY_OWNER_FILE));
         let ws = Workspace::build(machine, rng, devices, Some(dir), locked.clone());
+        ws.inner().activity_owner = owner;
         (ws, locked)
     }
 
@@ -223,6 +275,7 @@ impl Workspace {
                 hub_claims: Vec::new(),
                 hub_release: None,
                 hub_releases: 0,
+                activity_owner: None,
             }),
             dir,
             locked,
@@ -417,7 +470,9 @@ impl Workspace {
         accept: bool,
         now: u64,
     ) -> io::Result<Option<Device>> {
-        self.confirm_pair_with(pair_id, accept, now, &|_| Ok(()))
+        Ok(self
+            .confirm_pair_with(pair_id, accept, now, &|_| Ok(()), None)?
+            .map(|(d, _)| d))
     }
 
     /// [`Workspace::confirm_pair`] with the passkey held for the offer. On an
@@ -426,13 +481,27 @@ impl Workspace {
     /// passkey. When the device save fails the list is unchanged and the
     /// error is returned: the caller removes a credential `add` stored. A
     /// reject (or a lapsed offer) drops the held passkey and stores nothing.
+    ///
+    /// `accepter` is the accepting peer's `(uid, sid)`, given only when it
+    /// is the user who began the offer. On an accepted hub pairing:
+    /// - no activity owner yet and an `accepter`: the marker is saved first,
+    ///   then the claim is queued ([`ClaimOutcome::OwnerSet`]); a marker
+    ///   that cannot be saved queues no claim ([`ClaimOutcome::OwnerNotSaved`]);
+    /// - an owner that is the `accepter`, or no owner and no `accepter`: the
+    ///   claim is queued ([`ClaimOutcome::Queued`]);
+    /// - an owner that is not the `accepter` (or no `accepter`): no claim
+    ///   ([`ClaimOutcome::RefusedOtherOwner`]), so no other uid's claim is
+    ///   sent while an owner exists.
+    ///
+    /// In the last two refusals the device is paired locally all the same.
     pub fn confirm_pair_with(
         &self,
         pair_id: &str,
         accept: bool,
         now: u64,
         add: &dyn Fn(&Credential) -> Result<(), String>,
-    ) -> io::Result<Option<Device>> {
+        accepter: Option<(u32, Option<String>)>,
+    ) -> io::Result<Option<(Device, ClaimOutcome)>> {
         let mut g = self.inner();
         // Whatever the decision, the offer's hub session is spent here.
         let hub_session = g.hub_sessions.remove(pair_id);
@@ -471,7 +540,39 @@ impl Workspace {
         self.save(&next)?;
         g.devices = next;
         g.dirty = false;
-        if let Some(pair_session) = hub_session {
+        let Some(pair_session) = hub_session else {
+            return Ok(Some((device, ClaimOutcome::NotHub)));
+        };
+        let outcome = match (&g.activity_owner, accepter) {
+            (Some(o), Some((uid, sid))) if o.is(uid, sid.as_deref()) => ClaimOutcome::Queued,
+            (Some(_), _) => ClaimOutcome::RefusedOtherOwner,
+            (None, None) => ClaimOutcome::Queued,
+            (None, Some((uid, sid))) => {
+                let owner = ActivityOwner {
+                    v: 1,
+                    user: device.owner_user.clone(),
+                    uid,
+                    sid,
+                    since: now,
+                };
+                // The marker first: a claim never goes out for an owner
+                // that is not on disk.
+                match self.save_activity_owner(&owner) {
+                    Ok(()) => {
+                        g.activity_owner = Some(owner);
+                        ClaimOutcome::OwnerSet
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "saiifed: warning: the activity owner was not saved ({e}); \
+                             no hub claim is sent for this pairing"
+                        );
+                        ClaimOutcome::OwnerNotSaved
+                    }
+                }
+            }
+        };
+        if matches!(outcome, ClaimOutcome::Queued | ClaimOutcome::OwnerSet) {
             g.hub_claims.push(HubClaim {
                 pair_session,
                 pair_id: pair_id.to_string(),
@@ -480,7 +581,12 @@ impl Workspace {
                 until: now + HUB_CLAIM_TTL_SECS,
             });
         }
-        Ok(Some(device))
+        Ok(Some((device, outcome)))
+    }
+
+    /// The local user whose hub link owns the machine's activity, if any.
+    pub fn activity_owner(&self) -> Option<ActivityOwner> {
+        self.inner().activity_owner.clone()
     }
 
     /// The accepted hub pairings whose claims the link sends (lapsed ones
@@ -539,6 +645,13 @@ impl Workspace {
     /// Counts only from the requesting admin's uid and with the id of the
     /// waiting release, so another local user cannot cancel a waiting
     /// release or fake its confirmation, and a stale one does not count.
+    ///
+    /// A confirmed release also ends the activity owner: its file is
+    /// removed, then the memory copy. When the file cannot be removed the
+    /// owner stays (in memory and on disk, so a restart agrees) and a
+    /// warning is logged: a leftover marker only keeps the old owner, which
+    /// refuses every other user's hub claim, never grants anyone activity.
+    /// The next confirmed release tries again.
     pub fn note_hub_released(&self, uid: u32, id: &str) {
         let mut g = self.inner();
         if g.hub_release
@@ -547,6 +660,14 @@ impl Workspace {
         {
             g.hub_release = None;
             g.hub_releases += 1;
+            match self.remove_activity_owner() {
+                Ok(()) => g.activity_owner = None,
+                Err(e) => eprintln!(
+                    "saiifed: warning: the hub claim is released, but {ACTIVITY_OWNER_FILE} \
+                     could not be removed ({e}); its owner stays the activity owner \
+                     until a later release removes it"
+                ),
+            }
         }
     }
 
@@ -635,6 +756,53 @@ impl Workspace {
             Some(dir) => write_atomic(dir, DEVICES_FILE, &list.to_bytes()),
             None => Ok(()),
         }
+    }
+
+    fn save_activity_owner(&self, owner: &ActivityOwner) -> io::Result<()> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec(owner).map_err(io::Error::other)?;
+        write_atomic(dir, ACTIVITY_OWNER_FILE, &bytes)
+    }
+
+    fn remove_activity_owner(&self) -> io::Result<()> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        match std::fs::remove_file(dir.join(ACTIVITY_OWNER_FILE)) {
+            Ok(()) => crate::fsx::sync_dir(dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// `activity-owner.json`: missing is no owner; a file that is not a
+/// regular file, cannot be read, does not parse or is not `v: 1` is no
+/// owner too, with one warning (fail closed: no activity is sent).
+fn load_activity_owner(path: &Path) -> Option<ActivityOwner> {
+    let warn = |why: &str| {
+        eprintln!(
+            "saiifed: warning: {ACTIVITY_OWNER_FILE} is not usable ({why}); no activity \
+             is sent until the hub claim's owner pairs over the hub again"
+        );
+        None
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return warn(&e.to_string()),
+        Ok(md) if !md.file_type().is_file() => return warn("not a regular file"),
+        Ok(_) => {}
+    }
+    let bytes = match read_capped(path) {
+        Ok(b) => b,
+        Err(e) => return warn(&e.to_string()),
+    };
+    match serde_json::from_slice::<ActivityOwner>(&bytes) {
+        Ok(o) if o.v == 1 => Some(o),
+        Ok(o) => warn(&format!("version {}", o.v)),
+        Err(e) => warn(&e.to_string()),
     }
 }
 
@@ -1206,6 +1374,234 @@ mod tests {
         assert!(ws
             .hub_release_for(1000, NOW + HUB_RELEASE_TTL_SECS)
             .is_none());
+    }
+
+    // ---- the activity owner (security review 2026-12-10, L1) ----------------------------
+
+    fn finish_as(ws: &Workspace, user: &str, session: Option<&str>) -> (PairOffer, TestDevice) {
+        let d = TestDevice::generate();
+        let o = ws.begin_pair(user, None, NOW).unwrap();
+        ws.finish_pair_via(&request(&o, &d, "phone"), None, session, NOW)
+            .unwrap();
+        (o, d)
+    }
+
+    fn accept_by(
+        ws: &Workspace,
+        o: &PairOffer,
+        accepter: Option<(u32, Option<String>)>,
+    ) -> (Device, ClaimOutcome) {
+        ws.confirm_pair_with(&o.pair_id, true, NOW, &|_| Ok(()), accepter)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn alice_owner() -> ActivityOwner {
+        ActivityOwner {
+            v: 1,
+            user: "alice".into(),
+            uid: 1000,
+            sid: None,
+            since: NOW,
+        }
+    }
+
+    #[test]
+    fn hub_pairing_accept_by_its_owner_sets_the_activity_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        assert_eq!(ws.activity_owner(), None);
+        let (o, d) = finish_as(&ws, "alice", Some("S1"));
+        let (dev, outcome) = accept_by(&ws, &o, Some((1000, None)));
+        assert_eq!(outcome, ClaimOutcome::OwnerSet);
+        assert_eq!(dev.id, d.device_id());
+        assert_eq!(ws.activity_owner(), Some(alice_owner()));
+        assert_eq!(ws.hub_claims(NOW).len(), 1);
+        let file = dir.join(ACTIVITY_OWNER_FILE);
+        assert_eq!(mode(&file), 0o600);
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"v": 1, "user": "alice", "uid": 1000, "since": NOW})
+        );
+        let (again, w) = Workspace::open(dir);
+        assert!(w.is_none());
+        assert_eq!(again.activity_owner(), Some(alice_owner()));
+    }
+
+    #[test]
+    fn non_hub_pairing_sets_no_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        let (o, _) = finish_as(&ws, "alice", None);
+        let (_, outcome) = accept_by(&ws, &o, Some((1000, None)));
+        assert_eq!(outcome, ClaimOutcome::NotHub);
+        assert_eq!(ws.activity_owner(), None);
+        assert!(ws.hub_claims(NOW).is_empty());
+        assert!(!dir.join(ACTIVITY_OWNER_FILE).exists());
+    }
+
+    #[test]
+    fn accept_by_another_uid_sets_no_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        let (o, _) = finish_as(&ws, "alice", Some("S1"));
+        // An admin who did not begin the offer: no accepter.
+        let (_, outcome) = accept_by(&ws, &o, None);
+        assert_eq!(outcome, ClaimOutcome::Queued);
+        assert_eq!(ws.activity_owner(), None);
+        let c = ws.hub_claims(NOW);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].pair_session, "S1");
+        assert!(!dir.join(ACTIVITY_OWNER_FILE).exists());
+    }
+
+    #[test]
+    fn second_hub_pairing_does_not_move_the_activity_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        let (o, _) = finish_as(&ws, "alice", Some("S1"));
+        assert_eq!(
+            accept_by(&ws, &o, Some((1000, None))).1,
+            ClaimOutcome::OwnerSet
+        );
+        // bob hub-pairs and accepts his own offer: paired, but no claim.
+        let (o, d) = finish_as(&ws, "bob", Some("S2"));
+        let (dev, outcome) = accept_by(&ws, &o, Some((1001, None)));
+        assert_eq!(outcome, ClaimOutcome::RefusedOtherOwner);
+        assert_eq!(dev.state, DeviceState::Active);
+        assert_eq!(
+            ws.device(&d.device_id()).unwrap().state,
+            DeviceState::Active
+        );
+        assert_eq!(ws.activity_owner(), Some(alice_owner()));
+        // An accept with no accepter while an owner exists: no claim either.
+        let (o, _) = finish_as(&ws, "bob", Some("S3"));
+        assert_eq!(accept_by(&ws, &o, None).1, ClaimOutcome::RefusedOtherOwner);
+        // The same uid with another SID is another user.
+        let (o, _) = finish_as(&ws, "alice", Some("S4"));
+        let (_, outcome) = accept_by(&ws, &o, Some((1000, Some("S-1-5-21-9".into()))));
+        assert_eq!(outcome, ClaimOutcome::Queued, "no SID kept: uid decides");
+        let sessions: Vec<String> = ws
+            .hub_claims(NOW)
+            .into_iter()
+            .map(|c| c.pair_session)
+            .collect();
+        assert_eq!(sessions, ["S1", "S4"]);
+        let (again, _) = Workspace::open(dir);
+        assert_eq!(again.activity_owner(), Some(alice_owner()));
+    }
+
+    #[test]
+    fn activity_owner_with_a_sid_needs_that_sid() {
+        let o = ActivityOwner {
+            sid: Some("S-1-5-21-1".into()),
+            ..alice_owner()
+        };
+        assert!(o.is(1000, Some("S-1-5-21-1")));
+        assert!(!o.is(1000, Some("S-1-5-21-2")));
+        assert!(!o.is(1000, None));
+        assert!(!o.is(1001, Some("S-1-5-21-1")));
+        assert!(alice_owner().is(1000, None));
+        assert!(!alice_owner().is(1001, None));
+    }
+
+    #[test]
+    fn owner_write_failure_queues_no_claim() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        // A directory where the temp file goes: the marker cannot be staged.
+        std::fs::create_dir(dir.join(format!(".{ACTIVITY_OWNER_FILE}.tmp"))).unwrap();
+        let (o, d) = finish_as(&ws, "alice", Some("S1"));
+        let (_, outcome) = accept_by(&ws, &o, Some((1000, None)));
+        assert_eq!(outcome, ClaimOutcome::OwnerNotSaved);
+        assert!(ws.hub_claims(NOW).is_empty());
+        assert_eq!(ws.activity_owner(), None);
+        assert_eq!(
+            ws.device(&d.device_id()).unwrap().state,
+            DeviceState::Active
+        );
+        assert!(!dir.join(ACTIVITY_OWNER_FILE).exists());
+    }
+
+    #[test]
+    fn confirmed_release_clears_the_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        let (o, _) = finish_as(&ws, "alice", Some("S1"));
+        accept_by(&ws, &o, Some((1000, None)));
+        // Asked for, not confirmed: the owner stays.
+        ws.request_hub_release(NOW, 1000);
+        let id = ws.hub_release_for(1000, NOW).unwrap();
+        ws.note_hub_released(1001, &id);
+        assert_eq!(ws.activity_owner(), Some(alice_owner()));
+        ws.note_hub_released(1000, &id);
+        assert_eq!(ws.activity_owner(), None);
+        assert!(!dir.join(ACTIVITY_OWNER_FILE).exists());
+        let (again, _) = Workspace::open(dir.clone());
+        assert_eq!(again.activity_owner(), None);
+        drop(again);
+        // A new owner, then a release whose file cannot be removed: the
+        // owner stays (fail closed: it keeps refusing other users' claims).
+        let (o, _) = finish_as(&ws, "bob", Some("S2"));
+        assert_eq!(
+            accept_by(&ws, &o, Some((1001, None))).1,
+            ClaimOutcome::OwnerSet
+        );
+        let file = dir.join(ACTIVITY_OWNER_FILE);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        std::fs::write(file.join("x"), b"x").unwrap();
+        ws.request_hub_release(NOW, 1000);
+        let id = ws.hub_release_for(1000, NOW).unwrap();
+        ws.note_hub_released(1000, &id);
+        assert_eq!(ws.activity_owner().map(|o| o.uid), Some(1001));
+        let (o, _) = finish_as(&ws, "alice", Some("S3"));
+        assert_eq!(
+            accept_by(&ws, &o, Some((1000, None))).1,
+            ClaimOutcome::RefusedOtherOwner
+        );
+    }
+
+    #[test]
+    fn malformed_owner_file_is_no_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        drop(Workspace::open(dir.clone()));
+        let file = dir.join(ACTIVITY_OWNER_FILE);
+        let good = br#"{"v":1,"user":"alice","uid":1000,"since":1000}"#;
+        for bad in [
+            &b"{"[..],
+            br#"{"v":1,"user":"alice","uid":1000,"since":1000,"x":1}"#,
+            br#"{"v":2,"user":"alice","uid":1000,"since":1000}"#,
+            br#"{"v":1,"user":"alice","since":1000}"#,
+            br#"{"v":1,"user":"alice","uid":"1000","since":1000}"#,
+        ] {
+            std::fs::write(&file, bad).unwrap();
+            let (ws, w) = Workspace::open(dir.clone());
+            assert!(w.is_none(), "the Workspace itself stays usable");
+            assert_eq!(
+                ws.activity_owner(),
+                None,
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        // A link to a good file is not the marker.
+        let real = dir.join("owner.json");
+        std::fs::write(&real, good).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        assert_eq!(Workspace::open(dir.clone()).0.activity_owner(), None);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, good).unwrap();
+        assert_eq!(Workspace::open(dir).0.activity_owner(), Some(alice_owner()));
     }
 
     #[test]
