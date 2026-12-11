@@ -1309,8 +1309,8 @@ async fn may_hold_hub_link(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// name inherits nothing), and that user must still own an active device.
 /// No marker, no activity (fail closed). Being allowed to pair, or owning
 /// a device paired on the machine, is not enough: another local admin or
-/// approver can neither read a batch nor ack it away (security reviews of
-/// 92841e79 and 2026-12-10, L1).
+/// approver can neither read a batch nor ack it away (security review of
+/// 92841e79), not even after pairing a device of their own.
 async fn may_send_activity(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
     let Some(o) = ctx.workspace.activity_owner() else {
         return false;

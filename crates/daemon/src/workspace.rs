@@ -559,6 +559,10 @@ impl Workspace {
                 // that is not on disk.
                 match self.save_activity_owner(&owner) {
                     Ok(()) => {
+                        // A claim queued before there was an owner (an
+                        // admin's accept of another user's offer) is not
+                        // sent once the owner is someone else.
+                        g.hub_claims.retain(|c| c.owner_user == owner.user);
                         g.activity_owner = Some(owner);
                         ClaimOutcome::OwnerSet
                     }
@@ -590,10 +594,21 @@ impl Workspace {
     }
 
     /// The accepted hub pairings whose claims the link sends (lapsed ones
-    /// are dropped first).
+    /// are dropped first). While an activity owner exists only that user's
+    /// claims are kept: no other user's claim is ever sent (fail closed).
     pub fn hub_claims(&self, now: u64) -> Vec<HubClaim> {
         let mut g = self.inner();
-        g.hub_claims.retain(|c| now < c.until);
+        let Inner {
+            hub_claims,
+            activity_owner,
+            ..
+        } = &mut *g;
+        hub_claims.retain(|c| {
+            now < c.until
+                && activity_owner
+                    .as_ref()
+                    .is_none_or(|o| c.owner_user == o.user)
+        });
         g.hub_claims.clone()
     }
 
@@ -1376,7 +1391,7 @@ mod tests {
             .is_none());
     }
 
-    // ---- the activity owner (security review 2026-12-10, L1) ----------------------------
+    // ---- the activity owner -----------------------------------------------------------
 
     fn finish_as(ws: &Workspace, user: &str, session: Option<&str>) -> (PairOffer, TestDevice) {
         let d = TestDevice::generate();
@@ -1482,7 +1497,8 @@ mod tests {
         // An accept with no accepter while an owner exists: no claim either.
         let (o, _) = finish_as(&ws, "bob", Some("S3"));
         assert_eq!(accept_by(&ws, &o, None).1, ClaimOutcome::RefusedOtherOwner);
-        // The same uid with another SID is another user.
+        // The owner was set with no SID (unix): the uid alone decides, so a
+        // SID on the accepter changes nothing.
         let (o, _) = finish_as(&ws, "alice", Some("S4"));
         let (_, outcome) = accept_by(&ws, &o, Some((1000, Some("S-1-5-21-9".into()))));
         assert_eq!(outcome, ClaimOutcome::Queued, "no SID kept: uid decides");
@@ -1494,6 +1510,28 @@ mod tests {
         assert_eq!(sessions, ["S1", "S4"]);
         let (again, _) = Workspace::open(dir);
         assert_eq!(again.activity_owner(), Some(alice_owner()));
+    }
+
+    #[test]
+    fn a_claim_queued_before_the_owner_is_dropped_for_another_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let (ws, _) = Workspace::open(dir_in(t.path()));
+        // An admin accepts alice's hub offer: no accepter, so no owner.
+        let (o, _) = finish_as(&ws, "alice", Some("S1"));
+        assert_eq!(accept_by(&ws, &o, None).1, ClaimOutcome::Queued);
+        assert_eq!(ws.hub_claims(NOW).len(), 1);
+        // bob then accepts his own hub offer and becomes the owner.
+        let (o, _) = finish_as(&ws, "bob", Some("S2"));
+        assert_eq!(
+            accept_by(&ws, &o, Some((1001, None))).1,
+            ClaimOutcome::OwnerSet
+        );
+        let sessions: Vec<String> = ws
+            .hub_claims(NOW)
+            .into_iter()
+            .map(|c| c.pair_session)
+            .collect();
+        assert_eq!(sessions, ["S2"]);
     }
 
     #[test]

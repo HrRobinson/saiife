@@ -5788,7 +5788,7 @@ async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
 }
 
 /// Security review of 92841e79: only the owner of an active paired device
-/// (who is also the activity owner, 2026-12-10 L1) gets the activity batch
+/// (who is also the activity owner) gets the activity batch
 /// and may answer it. A local user who may pair
 /// (here the broker's own admin uid once the device's owner names another
 /// uid) gets `events: null` and cannot ack the batch away.
@@ -5869,21 +5869,12 @@ async fn link_as(w: &World, uid: u32, op: &str, args: Value) -> Value {
     saiife_daemon::workspace_ops::dispatch_link(&w.ctx, &conn, req).await
 }
 
-/// Security review 2026-12-10, L1: owning an active device is not enough.
-/// The owner hub-paired, so the activity is theirs; another local user who
-/// may pair pairs a device of their own (not over the hub) and so owns an
-/// active device too. That user's link gets `events: null`, cannot ack the
-/// batch, and the batch stays for the owner, whose link then gets and acks it.
-#[tokio::test]
-async fn approver_who_pairs_a_device_gets_no_activity() {
-    let (w, mut link, _d) = paired_via_hub().await;
-    let other = me().wrapping_add(1);
-    w.users.set(ALICE, other);
-    // alice's own device, paired on the machine (no hub session).
+/// An active device of `user`, paired on the machine (no hub session).
+fn pair_on_machine(w: &World, user: &str) {
     let ws = &w.ctx.workspace;
     let d = TestDevice::generate();
     let now = ws.now();
-    let o = ws.begin_pair(ALICE, None, now).unwrap();
+    let o = ws.begin_pair(user, None, now).unwrap();
     let pubkey = d.public_raw();
     let req = saiife_wire::pair::PairRequest {
         pair_id: o.pair_id.clone(),
@@ -5896,8 +5887,74 @@ async fn approver_who_pairs_a_device_gets_no_activity() {
     };
     ws.finish_pair(&req, now).unwrap();
     let dev = ws.confirm_pair(&o.pair_id, true, now).unwrap().unwrap();
-    assert_eq!(dev.owner_user, ALICE);
-    assert_eq!(ws.activity_owner().unwrap().uid, me());
+    assert_eq!(dev.owner_user, user);
+}
+
+/// The link of this test's uid is given no batch and cannot ack it; the
+/// batch stays pending.
+async fn no_batch_for(w: &World, link: &mut Link) {
+    let (p, mut rx) = put_batch(
+        w,
+        &[activity_line(
+            json!({"seq": 1, "kind": "lockdown", "action": "on"}),
+        )],
+    );
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_OUTBOX,
+            json!({"nonce": b64::enc(&[10u8; 32])}),
+        )
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["events"], Value::Null, "{a}");
+    for ack in [
+        json!({"batch": p.id, "to": p.to}),
+        json!({"batch": p.id, "after": 1}),
+    ] {
+        let a = link.call(OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
+        assert_eq!(a["error"], "forbidden", "{ack} {a}");
+    }
+    assert_eq!(w.ctx.activity.pending(), Some(p));
+    assert!(rx.try_recv().is_err());
+}
+
+/// The marker's uid and SID match the peer, and the peer owns an active
+/// device, but the marker's user name now resolves to another uid (the uid
+/// was reused under another name): no activity.
+#[tokio::test]
+async fn activity_owner_whose_name_moved_to_another_uid_gets_nothing() {
+    let (w, mut link, _d) = paired_via_hub().await;
+    w.users.set(ME, me().wrapping_add(7));
+    w.users.set(ALICE, me());
+    pair_on_machine(&w, ALICE);
+    let o = w.ctx.workspace.activity_owner().unwrap();
+    assert_eq!((o.user.as_str(), o.uid), (ME, me()));
+    no_batch_for(&w, &mut link).await;
+}
+
+/// A valid marker whose user no longer owns an active device (it was
+/// revoked): no activity.
+#[tokio::test]
+async fn activity_owner_without_an_active_device_gets_nothing() {
+    let (w, mut link, d) = paired_via_hub().await;
+    assert!(w.ctx.workspace.revoke(&d.device_id()).unwrap());
+    assert_eq!(w.ctx.workspace.activity_owner().unwrap().uid, me());
+    no_batch_for(&w, &mut link).await;
+}
+
+/// Owning an active device is not enough.
+/// The owner hub-paired, so the activity is theirs; another local user who
+/// may pair pairs a device of their own (not over the hub) and so owns an
+/// active device too. That user's link gets `events: null`, cannot ack the
+/// batch, and the batch stays for the owner, whose link then gets and acks it.
+#[tokio::test]
+async fn approver_who_pairs_a_device_gets_no_activity() {
+    let (w, mut link, _d) = paired_via_hub().await;
+    let other = me().wrapping_add(1);
+    w.users.set(ALICE, other);
+    // alice's own device, paired on the machine (no hub session).
+    pair_on_machine(&w, ALICE);
+    assert_eq!(w.ctx.workspace.activity_owner().unwrap().uid, me());
     let (p, mut rx) = put_batch(
         &w,
         &[activity_line(

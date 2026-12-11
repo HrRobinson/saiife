@@ -2153,7 +2153,7 @@ mod tests {
         d
     }
 
-    /// Security review 2026-12-10, L1: the user who began a hub pairing and
+    /// The user who began a hub pairing and
     /// accepts it owns the activity; a later hub pairing of another user is
     /// paired locally, its claim is not sent and the answer says why.
     #[tokio::test]
