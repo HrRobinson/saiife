@@ -95,6 +95,10 @@ struct World {
     run: PathBuf,
     audit: PathBuf,
     state: PathBuf,
+    /// The user's local security key, not enrolled until
+    /// [`enrol_local_key`]: once the user has a touch credential, pairing
+    /// another device needs its touch (personal mode).
+    local: saiife_touch::soft::SoftAuthenticator,
     _tmp: tempfile::TempDir,
     _keep: Option<tempfile::TempDir>,
 }
@@ -167,6 +171,7 @@ async fn build_as(
         run,
         audit,
         state,
+        local: saiife_touch::soft::SoftAuthenticator::new_es256(),
         _tmp: tmp,
         _keep: None,
     }
@@ -194,6 +199,37 @@ async fn control(w: &World, op: &str, args: Value) -> Value {
         args: args.as_object().unwrap().clone(),
     };
     ops::dispatch(&w.ctx, &peer(), req).await
+}
+
+/// Enrols the world's local security key for this test's uid, as the
+/// user's first `touch enrol` (host access is the proof) would.
+fn enrol_local_key(w: &World) {
+    w.ctx
+        .touch
+        .add(
+            w.local
+                .credential(saiife_touch::LOCAL_RP_ID, me(), "security key"),
+        )
+        .unwrap();
+}
+
+/// Accepts the pairing `pair_id`, with a touch of the world's local key
+/// when the daemon asks for one (`touch.begin {purpose: "pair"}`).
+async fn accept_pair(w: &World, pair_id: &Value) -> Value {
+    use saiife_touch::Touch as _;
+    let t = control(
+        w,
+        saiife_ipc::msg::OP_TOUCH_BEGIN,
+        json!({"purpose": "pair", "pair_id": pair_id}),
+    )
+    .await;
+    assert_eq!(t["ok"], true, "{t}");
+    let mut args = json!({"pair_id": pair_id, "accept": true});
+    if t["needed"] == true {
+        let tr: saiife_touch::TouchRequest = serde_json::from_value(t).unwrap();
+        args["touch"] = serde_json::to_value(w.local.request(&tr).unwrap()).unwrap();
+    }
+    control(w, OP_WORKSPACE_PAIR_CONFIRM, args).await
 }
 
 /// A raw client of `link.sock`.
@@ -250,12 +286,7 @@ async fn pair_device(w: &World, link: &mut Link) -> TestDevice {
     assert_eq!(f["ok"], true, "{f}");
     assert_eq!(f["device_id"], d.device_id());
     assert_eq!(f["short_code"].as_str().unwrap().len(), 7, "{f}");
-    let c = control(
-        w,
-        OP_WORKSPACE_PAIR_CONFIRM,
-        json!({"pair_id": pair_id, "accept": true}),
-    )
-    .await;
+    let c = accept_pair(w, &json!(pair_id)).await;
     assert_eq!(c["ok"], true, "{c}");
     d
 }
@@ -1598,12 +1629,7 @@ async fn pair_with_soft(
         )
         .await;
     assert_eq!(f["ok"], true, "{f}");
-    let c = control(
-        w,
-        OP_WORKSPACE_PAIR_CONFIRM,
-        json!({"pair_id": pair_id, "accept": true}),
-    )
-    .await;
+    let c = accept_pair(w, &json!(pair_id)).await;
     assert_eq!(c["ok"], true, "{c}");
     assert_eq!(c["passkey"], b64::enc(&auth.credential_id()), "{c}");
     (d, auth)
@@ -1691,7 +1717,11 @@ async fn begin_for_steer_answers_a_touch_request() {
 /// there.
 #[tokio::test]
 async fn begin_caps_per_device_inside_the_owner_cap() {
-    let (w, mut link, a, _) = paired_with_passkey().await;
+    // Pairing more than one device needs the user's local key (personal mode).
+    let w = world().await;
+    enrol_local_key(&w);
+    let mut link = Link::open(&w).await;
+    let (a, _) = pair_with_passkey(&w, &mut link).await;
     let (b, _) = pair_with_passkey(&w, &mut link).await;
     let (c, _) = pair_with_passkey(&w, &mut link).await;
     let begin = |d: &TestDevice| {
@@ -2149,9 +2179,15 @@ async fn begin_without_passkey_is_unavailable() {
 
 #[tokio::test]
 async fn ninth_open_touch_is_busy() {
-    let (w, mut link, d, _) = paired_with_passkey().await;
+    // Pairing more than one device needs the user's local key (personal mode).
+    let w = world().await;
+    enrol_local_key(&w);
+    let mut link = Link::open(&w).await;
+    let (d, _) = pair_with_passkey(&w, &mut link).await;
     // Two browsers of the owner, 4 each (the per-device cap, Task 5 (b)).
     let (e, _) = pair_with_passkey(&w, &mut link).await;
+    // Paired before the 8 are open: the pairing's own touch counts too.
+    let (f, _) = pair_with_passkey(&w, &mut link).await;
     for n in 0..8 {
         let a = send(
             &w,
@@ -2163,7 +2199,6 @@ async fn ninth_open_touch_is_busy() {
         .await;
         assert_eq!(a["ok"], true, "begin {n}: {a}");
     }
-    let (f, _) = pair_with_passkey(&w, &mut link).await;
     let a = send(
         &w,
         &mut link,
@@ -2637,11 +2672,16 @@ async fn rp_id_of_other_host_is_refused() {
 
 #[tokio::test]
 async fn other_devices_passkey_is_refused() {
-    let (w, mut link, a_dev, _soft_a) = paired_soft().await;
+    // Pairing more than one device needs the user's local key (personal mode).
+    let w = world().await;
+    enrol_local_key(&w);
+    let mut link = Link::open(&w).await;
+    let (a_dev, _soft_a) = pair_with_soft(&w, &mut link).await;
     let (_b_dev, soft_b) = pair_with_soft(&w, &mut link).await;
     // Both belong to the same user and both credentials are in the store;
     // B's passkey on A's frame is still refused.
-    assert_eq!(w.ctx.touch.credentials_of(me()).len(), 2);
+    let passkeys = w.ctx.touch.credentials_of(me());
+    assert_eq!(passkeys.iter().filter(|c| c.kind == "webauthn").count(), 2);
     let pa = pending_land(&w);
     let proof = sign_for(&soft_b, pa.request_id, &challenge(&pa.record));
     let a = send_touch(&w, &mut link, &a_dev, "box.land", land_args(&pa), proof).await;
@@ -2926,6 +2966,20 @@ async fn skewed() -> (
     SoftAuthenticator,
     Arc<std::sync::atomic::AtomicU64>,
 ) {
+    skewed_in(false).await
+}
+
+/// [`skewed`]; `key`: the local key is enrolled first, so more devices
+/// can be paired.
+async fn skewed_in(
+    key: bool,
+) -> (
+    World,
+    Link,
+    TestDevice,
+    SoftAuthenticator,
+    Arc<std::sync::atomic::AtomicU64>,
+) {
     use std::sync::atomic::{AtomicU64, Ordering};
     let tmp = scratch();
     let state = tmp.path().join("state");
@@ -2935,6 +2989,9 @@ async fn skewed() -> (
     assert!(warning.is_none(), "{warning:?}");
     let ws = ws.with_clock(Arc::new(move || now_secs() + s2.load(Ordering::SeqCst)));
     let w = build(tmp, state, ws).await;
+    if key {
+        enrol_local_key(&w);
+    }
     let mut link = Link::open(&w).await;
     let (d, soft) = pair_with_soft(&w, &mut link).await;
     (w, link, d, soft, skew)
@@ -3636,12 +3693,7 @@ async fn paired_with_app_key() -> (World, Link, TestDevice, [u8; 65]) {
     .await;
     let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
     assert_eq!(f["ok"], true, "{f}");
-    let c = control(
-        &w,
-        OP_WORKSPACE_PAIR_CONFIRM,
-        json!({"pair_id": b["pair_id"], "accept": true}),
-    )
-    .await;
+    let c = accept_pair(&w, &b["pair_id"]).await;
     assert_eq!(c["ok"], true, "{c}");
     (w, link, d, tp)
 }
@@ -4346,7 +4398,9 @@ async fn revoke_removes_app_key() {
 /// and the first device keeps the credential.
 #[tokio::test]
 async fn same_app_key_second_device_not_saved() {
+    // Pairing more than one device needs the user's local key (personal mode).
     let w = world().await;
+    enrol_local_key(&w);
     let mut link = Link::open(&w).await;
     let rng = ring::rand::SystemRandom::new();
     let alg = &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING;
@@ -4363,12 +4417,7 @@ async fn same_app_key_second_device_not_saved() {
         .await;
         let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
         assert_eq!(f["ok"], true, "{f}");
-        let c = control(
-            &w,
-            OP_WORKSPACE_PAIR_CONFIRM,
-            json!({"pair_id": b["pair_id"], "accept": true}),
-        )
-        .await;
+        let c = accept_pair(&w, &b["pair_id"]).await;
         assert_eq!(c["ok"], true, "{c}");
         assert_eq!(c["state"], "active", "{c}");
         firsts.push((c, d, tp));
@@ -4384,7 +4433,13 @@ async fn same_app_key_second_device_not_saved() {
     assert_eq!(d1.touch_credentials, vec![cid]);
     assert!(d2.touch_credentials.is_empty());
     // The one stored credential is the first device's (its origin).
-    let creds = w.ctx.touch.credentials_of(me());
+    let creds: Vec<_> = w
+        .ctx
+        .touch
+        .credentials_of(me())
+        .into_iter()
+        .filter(|c| c.id != w.local.credential_id())
+        .collect();
     assert_eq!(creds.len(), 1);
     assert_eq!(
         creds[0].origins,
@@ -4440,12 +4495,7 @@ async fn pair_app(w: &World, link: &mut Link) -> AppPhone {
     .await;
     let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
     assert_eq!(f["ok"], true, "{f}");
-    let c = control(
-        w,
-        OP_WORKSPACE_PAIR_CONFIRM,
-        json!({"pair_id": b["pair_id"], "accept": true}),
-    )
-    .await;
+    let c = accept_pair(w, &b["pair_id"]).await;
     assert_eq!(c["ok"], true, "{c}");
     AppPhone { d, kp: kp.unwrap() }
 }
@@ -4627,7 +4677,9 @@ async fn app_approval_replay_refused() {
 
 #[tokio::test]
 async fn app_origin_of_other_device_refused() {
+    // Pairing more than one device needs the user's local key (personal mode).
     let w = world().await;
+    enrol_local_key(&w);
     let mut link = Link::open(&w).await;
     let a_ph = pair_app(&w, &mut link).await;
     let b_ph = pair_app(&w, &mut link).await;
@@ -4841,7 +4893,12 @@ async fn browser_passkey_with_app_origin_refused() {
 /// steer's begin answer says false, for the phone and for a browser.
 #[tokio::test]
 async fn begin_app_signable_only_for_app_actions() {
-    let (w, mut link, ph) = app_world().await;
+    // Pairing more than one device needs the user's local key (personal mode).
+    let w = world().await;
+    enrol_local_key(&w);
+    let mut link = Link::open(&w).await;
+    let ph = pair_app(&w, &mut link).await;
+    approvals_on(&w);
     let (bd, _soft) = pair_with_soft(&w, &mut link).await;
     for d in [&ph.d, &bd] {
         for action in ["box.steer", "box.resume"] {
@@ -4871,7 +4928,9 @@ async fn begin_app_signable_only_for_app_actions() {
 
 #[tokio::test]
 async fn app_land_not_signable_refused() {
+    // Pairing more than one device needs the user's local key (personal mode).
     let w = world().await;
+    enrol_local_key(&w);
     let mut link = Link::open(&w).await;
     let ph = pair_app(&w, &mut link).await;
     let (bd, soft) = pair_with_soft(&w, &mut link).await;
@@ -4974,7 +5033,12 @@ async fn inbox_items_carry_signed_action() {
 
 #[tokio::test]
 async fn app_signable_false_for_arrow_summary() {
-    let (w, mut link, ph) = app_world().await;
+    // Pairing more than one device needs the user's local key (personal mode).
+    let w = world().await;
+    enrol_local_key(&w);
+    let mut link = Link::open(&w).await;
+    let ph = pair_app(&w, &mut link).await;
+    approvals_on(&w);
     let (bd, soft) = pair_with_soft(&w, &mut link).await;
     let r = request_with_op(&w, "refund \u{2192} all");
     // The begin answer: the action is there, flagged not signable.
@@ -5223,7 +5287,8 @@ async fn app_approval_unsignable_body_refused() {
 #[tokio::test]
 async fn expired_app_touch_refused() {
     use std::sync::atomic::Ordering;
-    let (w, mut link, _bd, _soft, skew) = skewed().await;
+    // Pairing more than one device needs the user's local key (personal mode).
+    let (w, mut link, _bd, _soft, skew) = skewed_in(true).await;
     let ph = pair_app(&w, &mut link).await;
     approvals_on(&w);
     let r = make_request(&w, Some("deploy"));

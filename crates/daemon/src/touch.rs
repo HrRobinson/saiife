@@ -60,6 +60,8 @@ pub enum IssueKey {
     Blind(u64),
     /// An MCP tool pin approve or forget (`mcp.pins begin`), per uid.
     McpPin(u32),
+    /// A personal-mode Workspace pairing approved by a local key, per uid.
+    Pair(u32),
 }
 
 /// One live challenge.

@@ -9,6 +9,7 @@
 //! `crate::workspace_link` and re-exported here.
 
 use crate::ops::{Conn, Ctx};
+use crate::touch::{unix_now, IssueKey, Issued};
 // Task 4, link.sock (`crate::workspace_link`).
 pub use crate::workspace_link::{dispatch_link, execute, Refused, Via, HANDLED, LATER};
 use saiife_audit::{DecisionKind, Record};
@@ -17,10 +18,12 @@ use saiife_ipc::msg::{
     OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_STATUS,
     OP_WORKSPACE_REVOKE,
 };
-use saiife_ipc::peer::comm;
+use saiife_ipc::peer::{comm, PeerCred};
+use saiife_touch::{Assertion, Credential, TouchClass, TouchError, LOCAL_RP_ID};
 use saiife_wire::pair::{self, PairStatus};
 use saiife_wire::WireError;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 /// The polkit `--detail` of confirming a pairing (as `lockdown::OFF_DETAIL`).
@@ -284,10 +287,12 @@ async fn status(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     ok(id, m)
 }
 
-/// `workspace.pair.confirm {pair_id, accept, auth?}` -> `{device_id, state}`
-/// (`active` or `rejected`). The user who began the offer or an admin may
-/// confirm. A reject grants nothing and needs no re-authentication; an accept
-/// does (an approver passes `may_turn_off`).
+/// `workspace.pair.confirm {pair_id, accept, auth?, touch?}` -> `{device_id,
+/// state}` (`active` or `rejected`). The user who began the offer or an
+/// admin may confirm. A reject grants nothing and needs no
+/// re-authentication; an accept does (an approver passes `may_turn_off`),
+/// and in the personal broker, once the user has a touch credential, also
+/// `touch`: a touch of a local security key (see [`pair_touch_needed`]).
 async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
     let pair_id = match str_arg(&req, "pair_id") {
@@ -303,6 +308,10 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     };
     let auth = match auth_of(&req) {
         Ok(a) => a,
+        Err(e) => return e,
+    };
+    let touch = match touch_arg(&req) {
+        Ok(t) => t,
         Err(e) => return e,
     };
     let action = if accept { "paired" } else { "pair_rejected" };
@@ -368,6 +377,19 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
             return e;
         }
     }
+    let approved_by = if accept {
+        let offer = PairOffer {
+            pair_id: &pair_id,
+            device_id: &device_id,
+            short_code: &short_code,
+        };
+        match pair_touch(ctx, conn, id, action, offer, touch).await {
+            Ok(a) => a,
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
     // The prompt can take minutes: an offer that expired meanwhile is gone.
     let now = ctx.workspace.now();
     // The held passkey is stored first (in a blocking task: it writes the
@@ -458,6 +480,9 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     if accept {
         rec.extra.insert("passkey".into(), json!(passkey));
     }
+    if let Some(by) = approved_by {
+        rec.extra.insert("approved_by".into(), by.into());
+    }
     if let Err(e) = ctx.writer.append(rec).await {
         return unrecorded(id, &format!("the device is {state}"), &e);
     }
@@ -470,6 +495,271 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         m.insert("passkey".into(), "not_saved".into());
         m.insert("passkey_reason".into(), why.into());
     }
+    ok(id, m)
+}
+
+/// The `touch` argument of `workspace.pair.confirm`: an assertion, or
+/// `None` when absent or null.
+fn touch_arg(req: &Request) -> Result<Option<Assertion>, Value> {
+    match req.args.get("touch") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|e| {
+            err(
+                req.id,
+                ErrorCode::BadRequest,
+                &format!("touch is not an assertion: {e}"),
+            )
+        }),
+    }
+}
+
+/// What a pairing touch is bound to: the waiting offer.
+#[derive(Clone, Copy)]
+struct PairOffer<'a> {
+    pair_id: &'a str,
+    device_id: &'a str,
+    short_code: &'a str,
+}
+
+impl PairOffer<'_> {
+    fn summary(&self) -> String {
+        format!("pair device {}", self.short_code)
+    }
+
+    fn fields(&self, uid: u32) -> BTreeMap<String, String> {
+        let mut f = BTreeMap::new();
+        f.insert("action".to_string(), "pair".to_string());
+        f.insert("pair_id".to_string(), self.pair_id.to_string());
+        f.insert("device_id".to_string(), self.device_id.to_string());
+        f.insert("uid".to_string(), uid.to_string());
+        f
+    }
+}
+
+/// The text of a `pairing_needs_key` refusal.
+const NEEDS_KEY: &str = "you have touch credentials but no security key enrolled on this \
+     machine, and a paired device cannot approve a new one: pair with an enrolled security key, \
+     or revoke the existing devices first";
+
+/// Whether pairing a device for `peer` needs a touch of one of its local
+/// security keys (the personal broker only: there the user's own account
+/// is all the other checks see, so an agent running as the user could pair
+/// its own device). `Ok(None)`: no touch (the locked daemon, whose path is
+/// re-authentication; or no touch credential at all, where host access is
+/// the proof, as for the first `touch enrol`). `Ok(Some(local))`: the uid
+/// has a credential, and `local` are its `fido2` keys of [`LOCAL_RP_ID`]
+/// (a paired device's credential never counts; empty means none can
+/// approve). `Err`: the touch store cannot tell, so the pairing is refused.
+async fn pair_touch_needed(ctx: &Arc<Ctx>, peer: &PeerCred) -> Result<Option<Vec<Credential>>, ()> {
+    if ctx.mode != crate::ops::Mode::Personal {
+        return Ok(None);
+    }
+    if ctx.touch.is_unreadable() {
+        return Err(());
+    }
+    let c = Arc::clone(ctx);
+    let uid = peer.uid;
+    let all = tokio::task::spawn_blocking(move || c.touch.credentials_of(uid))
+        .await
+        .map_err(|_| ())?;
+    if all.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        all.into_iter()
+            .filter(|c| c.kind == "fido2" && c.rp_id == LOCAL_RP_ID)
+            .collect(),
+    ))
+}
+
+/// The touch check of an accepted pairing, after `power`: `Ok(None)` when
+/// none is needed, `Ok(Some(credential id))` when a local key approved,
+/// else the refusal (with its `deny` record). The challenge of
+/// `IssueKey::Pair(uid)` is spent whatever the outcome, and its record is
+/// rebuilt from the offer waiting now, so a touch begun for another offer
+/// or device does not verify.
+async fn pair_touch(
+    ctx: &Arc<Ctx>,
+    conn: &Conn,
+    id: u64,
+    action: &str,
+    offer: PairOffer<'_>,
+    touch: Option<Assertion>,
+) -> Result<Option<String>, Value> {
+    let forbid = |rule: &'static str, why: String| async move {
+        refuse(
+            ctx,
+            conn,
+            id,
+            action,
+            ErrorCode::Forbidden,
+            rule,
+            &format!("refused ({rule}): {why}"),
+        )
+        .await
+    };
+    let local = match pair_touch_needed(ctx, &conn.peer).await {
+        Ok(None) => return Ok(None),
+        Ok(Some(l)) => l,
+        Err(()) => {
+            return Err(forbid(
+                "pair_touch_required",
+                "the touch devices cannot be read, so the touch a pairing needs cannot be \
+                 checked; nothing is paired"
+                    .into(),
+            )
+            .await)
+        }
+    };
+    if local.is_empty() {
+        return Err(forbid("pairing_needs_key", NEEDS_KEY.into()).await);
+    }
+    let Some(asr) = touch else {
+        return Err(forbid(
+            "pair_touch_required",
+            "pairing a device needs a touch of one of your security keys (saiife workspace pair \
+             asks for it)"
+                .into(),
+        )
+        .await);
+    };
+    let uid = conn.peer.uid;
+    let (summary, fields) = (offer.summary(), offer.fields(uid));
+    let c = Arc::clone(ctx);
+    let ids: Vec<Vec<u8>> = local.into_iter().map(|c| c.id).collect();
+    let checked = tokio::task::spawn_blocking(move || {
+        let t = &c.touch;
+        let key = IssueKey::Pair(uid);
+        if !ids.iter().any(|i| i.as_slice() == asr.credential_id()) {
+            // Not one of the local keys: refused, and the challenge burned.
+            let _ = t.take(&key, uid);
+            return Err(TouchError::Mismatch);
+        }
+        let inst = t.instance_id();
+        let build = move |e: &Issued| {
+            let mut i = e.clone();
+            i.class = TouchClass::Enrol;
+            i.summary = summary;
+            i.fields = fields;
+            crate::touch_ops::admin_record(inst, &i)
+        };
+        t.consume(&key, uid, build, &asr, LOCAL_RP_ID, unix_now())
+            .map(|(ev, _)| ev.credential_id)
+    })
+    .await
+    .unwrap_or(Err(TouchError::Unavailable));
+    match checked {
+        Ok(cid) => Ok(Some(cid)),
+        Err(e) => Err(forbid(e.rule(), e.to_string()).await),
+    }
+}
+
+/// `touch.begin {purpose: "pair", pair_id}` (from `touch_ops`): `{needed:
+/// false}` when the pairing needs no touch, else the `TouchRequest` the
+/// user's local security keys answer, with `needed: true`, `class` and
+/// `expires_at`. For the user who began the offer, once a device answered.
+pub(crate) async fn begin_pair_touch(ctx: &Arc<Ctx>, conn: &Conn, req: &Request) -> Value {
+    let id = req.id;
+    let pair_id = match str_arg(req, "pair_id") {
+        Ok(p) => p.to_string(),
+        Err(e) => return e,
+    };
+    let action = "pair_touch";
+    let who = match caller(ctx, conn, id, action).await {
+        Ok(w) => w,
+        Err(e) => return e,
+    };
+    let now = ctx.workspace.now();
+    if ctx
+        .workspace
+        .offer_owner(&pair_id, now)
+        .is_none_or(|o| o != who.name)
+    {
+        return refuse(
+            ctx,
+            conn,
+            id,
+            action,
+            ErrorCode::Forbidden,
+            "forbidden",
+            "only the user who began this pairing can touch for it",
+        )
+        .await;
+    }
+    let PairStatus::Requested {
+        short_code,
+        device_id,
+        ..
+    } = ctx.workspace.pair_status(&pair_id, now)
+    else {
+        return err(
+            id,
+            ErrorCode::BadRequest,
+            "no device is waiting under this pair_id (it expired, or no device answered)",
+        );
+    };
+    let refusal = |rule: &'static str, why: &'static str| async move {
+        refuse(
+            ctx,
+            conn,
+            id,
+            action,
+            ErrorCode::Forbidden,
+            rule,
+            &format!("refused ({rule}): {why}"),
+        )
+        .await
+    };
+    let local = match pair_touch_needed(ctx, &conn.peer).await {
+        Ok(None) => {
+            let mut m = Map::new();
+            m.insert("needed".into(), false.into());
+            return ok(id, m);
+        }
+        Ok(Some(l)) if l.is_empty() => return refusal("pairing_needs_key", NEEDS_KEY).await,
+        Ok(Some(l)) => l,
+        Err(()) => {
+            return refusal(
+                "pair_touch_required",
+                "the touch devices cannot be read, so a pairing cannot be approved",
+            )
+            .await
+        }
+    };
+    let offer = PairOffer {
+        pair_id: &pair_id,
+        device_id: &device_id,
+        short_code: &short_code,
+    };
+    let uid = conn.peer.uid;
+    let (summary, fields) = (offer.summary(), offer.fields(uid));
+    let c = Arc::clone(ctx);
+    let issued = tokio::task::spawn_blocking(move || {
+        let t = &c.touch;
+        t.issue(
+            IssueKey::Pair(uid),
+            uid,
+            TouchClass::Enrol,
+            summary,
+            fields,
+            unix_now(),
+        )
+        .map(|i| crate::touch_ops::admin_record(t.instance_id(), &i))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let rec = match issued {
+        Ok(r) => r,
+        Err(e) => return err(id, ErrorCode::Busy, &e),
+    };
+    let tr = crate::touch_ops::touch_request(&rec, local.into_iter().map(|c| c.id).collect());
+    let mut m = match serde_json::to_value(&tr) {
+        Ok(Value::Object(m)) => m,
+        _ => return err(id, ErrorCode::Internal, "cannot encode the touch request"),
+    };
+    m.insert("needed".into(), true.into());
+    m.insert("class".into(), "enrol".into());
+    m.insert("expires_at".into(), rec.expires_at.into());
     ok(id, m)
 }
 
@@ -1819,5 +2109,281 @@ mod tests {
             .unwrap_or_else(|| panic!("no touch_not_removed record: {text}"));
         assert!(line.contains(&b64::enc(&cid)), "{line}");
         assert!(line.contains("was not paired"), "{line}");
+    }
+
+    // ---------------------------------------- personal pairing touch (R3)
+
+    /// The personal broker of `alice` (uid 1000): she is its own user.
+    fn pfx() -> Fx {
+        pfx_with(|_| {})
+    }
+
+    /// [`pfx`], `before` running on its state dir before the touch state
+    /// is opened (to break the credentials file).
+    fn pfx_with(before: impl FnOnce(&std::path::Path)) -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, join) = crate::ops::test_ctx(dir.path(), Mode::Personal, ALICE);
+        let fake = Arc::new(FakeReauth {
+            result: ReauthResult::Denied("no prompt in the personal broker".into()),
+            calls: Mutex::new(Vec::new()),
+        });
+        let c = Arc::get_mut(&mut ctx).unwrap();
+        c.directory = Arc::new(saiife_policy::FixedDirectory::from_text(PASSWD, ""));
+        c.own_user = "alice".into();
+        c.reauth = fake.clone();
+        c.proc = Box::new(SteadyProc);
+        let state = dir.path().join("state");
+        before(&state);
+        c.touch = Arc::new(crate::touch::TouchState::open(&state).0);
+        Fx {
+            ctx,
+            reauth: fake,
+            dir,
+            _join: join,
+        }
+    }
+
+    /// A local security key of `uid`, enrolled directly.
+    fn local_key(f: &Fx, uid: u32) -> saiife_touch::soft::SoftAuthenticator {
+        let soft = saiife_touch::soft::SoftAuthenticator::new_es256();
+        f.ctx
+            .touch
+            .add(soft.credential(saiife_touch::LOCAL_RP_ID, uid, "key"))
+            .unwrap();
+        soft
+    }
+
+    /// An offer begun by `uid` that a fresh device answered.
+    async fn offer(f: &Fx, uid: u32) -> (Value, TestDevice) {
+        let b = call(f, uid, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
+        assert_eq!(b["ok"], true, "{b}");
+        let d = TestDevice::generate();
+        finish(f, &b, &d);
+        (b, d)
+    }
+
+    async fn pair_touch(f: &Fx, uid: u32, b: &Value) -> Value {
+        crate::touch_ops::handle(
+            &f.ctx,
+            &conn(uid),
+            req(
+                saiife_ipc::msg::OP_TOUCH_BEGIN,
+                json!({"purpose": "pair", "pair_id": b["pair_id"]}),
+            ),
+        )
+        .await
+    }
+
+    async fn accept_with(
+        f: &Fx,
+        uid: u32,
+        b: &Value,
+        touch: Option<&saiife_touch::Assertion>,
+    ) -> Value {
+        let mut args = json!({"pair_id": b["pair_id"], "accept": true});
+        if let Some(t) = touch {
+            args["touch"] = serde_json::to_value(t).unwrap();
+        }
+        call(f, uid, OP_WORKSPACE_PAIR_CONFIRM, args).await
+    }
+
+    fn refused_with(v: &Value, rule: &str) {
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["error"], "forbidden", "{v}");
+        assert_eq!(v["rule"], rule, "{v}");
+    }
+
+    /// The `workspace` records of `action`, parsed.
+    fn workspace_records(f: &Fx, action: &str) -> Vec<Value> {
+        audit_text(f)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|r| r["kind"] == "workspace" && r["action"] == action)
+            .collect()
+    }
+
+    fn extra<'a>(r: &'a Value, k: &str) -> &'a Value {
+        match &r[k] {
+            Value::Null => &r["extra"][k],
+            v => v,
+        }
+    }
+
+    /// No credential at all: host access is the proof, as the first
+    /// `touch enrol` (bootstrap unchanged).
+    #[tokio::test]
+    async fn first_pairing_needs_no_touch() {
+        let f = pfx();
+        let (b, d) = offer(&f, ALICE).await;
+        let t = pair_touch(&f, ALICE, &b).await;
+        assert_eq!(t["ok"], true, "{t}");
+        assert_eq!(t["needed"], false, "{t}");
+        let c = accept_with(&f, ALICE, &b, None).await;
+        assert_eq!(c["ok"], true, "{c}");
+        assert_eq!(c["state"], "active");
+        assert_eq!(f.ctx.workspace.devices()[0].id, d.device_id());
+        assert!(f.reauth.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pairing_needs_a_local_key_touch() {
+        use saiife_touch::Touch as _;
+        let f = pfx();
+        let soft = local_key(&f, ALICE);
+        let (b, d) = offer(&f, ALICE).await;
+        // Without the touch: refused, recorded, nothing paired.
+        let c = accept_with(&f, ALICE, &b, None).await;
+        refused_with(&c, "pair_touch_required");
+        assert!(f.ctx.workspace.devices().is_empty());
+        let denied = workspace_records(&f, "paired");
+        assert_eq!(denied.len(), 1, "{denied:?}");
+        assert_eq!(denied[0]["decision"], "deny", "{}", denied[0]);
+        assert_eq!(denied[0]["rule"], "pair_touch_required", "{}", denied[0]);
+        // The offer still waits: begin the touch and send it.
+        let t = pair_touch(&f, ALICE, &b).await;
+        assert_eq!(t["ok"], true, "{t}");
+        assert_eq!(t["needed"], true, "{t}");
+        assert_eq!(t["class"], "enrol", "{t}");
+        assert!(t["expires_at"].as_u64().is_some(), "{t}");
+        let tr: saiife_touch::TouchRequest = serde_json::from_value(t.clone()).unwrap();
+        assert_eq!(tr.rp_id, saiife_touch::LOCAL_RP_ID);
+        assert_eq!(tr.allow, vec![soft.credential_id()]);
+        assert!(tr.uv);
+        let st = call(
+            &f,
+            ALICE,
+            OP_WORKSPACE_PAIR_STATUS,
+            json!({"pair_id": b["pair_id"]}),
+        )
+        .await;
+        let code = st["short_code"].as_str().unwrap();
+        assert_eq!(tr.summary, format!("pair device {code}"));
+        let asr = soft.request(&tr).unwrap();
+        let c = accept_with(&f, ALICE, &b, Some(&asr)).await;
+        assert_eq!(c["ok"], true, "{c}");
+        assert_eq!(c["state"], "active");
+        assert_eq!(f.ctx.workspace.devices()[0].id, d.device_id());
+        let paired: Vec<Value> = workspace_records(&f, "paired")
+            .into_iter()
+            .filter(|r| r["decision"] != "deny")
+            .collect();
+        assert_eq!(paired.len(), 1);
+        assert_eq!(
+            extra(&paired[0], "approved_by"),
+            &json!(b64::enc(&soft.credential_id())),
+            "{}",
+            paired[0]
+        );
+        // The challenge is spent: the same touch pairs nothing more.
+        let (b2, _) = offer(&f, ALICE).await;
+        let c = accept_with(&f, ALICE, &b2, Some(&asr)).await;
+        assert_eq!(c["ok"], false, "{c}");
+        assert_eq!(f.ctx.workspace.devices().len(), 1);
+    }
+
+    /// A touch is bound to its offer's pair_id and device: one begun for
+    /// offer A never confirms offer B.
+    #[tokio::test]
+    async fn pair_touch_for_another_offer_is_refused() {
+        use saiife_touch::Touch as _;
+        let f = pfx();
+        let soft = local_key(&f, ALICE);
+        let (a, _) = offer(&f, ALICE).await;
+        let (b, _) = offer(&f, ALICE).await;
+        let t = pair_touch(&f, ALICE, &a).await;
+        let tr: saiife_touch::TouchRequest = serde_json::from_value(t.clone()).unwrap();
+        let asr = soft.request(&tr).unwrap();
+        let c = accept_with(&f, ALICE, &b, Some(&asr)).await;
+        assert_eq!(c["ok"], false, "{c}");
+        assert_eq!(c["error"], "forbidden", "{c}");
+        assert!(c["rule"].as_str().unwrap().starts_with("touch_"), "{c}");
+        assert!(f.ctx.workspace.devices().is_empty());
+        // The challenge was burned by the refused confirm: A is not paired
+        // with it either.
+        let c = accept_with(&f, ALICE, &a, Some(&asr)).await;
+        assert_eq!(c["ok"], false, "{c}");
+        assert!(f.ctx.workspace.devices().is_empty());
+    }
+
+    /// A paired device's credential (a browser passkey or the app's key)
+    /// never approves a pairing: with no local key it is
+    /// `pairing_needs_key`; beside a local key, its touch is refused.
+    #[tokio::test]
+    async fn paired_device_credentials_cannot_approve_a_pairing() {
+        let f = pfx();
+        let web = saiife_touch::soft::SoftAuthenticator::new_es256();
+        f.ctx
+            .touch
+            .add(web.web_credential("localhost", ORIGIN, ALICE))
+            .unwrap();
+        let app = saiife_touch::soft::SoftAuthenticator::new_es256();
+        f.ctx
+            .touch
+            .add(app.credential(saiife_touch::APP_RP_ID, ALICE, "app"))
+            .unwrap();
+        let (b, _) = offer(&f, ALICE).await;
+        let t = pair_touch(&f, ALICE, &b).await;
+        refused_with(&t, "pairing_needs_key");
+        let m = t["message"].as_str().unwrap();
+        assert!(m.contains("security key") && m.contains("revoke"), "{t}");
+        let c = accept_with(&f, ALICE, &b, None).await;
+        refused_with(&c, "pairing_needs_key");
+        let asr = web.assert_webauthn("localhost", ORIGIN, &[9; 32]);
+        let c = accept_with(&f, ALICE, &b, Some(&asr)).await;
+        refused_with(&c, "pairing_needs_key");
+        assert!(f.ctx.workspace.devices().is_empty());
+
+        // A webauthn credential under the local rp still does not count,
+        // even over the real challenge and beside a local key.
+        let f = pfx();
+        let web = saiife_touch::soft::SoftAuthenticator::new_es256();
+        f.ctx
+            .touch
+            .add(web.web_credential(saiife_touch::LOCAL_RP_ID, ORIGIN, ALICE))
+            .unwrap();
+        let soft = local_key(&f, ALICE);
+        let (b, _) = offer(&f, ALICE).await;
+        let t = pair_touch(&f, ALICE, &b).await;
+        let tr: saiife_touch::TouchRequest = serde_json::from_value(t.clone()).unwrap();
+        assert_eq!(tr.allow, vec![soft.credential_id()], "{t}");
+        let asr = web.assert_webauthn(saiife_touch::LOCAL_RP_ID, ORIGIN, &tr.challenge);
+        let c = accept_with(&f, ALICE, &b, Some(&asr)).await;
+        refused_with(&c, "touch_mismatch");
+        assert!(f.ctx.workspace.devices().is_empty());
+    }
+
+    /// An unreadable touch store cannot say "no credentials": the pairing
+    /// is refused, never treated as the first one.
+    #[tokio::test]
+    async fn unreadable_touch_store_requires_the_touch() {
+        let f = pfx_with(|state| {
+            let dir = state.join("state").join("touch");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("credentials.json"), "{").unwrap();
+        });
+        assert!(f.ctx.touch.is_unreadable());
+        let (b, _) = offer(&f, ALICE).await;
+        let t = pair_touch(&f, ALICE, &b).await;
+        refused_with(&t, "pair_touch_required");
+        let c = accept_with(&f, ALICE, &b, None).await;
+        refused_with(&c, "pair_touch_required");
+        assert!(f.ctx.workspace.devices().is_empty());
+        assert!(audit_text(&f).contains("pair_touch_required"));
+    }
+
+    /// The locked daemon is unchanged: the approver passes `may_turn_off`
+    /// and no touch is asked, even with a local key enrolled.
+    #[tokio::test]
+    async fn locked_mode_pairing_is_unchanged() {
+        let f = fx("reauth", ReauthResult::Authorized);
+        local_key(&f, ALICE);
+        let (b, _) = offer(&f, ALICE).await;
+        let t = pair_touch(&f, ALICE, &b).await;
+        assert_eq!(t["ok"], true, "{t}");
+        assert_eq!(t["needed"], false, "{t}");
+        let c = accept_with(&f, ALICE, &b, None).await;
+        assert_eq!(c["ok"], true, "{c}");
+        assert_eq!(f.reauth.calls.lock().unwrap().as_slice(), [PAIR_DETAIL]);
+        assert_eq!(f.ctx.workspace.devices().len(), 1);
     }
 }

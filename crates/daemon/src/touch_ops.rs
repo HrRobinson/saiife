@@ -213,7 +213,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// A device request over the challenge of `rec`.
-fn touch_request(rec: &ActionRecord, allow: Vec<Vec<u8>>) -> TouchRequest {
+pub(crate) fn touch_request(rec: &ActionRecord, allow: Vec<Vec<u8>>) -> TouchRequest {
     let c = challenge(rec);
     TouchRequest {
         rp_id: LOCAL_RP_ID.into(),
@@ -301,10 +301,11 @@ async fn admin_ops(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
             Some("enrol") => begin_enrol(ctx, peer, &req).await,
             Some("remove") => begin_remove(ctx, peer, &req).await,
             Some("test") => begin_test(ctx, peer, &req).await,
+            Some("pair") => crate::workspace_ops::begin_pair_touch(ctx, conn, &req).await,
             _ => err(
                 req.id,
                 ErrorCode::BadRequest,
-                "purpose is \"approve\", \"enrol\", \"remove\" or \"test\"",
+                "purpose is \"approve\", \"enrol\", \"remove\", \"test\" or \"pair\"",
             ),
         },
         OP_TOUCH_ENROL => enrol(ctx, peer, &req).await,
