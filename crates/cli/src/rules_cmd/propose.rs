@@ -381,15 +381,20 @@ fn path_access(a: RuleAccess) -> Access {
 /// room; a timeout is still never read as a verdict (see [`verdict`]).
 const VERIFY_BUDGET: Duration = Duration::from_secs(5);
 
-/// Whether `decision` blocks `example`. A guard that ran out of time judged
-/// nothing: that is an error, never a block or an allow, so a timeout can
-/// neither fail a block example nor pass an allow example.
+/// Whether `decision` blocks `example`. A guard that ran out of time, or
+/// found nothing it could judge, judged nothing: that is an error, never a
+/// block or an allow, so it can neither fail a block example nor pass an
+/// allow example.
 fn verdict(example: &str, decision: Decision) -> Result<bool, String> {
     match decision {
         Decision::Deny { .. } => Ok(true),
         Decision::Allow {
             trace: AllowTrace::FailedOpenTimeout,
         } => Err(format!("could not judge `{example}` in time")),
+        // Nothing judged (a path that cannot be resolved): no verdict.
+        Decision::Allow {
+            trace: AllowTrace::Unjudgeable { .. },
+        } => Err(format!("could not judge `{example}`")),
         Decision::Allow { .. } => Ok(false),
     }
 }
@@ -780,6 +785,16 @@ mod tests {
         assert_eq!(
             verdict("/etc/x", timeout()),
             Err("could not judge `/etc/x` in time".to_string())
+        );
+        // Nothing judged is no verdict either.
+        assert_eq!(
+            verdict(
+                "/etc/x",
+                Decision::Allow {
+                    trace: AllowTrace::Unjudgeable { reason: "x".into() }
+                }
+            ),
+            Err("could not judge `/etc/x`".to_string())
         );
         // A real allow and a real deny still judge.
         assert_eq!(
