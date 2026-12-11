@@ -581,16 +581,30 @@ pub(crate) fn effective_class(ctx: &Ctx, r: &ApprovalRequest) -> Option<TouchCla
 }
 
 /// The touch class a REMOTE approval of `r` needs (the phone app or the
-/// browser Workspace): its [`effective_class`], else [`TouchClass::Ask`]
-/// for a plain `ask` connector request (owner decision 2026-12-04), so a
-/// remote approval always has a verified touch. Command and MCP requests
-/// get no fallback. Local decisions and views keep `effective_class`: a
-/// local `saiife approvals approve` of a plain ask needs no touch.
+/// browser Workspace). A connector request: its [`effective_class`], else
+/// [`TouchClass::Ask`] for a plain `ask`, so a remote approval always has
+/// a verified touch. A command or MCP request: its `effective_class`
+/// raised to at least `ask`, so a remote approval always needs user
+/// verification (a class that already needs it stays); one with no class
+/// gets none (it is not approved remotely). Local decisions and views keep
+/// `effective_class`: a local `saiife approvals approve` of a plain ask
+/// needs no touch.
 pub(crate) fn remote_class(ctx: &Ctx, r: &ApprovalRequest) -> Option<TouchClass> {
-    effective_class(ctx, r).or(match r.kind {
-        ApprovalType::Connector => Some(TouchClass::Ask),
-        ApprovalType::Command | ApprovalType::Mcp => None,
-    })
+    let effective = effective_class(ctx, r);
+    match r.kind {
+        ApprovalType::Connector => effective.or(Some(TouchClass::Ask)),
+        ApprovalType::Command | ApprovalType::Mcp => {
+            effective.map(|c| TouchClass::stronger(Some(c), Some(TouchClass::Ask)).unwrap_or(c))
+        }
+    }
+}
+
+/// Whether `ev` may approve a command request remotely: a touch of the
+/// paired phone app's key (`via` "app") with user verification, which
+/// `verify` sets only for an attested key whose authData has the UV bit.
+/// A browser passkey, or an app key without credible UV, does not.
+pub(crate) fn command_evidence_ok(ev: &TouchEvidence) -> bool {
+    ev.via == "app" && ev.user_verified
 }
 
 /// The class name of connector request `r` under the current policy.
@@ -1085,6 +1099,13 @@ pub(crate) async fn list_remote(
         .collect())
 }
 
+/// The rule of a remote command approval without an attested app touch.
+pub(crate) const COMMAND_NEEDS_APP: &str = "command_needs_app";
+/// Why [`COMMAND_NEEDS_APP`] refused.
+pub(crate) const COMMAND_NEEDS_APP_WHY: &str = "a command is approved on the machine or with the \
+     paired phone app (an attested key with fingerprint or face unlock); browser passkeys \
+     cannot approve commands";
+
 /// An `approval`/`refused` record of a decision from the Workspace, and the
 /// refusal that answers it.
 async fn refuse_remote(
@@ -1210,6 +1231,21 @@ pub(crate) async fn decide_remote(
             "touch_required",
             format!("approving request #{rid} needs a touch"),
         ));
+    }
+    if approve
+        && r.kind == ApprovalType::Command
+        && !evidence.as_ref().is_some_and(command_evidence_ok)
+    {
+        return Err(refuse_remote(
+            ctx,
+            &r,
+            &owner,
+            device,
+            forbid,
+            COMMAND_NEEDS_APP,
+            COMMAND_NEEDS_APP_WHY,
+        )
+        .await);
     }
     let ws = json!({"device": device.id, "label": device.label});
     match apply_decision(ctx, rid, approve, &owner, note, evidence.as_ref(), Some(ws)).await {
@@ -4155,5 +4191,114 @@ pub(crate) mod touch_tests {
         assert_eq!(refused_rule(&v), "touch_unavailable");
         assert_eq!(state(&w, rid), State::Pending);
         assert!(approval_records(&w, rid, "approved").is_empty());
+    }
+
+    /// A remote approval of a command needs user verification: its class
+    /// is raised to at least `ask`; a stronger stored class stays; a
+    /// command with no class still needs no touch (and is refused remotely).
+    #[tokio::test]
+    async fn remote_class_of_a_command_needs_uv() {
+        use saiife_touch::TouchClass as C;
+        let w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let mut r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        assert_eq!(r.kind, ApprovalType::Command);
+        assert_eq!(r.touch_class.as_deref(), Some("egress:external"));
+        assert_eq!(effective_class(&w.ctx, &r), Some(C::EgressExternal));
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
+        r.touch_class = Some("deploy".into());
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Deploy));
+        r.touch_class = None;
+        assert_eq!(remote_class(&w.ctx, &r), None);
+    }
+
+    /// The same floor for an MCP request; none stays none.
+    #[tokio::test]
+    async fn remote_class_of_mcp_needs_uv() {
+        use saiife_touch::TouchClass as C;
+        let w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let mut r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        r.kind = ApprovalType::Mcp;
+        r.touch_class = Some("egress:external".into());
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
+        r.touch_class = None;
+        assert_eq!(remote_class(&w.ctx, &r), None);
+    }
+
+    /// Touch evidence as `verify` would make it, from `via` with `uv`.
+    fn evidence(via: &'static str, uv: bool) -> TouchEvidence {
+        TouchEvidence {
+            credential_id: "cred".into(),
+            kind: if via == "local" { "fido2" } else { "webauthn" },
+            user_verified: uv,
+            sign_count: 1,
+            challenge_hex: String::new(),
+            label: "key".into(),
+            via,
+            flags: if uv { 0x05 } else { 0x01 },
+            auth_data: Vec::new(),
+            client_data: None,
+            client_data_hash: [0; 32],
+            signature: Vec::new(),
+            preimage_hex: String::new(),
+            action: String::new(),
+        }
+    }
+
+    /// Only an attested app key with user verification approves a command
+    /// remotely.
+    #[test]
+    fn command_evidence_needs_an_attested_app_key() {
+        assert!(!command_evidence_ok(&evidence("web", true)));
+        assert!(!command_evidence_ok(&evidence("web", false)));
+        assert!(!command_evidence_ok(&evidence("local", true)));
+        assert!(!command_evidence_ok(&evidence("app", false)));
+        assert!(command_evidence_ok(&evidence("app", true)));
+    }
+
+    /// A browser touch, or an app touch without (credible) user
+    /// verification, does not approve a command remotely: refused
+    /// `command_needs_app`, recorded, and the request stays pending. A
+    /// rejection needs no touch, and an attested app touch approves.
+    #[tokio::test]
+    async fn decide_remote_refuses_a_browser_touch_for_a_command() {
+        let w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        for ev in [evidence("web", true), evidence("app", false)] {
+            let e = decide_remote(&w.ctx, OWN, "agent", rid, true, None, Some(ev), &device())
+                .await
+                .unwrap_err();
+            assert_eq!(e.rule, "command_needs_app", "{e:?}");
+            assert_eq!(state(&w, rid), State::Pending);
+        }
+        let refused = approval_records(&w, rid, "refused");
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        for rec in &refused {
+            assert_eq!(rec["rule"], "command_needs_app", "{rec}");
+            assert_eq!(rec["workspace"]["device"], "dev-1", "{rec}");
+        }
+        assert!(approval_records(&w, rid, "approved").is_empty());
+        // The attested app key with UV approves; the grant is kept.
+        let a = decide_remote(
+            &w.ctx,
+            OWN,
+            "agent",
+            rid,
+            true,
+            None,
+            Some(evidence("app", true)),
+            &device(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(a["state"], "approved", "{a}");
+        assert_eq!(approval_records(&w, rid, "approved").len(), 1);
+        // A rejection still needs no touch.
+        let other = create_command(&w).await;
+        let a = decide_remote(&w.ctx, OWN, "agent", other, false, None, None, &device())
+            .await
+            .unwrap();
+        assert_eq!(a["state"], "rejected", "{a}");
     }
 }

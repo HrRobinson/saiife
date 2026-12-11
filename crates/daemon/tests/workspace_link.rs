@@ -1886,6 +1886,44 @@ fn new_connector(touch_class: Option<&str>) -> saiife_daemon::approvals::NewRequ
     }
 }
 
+/// A parked command request of `me()`, as the personal broker stores one
+/// once the user has a touch credential (`touch_class` `egress:external`).
+fn new_command(touch_class: Option<&str>) -> saiife_daemon::approvals::NewRequest {
+    saiife_daemon::approvals::NewRequest {
+        uid: me(),
+        sid: None,
+        user: ME.into(),
+        session: None,
+        agent: "claude".into(),
+        project: "/w".into(),
+        kind: saiife_daemon::approvals::ApprovalType::Command,
+        service: None,
+        operation: None,
+        capability: None,
+        params: Default::default(),
+        input: Some("git push --force origin main".into()),
+        grant_key: Some("11".repeat(32)),
+        scope: Some("/w".into()),
+        ask_rule: None,
+        touch_class: touch_class.map(String::from),
+        send: Default::default(),
+    }
+}
+
+fn make_command(w: &World, touch_class: Option<&str>) -> saiife_daemon::approvals::Request {
+    w.ctx
+        .approvals
+        .as_ref()
+        .unwrap()
+        .create(
+            new_command(touch_class),
+            |_| Ok(None),
+            Duration::from_secs(600),
+            std::time::SystemTime::now(),
+        )
+        .unwrap()
+}
+
 fn make_request(w: &World, touch_class: Option<&str>) -> saiife_daemon::approvals::Request {
     w.ctx
         .approvals
@@ -3561,7 +3599,7 @@ async fn later_list_matches_remote() {
 
 #[path = "common/app_key.rs"]
 mod app_key;
-use app_key::{app_key_for, app_key_with, app_proof};
+use app_key::{app_key_for, app_key_with, app_proof, app_proof_flags};
 
 /// A pair offer and the finish args for a fresh device, with `extra` merged in.
 async fn app_pair_args(
@@ -4002,6 +4040,222 @@ async fn attested_app_key_approves_a_plain_ask() {
         .unwrap_or_else(|| panic!("{rs:?}"));
     assert_eq!(field(rec, "touch")["via"], "app", "{rec}");
     assert_eq!(field(rec, "touch")["uv"], true, "{rec}");
+}
+
+// ------------------------- a command approved remotely: app key with UV only
+
+/// A challenge for approving `r` issued straight into the touch store, as
+/// `workspace.touch.begin` would issue it (class `ask`, the remote floor of
+/// a command), for a client that skips the begin: the touch request id and
+/// the challenge.
+fn issue_approval_directly(
+    w: &World,
+    d: &TestDevice,
+    r: &saiife_daemon::approvals::Request,
+) -> (u64, [u8; 32]) {
+    let class = saiife_touch::TouchClass::Ask;
+    let rid = 9_000;
+    let probe = saiife_daemon::approvals::action_record(r, class, [0; 16], [0; 32], 0);
+    let i = w
+        .ctx
+        .touch
+        .issue(
+            saiife_daemon::touch::IssueKey::Web {
+                device: d.device_id(),
+                request_id: rid,
+            },
+            me(),
+            class,
+            probe.summary,
+            probe.fields,
+            saiife_daemon::touch::unix_now(),
+        )
+        .unwrap();
+    let rec = saiife_daemon::approvals::action_record(
+        r,
+        class,
+        w.ctx.touch.instance_id(),
+        i.nonce,
+        i.expires_at,
+    );
+    (rid, challenge(&rec))
+}
+
+/// The `approval` records of request `id` with `action`.
+fn command_records(w: &World, id: u64, action: &str) -> Vec<Value> {
+    approval_records(w)
+        .into_iter()
+        .filter(|v| field(v, "id") == id && field(v, "action") == action)
+        .collect()
+}
+
+/// An attested app key with user verification approves a command: begun
+/// as class `ask` (never weaker than UV), approved, the grant kept, and
+/// the record names the app with UV.
+#[tokio::test]
+async fn attested_app_key_approves_a_command_with_uv() {
+    let (w, mut link, ph) = app_world().await;
+    let r = make_command(&w, Some("egress:external"));
+    let a = send(
+        &w,
+        &mut link,
+        &ph.d,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": r.id})),
+    )
+    .await;
+    assert_eq!(a["result"]["class"], "ask", "{a}");
+    let tr = touch_request(&a);
+    assert!(tr.uv, "{a}");
+    let rid: u64 = a["result"]["request_id"].as_str().unwrap().parse().unwrap();
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        ph.proof(rid, &tr.challenge),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["result"]["state"], "approved", "{a}");
+    // The grant was kept before the answer: the request is `sent`.
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Sent
+    );
+    let rec = command_records(&w, r.id, "approved");
+    assert_eq!(rec.len(), 1, "{rec:?}");
+    assert_eq!(field(&rec[0], "touch")["via"], "app", "{rec:?}");
+    assert_eq!(field(&rec[0], "touch")["uv"], true, "{rec:?}");
+}
+
+/// An app key without a uv-bound attestation cannot approve a command:
+/// `begin` issues no challenge (`command_needs_app`), and a touch on a
+/// challenge issued anyway is refused (its UV is not credible).
+#[tokio::test]
+async fn unattested_app_key_cannot_approve_a_command() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    approvals_on(&w);
+    let ph = pair_unattested_app(&w, &mut link).await;
+    let r = make_command(&w, Some("egress:external"));
+    let a = send(
+        &w,
+        &mut link,
+        &ph.d,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": r.id})),
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "command_needs_app", "{a}");
+    let (rid, ch) = issue_approval_directly(&w, &ph.d, &r);
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        ph.proof(rid, &ch),
+    )
+    .await;
+    assert_eq!(a["ok"], false, "{a}");
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert!(
+        a["rule"] == "touch_failed" || a["rule"] == "command_needs_app",
+        "{a}"
+    );
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Pending
+    );
+    assert!(command_records(&w, r.id, "approved").is_empty());
+}
+
+/// A browser passkey with user verification cannot approve a command:
+/// `begin` refuses it (`command_needs_app`), and a valid UV touch on a
+/// challenge issued anyway is refused by the decision itself (recorded);
+/// the request stays pending. Rejecting it from the browser still works.
+#[tokio::test]
+async fn passkey_cannot_approve_a_command() {
+    let (w, mut link, d, soft) = paired_soft().await;
+    approvals_on(&w);
+    assert!(soft.uv);
+    let r = make_command(&w, Some("egress:external"));
+    let a = send(
+        &w,
+        &mut link,
+        &d,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": r.id})),
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "command_needs_app", "{a}");
+    assert!(
+        a["message"].as_str().unwrap().contains("browser passkeys"),
+        "{a}"
+    );
+    let (rid, ch) = issue_approval_directly(&w, &d, &r);
+    let a = send_touch(
+        &w,
+        &mut link,
+        &d,
+        "approval.approve",
+        json!({"id": r.id}),
+        sign_for(&soft, rid, &ch),
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "command_needs_app", "{a}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Pending
+    );
+    assert!(command_records(&w, r.id, "approved").is_empty());
+    let refused = command_records(&w, r.id, "refused");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(field(&refused[0], "rule"), "command_needs_app");
+    let a = send(&w, &mut link, &d, "approval.reject", json!({"id": r.id})).await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Rejected
+    );
+}
+
+/// An attested app key whose authData lacks the UV bit cannot approve a
+/// command: the remote class needs UV, so the touch is not verified.
+#[tokio::test]
+async fn attested_app_key_without_uv_bit_cannot_approve_a_command() {
+    let (w, mut link, ph) = app_world().await;
+    let r = make_command(&w, Some("egress:external"));
+    let (rid, ch) = begin_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+    )
+    .await;
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        app_proof_flags(&ph.kp, &ph.origin(), &rid.to_string(), &ch, 0x01),
+    )
+    .await;
+    assert_eq!(a["ok"], false, "{a}");
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "touch_failed", "{a}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Pending
+    );
+    assert!(command_records(&w, r.id, "approved").is_empty());
 }
 
 #[tokio::test]
