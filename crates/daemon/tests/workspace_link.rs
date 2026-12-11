@@ -5418,11 +5418,11 @@ async fn hub_outbox_needs_a_device_or_pairing_right() {
 
 // ---- activity batches over the hub link (plan T-R1 Task 5) ----
 
-/// An audit line: `v` over a base record whose strings would all leak.
 /// core.git's `force-push` pattern: what a guard record's `rule` holds
 /// (its id is in `rule_id`).
 const FORCE_PUSH: &str = r"^git\s+push\b.*(?:--force\b|(?:^|\s)-f(?:\s|$))";
 
+/// An audit line: `v` over a base record whose strings would all leak.
 fn activity_line(v: Value) -> bytes::Bytes {
     let mut base = json!({
         "v": 2, "ts": "2025-12-09T11:34:56.789Z", "agent": "claude",
