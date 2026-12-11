@@ -9,9 +9,10 @@
 //! sends a key.
 //!
 //! With a wait (the Claude Code entry's `SAIIFE_HOOK_TIMEOUT` prefix,
-//! [`wait_from_env`]), a new request is watched with `approval.show` until
-//! it is sent (then `grant.consume` again with the same arguments) or the
-//! wait is over. Every other ending is a deny.
+//! [`hook_timeout`] and [`wait_for`]; the caller waits only when the entry
+//! that runs the hook carries that value), a new request is watched with
+//! `approval.show` until it is sent (then `grant.consume` again with the
+//! same arguments) or the wait is over. Every other ending is a deny.
 //!
 //! Every failure is an `Err`: the caller keeps its plain deny (fail closed).
 //! A locked host never parks here (its daemon judges managed agents).
@@ -55,20 +56,30 @@ pub(crate) enum Parked {
     Ended(u64, String),
 }
 
-/// How long the hook waits for a decision, from the value of
-/// `SAIIFE_HOOK_TIMEOUT` (the hook's own timeout in seconds, which the
-/// Claude Code entry sets in front of the command): `min(120, n - 30)`
-/// seconds for a decimal `n` in 31..=600. Anything else: no wait.
-pub(crate) fn wait_from_env(v: Option<&OsStr>) -> Option<Duration> {
+/// The hook's own timeout in seconds, from the value of
+/// `SAIIFE_HOOK_TIMEOUT` (which the Claude Code entry sets in front of the
+/// command): a decimal `n` (1 to 4 digits) in 31..=600. Anything else:
+/// `None` (no wait). The value alone is not trusted: the caller waits only
+/// when the entry that runs the hook carries it
+/// (`saiife_agents::claude::hook_covers_timeout`).
+pub(crate) fn hook_timeout(v: Option<&OsStr>) -> Option<u64> {
     let s = v?.to_str()?;
     if s.is_empty() || s.len() > 4 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let n: u64 = s.parse().ok()?;
-    if !(TIMEOUT_MARGIN_SECS + 1..=600).contains(&n) {
-        return None;
-    }
-    Some(Duration::from_secs(n - TIMEOUT_MARGIN_SECS).min(MAX_WAIT))
+    (TIMEOUT_MARGIN_SECS + 1..=600).contains(&n).then_some(n)
+}
+
+/// How long a hook with timeout `n` seconds waits: `min(120, n - 30)` s.
+pub(crate) fn wait_for(n: u64) -> Duration {
+    Duration::from_secs(n.saturating_sub(TIMEOUT_MARGIN_SECS)).min(MAX_WAIT)
+}
+
+/// [`wait_for`] of [`hook_timeout`].
+#[cfg(test)]
+fn wait_from_env(v: Option<&OsStr>) -> Option<Duration> {
+    hook_timeout(v).map(wait_for)
 }
 
 /// The broker calls [`ask`] makes (the IPC client; a fake in tests).
@@ -132,10 +143,12 @@ pub(crate) struct Call<'a> {
 /// decides locked mode as every CLI command decides it (a locked host:
 /// `Err`).
 /// With `wait`, a new request is watched for that long (module docs).
+/// `created` learns the new request's id as soon as the broker gives it.
 pub(crate) fn park(
     call: &Call,
     system_config: &Path,
     wait: Option<Duration>,
+    created: &dyn Fn(u64),
 ) -> Result<Parked, String> {
     let target = broker::resolve(None, system_config, &|k| std::env::var_os(k))?;
     if target.is_locked() {
@@ -151,7 +164,7 @@ pub(crate) fn park(
         poll: POLL_EVERY,
         call: call_time,
     });
-    ask(&mut client, args, deadline, wait).map_err(|e| match e {
+    ask(&mut client, args, deadline, wait, created).map_err(|e| match e {
         AskError::Client(e) => failed(&target, &e),
         AskError::Bad(why) => why.into(),
     })
@@ -165,6 +178,7 @@ fn ask(
     args: Map<String, Value>,
     deadline: Instant,
     wait: Option<Wait>,
+    created: &dyn Fn(u64),
 ) -> Result<Parked, AskError> {
     let ans = b.call(OP_GRANT_CONSUME, args.clone(), deadline)?;
     match ans.get("granted") {
@@ -189,6 +203,7 @@ fn ask(
                 }
                 Err(e) => return Err(e.into()),
             };
+            created(n);
             Ok(match wait {
                 Some(w) => watch(b, &args, n, w),
                 None => Parked::Pending(n),
@@ -428,7 +443,14 @@ mod tests {
             state("sent"),
             consume(true),
         ]);
-        let got = ask(&mut f, the_args(), soon(), fast(Duration::from_secs(10))).unwrap();
+        let got = ask(
+            &mut f,
+            the_args(),
+            soon(),
+            fast(Duration::from_secs(10)),
+            &|_| {},
+        )
+        .unwrap();
         assert_eq!(got, Parked::Granted(5));
         // The consume after `sent` resends the same arguments (R3 binding).
         assert_eq!(f.seen[5].1, the_args());
@@ -448,7 +470,7 @@ mod tests {
         let mut f = Fake::new(answers);
         let total = Duration::from_millis(60);
         let t0 = Instant::now();
-        let got = ask(&mut f, the_args(), soon(), fast(total)).unwrap();
+        let got = ask(&mut f, the_args(), soon(), fast(total), &|_| {}).unwrap();
         assert_eq!(got, Parked::Pending(5));
         assert!(t0.elapsed() >= total);
         assert_eq!(
@@ -463,7 +485,14 @@ mod tests {
     fn every_ending_but_sent_denies() {
         for s in ["rejected", "expired", "send_failed", "weird"] {
             let mut f = Fake::new(vec![consume(false), created(), state("pending"), state(s)]);
-            let got = ask(&mut f, the_args(), soon(), fast(Duration::from_secs(10))).unwrap();
+            let got = ask(
+                &mut f,
+                the_args(),
+                soon(),
+                fast(Duration::from_secs(10)),
+                &|_| {},
+            )
+            .unwrap();
             assert_eq!(got, Parked::Ended(5, s.to_string()), "{s}");
             assert_eq!(f.ops().last(), Some(&OP_APPROVAL_SHOW), "{s}");
         }
@@ -477,7 +506,14 @@ mod tests {
             state("pending"),
             (OP_APPROVAL_SHOW, Err(ClientError::Timeout)),
         ]);
-        let got = ask(&mut f, the_args(), soon(), fast(Duration::from_secs(10))).unwrap();
+        let got = ask(
+            &mut f,
+            the_args(),
+            soon(),
+            fast(Duration::from_secs(10)),
+            &|_| {},
+        )
+        .unwrap();
         assert_eq!(got, Parked::Pending(5));
         // An answer without a state is an error too.
         let mut f = Fake::new(vec![
@@ -485,7 +521,14 @@ mod tests {
             created(),
             (OP_APPROVAL_SHOW, Ok(serde_json::json!({"item": {}}))),
         ]);
-        let got = ask(&mut f, the_args(), soon(), fast(Duration::from_secs(10))).unwrap();
+        let got = ask(
+            &mut f,
+            the_args(),
+            soon(),
+            fast(Duration::from_secs(10)),
+            &|_| {},
+        )
+        .unwrap();
         assert_eq!(got, Parked::Pending(5));
     }
 
@@ -497,7 +540,14 @@ mod tests {
         };
         for last in [consume(false), (OP_GRANT_CONSUME, Err(lockdown))] {
             let mut f = Fake::new(vec![consume(false), created(), state("sent"), last]);
-            let got = ask(&mut f, the_args(), soon(), fast(Duration::from_secs(10))).unwrap();
+            let got = ask(
+                &mut f,
+                the_args(),
+                soon(),
+                fast(Duration::from_secs(10)),
+                &|_| {},
+            )
+            .unwrap();
             assert_eq!(got, Parked::Pending(5));
             assert!(f.answers.is_empty());
         }
@@ -506,8 +556,10 @@ mod tests {
     #[test]
     fn no_wait_without_the_variable() {
         let mut f = Fake::new(vec![consume(false), created()]);
-        let got = ask(&mut f, the_args(), soon(), None).unwrap();
+        let seen = std::cell::Cell::new(None);
+        let got = ask(&mut f, the_args(), soon(), None, &|n| seen.set(Some(n))).unwrap();
         assert_eq!(got, Parked::Pending(5));
+        assert_eq!(seen.get(), Some(5), "the new request is reported");
         assert_eq!(f.ops(), vec![OP_GRANT_CONSUME, OP_APPROVAL_CREATE]);
     }
 
@@ -544,6 +596,6 @@ mod tests {
             rule_id: "r",
             cwd: t.path(),
         };
-        assert!(park(&call, &cfg, None).is_err());
+        assert!(park(&call, &cfg, None, &|_| {}).is_err());
     }
 }

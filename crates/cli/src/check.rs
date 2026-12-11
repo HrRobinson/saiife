@@ -10,6 +10,9 @@ use std::io::Read;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use saiife_audit::chain::{append_chained, sha256_hex, written_unchained};
 use saiife_audit::{store, DecisionKind, NewRecord, Record};
@@ -95,6 +98,8 @@ pub fn run(
     system_config: Option<&Path>,
     profile: Profile,
 ) -> ExitCode {
+    // The hook's own clock: a waiting hook's watchdog counts from here.
+    let started = Instant::now();
     let view = system_view(system_config);
     if view.is_managed(agent) {
         // The managed hook judges and records this call: no second record,
@@ -156,16 +161,24 @@ pub fn run(
             let audit = audit;
             let park_config =
                 system_config.map_or_else(crate::broker::system_config, Path::to_path_buf);
-            // How long a new request is watched for a decision: only the
-            // Claude Code entry sets the hook's timeout in front of the
-            // command (`SAIIFE_HOOK_TIMEOUT`); another agent's hook keeps
-            // its 10 s timeout, so it never waits.
-            let wait = if agent == "claude" {
-                crate::dev_park::wait_from_env(std::env::var_os("SAIIFE_HOOK_TIMEOUT").as_deref())
-            } else {
-                None
+            // The hook's timeout, when this call may wait for a decision
+            // ([`hook_timeout_for`]). The value can be inherited, so the
+            // hook waits only when every saiife entry Claude Code can run
+            // carries it, and only with a watchdog that answers before
+            // Claude Code's timeout.
+            let timeout = hook_timeout_for(
+                agent,
+                profile,
+                cfg!(windows),
+                std::env::var_os("SAIIFE_HOOK_TIMEOUT").as_deref(),
+            );
+            let park = |c: &crate::dev_park::Call, late: &Late| {
+                let wait = timeout
+                    .filter(|n| saiife_agents::claude::hook_covers_timeout(*n, c.cwd))
+                    .filter(|n| late.arm(watchdog_at(started, *n)))
+                    .map(crate::dev_park::wait_for);
+                crate::dev_park::park(c, &park_config, wait, &|n| late.created(n))
             };
-            let park = |c: &crate::dev_park::Call| crate::dev_park::park(c, &park_config, wait);
             // Built inside `decide`'s unwind guard: a panic while reading
             // the project config, building the engine or hashing the policy
             // fails open too.
@@ -182,12 +195,18 @@ pub fn run(
                 Err(code) => return code,
             };
             let audit = audit;
-            decide_asked(&audit, &call.input(), fail, &|_| Err(String::new()), |_| {
-                let (engine, vars) = active_engine(&audit, cli_packs, &user, profile);
-                let d = eval::judge_files(&engine, &vars, &call);
-                let hit = files_ask_note(&engine, &d, &user.ask);
-                (d, hit)
-            })
+            decide_asked(
+                &audit,
+                &call.input(),
+                fail,
+                &|_, _| Err(String::new()),
+                |_| {
+                    let (engine, vars) = active_engine(&audit, cli_packs, &user, profile);
+                    let d = eval::judge_files(&engine, &vars, &call);
+                    let hit = files_ask_note(&engine, &d, &user.ask);
+                    (d, hit)
+                },
+            )
         }
         // A write (an apply_patch without file headers, an Edit without a
         // path): never recorded as a judged allow.
@@ -586,14 +605,16 @@ fn decide(
     fail: Fail,
     evaluate: impl FnOnce(&str) -> Decision,
 ) -> ExitCode {
-    decide_asked(audit, command, fail, &|_| Err(String::new()), |c| {
+    decide_asked(audit, command, fail, &|_, _| Err(String::new()), |c| {
         (evaluate(c), None)
     })
 }
 
 /// How a call is parked with the personal broker ([`crate::dev_park::park`];
 /// a fake in tests).
-type Park<'a> = dyn Fn(&crate::dev_park::Call) -> Result<crate::dev_park::Parked, String> + 'a;
+/// The [`Late`] handle arms the watchdog when the call waits.
+type Park<'a> =
+    dyn Fn(&crate::dev_park::Call, &Late) -> Result<crate::dev_park::Parked, String> + 'a;
 
 /// [`decide`], where `evaluate` also says what to do with an ask rule's
 /// deny ([`AskHit`]); `park` parks one.
@@ -730,18 +751,7 @@ fn asked(
     park: &Park,
 ) -> ExitCode {
     let rule = Some((d.pack, d.pattern));
-    let plain = |note: &str| {
-        let reason = format!("{} (needs approval; {note})", d.reason);
-        audit.write(command, DecisionKind::Deny, rule, Some(&reason));
-        let where_ = d
-            .via_inline
-            .map(|i| format!(" (inline: {i})"))
-            .unwrap_or_default();
-        deny_out(
-            hook_exit,
-            &format!("BLOCKED by {}: {reason}{where_}", d.pack),
-        )
-    };
+    let plain = |note: &str| plain_deny(audit, command, hook_exit, &d, note);
     let rule_id = match hit {
         AskHit::Note(n) => return plain(&n),
         AskHit::Park { rule_id } => rule_id,
@@ -762,8 +772,29 @@ fn asked(
         rule_id: &rule_id,
         cwd: &cwd,
     };
-    let parked = std::panic::catch_unwind(AssertUnwindSafe(|| park(&call)))
+    let owned = OwnedDeny {
+        pack: d.pack.clone(),
+        pattern: d.pattern.clone(),
+        reason: d.reason.to_string(),
+        via_inline: d.via_inline.map(str::to_string),
+    };
+    let late_audit = audit.clone();
+    let late_command = command.to_string();
+    let late = Late::new(Box::new(move |req| {
+        use std::io::Write as _;
+        let code = late_deny(&late_audit, &late_command, hook_exit, &owned, req);
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 2 });
+    }));
+    let parked = std::panic::catch_unwind(AssertUnwindSafe(|| park(&call, &late)))
         .unwrap_or_else(|_| Err("saiife crashed".into()));
+    if !late.claim() {
+        // The watchdog has answered and ends the process: say nothing more.
+        loop {
+            std::thread::park();
+        }
+    }
     use crate::dev_park::Parked;
     match parked {
         Ok(Parked::Granted(n)) => {
@@ -771,17 +802,7 @@ fn asked(
             audit.write(command, DecisionKind::Approved, rule, Some(&reason));
             allow()
         }
-        Ok(Parked::Pending(n)) => {
-            let reason = format!("needs approval: request #{n}");
-            audit.write(command, DecisionKind::Ask, rule, Some(&reason));
-            // Said to the agent: it must not be told how to approve.
-            deny_out(
-                hook_exit,
-                &format!(
-                    "Needs approval: request #{n}. Run the same command again after it is approved."
-                ),
-            )
-        }
+        Ok(Parked::Pending(n)) => pending_deny(audit, command, rule, hook_exit, n),
         Ok(Parked::TooMany) => {
             audit.write(command, DecisionKind::Deny, rule, Some(TOO_MANY_PENDING));
             deny_out(hook_exit, TOO_MANY_PENDING)
@@ -796,6 +817,184 @@ fn asked(
     }
 }
 
+/// The plain deny of an ask rule's call that was not parked, saying why
+/// (`note`).
+fn plain_deny(audit: &Audit, command: &str, hook_exit: bool, d: &AskDeny, note: &str) -> ExitCode {
+    let reason = format!("{} (needs approval; {note})", d.reason);
+    audit.write(
+        command,
+        DecisionKind::Deny,
+        Some((d.pack, d.pattern)),
+        Some(&reason),
+    );
+    let where_ = d
+        .via_inline
+        .map(|i| format!(" (inline: {i})"))
+        .unwrap_or_default();
+    deny_out(
+        hook_exit,
+        &format!("BLOCKED by {}: {reason}{where_}", d.pack),
+    )
+}
+
+/// The deny naming pending request `n` (record `ask`).
+fn pending_deny(
+    audit: &Audit,
+    command: &str,
+    rule: Option<(&String, &String)>,
+    hook_exit: bool,
+    n: u64,
+) -> ExitCode {
+    let reason = format!("needs approval: request #{n}");
+    audit.write(command, DecisionKind::Ask, rule, Some(&reason));
+    // Said to the agent: it must not be told how to approve.
+    deny_out(
+        hook_exit,
+        &format!("Needs approval: request #{n}. Run the same command again after it is approved."),
+    )
+}
+
+/// The watchdog fires this long before the hook's own timeout.
+const WATCHDOG_MARGIN: Duration = Duration::from_secs(10);
+
+/// When the watchdog of a hook started at `started` with timeout `n`
+/// seconds fires: `n - 10` s after the start.
+fn watchdog_at(started: Instant, n: u64) -> Instant {
+    started + Duration::from_secs(n).saturating_sub(WATCHDOG_MARGIN)
+}
+
+/// The hook timeout (seconds) under which this call may wait for a
+/// decision: Claude Code's entry off Windows, the host profile, a valid
+/// `SAIIFE_HOOK_TIMEOUT` value `v`. Another agent's hook keeps its 10 s
+/// timeout; Windows and the box guest never wait.
+fn hook_timeout_for(
+    agent: &str,
+    profile: Profile,
+    windows: bool,
+    v: Option<&std::ffi::OsStr>,
+) -> Option<u64> {
+    if windows || agent != "claude" || profile != Profile::Host {
+        return None;
+    }
+    crate::dev_park::hook_timeout(v)
+}
+
+/// [`AskDeny`], owned, for the watchdog's thread.
+struct OwnedDeny {
+    pack: String,
+    pattern: String,
+    reason: String,
+    via_inline: Option<String>,
+}
+
+/// What the watchdog answers: the pending deny when the request is known,
+/// else the plain deny. Never an allow.
+fn late_deny(
+    audit: &Audit,
+    command: &str,
+    hook_exit: bool,
+    d: &OwnedDeny,
+    request: Option<u64>,
+) -> ExitCode {
+    match request {
+        Some(n) => pending_deny(audit, command, Some((&d.pack, &d.pattern)), hook_exit, n),
+        None => {
+            let d = AskDeny {
+                pack: &d.pack,
+                pattern: &d.pattern,
+                reason: &d.reason,
+                via_inline: d.via_inline.as_deref(),
+            };
+            plain_deny(
+                audit,
+                command,
+                hook_exit,
+                &d,
+                "not parked: the hook ran out of time",
+            )
+        }
+    }
+}
+
+/// What the watchdog runs when it fires, with the request id if known.
+type LateFire = Box<dyn FnOnce(Option<u64>) + Send>;
+
+/// The backstop of a waiting hook: once armed, a thread answers with
+/// [`late_deny`] at the given time unless the main thread has finished
+/// first, even when a broker call hangs. Exactly one of the two answers:
+/// whoever takes `done` first.
+struct Late {
+    done: Arc<AtomicBool>,
+    request: Arc<Mutex<Option<u64>>>,
+    cancel: Arc<(Mutex<bool>, Condvar)>,
+    fire: Mutex<Option<LateFire>>,
+}
+
+impl Late {
+    fn new(fire: LateFire) -> Self {
+        Late {
+            done: Arc::new(AtomicBool::new(false)),
+            request: Arc::new(Mutex::new(None)),
+            cancel: Arc::new((Mutex::new(false), Condvar::new())),
+            fire: Mutex::new(Some(fire)),
+        }
+    }
+
+    /// The broker created request `n`.
+    fn created(&self, n: u64) {
+        *self.request.lock().unwrap_or_else(|p| p.into_inner()) = Some(n);
+    }
+
+    /// Starts the watchdog to fire at `at`. False when it cannot run
+    /// (already armed, no thread): then the hook must not wait.
+    fn arm(&self, at: Instant) -> bool {
+        let Some(fire) = self.fire.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            return false;
+        };
+        let (done, request, cancel) = (
+            Arc::clone(&self.done),
+            Arc::clone(&self.request),
+            Arc::clone(&self.cancel),
+        );
+        std::thread::Builder::new()
+            .name("hook-watchdog".into())
+            .spawn(move || {
+                let (m, cv) = &*cancel;
+                let mut cancelled = m.lock().unwrap_or_else(|p| p.into_inner());
+                while !*cancelled {
+                    let now = Instant::now();
+                    if now >= at {
+                        break;
+                    }
+                    cancelled = cv
+                        .wait_timeout(cancelled, at - now)
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0;
+                }
+                if *cancelled {
+                    return;
+                }
+                drop(cancelled);
+                if done.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let req = *request.lock().unwrap_or_else(|p| p.into_inner());
+                fire(req);
+            })
+            .is_ok()
+    }
+
+    /// The main thread's end: false when the watchdog has already taken
+    /// it (then the main thread must not answer). Stops the watchdog.
+    fn claim(&self) -> bool {
+        let won = !self.done.swap(true, Ordering::SeqCst);
+        let (m, cv) = &*self.cancel;
+        *m.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        cv.notify_all();
+        won
+    }
+}
+
 /// What the agent is told when its request ended (`state`: rejected,
 /// expired, ...) while the hook waited.
 fn ended_text(n: u64, state: &str) -> String {
@@ -804,6 +1003,7 @@ fn ended_text(n: u64, state: &str) -> String {
 
 /// Everything about this hook call except the decision, so each exit path
 /// writes a complete record with one call.
+#[derive(Clone)]
 struct Audit {
     dir: Option<PathBuf>,
     agent: String,
@@ -1447,7 +1647,7 @@ reason = "drops the thing"
         let dir = tempfile::tempdir().unwrap();
         let audit = audit_in(dir.path());
         let calls = std::cell::Cell::new(0);
-        let park = |c: &crate::dev_park::Call| {
+        let park = |c: &crate::dev_park::Call, _late: &Late| {
             calls.set(calls.get() + 1);
             assert_eq!(c.input, command);
             assert_eq!(c.pack, "user.t");
@@ -1520,6 +1720,99 @@ reason = "drops the thing"
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].decision, DecisionKind::Approved);
         assert_eq!(recs[0].reason.as_deref(), Some("approved: request #12"));
+    }
+
+    /// The watchdog of a waiting hook fires 10 s before the hook's own
+    /// timeout, even while the main thread is stuck (a hung broker call),
+    /// and then the main thread may not write. Finished first: it never
+    /// fires.
+    #[test]
+    fn watchdog_fires_before_the_timeout() {
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            watchdog_at(t0, 150),
+            t0 + std::time::Duration::from_secs(140)
+        );
+        assert_eq!(watchdog_at(t0, 31), t0 + std::time::Duration::from_secs(21));
+        let ms = std::time::Duration::from_millis;
+        for req in [Some(7), None] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let late = Late::new(Box::new(move |r| {
+                let _ = tx.send(r);
+            }));
+            if let Some(n) = req {
+                late.created(n);
+            }
+            assert!(late.arm(std::time::Instant::now() + ms(30)));
+            // The main thread is "stuck" here; the watchdog fires anyway.
+            assert_eq!(rx.recv_timeout(ms(5000)).unwrap(), req);
+            assert!(!late.claim(), "no second answer after the watchdog");
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let late = Late::new(Box::new(move |r| {
+            let _ = tx.send(r);
+        }));
+        assert!(late.arm(std::time::Instant::now() + ms(30)));
+        assert!(late.claim());
+        assert!(rx.recv_timeout(ms(200)).is_err(), "finished first");
+        // Not armed: the main thread always has its end.
+        assert!(Late::new(Box::new(|_| {})).claim());
+
+        // What the watchdog writes: the pending deny when the request is
+        // known, else the plain deny; never an allow.
+        let dir = tempfile::tempdir().unwrap();
+        let audit = audit_in(dir.path());
+        let deny = OwnedDeny {
+            pack: "user.t".into(),
+            pattern: "^zz".into(),
+            reason: "r".into(),
+            via_inline: None,
+        };
+        assert_eq!(
+            late_deny(&audit, "zz asked", true, &deny, Some(8)),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            late_deny(&audit, "zz asked", true, &deny, None),
+            ExitCode::from(2)
+        );
+        let recs = store::read_all(dir.path()).records;
+        assert_eq!(recs[1].decision, DecisionKind::Ask);
+        assert_eq!(
+            recs[1].reason.as_deref(),
+            Some("needs approval: request #8")
+        );
+        assert_eq!(recs[2].decision, DecisionKind::Deny);
+        assert_eq!(
+            recs[2].reason.as_deref(),
+            Some("r (needs approval; not parked: the hook ran out of time)")
+        );
+    }
+
+    /// Never a wait on Windows, under the box profile, for another agent
+    /// or with a bad value.
+    #[test]
+    fn no_wait_on_windows_or_box() {
+        let v = Some(std::ffi::OsStr::new("150"));
+        assert_eq!(
+            hook_timeout_for("claude", Profile::Host, false, v),
+            Some(150)
+        );
+        assert_eq!(hook_timeout_for("claude", Profile::Host, true, v), None);
+        assert_eq!(hook_timeout_for("claude", Profile::Box, false, v), None);
+        assert_eq!(hook_timeout_for("claude", Profile::Box, true, v), None);
+        assert_eq!(hook_timeout_for("codex", Profile::Host, false, v), None);
+        assert_eq!(hook_timeout_for("gemini", Profile::Host, false, v), None);
+        assert_eq!(
+            hook_timeout_for(
+                "claude",
+                Profile::Host,
+                false,
+                Some(std::ffi::OsStr::new("30"))
+            ),
+            None
+        );
+        assert_eq!(hook_timeout_for("claude", Profile::Host, false, None), None);
     }
 
     /// Locked mode never waits: the managed hook does not read the
