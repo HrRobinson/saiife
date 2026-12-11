@@ -75,7 +75,7 @@ pub const RULES_REASONS: &[&str] = &[
 
 const MAX_SAFE: u64 = (1 << 53) - 1;
 
-fn push_len8(v: &mut Vec<u8>, field: &[u8], what: &str) -> Result<(), WireError> {
+pub(crate) fn push_len8(v: &mut Vec<u8>, field: &[u8], what: &str) -> Result<(), WireError> {
     let n = u8::try_from(field.len())
         .map_err(|_| WireError::Malformed(format!("{what} is longer than 255 bytes")))?;
     v.push(n);

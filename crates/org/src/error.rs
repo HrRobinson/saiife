@@ -20,8 +20,11 @@
 //!   app credential is `Touch(NotVerified)`: no verified evidence).
 //! - `Expired`: past `valid_until` at verification, a stale head
 //!   (`lookup::fresh`), or a recovery that can never activate.
-//! - `NotYetValid`: reserved (rule `org_not_yet_valid`); nothing in this
-//!   crate returns it today.
+//! - `NotYetValid`: `Head::pin` of a statement whose `valid_from` is more
+//!   than `MAX_SKEW` ahead (rule `org_not_yet_valid`).
+//! - `PinMismatch`: `Head::pin` with a typed fingerprint that is not
+//!   `pin::fingerprint` of the statement, or a genesis whose hash is not the
+//!   org id (rule `org_pin_mismatch`). A local refusal.
 
 use saiife_touch::TouchError;
 use std::fmt;
@@ -35,8 +38,10 @@ pub enum OrgError {
     HubRp,
     Kind,
     Expired,
-    /// Reserved: nothing in this crate returns it today.
+    /// `valid_from` more than `MAX_SKEW` ahead (`Head::pin`).
     NotYetValid,
+    /// The typed pin fingerprint is not the statement's (`Head::pin`).
+    PinMismatch,
     Malformed,
     Touch(TouchError),
 }
@@ -52,6 +57,7 @@ impl OrgError {
             Self::Kind => "org_kind",
             Self::Expired => "org_roster_stale",
             Self::NotYetValid => "org_not_yet_valid",
+            Self::PinMismatch => "org_pin_mismatch",
             Self::Malformed => "org_malformed",
             Self::Touch(_) => "org_touch",
         }

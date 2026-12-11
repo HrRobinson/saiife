@@ -43,6 +43,36 @@ pub fn run(
     ExitCode::SUCCESS
 }
 
+/// `saiife packs --json`: the built-in catalog only (no user packs), sorted
+/// by id; `rules` are the ids of the rules that have one.
+pub fn run_json(builtin: &[Pack]) -> ExitCode {
+    out!("{}", render_json(builtin));
+    ExitCode::SUCCESS
+}
+
+pub fn render_json(builtin: &[Pack]) -> String {
+    let mut packs: Vec<&Pack> = builtin.iter().collect();
+    packs.sort_by(|a, b| a.id.cmp(&b.id));
+    let items: Vec<serde_json::Value> = packs
+        .iter()
+        .map(|p| {
+            let rules: Vec<&str> = p
+                .allow
+                .iter()
+                .chain(&p.deny)
+                .filter_map(|r| r.id.as_deref())
+                .collect();
+            serde_json::json!({
+                "id": p.id,
+                "default_on": p.default_on,
+                "rules": rules,
+                "summary": p.description,
+            })
+        })
+        .collect();
+    format!("{}\n", serde_json::json!({ "packs": items }))
+}
+
 pub fn render(builtin: &[Pack], project: &[String], cli_packs: &[String]) -> String {
     let row = |id: &str, def: &str, here: &str, rules: &str, summary: &str| {
         format!("{id:<18} {def:<7} {here:<4} {rules:>5}  {summary}\n")

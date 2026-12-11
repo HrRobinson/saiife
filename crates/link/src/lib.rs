@@ -59,6 +59,9 @@ pub struct HubOpts {
     /// How often the daemon is asked for hub claims and a release to send
     /// (`workspace.hub.outbox`) while the hub link is up.
     pub outbox_poll: std::time::Duration,
+    /// The longest one `workspace.hub.rules` call may take before the link
+    /// moves on to the next account-rules message.
+    pub rules_call_timeout: std::time::Duration,
 }
 
 /// A token-bucket rate: `per_sec` a second, bursts of `burst`.

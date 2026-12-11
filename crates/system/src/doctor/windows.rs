@@ -10,10 +10,11 @@
 //! [`Host`]: crate::host::Host
 
 use super::common::{
-    agent_label, allow_server_warnings, claude_installed, cloud_sts, config_valid, cosign_asker,
-    cosign_listen, cosign_rejudge, entry_fingerprint, fmt_version, forwarding_detail, health_check,
-    hooks_no_verdict, hooks_rejudge_denied, install_record, mcp_restrictions, parse_agent_version,
-    proxy_check, DaemonStatus, EnvLayer, CLAUDE_MIN, NOT_INSTALLED,
+    account_rules_stale, agent_label, allow_server_warnings, claude_installed, cloud_sts,
+    config_valid, cosign_asker, cosign_listen, cosign_rejudge, entry_fingerprint, fmt_version,
+    forwarding_detail, health_check, hooks_no_verdict, hooks_rejudge_denied, install_record,
+    mcp_restrictions, parse_agent_version, proxy_check, DaemonStatus, EnvLayer, CLAUDE_MIN,
+    NOT_INSTALLED,
 };
 use super::report::{Check, Status};
 use super::Ctx;
@@ -259,6 +260,7 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     if let Ok(p) = &ctx.config {
         out.extend(cloud_sts(&p.config));
     }
+    out.push(account_rules_stale(ctx));
     if let Some(i) = &ctx.installed {
         out.push(vault_key(ctx, i));
     }

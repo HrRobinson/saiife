@@ -62,6 +62,73 @@ pub struct SystemConfig {
     /// `[[scope]] env`. Only `config.toml` may define them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub environments: BTreeMap<String, EnvironmentCfg>,
+    /// `[account_rules]`: the pinned rule chain. Only
+    /// `config.toml` may set it; left out of the hash while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_rules: Option<AccountRulesCfg>,
+    /// The applied account layer (`account-rules/current.json`), filled by
+    /// the loader (never a config key; the hash covers it through the
+    /// effective policy's `"account"`).
+    #[serde(skip)]
+    pub account: Option<AccountApplied>,
+}
+
+/// `[account_rules]`: the account rule chain this machine follows.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountRulesCfg {
+    /// `sha256:<64 hex>`: the chain id.
+    pub chain: String,
+    /// `sha256:<64 hex>`: the pinned head.
+    pub head: String,
+    /// Absent: `local` when `locked = true`, else `signed` (set by the
+    /// loader).
+    #[serde(default)]
+    pub loosen: Loosen,
+}
+
+impl AccountRulesCfg {
+    /// `chain` and `head` are `sha256:` + 64 lowercase hex.
+    pub fn validate(&self) -> Result<(), String> {
+        for (key, v) in [("chain", &self.chain), ("head", &self.head)] {
+            if !is_sha256_ref(v) {
+                return Err(format!(
+                    "[account_rules] {key} {v:?} is not sha256:<64 lowercase hex>"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `sha256:` + 64 lowercase hex.
+pub fn is_sha256_ref(v: &str) -> bool {
+    v.strip_prefix("sha256:").is_some_and(|h| {
+        h.len() == 64
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// How loosening items of a new statement are applied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Loosen {
+    #[default]
+    Signed,
+    Local,
+    Never,
+}
+
+/// The account layer the loader merged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountApplied {
+    pub chain: String,
+    pub seq: u64,
+    /// [`crate::account::bundle_sha256`] of the canonical bundle.
+    pub sha256: String,
+    /// The account-origin `[guard] ask` entries merged.
+    pub ask: Vec<String>,
 }
 
 /// Service names a config may not use (plan 14 decision 11): they are

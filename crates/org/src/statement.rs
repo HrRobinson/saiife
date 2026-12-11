@@ -153,6 +153,11 @@ impl Statement {
     }
 
     /// The six-digit code both screens show (`Malformed` as `preimage`).
+    ///
+    /// UX only; it never carries trust: an attacker who sees the statement
+    /// first can grind it in under a second. Trust comes from
+    /// `pin::fingerprint`, read from the admin's own CLI or app, never from
+    /// the Workspace or any page the hub serves.
     pub fn short_code(&self) -> Result<String, OrgError> {
         Ok(saiife_touch::short_code(&self.challenge()?))
     }

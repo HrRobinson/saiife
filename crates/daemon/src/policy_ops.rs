@@ -155,6 +155,11 @@ async fn reload(ctx: &Arc<Ctx>, peer: &PeerCred, id: u64) -> Value {
     match crate::start::reload(ctx).await {
         Ok(()) => {
             m.insert("result".into(), "loaded".into());
+            // `[account_rules]` may have changed: the account rules follow.
+            if let Err(why) = ctx.account_rules.open(ctx).await {
+                eprintln!("saiife: warning: account rules: {why}");
+                m.insert("account_rules".into(), why.into());
+            }
         }
         Err(reason) => {
             m.insert("result".into(), "rejected".into());

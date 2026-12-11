@@ -19,7 +19,8 @@ use saiife_audit::{DecisionKind, Record};
 use saiife_ipc::msg::{
     err, err_with, ok, ErrorCode, Request, LINK_OPS, OP_HELLO, OP_WORKSPACE_FRAME,
     OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_EVENTS, OP_WORKSPACE_HUB_OUTBOX,
-    OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE,
+    OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_HUB_RULES, OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN,
+    OP_WORKSPACE_WAKE,
 };
 use saiife_ipc::peer::comm;
 use saiife_wire::device::DeviceState;
@@ -131,7 +132,7 @@ const HUB_NONCE: std::ops::RangeInclusive<usize> = 16..=64;
 
 /// `link.sock`: `hello`, `workspace.hello`, `workspace.pair.finish`,
 /// `workspace.frame`, `workspace.sign`, `workspace.wake`, `workspace.hub.outbox`,
-/// `workspace.hub.released` and `workspace.hub.events`. Any other op is
+/// `workspace.hub.released`, `workspace.hub.events` and `workspace.hub.rules`. Any other op is
 /// `unknown_op`, with nothing read and nothing recorded.
 pub async fn dispatch_link(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     if !LINK_OPS.contains(&req.op.as_str()) {
@@ -147,6 +148,7 @@ pub async fn dispatch_link(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         OP_WORKSPACE_HUB_OUTBOX => hub_outbox(ctx, conn, req).await,
         OP_WORKSPACE_HUB_RELEASED => hub_released(ctx, conn, req).await,
         OP_WORKSPACE_HUB_EVENTS => hub_events(ctx, conn, req).await,
+        OP_WORKSPACE_HUB_RULES => hub_rules(ctx, conn, req).await,
         _ => unknown(&req),
     }
 }
@@ -1316,7 +1318,11 @@ async fn may_send_activity(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// peer gets the claims of offers its own user began. `events` is the
 /// pending activity batch (`{id, msg}`, `msg` the whole signed `events`
 /// text), only for a peer that [`may_send_activity`]; null otherwise or
-/// with no batch. Never recorded (the accept and the release request are).
+/// with no batch. `rules` is the account rules' `[{id, msg}]`, for a peer
+/// that [`may_send_activity`] only, empty otherwise (a
+/// `rules_want`, a `rules_ack` signed under `RULES_ACK_DOMAIN` over `nonce`,
+/// and the CLI's requests only for an admin's link). Never recorded (the
+/// accept and the release request are).
 async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
     if ctx.workspace.locked() {
@@ -1384,11 +1390,30 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         },
         None => Value::Null,
     };
+    // Account rules: the want, the ack signed over this nonce, the
+    // CLI's requests.
+    let sign = |msg: &[u8]| ctx.workspace.sign(SignPurpose::RulesAck, msg).ok();
+    // Only the link of a paired device's owner, as the activity batch: an
+    // approver or another admin can neither read the CLI's requests nor
+    // see (and so answer away) the ack.
+    // The CLI's requests (and so their answers) only over an admin's link:
+    // a non-admin device owner could otherwise forge the drafts, the
+    // submit result or the probe the admin is shown.
+    let rules = if may_send_activity(ctx, conn).await {
+        let requests = ctx.peer_is_admin(&conn.peer).await;
+        let Some(rules) = ctx.account_rules.outbox(&nonce, &mid, &sign, requests) else {
+            return locked().answer(id);
+        };
+        rules
+    } else {
+        Vec::new()
+    };
     let mut m = Map::new();
     m.insert("claims".into(), Value::Array(claims));
     m.insert("release".into(), release);
     m.insert("release_id".into(), release_id);
     m.insert("events".into(), events);
+    m.insert("rules".into(), Value::Array(rules));
     ok(id, m)
 }
 
@@ -1460,6 +1485,38 @@ async fn hub_events(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     ok(req.id, Map::new())
 }
 
+/// `workspace.hub.rules {msg}` -> `{}`: a hub text of the account-rules
+/// family (`saiife_wire::rules::RULES_TYPES`), as the link got it (a long
+/// `rules` page in consecutive chunks). Only a peer that
+/// [`may_send_activity`] (else `forbidden`, nothing changes); a text that is
+/// not exactly a contract shape is `bad_request` and nothing happens. Account rules that are off (and no
+/// CLI request waiting) ignore it, still `{}`. It answers a waiting CLI
+/// request only over an admin's link (the only link that got the request).
+async fn hub_rules(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
+    if let Some(k) = req.args.keys().find(|k| k.as_str() != "msg") {
+        return bad(format!("workspace.hub.rules does not take {k:?}")).answer(req.id);
+    }
+    let Some(text) = req.args.get("msg").and_then(Value::as_str) else {
+        return bad("msg is the hub's text").answer(req.id);
+    };
+    // As `workspace.hub.events`: only the owner of a paired device. An
+    // approver or another admin could otherwise clear or replace the ack,
+    // spend statements or answer the CLI's requests (fail closed).
+    if !may_send_activity(ctx, conn).await {
+        return forbidden(
+            "no_active_device",
+            "only the link of a paired device's owner passes the hub's account-rules messages",
+        )
+        .answer(req.id);
+    }
+    let Some(m) = saiife_wire::rules::parse_hub_rules(text) else {
+        return bad("msg is not an account-rules message of the contract").answer(req.id);
+    };
+    let admin = ctx.peer_is_admin(&conn.peer).await;
+    ctx.account_rules.hub(ctx, m, admin).await;
+    ok(req.id, Map::new())
+}
+
 /// `workspace.hub.released {release}` -> `{}`: the hub confirmed the
 /// release whose `release_id` the outbox gave. Counts only from the uid of
 /// the admin who asked for it and only with that release's id (else
@@ -1495,8 +1552,8 @@ async fn sign_inner(
     if let Some(k) = args.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return Err(bad(format!("workspace.sign does not take {k:?}")));
     }
-    // Claims, releases and activity batches are signed only by
-    // `workspace.hub.outbox`.
+    // Claims, releases, activity batches and account-rules acks are signed
+    // only by `workspace.hub.outbox`.
     let purpose = match args.get("purpose").and_then(Value::as_str) {
         Some("seal") => SignPurpose::Seal,
         Some("hub_hello") => SignPurpose::HubHello,
@@ -1522,9 +1579,10 @@ async fn sign_inner(
     };
     let mut m = Map::new();
     let msg = match purpose {
-        SignPurpose::HubClaim | SignPurpose::HubRelease | SignPurpose::HubEvents => {
-            return Err(bad("purpose is \"seal\" or \"hub_hello\""))
-        }
+        SignPurpose::HubClaim
+        | SignPurpose::HubRelease
+        | SignPurpose::HubEvents
+        | SignPurpose::RulesAck => return Err(bad("purpose is \"seal\" or \"hub_hello\"")),
         SignPurpose::HubHello => {
             if device_id.is_some() || pair_id.is_some() {
                 return Err(bad("a hub hello takes no device_id or pair_id"));

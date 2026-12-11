@@ -1,5 +1,6 @@
-//! Strict loading of user packs (`user.*`): any broken rule fails the whole
-//! load (a user pack is a never-rule; dropping one silently would loosen it).
+//! Strict loading of user packs (`user.*`) and account packs (`acct.*`):
+//! any broken rule fails the whole load (a user pack is a never-rule;
+//! dropping one silently would loosen it).
 
 use std::fmt;
 use std::path::{Component, Path};
@@ -17,11 +18,25 @@ use crate::profile::Profile;
 use crate::{AllowTrace, Decision};
 
 pub const USER_PREFIX: &str = "user.";
+/// Account packs: from the signed account bundle, loaded
+/// like user packs. A local pack file cannot claim this prefix
+/// (`saiife-policy` reads only `user.*` there).
+pub const ACCT_PREFIX: &str = "acct.";
+/// User and account rules together.
 pub const MAX_USER_RULES: usize = 128;
 
 /// `user.` plus 1 to 48 of `[a-z0-9-]`, not starting with `-`.
 pub fn valid_user_pack_id(id: &str) -> bool {
-    let Some(rest) = id.strip_prefix(USER_PREFIX) else {
+    valid_prefixed_id(id, USER_PREFIX)
+}
+
+/// `acct.` plus 1 to 48 of `[a-z0-9-]`, not starting with `-`.
+pub fn valid_acct_pack_id(id: &str) -> bool {
+    valid_prefixed_id(id, ACCT_PREFIX)
+}
+
+fn valid_prefixed_id(id: &str, prefix: &str) -> bool {
+    let Some(rest) = id.strip_prefix(prefix) else {
         return false;
     };
     (1..=48).contains(&rest.len())
@@ -90,11 +105,11 @@ pub fn load_user_packs(
         }
         let pack = loaded.map_err(|e| err(s.source, e.to_string()))?;
         let id = raw.pack.id.as_ref();
-        if !valid_user_pack_id(id) {
+        if !valid_user_pack_id(id) && !valid_acct_pack_id(id) {
             return Err(err(
                 s.source,
                 format!(
-                    "invalid pack id {id:?}: use `user.` plus 1 to 48 of a-z, 0-9 or `-` (not first)"
+                    "invalid pack id {id:?}: use `user.` (or `acct.` for account rules) plus 1 to 48 of a-z, 0-9 or `-` (not first)"
                 ),
             ));
         }
@@ -589,6 +604,26 @@ mod tests {
         // The profile is part of the key.
         let _ = load_user_packs_cached(&s2, PathStyle::Posix, Profile::Box);
         assert_eq!(compiled_packs(), before + 3);
+    }
+
+    #[test]
+    fn acct_pack_ids_compile() {
+        let text = A.replace("user.a", "acct.a");
+        let srcs = [UserSrc {
+            source: "account-rules/current.json#acct.a",
+            text: &text,
+        }];
+        let packs = ids(load_user_packs(&srcs, PathStyle::Posix, Profile::Host));
+        assert_eq!(packs, ["acct.a"]);
+        for bad in ["acct.", "acct.-a", "other.a", "acct.A"] {
+            let e = load_err(&A.replace("user.a", bad));
+            assert!(
+                e.contains("invalid pack id") && e.contains("`user.`") && e.contains("`acct.`"),
+                "{bad}: {e}"
+            );
+        }
+        // The user rule itself is unchanged.
+        assert!(!valid_user_pack_id("acct.a"));
     }
 
     #[test]

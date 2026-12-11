@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod account;
 pub mod blind;
 pub mod capability;
 pub mod decide;
@@ -36,7 +37,8 @@ pub use environment::{
     applied_for, env_for, env_hashes, EnvGuard, EnvironmentCfg, ServiceOverride,
 };
 pub use load::{
-    check_guard_ask, load_system, load_system_with, split_ask, LoadedPolicy, PolicyError,
+    check_guard_ask, current_text, load_system, load_system_full, load_system_with, read_current,
+    split_ask, AccountSrc, LoadedPolicy, PolicyError, ACCOUNT_RULES_DIR, CURRENT_FILE,
 };
 pub use mcp::{decide_tool, tool_kind, valid_server_name, McpServerCfg, Sandbox};
 pub use project::{merge_project, parse_project, Merged, Mode, ProjectOverlay, ServiceOverlay};
@@ -47,10 +49,10 @@ pub use service::{
     AZURE_AUTHORITIES,
 };
 pub use system::{
-    facility_code, valid_address, AdminCfg, ApprovalCfg, AuditCfg, CommandCfg, DaemonCfg,
-    DoctorCfg, Event, Example, Expect, Fail, ForwardCfg, Fsync, GatewayCfg, GuardCfg, HttpsFormat,
-    McpCfg, NotifyCfg, SameUser, Scope, SmtpCfg, SyslogFormat, SystemConfig, TargetCfg, WebhookCfg,
-    WorkspaceCfg, RESERVED_SERVICES,
+    facility_code, valid_address, AccountApplied, AccountRulesCfg, AdminCfg, ApprovalCfg, AuditCfg,
+    CommandCfg, DaemonCfg, DoctorCfg, Event, Example, Expect, Fail, ForwardCfg, Fsync, GatewayCfg,
+    GuardCfg, HttpsFormat, Loosen, McpCfg, NotifyCfg, SameUser, Scope, SmtpCfg, SyslogFormat,
+    SystemConfig, TargetCfg, WebhookCfg, WorkspaceCfg, RESERVED_SERVICES,
 };
 pub use userpacks::{UserPackFile, USER_PACKS_DIR};
 #[cfg(windows)]

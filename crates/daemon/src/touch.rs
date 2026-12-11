@@ -62,6 +62,10 @@ pub enum IssueKey {
     McpPin(u32),
     /// A personal-mode Workspace pairing approved by a local key, per uid.
     Pair(u32),
+    /// A local accept of an account rules version's loosening items
+    /// (`account_rules.accept.begin`): the target seq and the admin's uid
+    /// (two admins' accepts do not replace each other).
+    RulesLoosen(u64, u32),
 }
 
 /// One live challenge.

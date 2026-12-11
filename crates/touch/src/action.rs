@@ -47,6 +47,9 @@ pub enum TouchClass {
     /// decision 2026-12-04). Only the remote paths use it: a local
     /// `saiife approvals approve` of the same request needs no touch.
     Ask,
+    /// Account rules: accept the pending loosening items of an account
+    /// rule set on this machine. Local only; never signable by the app.
+    RulesLoosen,
 }
 
 impl TouchClass {
@@ -69,6 +72,7 @@ impl TouchClass {
             Self::BlindName => "blind:name",
             Self::BlindShow => "blind:show",
             Self::Ask => "ask",
+            Self::RulesLoosen => "rules_loosen",
         }
     }
 
@@ -91,6 +95,7 @@ impl TouchClass {
             "blind:name" => Self::BlindName,
             "blind:show" => Self::BlindShow,
             "ask" => Self::Ask,
+            "rules_loosen" => Self::RulesLoosen,
             _ => return None,
         })
     }
@@ -275,7 +280,7 @@ mod tests {
         }
     }
 
-    const ALL: [TouchClass; 16] = [
+    const ALL: [TouchClass; 17] = [
         TouchClass::Land,
         TouchClass::PushProtected,
         TouchClass::Deploy,
@@ -292,6 +297,7 @@ mod tests {
         TouchClass::BlindName,
         TouchClass::BlindShow,
         TouchClass::Ask,
+        TouchClass::RulesLoosen,
     ];
 
     #[test]
@@ -482,19 +488,21 @@ mod tests {
                 C::BlindName => 14,
                 C::BlindShow => 15,
                 C::Ask => 16,
+                C::RulesLoosen => 17,
             };
             seen.insert(i);
             assert!(crate::showable::showable_name(c.name()), "{}", c.name());
         }
-        assert_eq!(seen.len(), 17, "a class is missing from the list");
+        assert_eq!(seen.len(), 18, "a class is missing from the list");
     }
 
     #[test]
     fn needs_uv_table() {
         let want = [
             true, false, true, true, false, true, true, true, true, true, true, true, true, true,
-            true,
+            true, true, true,
         ];
+        assert_eq!(want.len(), ALL.len());
         for (c, w) in ALL.iter().zip(want) {
             assert_eq!(c.needs_uv(), w, "{}", c.name());
         }
