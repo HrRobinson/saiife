@@ -785,8 +785,14 @@ impl CursorGuard {
         remove_if_there(marker);
     }
 
-    fn read(&self, path: &Path) -> Result<Option<Cursor>, String> {
+    /// The cursor at `path`. With a `marker` (a `hub` target) that is
+    /// missing, `None`: no hub worker wrote that cursor, so it is never
+    /// resumed, even when [`Self::forget`] could not delete it.
+    fn read(&self, path: &Path, marker: Option<&Path>) -> Result<Option<Cursor>, String> {
         let _g = lock(&self.lock);
+        if marker.is_some_and(|m| !m.exists()) {
+            return Ok(None);
+        }
         read_cursor(path)
     }
 }
@@ -883,9 +889,10 @@ impl Worker {
 
     async fn run(mut self) {
         let p = self.cursor_path.clone();
+        let m = self.marker.clone();
         let guard = Arc::clone(&self.guard);
         let start_at_end = self.transport.start_at_end();
-        let mut cursor = match blocking(move || guard.read(&p)).await {
+        let mut cursor = match blocking(move || guard.read(&p, m.as_deref())).await {
             Ok(Ok(c)) => c,
             Ok(Err(e)) | Err(e) if start_at_end => {
                 // No history to a target that must not get any.
@@ -1155,8 +1162,11 @@ impl Forwarders {
     /// Make the running workers match `targets` (start and reload): a
     /// target that is gone or changed is stopped, and waited for, before a
     /// new or changed one starts from its cursor. A changed target keeps
-    /// its cursor. A `hub` target that is gone loses its cursor and marker,
-    /// and so does every marked name that is not a configured `hub` target
+    /// its cursor, except that a `hub` target with no marker starts with no
+    /// cursor: one that was another type (retyped now, or while the daemon
+    /// was stopped) never resumes that type's cursor, so it starts at the
+    /// end. A `hub` target that is gone loses its cursor and marker, and so
+    /// does every marked name that is not a configured `hub` target
     /// (removed while the daemon was stopped). Does nothing before
     /// [`Self::configure`].
     pub async fn apply(&self, targets: &BTreeMap<String, ForwardCfg>) {
@@ -1201,6 +1211,20 @@ impl Forwarders {
             hub_marked(&setup.state_dir)
                 .into_iter()
                 .filter(|n| !running.contains_key(n) && !targets.get(n).is_some_and(is_hub)),
+        );
+        // A `hub` target about to start (a changed one is stopped by now)
+        // resumes only a cursor that a hub worker wrote, i.e. one with its
+        // marker. If the delete fails, the worker still ignores the cursor
+        // (see `CursorGuard::read`).
+        forget.extend(
+            targets
+                .iter()
+                .filter(|(n, c)| {
+                    is_hub(c)
+                        && !running.contains_key(*n)
+                        && !hub_marker_path(&setup.state_dir, n).exists()
+                })
+                .map(|(n, _)| n.clone()),
         );
         for n in &forget {
             let (p, m) = (
@@ -2107,11 +2131,26 @@ mod tests {
         assert!(g.write(old, &p, &hashed("x", 1), None).unwrap());
         // The replacement starts: the old worker's late write is void.
         let new = g.next_gen();
-        assert_eq!(g.read(&p).unwrap(), Some(hashed("x", 1)));
+        assert_eq!(g.read(&p, None).unwrap(), Some(hashed("x", 1)));
         assert!(!g.write(old, &p, &hashed("x", 9), None).unwrap());
-        assert_eq!(g.read(&p).unwrap(), Some(hashed("x", 1)));
+        assert_eq!(g.read(&p, None).unwrap(), Some(hashed("x", 1)));
         assert!(g.write(new, &p, &hashed("x", 2), None).unwrap());
-        assert_eq!(g.read(&p).unwrap(), Some(hashed("x", 2)));
+        assert_eq!(g.read(&p, None).unwrap(), Some(hashed("x", 2)));
+    }
+
+    #[test]
+    fn a_hub_cursor_is_read_only_with_its_marker() {
+        // The cursor a failed delete left behind is still never resumed.
+        let d = tempfile::tempdir().unwrap();
+        let (p, m) = (cursor_path(d.path(), "a"), hub_marker_path(d.path(), "a"));
+        write_cursor(&p, &hashed("x", 1)).unwrap();
+        let g = CursorGuard::default();
+        assert_eq!(g.read(&p, Some(&m)).unwrap(), None);
+        assert_eq!(g.read(&p, None).unwrap(), Some(hashed("x", 1)));
+        let gen = g.next_gen();
+        assert!(g.write(gen, &p, &hashed("x", 2), Some(&m)).unwrap());
+        assert!(m.exists());
+        assert_eq!(g.read(&p, Some(&m)).unwrap(), Some(hashed("x", 2)));
     }
 
     #[test]
@@ -2634,6 +2673,84 @@ mod tests {
         append_line(&h, 7);
         until("line 7 forwarded", || !t.got().is_empty()).await;
         assert_eq!(seqs(&t.got()), [7]);
+        fw.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn an_http_target_turned_hub_starts_at_the_end() {
+        let h = H::bare();
+        month(&h, "2000-01.jsonl", 1..=1);
+        // A non-hub target that confirms line 1, then fails every send.
+        let flaky = FlakyTransport::new(0);
+        let t = MemoryTransport::new((500, 1 << 20));
+        let make: MakeTransport = {
+            let (flaky, t) = (flaky.clone(), t.clone());
+            Arc::new(move |_, cfg| {
+                Ok(match cfg {
+                    ForwardCfg::Hub { .. } => Box::new(EndTransport(t.clone())),
+                    _ => Box::new(flaky.clone()) as Box<dyn Transport>,
+                })
+            })
+        };
+        let fw = h.forwarders(make);
+        fw.apply(&one("a")).await;
+        until("cursor at 1", || h.cursor("a") == Some(1)).await;
+        flaky.down.store(true, Ordering::SeqCst);
+        append_line(&h, 2);
+        append_line(&h, 3);
+        let tries = flaky.attempts.load(Ordering::SeqCst);
+        until("a failed send", || {
+            flaky.attempts.load(Ordering::SeqCst) > tries
+        })
+        .await;
+        assert_eq!(h.cursor("a"), Some(1));
+        assert!(!hub_marker_path(&h.state, "a").exists());
+        // Retyped to hub: lines 2..=3 are history and never sent.
+        fw.apply(&hub("a")).await;
+        until("cursor at the end", || h.cursor("a") == Some(3)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(t.got().is_empty(), "{:?}", seqs(&t.got()));
+        assert!(hub_marker_path(&h.state, "a").exists());
+        append_line(&h, 4);
+        until("line 4 forwarded", || !t.got().is_empty()).await;
+        assert_eq!(seqs(&t.got()), [4]);
+        fw.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_cursor_without_marker_is_dropped_for_a_hub_target() {
+        let h = H::bare();
+        month(&h, "2000-01.jsonl", 1..=3);
+        // Left by a non-hub target retyped to hub while the daemon was
+        // stopped: a cursor and no marker.
+        write_cursor(&cursor_path(&h.state, "a"), &at(1)).unwrap();
+        let t = MemoryTransport::new((500, 1 << 20));
+        let fw = h.forwarders(make_with(EndTransport(t.clone())));
+        fw.apply(&hub("a")).await;
+        until("cursor at the end", || h.cursor("a") == Some(3)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(t.got().is_empty(), "{:?}", seqs(&t.got()));
+        assert!(hub_marker_path(&h.state, "a").exists());
+        append_line(&h, 4);
+        until("line 4 forwarded", || !t.got().is_empty()).await;
+        assert_eq!(seqs(&t.got()), [4]);
+        fw.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_marked_hub_cursor_still_resumes() {
+        let h = H::bare();
+        month(&h, "2000-01.jsonl", 1..=3);
+        let (p, m) = (cursor_path(&h.state, "a"), hub_marker_path(&h.state, "a"));
+        write_cursor(&p, &at(1)).unwrap();
+        std::fs::write(&m, "").unwrap();
+        let t = MemoryTransport::new((500, 1 << 20));
+        let fw = h.forwarders(make_with(EndTransport(t.clone())));
+        fw.apply(&hub("a")).await;
+        until("forwarded", || t.got().len() == 2).await;
+        assert_eq!(seqs(&t.got()), [2, 3]);
+        until("cursor", || h.cursor("a") == Some(3)).await;
+        assert!(m.exists());
         fw.stop_all().await;
     }
 
