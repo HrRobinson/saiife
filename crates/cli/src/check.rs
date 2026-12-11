@@ -156,7 +156,16 @@ pub fn run(
             let audit = audit;
             let park_config =
                 system_config.map_or_else(crate::broker::system_config, Path::to_path_buf);
-            let park = |c: &crate::dev_park::Call| crate::dev_park::park(c, &park_config);
+            // How long a new request is watched for a decision: only the
+            // Claude Code entry sets the hook's timeout in front of the
+            // command (`SAIIFE_HOOK_TIMEOUT`); another agent's hook keeps
+            // its 10 s timeout, so it never waits.
+            let wait = if agent == "claude" {
+                crate::dev_park::wait_from_env(std::env::var_os("SAIIFE_HOOK_TIMEOUT").as_deref())
+            } else {
+                None
+            };
+            let park = |c: &crate::dev_park::Call| crate::dev_park::park(c, &park_config, wait);
             // Built inside `decide`'s unwind guard: a panic while reading
             // the project config, building the engine or hashing the policy
             // fails open too.
@@ -777,9 +786,20 @@ fn asked(
             audit.write(command, DecisionKind::Deny, rule, Some(TOO_MANY_PENDING));
             deny_out(hook_exit, TOO_MANY_PENDING)
         }
+        Ok(Parked::Ended(n, state)) => {
+            let reason = format!("request #{n} {state}");
+            audit.write(command, DecisionKind::Deny, rule, Some(&reason));
+            deny_out(hook_exit, &ended_text(n, &state))
+        }
         Err(why) if why.is_empty() => plain("not parked"),
         Err(why) => plain(&format!("not parked: {why}")),
     }
+}
+
+/// What the agent is told when its request ended (`state`: rejected,
+/// expired, ...) while the hook waited.
+fn ended_text(n: u64, state: &str) -> String {
+    format!("Request #{n} was {state}. It was not run.")
 }
 
 /// Everything about this hook call except the decision, so each exit path
@@ -1468,6 +1488,60 @@ reason = "drops the thing"
         let (code, recs, _) = run_asked("zz asked", park_hit(), Ok(Parked::TooMany));
         assert_eq!(code, ExitCode::from(2));
         assert_eq!(recs[0].decision, DecisionKind::Deny);
+    }
+
+    /// A request that ended while the hook waited (rejected, expired, ...):
+    /// a plain deny that names it, never an allow.
+    #[test]
+    fn ended_request_is_a_plain_deny_naming_it() {
+        use crate::dev_park::Parked;
+        for s in ["rejected", "expired", "send_failed", "weird"] {
+            let (code, recs, calls) =
+                run_asked("zz asked", park_hit(), Ok(Parked::Ended(9, s.into())));
+            assert_eq!((code, calls), (ExitCode::from(2), 1), "{s}");
+            assert_eq!(recs[0].decision, DecisionKind::Deny, "{s}");
+            assert_eq!(
+                recs[0].reason.as_deref(),
+                Some(format!("request #9 {s}").as_str())
+            );
+        }
+        assert_eq!(
+            ended_text(9, "rejected"),
+            "Request #9 was rejected. It was not run."
+        );
+    }
+
+    /// A grant after a wait is the same `approved` record and allow.
+    #[test]
+    fn granted_after_wait_is_recorded_approved() {
+        use crate::dev_park::Parked;
+        let (code, recs, calls) = run_asked("zz asked", park_hit(), Ok(Parked::Granted(12)));
+        assert_eq!((code, calls), (ExitCode::SUCCESS, 1));
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].decision, DecisionKind::Approved);
+        assert_eq!(recs[0].reason.as_deref(), Some("approved: request #12"));
+    }
+
+    /// Locked mode never waits: the managed hook does not read the
+    /// variable (and does not use the developer park at all).
+    #[test]
+    fn managed_hook_ignores_the_variable() {
+        let managed = include_str!("check_managed.rs");
+        for word in [
+            "SAIIFE_HOOK_TIMEOUT",
+            "wait_from_env",
+            "dev_park",
+            "OP_APPROVAL_SHOW",
+        ] {
+            assert!(!managed.contains(word), "{word}");
+        }
+        // Only the developer path reads it, through `wait_from_env`.
+        let here = include_str!("check.rs");
+        assert_eq!(
+            here.matches(concat!("var_os(\"SAIIFE_HOOK", "_TIMEOUT\")"))
+                .count(),
+            1
+        );
     }
 
     /// No broker, a broker error, a crash, masked or cut input: the plain

@@ -1531,6 +1531,11 @@ impl World {
     /// One `saiife check --managed` call for a Bash `command` in the
     /// project, as the requester.
     fn hook(&self, command: &str) -> Output {
+        self.hook_env(command, &[])
+    }
+
+    /// [`World::hook`] with extra environment variables.
+    fn hook_env(&self, command: &str, extra: &[(&str, &str)]) -> Output {
         let payload = json!({
             "session_id": "s-cmd",
             "cwd": self.path().join("project"),
@@ -1548,6 +1553,7 @@ impl World {
             .env("SAIIFE_AUDIT_DIR", self.path().join("audit"))
             .env(DEADLINE_SCALE, SCALE)
             .current_dir(self.path().join("project"))
+            .envs(extra.iter().copied())
             .args(["check", "--managed", "--agent", "claude", "--system-config"])
             .arg(self.path().join("etc/config.toml"))
             .stdin(Stdio::piped())
@@ -2389,6 +2395,30 @@ fn lockdown_notifies() {
     let evs = w.events(Lockdown);
     assert_eq!(evs.len(), 2, "{evs:?}");
     assert!(evs[1].summary.contains("off"));
+}
+
+/// Locked mode never waits for a decision: `SAIIFE_HOOK_TIMEOUT` (the
+/// personal Claude Code entry's prefix) changes nothing for the managed
+/// hook. One request, left pending, and the plain needs-approval deny.
+#[test]
+fn managed_hook_ignores_the_variable() {
+    let pack = "[pack]\nid = \"user.t\"\ntriggers = [\"deploy-prod\"]\n[[deny]]\nid = \"l3-1\"\npattern = '^deploy-prod\\b'\n\
+                reason = \"Never run deploy-prod\"\nask = true\n";
+    let turn = HOOK_TURNS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut w = world_packed("", None, &ask_tail(""), Mode::Locked, Some(pack));
+    w._hook_turn = Some(turn);
+    let t0 = std::time::Instant::now();
+    let o = w.hook_env("deploy-prod --now", &[("SAIIFE_HOOK_TIMEOUT", "150")]);
+    let took = t0.elapsed();
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    let id = needs_approval_id(&o);
+    // A wait would have taken 120 s; the scaled hook deadlines are far less.
+    assert!(took < Duration::from_secs(60), "{took:?}");
+    assert_eq!(w.requests().len(), 1);
+    let r = w.ctx.approvals.as_ref().unwrap().get(id).unwrap();
+    assert_eq!(r.state, State::Pending);
+    let last = w.guard_records().pop().unwrap();
+    assert_eq!(last["decision"], "ask", "{last}");
 }
 
 /// A user-pack rule with `ask = true` on a locked host with approvers (plan

@@ -81,6 +81,41 @@ fn hook_from_an_older_saiife_is_reported_and_init_updates_it() {
     old_matcher_is_reported_and_init_updates_it(saiife_agents::claude::MATCHER_V1);
 }
 
+/// Linux and macOS: a Claude Code hook written before the phone wait (no
+/// `SAIIFE_HOOK_TIMEOUT=` prefix, timeout 10) is reported, and `saiife
+/// init` brings it up to date.
+#[cfg(unix)]
+#[test]
+fn an_old_claude_hook_says_it_cannot_wait() {
+    let env = initialized(&["claude"]);
+    let new = env.read(".claude/settings.json");
+    let old = new
+        .replace("SAIIFE_HOOK_TIMEOUT=150 saiife check", "saiife check")
+        .replace("\"timeout\": 150", "\"timeout\": 10");
+    assert_ne!(old, new);
+    env.write(".claude/settings.json", &old);
+    let old_fp = saiife_agents::Agent::Claude.entries(env.root()).unwrap()[0].clone();
+    for e in std::fs::read_dir(env.data.path().join("projects")).unwrap() {
+        let p = e.unwrap().path();
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        v["hooks"]["claude"]["sha256"] = old_fp.clone().into();
+        std::fs::write(&p, v.to_string()).unwrap();
+    }
+    let (c, text) = status(&env);
+    assert_eq!(c, 1, "{text}");
+    assert!(
+        text.contains("The saiife hook for Claude Code in .claude/settings.json cannot wait for a phone approval yet; run saiife init to update"),
+        "{text}"
+    );
+    assert!(!text.contains("written by an older saiife"), "{text}");
+    let out = env.saiife(&["init"]);
+    assert_eq!(code(&out), 0, "{}", stdout(&out));
+    assert_eq!(env.read(".claude/settings.json"), new);
+    let (c, text) = status(&env);
+    assert_eq!(c, 0, "{text}");
+}
+
 #[test]
 fn not_initialized_fails() {
     let env = Env::new(&["claude"]);

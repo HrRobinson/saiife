@@ -237,6 +237,16 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
                     });
                     continue;
                 }
+                if cfg!(unix)
+                    && agent == Agent::Claude
+                    && claude_cannot_wait(saiife_agents::claude::project_command(&root).as_deref())
+                {
+                    problems.push(Problem {
+                        what: cannot_wait_text(rel),
+                        fix: String::new(),
+                    });
+                    continue;
+                }
                 problems.push(Problem {
                     what: format!(
                         "The saiife hook for {} in {rel} was written by an older saiife and does not cover every tool this version guards.",
@@ -1252,6 +1262,17 @@ fn fingerprint_problems(layout: &Layout, i: &Installed) -> Vec<String> {
     out
 }
 
+/// Whether a Claude Code hook `command` lacks the `SAIIFE_HOOK_TIMEOUT=`
+/// prefix (an entry written before the phone wait). No command: no.
+fn claude_cannot_wait(command: Option<&str>) -> bool {
+    command.is_some_and(|c| !c.starts_with("SAIIFE_HOOK_TIMEOUT="))
+}
+
+/// The line for a Claude Code hook in `rel` that cannot wait.
+fn cannot_wait_text(rel: &str) -> String {
+    format!("The saiife hook for Claude Code in {rel} cannot wait for a phone approval yet; run saiife init to update")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,6 +1295,23 @@ mod tests {
         assert_eq!(lines[0], "MCP server fs: brokered, running (3 tools)");
         assert!(!lines[1].contains('\u{1b}'), "{lines:?}");
         assert!(mcp_lines(&serde_json::Value::Null).is_empty());
+    }
+
+    /// Linux and macOS: a Claude Code entry without the timeout prefix
+    /// (written by an older saiife) gets its own line.
+    #[test]
+    fn an_old_claude_entry_cannot_wait() {
+        assert!(claude_cannot_wait(Some(
+            "saiife check --hook-exit --agent claude"
+        )));
+        assert!(!claude_cannot_wait(Some(
+            "SAIIFE_HOOK_TIMEOUT=150 saiife check --hook-exit --agent claude"
+        )));
+        assert!(!claude_cannot_wait(None));
+        assert_eq!(
+            cannot_wait_text(".claude/settings.json"),
+            "The saiife hook for Claude Code in .claude/settings.json cannot wait for a phone approval yet; run saiife init to update"
+        );
     }
 
     #[test]
