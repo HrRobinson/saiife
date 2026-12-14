@@ -1715,14 +1715,16 @@ fn hex16(b: &[u8; 16]) -> String {
 async fn whoami_names_the_touch_instance() {
     let (w, mut link, d) = paired().await;
     let who = send(&w, &mut link, &d, "workspace.whoami", json!({})).await;
-    let got = who["result"]["touch_instance"].as_str().expect("{who}");
+    let got = who["result"]["touch_instance"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{who}"));
     assert_eq!(got, hex16(&w.ctx.touch.instance_id()), "{who}");
     assert_eq!(got.len(), 32);
     assert!(got.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
 }
 
 /// An unreadable touch store makes its instance id a random one: not
-/// named (fail closed, B6).
+/// named (fail closed).
 #[tokio::test]
 async fn whoami_leaves_out_an_unreliable_instance() {
     let (w, link, d) = paired().await;
