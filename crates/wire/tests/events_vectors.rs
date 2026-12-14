@@ -1,5 +1,7 @@
 //! `events-v1.json` (link -> hub `events`, contract 2026-12-09 section 1.1),
-//! a byte copy of saiife-hub `backend/tests/relay/vectors/events-v1.json`.
+//! `events-v2.json` (events v2) and `claim-answer-v1.json` (the hub's answers
+//! to a claim), byte copies of the files in saiife-hub
+//! `backend/tests/relay/vectors`.
 
 use saiife_wire::b64;
 use saiife_wire::events::{
@@ -151,24 +153,23 @@ fn events_v2_vector() {
         assert!(!verify_p256_domain(&pk, other, &m, &sig));
     }
 
-    // The message text: fixed key order, items as the vector gives them.
-    let items = serde_json::to_string(&v["items"]).unwrap();
-    let text = format!(
-        "{{\"t\":\"events\",\"v\":2,\"claim\":\"{}\",\"epoch\":\"{}\",\"n\":{},\"items\":{},\"sig\":\"{}\"}}",
+    // The message text: the exact bytes, but for the items, which the vector
+    // gives in another key order and are compared by value.
+    let text = s(&v, "text");
+    let head = format!(
+        "{{\"t\":\"events\",\"v\":2,\"claim\":\"{}\",\"epoch\":\"{}\",\"n\":{},\"items\":",
         s(&v, "claim"),
         s(&v, "epoch"),
-        v["n"],
-        items,
-        s(&v, "sig_b64u")
+        v["n"]
     );
-    let got: serde_json::Value = serde_json::from_str(&s(&v, "text")).unwrap();
-    let want: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(got, want);
-    let keys: Vec<&String> = got.as_object().unwrap().keys().collect();
-    assert_eq!(keys.len(), 7);
-    assert!(s(&v, "text").starts_with(&text[..text.find("\"items\"").unwrap()]));
-    assert!(s(&v, "text").ends_with(&text[text.find("],\"sig\"").unwrap()..]));
-    assert!(s(&v, "text").len() <= 65_536);
+    let tail = format!(",\"sig\":\"{}\"}}", s(&v, "sig_b64u"));
+    let mid = text
+        .strip_prefix(&head)
+        .and_then(|t| t.strip_suffix(&tail))
+        .expect("text has the fixed head and tail");
+    let got: serde_json::Value = serde_json::from_str(mid).unwrap();
+    assert_eq!(got, v["items"]);
+    assert!(text.len() <= 65_536);
     assert_eq!(
         s(&v, "events_ok"),
         format!(
@@ -187,6 +188,7 @@ fn events_msg_v2_refuses_bad_inputs() {
     let max = (1u64 << 53) - 1;
     assert!(events_msg_v2(&[0; 32], id, b"[]", ep, 1, cl).is_ok());
     assert!(events_msg_v2(&[0; 32], id, b"[]", ep, max, cl).is_ok());
+    assert!(events_msg_v2(&[0; 255], id, b"[]", ep, 1, cl).is_ok());
     assert!(events_msg_v2(&[0; 32], id, b"[]", ep, 0, cl).is_err());
     assert!(events_msg_v2(&[0; 32], id, b"[]", ep, max + 1, cl).is_err());
     assert!(events_msg_v2(&[0; 256], id, b"[]", ep, 1, cl).is_err());

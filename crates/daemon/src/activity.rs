@@ -1981,7 +1981,12 @@ mod tests {
                     "case {case}: {s:?} in {text}"
                 );
             }
-            assert_eq!(validate_items(&b.items, NOW), Ok(()), "case {case}: {text}");
+            let want = if b.items.as_array().unwrap().is_empty() {
+                Err("items")
+            } else {
+                Ok(())
+            };
+            assert_eq!(validate_items(&b.items, NOW), want, "case {case}: {text}");
             assert!(saiife_wire::events::canonical_items(&b.items).is_ok());
             for it in b.items.as_array().unwrap() {
                 kinds.insert(it["kind"].as_str().unwrap().to_string());
