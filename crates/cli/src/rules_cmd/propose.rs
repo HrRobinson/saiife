@@ -5,6 +5,8 @@
 //! by the real engine: it must block its `block` examples and let its
 //! `allow` examples through, or it is listed as unverified and never offered.
 
+use std::time::Duration;
+
 use saiifeguard::canon::{PathStyle, PathVars};
 use saiifeguard::engine::Engine;
 use saiifeguard::pathrule::{glob_root_style, Access, RuleAccess};
@@ -12,7 +14,7 @@ use saiifeguard::profile::Profile;
 use saiifeguard::userpack::{broad_findings, load_user_packs, UserSrc};
 use saiifeguard::winpath;
 use saiifeguard::wrappers::is_transparent;
-use saiifeguard::Decision;
+use saiifeguard::{AllowTrace, Decision};
 
 use super::{Candidate, CmdRule, Origin, Proposal, ProposalKind, SourceLine, Target, Unverified};
 
@@ -371,6 +373,32 @@ fn path_access(a: RuleAccess) -> Access {
     }
 }
 
+/// Time the offline verification engine may spend judging one example.
+///
+/// The guard's runtime budget is tight because it sits in front of every
+/// tool call, and it fails open when exceeded. Verification runs once,
+/// offline, often under load (tests run in parallel), so it gets far more
+/// room; a timeout is still never read as a verdict (see [`verdict`]).
+const VERIFY_BUDGET: Duration = Duration::from_secs(5);
+
+/// Whether `decision` blocks `example`. A guard that ran out of time, or
+/// found nothing it could judge, judged nothing: that is an error, never a
+/// block or an allow, so it can neither fail a block example nor pass an
+/// allow example.
+fn verdict(example: &str, decision: Decision) -> Result<bool, String> {
+    match decision {
+        Decision::Deny { .. } => Ok(true),
+        Decision::Allow {
+            trace: AllowTrace::FailedOpenTimeout,
+        } => Err(format!("could not judge `{example}` in time")),
+        // Nothing judged (a path that cannot be resolved): no verdict.
+        Decision::Allow {
+            trace: AllowTrace::Unjudgeable { .. },
+        } => Err(format!("could not judge `{example}`")),
+        Decision::Allow { .. } => Ok(false),
+    }
+}
+
 /// Compile the proposal alone and judge every example. On success `p.broad`
 /// is set from plan 32's everyday probes.
 ///
@@ -411,21 +439,18 @@ pub fn verify(p: &mut Proposal, vars: &PathVars) -> Result<(), String> {
         Profile::Host,
     )
     .map_err(|e| e.message)?;
-    let engine = Engine::new(packs.clone()).with_paths(vars.clone());
+    let engine = Engine::new(packs.clone())
+        .with_paths(vars.clone())
+        .with_budget(VERIFY_BUDGET);
     let judge = |example: &str| -> Result<bool, String> {
-        let denied = match &p.kind {
-            ProposalKind::Command { .. } => {
-                matches!(engine.evaluate(example), Decision::Deny { .. })
-            }
+        let decision = match &p.kind {
+            ProposalKind::Command { .. } => engine.evaluate(example),
             ProposalKind::Path { access, .. } => {
                 let path = bind(example, vars)?;
-                matches!(
-                    engine.evaluate_path(path_access(*access), &path),
-                    Decision::Deny { .. }
-                )
+                engine.evaluate_path(path_access(*access), &path)
             }
         };
-        Ok(denied)
+        verdict(example, decision)
     };
     for b in &p.block {
         if !judge(b)? {
@@ -750,6 +775,44 @@ mod tests {
         assert!(!denied("git push --force-with-lease"));
         // A documented limit, not a wish: the flag after another word.
         assert!(!denied("git push origin --force"));
+    }
+
+    #[test]
+    fn guard_timeout_is_an_error_never_a_verdict() {
+        let timeout = || Decision::Allow {
+            trace: AllowTrace::FailedOpenTimeout,
+        };
+        assert_eq!(
+            verdict("/etc/x", timeout()),
+            Err("could not judge `/etc/x` in time".to_string())
+        );
+        // Nothing judged is no verdict either.
+        assert_eq!(
+            verdict(
+                "/etc/x",
+                Decision::Allow {
+                    trace: AllowTrace::Unjudgeable { reason: "x".into() }
+                }
+            ),
+            Err("could not judge `/etc/x`".to_string())
+        );
+        // A real allow and a real deny still judge.
+        assert_eq!(
+            verdict(
+                "ls",
+                Decision::Allow {
+                    trace: AllowTrace::NoMatch
+                }
+            ),
+            Ok(false)
+        );
+        let denied = Decision::Deny {
+            pack: "user.t".into(),
+            pattern: "^rm".into(),
+            reason: "r".into(),
+            via_inline: None,
+        };
+        assert_eq!(verdict("rm x", denied), Ok(true));
     }
 
     #[test]

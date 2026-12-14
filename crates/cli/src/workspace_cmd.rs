@@ -274,10 +274,12 @@ mod imp {
         watch_interrupt(Arc::clone(&cancel));
         let mut call = caller(t);
         let mut out = std::io::stdout();
+        let mut err = std::io::stderr();
         let mut input = stdin.lock();
         let mut touch = touch_with_local_key;
         let mut io = PairIo {
             out: &mut out,
+            err: &mut err,
             input: &mut input,
             tty,
             now: &now_secs,
@@ -438,6 +440,8 @@ mod imp {
     /// The seams of the pair flow, so a test can drive it.
     pub struct PairIo<'a> {
         pub out: &'a mut dyn Write,
+        /// Warnings (stderr).
+        pub err: &'a mut dyn Write,
         pub input: &'a mut dyn BufRead,
         /// stdout is a terminal (the QR code is only drawn then).
         pub tty: bool,
@@ -545,6 +549,12 @@ mod imp {
         let done = done?;
         if !accept {
             return Err(Stop::Refused("pairing rejected; nothing is paired".into()));
+        }
+        // Paired on this machine all the same: a warning, not a failure.
+        if let Some(w) = done.get("warning").and_then(Value::as_str) {
+            let _ = writeln!(io.err, "saiife: warning: {}", sanitize(w));
+        } else if done.get("hub_claim").and_then(Value::as_str) == Some("not_sent") {
+            let _ = writeln!(io.err, "saiife: warning: the hub claim was not sent");
         }
         text(&done, "device_id")
     }
@@ -721,8 +731,10 @@ mod imp {
                 let mut touch = |_: &TouchRequest| -> Result<Value, Stop> {
                     panic!("no touch before a device asked to pair")
                 };
+                let mut err = Vec::new();
                 let mut io = PairIo {
                     out: &mut out,
+                    err: &mut err,
                     input: &mut input,
                     tty: false,
                     now: &|| 0,
@@ -778,8 +790,10 @@ mod imp {
             let mut out = Vec::new();
             let mut input = std::io::Cursor::new(b"y\n".to_vec());
             let cancel = Cancel::default();
+            let mut err = Vec::new();
             let mut io = PairIo {
                 out: &mut out,
+                err: &mut err,
                 input: &mut input,
                 tty: false,
                 now: &|| 0,
@@ -789,6 +803,49 @@ mod imp {
             };
             let r = pair_flow(call, &mut io, None, true, 47810);
             (r, String::from_utf8(out).unwrap())
+        }
+
+        /// A pairing the daemon made locally but whose hub claim it did not
+        /// send: still paired (the device id), the warning on stderr.
+        #[test]
+        fn pair_flow_prints_the_hub_claim_warning() {
+            let mut call = |op: &str, _a: Map<String, Value>| -> Result<Map<String, Value>, Stop> {
+                let v = match op {
+                    OP_WORKSPACE_PAIR_BEGIN => {
+                        json!({"pair_id": "p1", "fragment": "frag", "expires_at": 10})
+                    }
+                    OP_WORKSPACE_PAIR_STATUS => json!({"state": "requested", "label": "phone",
+                        "short_code": "123 456", "device_id": "d-1"}),
+                    OP_TOUCH_BEGIN => json!({"needed": false}),
+                    _ => json!({"device_id": "d-1", "state": "active",
+                        "hub_claim": "not_sent",
+                        "warning": "the hub claim was not sent: \u{1b}[31mx"}),
+                };
+                Ok(v.as_object().unwrap().clone())
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = std::io::Cursor::new(b"y\n".to_vec());
+            let cancel = Cancel::default();
+            let mut touch = |_: &TouchRequest| -> Result<Value, Stop> { panic!("no touch") };
+            let mut io = PairIo {
+                out: &mut out,
+                err: &mut err,
+                input: &mut input,
+                tty: false,
+                now: &|| 0,
+                sleep: &|| {},
+                cancel: &cancel,
+                touch: &mut touch,
+            };
+            let r = pair_flow(&mut call, &mut io, None, true, 47810);
+            assert_eq!(r.ok().as_deref(), Some("d-1"));
+            let err = String::from_utf8(err).unwrap();
+            assert!(
+                err.starts_with("saiife: warning: the hub claim was not sent"),
+                "{err}"
+            );
+            assert!(!err.contains('\u{1b}'), "sanitized: {err:?}");
+            assert!(!String::from_utf8(out).unwrap().contains("warning"));
         }
 
         #[test]

@@ -95,6 +95,21 @@ pub fn builtin_rule_denies(pack: &str, id: &str, command: &str) -> bool {
     }
 }
 
+/// Whether `id` is the `id` of a `[[deny]]` rule of the built-in pack `pack`,
+/// for any platform. It reads the shipped pack data: nothing is compiled.
+/// Path rules carry no `id`, so they never match. An empty `id` is `false`.
+pub fn is_builtin_rule_id(pack: &str, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    BUILTIN_ORDER
+        .iter()
+        .filter_map(|&(_, file)| builtin_data(file))
+        .filter(|raw| raw.pack.id == pack)
+        .flat_map(|raw| raw.deny.iter())
+        .any(|r| r.id.as_deref() == Some(id))
+}
+
 /// Whether the `[[deny]]` rule `id` of `pack` alone denies `command` (a user
 /// pack's `ask` rule, checked again by the daemon).
 pub fn pack_rule_denies(pack: &Pack, id: &str, command: &str) -> bool {
@@ -735,5 +750,57 @@ reason = "zaps everything"
                 p.id, p.default_on, is_core
             );
         }
+    }
+
+    /// The `[[deny]]` ids the raw data of pack `pack` lists, any platform.
+    fn raw_deny_ids(pack: &str) -> Vec<String> {
+        data::BUILTIN_DATA
+            .iter()
+            .filter(|(_, raw)| raw.pack.id == pack)
+            .flat_map(|(_, raw)| raw.deny.iter())
+            .filter_map(|r| r.id.as_deref().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn builtin_rule_id_catalogue() {
+        assert!(is_builtin_rule_id("core.git", "force-push"));
+        assert!(is_builtin_rule_id("db.postgres", "dropdb"));
+        // A Windows-only rule counts on every host.
+        assert!(is_builtin_rule_id(
+            "core.secrets",
+            "windows-credential-dump"
+        ));
+        assert!(!is_builtin_rule_id("core.git", "dropdb")); // other pack's id
+        assert!(!is_builtin_rule_id("core.git", "drop-db"));
+        assert!(!is_builtin_rule_id("core.git", "^git\\s+push")); // a pattern
+        assert!(!is_builtin_rule_id("core.secrets", "ssh-key"));
+        assert!(!is_builtin_rule_id("user.x", "force-push"));
+        assert!(!is_builtin_rule_id("acct.x", "force-push"));
+        assert!(!is_builtin_rule_id("core.git", ""));
+        assert!(!is_builtin_rule_id("", ""));
+    }
+
+    #[test]
+    fn builtin_rule_ids_match_the_compiled_packs() {
+        // Every id the raw data lists is a deny id of the compiled pack, and
+        // every pack of BUILTIN_ORDER is covered.
+        let (packs, warnings) = builtin_packs_every_rule();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(packs.len(), BUILTIN_ORDER.len());
+        let mut seen = 0;
+        for p in &packs {
+            for id in raw_deny_ids(&p.id) {
+                assert!(p.only_deny_id(&id).is_some(), "{}/{id}", p.id);
+                assert!(is_builtin_rule_id(&p.id, &id), "{}/{id}", p.id);
+                seen += 1;
+            }
+            for r in p.deny_rules() {
+                if let Some(id) = r.id.as_deref() {
+                    assert!(is_builtin_rule_id(&p.id, id), "{}/{id}", p.id);
+                }
+            }
+        }
+        assert!(seen > 0);
     }
 }
