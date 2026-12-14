@@ -538,6 +538,29 @@ fn is_compound_file(mut f: &File) -> std::io::Result<bool> {
     Ok(head == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
 }
 
+/// Whether the sheet has an error cell that `range` does not show: a cell
+/// written twice keeps only its last value, and a formula after the value
+/// hides it.
+fn loses_an_error(
+    wb: &mut calamine::Xlsx<BufReader<File>>,
+    sheet: &str,
+    range: &calamine::Range<calamine::Data>,
+) -> Result<bool, calamine::XlsxError> {
+    use calamine::{Data, DataRef, XlsxError};
+    let mut cells = match wb.worksheet_cells_reader(sheet) {
+        Err(XlsxError::NotAWorksheet(_)) => return Ok(false),
+        r => r?,
+    };
+    while let Some(c) = cells.next_cell_with_formula_metadata()? {
+        if matches!(c.value, DataRef::Error(_))
+            && !matches!(range.get_value(c.pos), Some(Data::Error(_)))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl XlsxSource {
     pub fn open(r: File, file_name: &str) -> Result<XlsxSource, ShieldError> {
         use calamine::{Reader, SheetType};
@@ -578,7 +601,7 @@ impl XlsxSource {
         }
         let mut sheets = Vec::with_capacity(names.len());
         for name in names {
-            let range = wb.worksheet_range(&name).map_err(|_| {
+            let no_sheet = || {
                 src_err(
                     &file,
                     Some(&name),
@@ -586,7 +609,11 @@ impl XlsxSource {
                     None,
                     "the sheet could not be read",
                 )
-            })?;
+            };
+            let range = wb.worksheet_range(&name).map_err(|_| no_sheet())?;
+            if loses_an_error(&mut wb, &name, &range).map_err(|_| no_sheet())? {
+                return Err(no_sheet());
+            }
             let Some(head) = range.rows().next() else {
                 continue;
             };

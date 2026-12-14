@@ -793,7 +793,7 @@ fn xlsx_error_cell_is_refused() {
     );
 }
 
-/// Error values newer than the reader knows are refused like `#DIV/0!`.
+/// Newer and unknown error values are refused like `#DIV/0!`.
 #[test]
 fn xlsx_unknown_error_cell_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -827,6 +827,37 @@ fn xlsx_unknown_error_cell_is_refused() {
             "{value}"
         );
     }
+}
+
+/// An error cell that the reader would drop refuses the sheet: the cell is
+/// written again, or its formula comes after its value.
+#[test]
+fn xlsx_hidden_error_cell_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("book.xlsx");
+    let open = |cell: &str| {
+        write_xlsx(&p, &[("Ark", vec![vec!["id", "beløb"], vec!["1", cell]])]);
+        XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx")
+    };
+    for cell in [
+        r#"<c r="B2" t="e"><v>#FOO!</v></c><c r="B2"><v>1</v></c>"#,
+        r#"<c r="B2" t="e"><v>#FOO!</v><f>1</f></c>"#,
+        r#"<c r="B2" t="e"><v>#SPILL!</v><f>1</f></c>"#,
+    ] {
+        let err = open(cell).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "book.xlsx, table Ark: the sheet could not be read",
+            "{cell}"
+        );
+    }
+    // Formulas themselves are fine.
+    let mut src = open(concat!(
+        r#"<c r="B2"><f t="shared" si="0" ref="B2:B3">1+1</f><v>2</v></c></row>"#,
+        r#"<row r="3"><c r="A3"><v>2</v></c><c r="B3"><f t="shared" si="0"/><v>2</v></c>"#
+    ))
+    .unwrap();
+    assert_eq!(build(&mut src, dir.path()).unwrap().tables[0].2, 2);
 }
 
 const UNREADABLE: &str = "book.xlsx: the file is not a readable xlsx workbook";
@@ -938,11 +969,11 @@ fn xlsx_behind_an_encrypted_container_is_refused() {
         .err()
         .unwrap();
     assert_eq!(err.to_string(), UNREADABLE);
-    // The file is read from its start, wherever the caller left it.
-    std::fs::write(&p, &zip).unwrap();
+    // Also when the caller left the file at its end.
     let mut f = std::fs::File::open(&p).unwrap();
     std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0)).unwrap();
-    assert!(XlsxSource::open(f, "book.xlsx").is_ok());
+    let err = XlsxSource::open(f, "book.xlsx").err().unwrap();
+    assert_eq!(err.to_string(), UNREADABLE);
 }
 
 /// D2: `immutable=1` would ignore a hot rollback journal: refused like a

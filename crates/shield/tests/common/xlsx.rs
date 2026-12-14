@@ -21,7 +21,10 @@ fn sheet_xml(rows: &[Vec<&str>], strings: &mut Vec<String>) -> String {
             if v.is_empty() {
                 continue;
             }
-            if v.starts_with('#') {
+            if v.starts_with("<c") {
+                // Cells as they are.
+                x.push_str(v);
+            } else if v.starts_with('#') {
                 // A spreadsheet error cell (`#DIV/0!`).
                 x.push_str(&format!(r#"<c r="{r}" t="e"><v>{}</v></c>"#, xml_esc(v)));
             } else if v.parse::<f64>().is_ok() {

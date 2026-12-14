@@ -1762,8 +1762,8 @@ async fn restage_replaces_the_fingerprint() {
 
 // ------------------------------------------------------- xlsx imports --
 
-/// Through the import operation: an error value the reader does not know,
-/// or a macro sheet, stages nothing; a normal workbook stages.
+/// Through the import operation: a newer or unknown error value, or a macro
+/// sheet, stages nothing; a normal workbook stages.
 #[tokio::test]
 async fn xlsx_stage_refuses_unknown_errors_and_macro_sheets() {
     let t = scratch();

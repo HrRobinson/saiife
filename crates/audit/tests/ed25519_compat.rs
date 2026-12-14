@@ -4,9 +4,9 @@
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use saiife_audit::sign::{
-    checkpoint_message, fingerprint_of, key_rotate_message, verify_b64, AuditKey,
-};
+#[cfg(unix)]
+use saiife_audit::sign::AuditKey;
+use saiife_audit::sign::{checkpoint_message, fingerprint_of, key_rotate_message, verify_b64};
 
 const SPKI: &str = "ed25519:MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=";
 const FINGERPRINT: &str =
