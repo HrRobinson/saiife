@@ -1389,13 +1389,20 @@ async fn release_is_machine_signed_and_confirmed_by_the_hub() {
 // ---- the hub's claim answers ----------------------------------------------------------------
 
 /// A `link.sock` in front of the daemon's that breaks every
-/// `workspace.hub.claim` call while it is closed, and keeps the args of
-/// those it let through.
+/// `workspace.hub.claim` call while it is closed, holds each one back while
+/// it is slow, and keeps the args of those it let through.
 struct ClaimGate {
     dir: tempfile::TempDir,
-    closed: Arc<AtomicBool>,
-    broken: Arc<AtomicUsize>,
-    passed: Arc<Mutex<Vec<Value>>>,
+    state: Arc<GateState>,
+}
+
+#[derive(Default)]
+struct GateState {
+    closed: AtomicBool,
+    slow: AtomicBool,
+    broken: AtomicUsize,
+    held: AtomicUsize,
+    passed: Mutex<Vec<Value>>,
 }
 
 impl ClaimGate {
@@ -1404,29 +1411,19 @@ impl ClaimGate {
         let l = tokio::net::UnixListener::bind(dir.path().join(LINK_SOCKET_NAME)).unwrap();
         let gate = ClaimGate {
             dir,
-            closed: Arc::new(AtomicBool::new(closed)),
-            broken: Arc::default(),
-            passed: Arc::default(),
+            state: Arc::default(),
         };
+        gate.state.closed.store(closed, Ordering::SeqCst);
         let real = w.run.join(LINK_SOCKET_NAME);
-        let (closed, broken, passed) = (
-            Arc::clone(&gate.closed),
-            Arc::clone(&gate.broken),
-            Arc::clone(&gate.passed),
-        );
+        let state = Arc::clone(&gate.state);
         tokio::spawn(async move {
             while let Ok((a, _)) = l.accept().await {
-                let real = real.clone();
-                let (closed, broken, passed) = (
-                    Arc::clone(&closed),
-                    Arc::clone(&broken),
-                    Arc::clone(&passed),
-                );
+                let (real, state) = (real.clone(), Arc::clone(&state));
                 tokio::spawn(async move {
                     let Ok(b) = tokio::net::UnixStream::connect(&real).await else {
                         return;
                     };
-                    gated(a, b, &closed, &broken, &passed).await;
+                    gated(a, b, &state).await;
                 });
             }
         });
@@ -1434,17 +1431,26 @@ impl ClaimGate {
     }
 
     fn open(&self) {
-        self.closed.store(false, Ordering::SeqCst);
+        self.state.closed.store(false, Ordering::SeqCst);
+    }
+
+    fn slow(&self, slow: bool) {
+        self.state.slow.store(slow, Ordering::SeqCst);
     }
 
     fn broken(&self) -> usize {
-        self.broken.load(Ordering::SeqCst)
+        self.state.broken.load(Ordering::SeqCst)
+    }
+
+    /// The calls held back so far.
+    fn held(&self) -> usize {
+        self.state.held.load(Ordering::SeqCst)
     }
 
     /// (session, claim) of the reports let through, in order.
     fn passed(&self) -> Vec<(String, Option<String>)> {
         let text = |v: &Value| v.as_str().map(str::to_string);
-        let g = self.passed.lock().unwrap();
+        let g = self.state.passed.lock().unwrap();
         g.iter()
             .map(|v| (text(&v["pair_session"]).unwrap(), text(&v["claim"])))
             .collect()
@@ -1452,13 +1458,7 @@ impl ClaimGate {
 }
 
 /// Relays one connection of a [`ClaimGate`]; dropping both ends breaks it.
-async fn gated(
-    a: tokio::net::UnixStream,
-    b: tokio::net::UnixStream,
-    closed: &AtomicBool,
-    broken: &AtomicUsize,
-    passed: &Mutex<Vec<Value>>,
-) {
+async fn gated(a: tokio::net::UnixStream, b: tokio::net::UnixStream, state: &GateState) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut ar, mut aw) = a.into_split();
     let (mut br, mut bw) = b.into_split();
@@ -1469,13 +1469,19 @@ async fn gated(
                 return;
             }
             if find(&buf[..n], "\"workspace.hub.claim\"").is_some() {
-                if closed.load(Ordering::SeqCst) {
-                    broken.fetch_add(1, Ordering::SeqCst);
+                if state.closed.load(Ordering::SeqCst) {
+                    state.broken.fetch_add(1, Ordering::SeqCst);
                     return;
+                }
+                if state.slow.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
+                    while state.slow.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                 }
                 let at = find(&buf[..n], "{").unwrap();
                 let v = serde_json::from_slice(&buf[at..n]).expect("one whole request");
-                passed.lock().unwrap().push(v);
+                state.passed.lock().unwrap().push(v);
             }
             if bw.write_all(&buf[..n]).await.is_err() {
                 return;
@@ -1509,15 +1515,21 @@ async fn two_hub_pairings(w: &World) -> [(String, String); 2] {
     [(pa, da.device_id()), (pb, db.device_id())]
 }
 
-/// Reads until a claim for `session` came; claims only.
+/// Reads until a claim for `session` came (at most [`WAIT`] in all); claims
+/// only.
 async fn claim_for(c: &mut Conn, session: &str) {
-    loop {
-        let v = c.recv().await;
-        assert_eq!(v["t"], "claim", "{v}");
-        if v["pair_session"] == session {
-            return;
+    let read = async {
+        loop {
+            let v = c.recv().await;
+            assert_eq!(v["t"], "claim", "{v}");
+            if v["pair_session"] == session {
+                return;
+            }
         }
-    }
+    };
+    tokio::time::timeout(WAIT, read)
+        .await
+        .unwrap_or_else(|_| panic!("no claim for {session}"));
 }
 
 /// The answers reach the daemon one after the other in the order they came,
@@ -1607,15 +1619,16 @@ async fn a_dropped_claim_answer_is_repaired_by_the_resend() {
     let (w, hub, mut c, gate) = up_gated(opts, true).await;
     let [(pa, da), (pb, db)] = two_hub_pairings(&w).await;
     claim_for(&mut c, "S-b").await;
-    // One more than the queue and the report under way hold, then the one
-    // that is dropped.
-    for _ in 0..hub::CLAIM_QUEUE + 2 {
+    // The report under way holds one answer; then the queue is filled, and
+    // the next one is dropped.
+    c.send(claim_refused("S-a", &pa, &da)).await;
+    until("the first answer is being reported", || gate.broken() >= 1).await;
+    for _ in 0..hub::CLAIM_QUEUE {
         c.send(claim_refused("S-a", &pa, &da)).await;
     }
     c.send(claim_ok("S-b", &pb, &db, CLAIM_A)).await;
     // The connection is not held up meanwhile: the claim comes again.
     claim_for(&mut c, "S-b").await;
-    assert!(gate.broken() >= 1);
     gate.open();
     until("the queue is empty", || {
         gate.passed().len() > hub::CLAIM_QUEUE
@@ -1652,6 +1665,41 @@ async fn a_claim_answer_of_an_old_connection_is_not_reported_on_a_new_one() {
         .await;
     owned_under(&w, CLAIM_B).await;
     assert_eq!(gate.passed().len(), 1);
+}
+
+/// A report still running when its connection ended lands before any report
+/// of the next connection, so it cannot put its older claim back. The next
+/// connection works meanwhile.
+#[tokio::test]
+async fn a_slow_claim_report_of_an_old_connection_lands_first() {
+    let opts = HubOpts {
+        claim_resend: Duration::from_millis(500),
+        ..claim_opts()
+    };
+    let (w, mut hub, mut c, gate) = up_gated(opts, false).await;
+    let [(pa, da), (pb, db)] = two_hub_pairings(&w).await;
+    claim_for(&mut c, "S-b").await;
+    gate.slow(true);
+    c.send(claim_ok("S-a", &pa, &da, CLAIM_A)).await;
+    until("the first report runs", || gate.held() == 1).await;
+    c.ws.send(Message::Close(Some(1000))).await.unwrap();
+    drop(c);
+    let mut c2 = hub.next().await;
+    claim_for(&mut c2, "S-b").await;
+    c2.send(claim_ok("S-b", &pb, &db, CLAIM_B)).await;
+    // The connection goes on: the claims are sent again.
+    claim_for(&mut c2, "S-b").await;
+    claim_for(&mut c2, "S-b").await;
+    assert_eq!(gate.held(), 1, "the second report did not wait");
+    gate.slow(false);
+    owned_under(&w, CLAIM_B).await;
+    let want = [("S-a", CLAIM_A), ("S-b", CLAIM_B)];
+    assert_eq!(
+        gate.passed(),
+        want.map(|(s, c)| (s.to_string(), Some(c.to_string())))
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(w.ctx.workspace.activity_owner().unwrap().claim, CLAIM_B);
 }
 
 // ---- activity batches (plan T-R1 Task 6) ---------------------------------------------------
@@ -1862,8 +1910,9 @@ async fn events_later_reaches_the_daemon() {
     assert_eq!(a, Answer::Later(30));
 }
 
-/// A link whose user owns no paired device is given no batch and sends
-/// nothing; a stray `events_ok` from the hub is ignored and the link stays.
+/// A link whose user is not the activity owner (and has no paired device) is
+/// given no batch and sends nothing; a stray `events_ok` from the hub is
+/// ignored and the link stays.
 #[tokio::test]
 async fn no_events_without_a_paired_device() {
     let (w, hub, mut c, _) = up_with(claim_opts()).await;

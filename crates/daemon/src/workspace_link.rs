@@ -1371,8 +1371,8 @@ async fn may_pass_rules(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// ([`crate::workspace::Workspace::hand_out_claim`]). `events` is the
 /// pending activity batch (`{id, msg}`, `msg` the whole signed `events`
 /// text), only for a peer that [`may_send_activity`] and only when the
-/// batch was built for the current owner (one built for another owner is
-/// built again); null otherwise or with no batch. `rules` is the account
+/// batch was built for the current owner and claim (any other is never
+/// served); null otherwise or with no batch. `rules` is the account
 /// rules' `[{id, msg}]`, for a peer that [`may_pass_rules`] only, empty
 /// otherwise (a `rules_want`, a `rules_ack` signed under `RULES_ACK_DOMAIN`
 /// over `nonce`, and the CLI's requests only for an admin's link). Never
@@ -1691,8 +1691,11 @@ async fn hub_claim(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
             )
         })
         .await
-        .unwrap_or(ClaimNoted::Unknown)
     };
+    let (noted, warning) = noted_or_unknown(noted);
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
     let (action, reason) = match noted {
         ClaimNoted::Confirmed | ClaimNoted::Replaced => ("activity_owner_confirmed", None),
         ClaimNoted::Refused => ("hub_claim_refused", None),
@@ -1715,6 +1718,24 @@ async fn hub_claim(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     // A record that cannot be written is a warning: the change stands.
     let _ = append(ctx, rec).await;
     ok(id, Map::new())
+}
+
+/// What the blocking part of [`hub_claim`] did. One that panicked counts as
+/// [`ClaimNoted::Unknown`], with a warning to log: a fixed text, as the panic
+/// may name the args.
+fn noted_or_unknown(
+    r: Result<ClaimNoted, tokio::task::JoinError>,
+) -> (ClaimNoted, Option<&'static str>) {
+    match r {
+        Ok(n) => (n, None),
+        Err(_) => (
+            ClaimNoted::Unknown,
+            Some(
+                "saiifed: warning: the hub's answer to a claim was not taken (an internal \
+                 error); the hub link sends the claim again while it waits",
+            ),
+        ),
+    }
 }
 
 async fn sign_inner(
@@ -1860,4 +1881,28 @@ async fn sign_inner(
     let sig = ctx.workspace.sign(purpose, &msg).map_err(|_| locked())?;
     m.insert("sig".into(), b64::enc(&sig).into());
     Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A claim answer whose task panicked changed nothing that is known, and
+    /// the log says so without the panic's text.
+    #[tokio::test]
+    async fn a_panicked_claim_report_is_unknown_with_a_fixed_warning() {
+        let claim = "0123456789abcdef0123456789abcdef";
+        let r = tokio::task::spawn_blocking(move || -> ClaimNoted { panic!("{claim}") }).await;
+        let (noted, warning) = noted_or_unknown(r);
+        assert_eq!(noted, ClaimNoted::Unknown);
+        let w = warning.expect("a warning");
+        assert!(
+            w.starts_with("saiifed: warning: ") && !w.contains(claim),
+            "{w}"
+        );
+        assert_eq!(
+            noted_or_unknown(Ok(ClaimNoted::Confirmed)),
+            (ClaimNoted::Confirmed, None)
+        );
+    }
 }

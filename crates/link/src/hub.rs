@@ -134,11 +134,14 @@
 //!   {pair_session, pair_id, device_id, claim}`, `claim` null for
 //!   `claim_refused`), one at a time in the order they came, never blocking
 //!   the connection (at most [`CLAIM_QUEUE`] waiting; more are dropped with
-//!   a warning, and the resent claim is answered again). A report the
-//!   daemon did not take is repeated every [`CLAIM_RETRY`] while the
-//!   connection lasts, a refused one is not. Only the daemon's outbox ends
-//!   a claim: link does not remember which were answered. The claim id is
-//!   never logged.
+//!   a warning, and the resent claim is answered again). One at a time also
+//!   across connections: a report still running when its connection ended
+//!   ends before the next connection's first one starts. A report the daemon
+//!   did not take is repeated every [`CLAIM_RETRY`] while the connection
+//!   lasts, until the outbox does not list its claim any more and at most
+//!   [`CLAIM_REPORT_MAX`]; a refused one is not. Only the daemon's outbox
+//!   ends a claim: link does not remember which were answered. The claim id
+//!   is never logged.
 //! - link → hub `{"t":"release","sig":b64u}`: `sig` = the machine key
 //!   (domain `seal::HUB_RELEASE_DOMAIN`) over `seal::hub_release_msg(nonce,
 //!   machine_id)`. Sent while `saiife workspace hub release` waits (it drops
@@ -266,6 +269,13 @@ pub const CLAIM_QUEUE: usize = 16;
 /// The pause before a claim answer the daemon did not take is reported
 /// again.
 pub const CLAIM_RETRY: Duration = Duration::from_secs(2);
+/// A claim answer the daemon did not take is given up this long after it
+/// came. The daemon keeps no claim longer (`HUB_CLAIM_TTL_SECS`), so a later
+/// report would count for nothing.
+pub const CLAIM_REPORT_MAX: Duration = Duration::from_secs(600);
+/// A claim missing from this many outbox answers in a row is over. One is not
+/// enough: a user lookup that failed leaves a live claim out of an answer.
+const CLAIM_GONE_POLLS: u8 = 2;
 /// The `v` of `events` and `events_ok`.
 const EVENTS_VERSION: u64 = 2;
 /// A batch's number `n` (an exact JSON integer).
@@ -366,6 +376,7 @@ impl Default for HubOpts {
             outbox_poll: OUTBOX_POLL,
             claim_resend: CLAIM_RESEND,
             claim_retry: CLAIM_RETRY,
+            claim_report_max: CLAIM_REPORT_MAX,
             rules_call_timeout: RULES_CALL_TIMEOUT,
         }
     }
@@ -408,11 +419,16 @@ impl Bucket {
     }
 }
 
-/// The rate limits of one link, kept across reconnects.
+/// The rate limits of one link and its turn to report a claim answer, kept
+/// across reconnects.
 struct Limits {
     opens: Bucket,
     seal_hellos: Arc<Mutex<Bucket>>,
     wakes: Arc<Mutex<Waker>>,
+    /// Held by the daemon call that reports a claim answer until it ended, so
+    /// a report of an ended connection that is still running cannot land
+    /// after one of the next connection.
+    claim_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// When to send a wake: the daemon's event count seen last, whether a wake
@@ -572,6 +588,7 @@ pub async fn run(cfg: HubConfig, daemon: Daemon) -> Result<(), String> {
         opens: Bucket::new(opts.opens, now),
         seal_hellos: Arc::new(Mutex::new(Bucket::new(opts.seal_hellos, now))),
         wakes: Arc::new(Mutex::new(Waker::new(opts.wake_interval))),
+        claim_turn: Arc::default(),
     };
     let mut backoff = Backoff::new();
     loop {
@@ -887,14 +904,16 @@ async fn serve(
     // The claims sent on this connection: only an answer to one of them is
     // reported, in order, without blocking.
     let claims_sent = Arc::new(Mutex::new(ClaimsSent::new(opts.claim_resend)));
-    let (claims_tx, claims_rx) = mpsc::channel::<ClaimAnswer>(CLAIM_QUEUE);
-    let d = daemon.clone();
+    let (claims_tx, claims_rx) = mpsc::channel::<QueuedAnswer>(CLAIM_QUEUE);
+    let (d, turn) = (daemon.clone(), Arc::clone(&limits.claim_turn));
+    let listed = Arc::clone(&claims_sent);
     let _claims = AbortOnDrop(tokio::spawn(pass_claims(
         claims_rx,
-        opts.claim_retry,
+        (opts.claim_retry, opts.claim_report_max),
+        move |a| listed.lock().is_ok_and(|g| g.gone(a)),
         move |a| {
-            let d = d.clone();
-            async move { d.call(OP_WORKSPACE_HUB_CLAIM, a).await.map(|_| ()) }
+            let (d, turn) = (d.clone(), Arc::clone(&turn));
+            async move { report_claim(&d, turn, a).await }
         },
     )));
     // Account-rules texts for the daemon, in order, without blocking.
@@ -1142,12 +1161,15 @@ fn report_events(daemon: &Daemon, args: Map<String, Value>) {
     });
 }
 
+/// An answer waiting for [`pass_claims`], and when it came.
+type QueuedAnswer = (ClaimAnswer, Instant);
+
 /// Queues the hub's answer to a claim for [`pass_claims`] without waiting;
 /// `false` (and a warning) when the queue is full and the answer is
 /// dropped. The daemon then still lists the claim, so it is sent again and
 /// the hub answers again.
-fn queue_claim(tx: &mpsc::Sender<ClaimAnswer>, a: ClaimAnswer) -> bool {
-    if tx.try_send(a).is_err() {
+fn queue_claim(tx: &mpsc::Sender<QueuedAnswer>, a: ClaimAnswer) -> bool {
+    if tx.try_send((a, Instant::now())).is_err() {
         eprintln!(
             "saiife: warning: workspace hub: an answer to a claim was dropped (the daemon \
              is behind); the claim is sent again"
@@ -1164,34 +1186,71 @@ fn is_final(e: &LinkError) -> bool {
         if matches!(error.as_str(), "bad_request" | "forbidden" | "unknown_op"))
 }
 
+/// One `workspace.hub.claim` call with the args `a`, when it is its `turn`
+/// among all connections of this link. It keeps the turn until the call
+/// ended, also when this connection ends first.
+async fn report_claim(
+    daemon: &Daemon,
+    turn: Arc<tokio::sync::Mutex<()>>,
+    a: Map<String, Value>,
+) -> Result<(), LinkError> {
+    let turn = turn.lock_owned().await;
+    let r = daemon.call_holding(OP_WORKSPACE_HUB_CLAIM, a, turn).await;
+    r.map(|_| ())
+}
+
 /// Reports the hub's claim answers to the daemon with `report`
-/// (`workspace.hub.claim`) one at a time, in the order they came. A report
-/// that failed is repeated after `pause` until the daemon takes it or
-/// refuses it for good ([`is_final`]); the later answers wait. The
-/// connection's end ends this task and what still waits. A warning never
-/// holds the answer.
-async fn pass_claims<F, Fut>(mut rx: mpsc::Receiver<ClaimAnswer>, pause: Duration, mut report: F)
-where
+/// ([`report_claim`]) one at a time, in the order they came. A report that
+/// failed is repeated after `pause` until the daemon takes it or refuses it
+/// for good ([`is_final`]); the later answers wait. It is given up once its
+/// claim is over (`gone`), and `max` after it came, also while the call still
+/// runs. The connection's end ends this task and what still waits. A warning
+/// never holds the answer.
+async fn pass_claims<G, F, Fut>(
+    mut rx: mpsc::Receiver<QueuedAnswer>,
+    (pause, max): (Duration, Duration),
+    gone: G,
+    mut report: F,
+) where
+    G: Fn(&ClaimAnswer) -> bool,
     F: FnMut(Map<String, Value>) -> Fut,
     Fut: std::future::Future<Output = Result<(), LinkError>>,
 {
-    while let Some(a) = rx.recv().await {
+    while let Some((a, came)) = rx.recv().await {
+        let end = tokio::time::Instant::from_std(came + max);
         let mut warned = false;
-        while let Err(e) = report(a.args()).await {
-            let last = is_final(&e);
-            if last || !warned {
+        // Ends with the reason why the answer is given up, if it is.
+        let given_up = loop {
+            // Not even tried when its time passed while it waited.
+            if tokio::time::Instant::now() >= end {
+                break Some("the daemon did not take it in time".to_string());
+            }
+            let e = match tokio::time::timeout_at(end, report(a.args())).await {
+                Ok(Ok(())) => break None,
+                Ok(Err(e)) => e,
+                Err(_) => continue,
+            };
+            if is_final(&e) {
+                break Some(daemon_err(e));
+            }
+            if !warned {
                 eprintln!(
                     "saiife: warning: workspace hub: the hub's answer to a claim could not \
-                     be reported{}: {}",
-                    if last { "" } else { " yet" },
+                     be reported yet: {}",
                     daemon_err(e)
                 );
+                warned = true;
             }
-            if last {
-                break;
-            }
-            warned = true;
             tokio::time::sleep(pause).await;
+            if gone(&a) {
+                break Some("its claim is over".to_string());
+            }
+        };
+        if let Some(why) = given_up {
+            eprintln!(
+                "saiife: warning: workspace hub: the hub's answer to a claim could not be \
+                 reported: {why}"
+            );
         }
     }
 }
@@ -1338,6 +1397,8 @@ struct ClaimSent {
     device_id: String,
     /// The last send.
     at: Instant,
+    /// The outbox answers in a row, up to the latest, that did not list it.
+    missed: u8,
 }
 
 impl ClaimsSent {
@@ -1357,17 +1418,25 @@ impl ClaimsSent {
             return false;
         }
         let device_id = device_id.to_string();
-        self.sent.insert(key, ClaimSent { device_id, at: now });
+        let c = ClaimSent {
+            device_id,
+            at: now,
+            missed: 0,
+        };
+        self.sent.insert(key, c);
         true
     }
 
-    /// Forgets the claims the outbox does not list any more (answered or
-    /// lapsed), once their last send is [`CLAIM_RESEND`] old: one missing
+    /// Notes which claims one outbox answer lists, and forgets those it does
+    /// not list any more (answered or lapsed), once their last send is [`CLAIM_RESEND`] old: one missing
     /// from a single poll is not sent again early.
     fn forget(&mut self, listed: &HashSet<(String, String)>, now: Instant) {
         let resend = self.resend;
-        self.sent
-            .retain(|key, c| listed.contains(key) || now.saturating_duration_since(c.at) < resend);
+        self.sent.retain(|key, c| {
+            let there = listed.contains(key);
+            c.missed = if there { 0 } else { c.missed.saturating_add(1) };
+            there || now.saturating_duration_since(c.at) < resend
+        });
     }
 
     /// Whether `a` answers a claim sent on this connection: all three ids.
@@ -1375,6 +1444,15 @@ impl ClaimsSent {
         self.sent
             .get(&(a.pair_session.clone(), a.pair_id.clone()))
             .is_some_and(|c| c.device_id == a.device_id)
+    }
+
+    /// Whether the claim that `a` answers is over: the outbox does not list
+    /// it any more ([`CLAIM_GONE_POLLS`]). Never while the outbox gives no
+    /// answer.
+    fn gone(&self, a: &ClaimAnswer) -> bool {
+        self.sent
+            .get(&(a.pair_session.clone(), a.pair_id.clone()))
+            .is_none_or(|c| c.missed >= CLAIM_GONE_POLLS)
     }
 }
 
@@ -1384,10 +1462,10 @@ impl ClaimsSent {
 /// per connection: a release per release id, a rules text per id, a batch
 /// per batch id. Only a claim goes again, while the outbox lists it
 /// ([`ClaimsSent`]). The id of the release sent last goes to
-/// `shared.release_id`, for the hub's `released`; the claims sent are in `shared.claims`, for `claim_ok` and
-/// `claim_refused`; the batch sent last goes to `shared.events`, for
-/// `events_ok` and `events_later`. A daemon that does not answer sends
-/// nothing.
+/// `shared.release_id`, for the hub's `released`; the claims sent are in
+/// `shared.claims`, for `claim_ok` and `claim_refused`; the batch sent last
+/// goes to `shared.events`, for `events_ok` and `events_later`. A daemon that
+/// does not answer sends nothing.
 async fn poll_outbox(
     daemon: Daemon,
     nonce: Vec<u8>,
@@ -2051,8 +2129,9 @@ mod tests {
         // An older id offered again is still not resent on this connection.
         assert_eq!(go(ans(ev(1, 9)), &mut s), None);
         assert_eq!(s.last, last(2, 12));
-        // Malformed: no id, a float id, a msg that is no events text has no
-        // epoch, no integer `n` or another `v`: not sent, and the last is kept.
+        // Not sent, and the last is kept: an entry without an integer id, and
+        // a msg that is no `events` text or has no valid epoch, no integer
+        // `n` or another `v`.
         for bad in [
             json!({"msg": msg(20)}),
             json!({"id": 3.0, "msg": msg(20)}),
@@ -2424,22 +2503,34 @@ mod tests {
 
     /// Runs [`pass_claims`] on `answers` with the daemon's answers `results`
     /// (then always good); the sessions of the calls, in order.
-    async fn passed(answers: &[&str], results: Vec<Result<(), LinkError>>) -> Vec<String> {
+    /// A claim is gone once `gone_after` reports were made, if given.
+    async fn passed_until(
+        answers: &[&str],
+        results: Vec<Result<(), LinkError>>,
+        gone_after: Option<usize>,
+    ) -> Vec<String> {
         let (tx, rx) = mpsc::channel(CLAIM_QUEUE);
         for s in answers {
             assert!(queue_claim(&tx, answer(s, "P", DEV)));
         }
         drop(tx);
-        let mut calls = Vec::new();
+        let calls = std::cell::RefCell::new(Vec::new());
         let mut results = results.into_iter();
-        let run = pass_claims(rx, Duration::from_millis(1), |a| {
-            calls.push(a["pair_session"].as_str().unwrap().to_string());
+        let times = (Duration::from_millis(1), CLAIM_REPORT_MAX);
+        let gone = |_: &ClaimAnswer| gone_after.is_some_and(|n| calls.borrow().len() >= n);
+        let run = pass_claims(rx, times, gone, |a| {
+            let s = a["pair_session"].as_str().unwrap().to_string();
+            calls.borrow_mut().push(s);
             std::future::ready(results.next().unwrap_or(Ok(())))
         });
         tokio::time::timeout(Duration::from_secs(10), run)
             .await
             .expect("still reporting");
-        calls
+        calls.into_inner()
+    }
+
+    async fn passed(answers: &[&str], results: Vec<Result<(), LinkError>>) -> Vec<String> {
+        passed_until(answers, results, None).await
     }
 
     fn refusal(error: &str) -> Result<(), LinkError> {
@@ -2471,6 +2562,80 @@ mod tests {
         }
     }
 
+    /// A report that keeps failing ends with its claim; the next answers are
+    /// reported, at least once each.
+    #[tokio::test]
+    async fn a_failing_claim_report_ends_with_its_claim() {
+        let results = (0..6).map(|_| refusal("internal")).collect();
+        assert_eq!(
+            passed_until(&["a", "b"], results, Some(3)).await,
+            ["a", "a", "a", "b"]
+        );
+    }
+
+    /// Without any word of the claim it ends after the time a claim lives,
+    /// also when the call hangs; a later answer is then reported.
+    #[tokio::test]
+    async fn a_claim_report_is_given_up_after_its_time() {
+        assert_eq!(
+            HubOpts::default().claim_report_max,
+            Duration::from_secs(600)
+        );
+        let (pause, max) = (Duration::from_millis(5), Duration::from_millis(100));
+        for hangs in [false, true] {
+            let (tx, rx) = mpsc::channel(CLAIM_QUEUE);
+            let (seen_tx, mut seen) = mpsc::unbounded_channel();
+            let task = AbortOnDrop(tokio::spawn(pass_claims(
+                rx,
+                (pause, max),
+                |_: &ClaimAnswer| false,
+                move |a| {
+                    let s = a["pair_session"].as_str().unwrap().to_string();
+                    seen_tx.send(s.clone()).unwrap();
+                    async move {
+                        match s.as_str() {
+                            "b" => Ok(()),
+                            _ if hangs => std::future::pending().await,
+                            _ => refusal("internal"),
+                        }
+                    }
+                },
+            )));
+            queue_claim(&tx, answer("a", "P", DEV));
+            tokio::time::sleep(max / 2).await;
+            assert_eq!(seen.recv().await.as_deref(), Some("a"));
+            tokio::time::sleep(max / 2).await;
+            queue_claim(&tx, answer("b", "P", DEV));
+            let next = async { while seen.recv().await.is_some_and(|s| s != "b") {} };
+            tokio::time::timeout(Duration::from_secs(5), next)
+                .await
+                .expect("the failing report blocks the next answer");
+            drop(task);
+        }
+    }
+
+    /// A claim is over once two outbox answers in a row do not list it; one
+    /// may be a failed user lookup.
+    #[test]
+    fn a_claim_is_over_after_two_polls_without_it() {
+        let t0 = Instant::now();
+        let mut sent = ClaimsSent::new(CLAIM_RESEND);
+        let a = answer("S", "P", DEV);
+        let mut poll = |ans: &Map<String, Value>| {
+            outbox_messages(ans, &mut sent, &mut None, t0);
+            sent.gone(&a)
+        };
+        let (with, without) = (claims(&[("S", "P"), ("S2", "P2")]), claims(&[("S2", "P2")]));
+        assert!(!poll(&with));
+        assert!(!poll(&without));
+        assert!(!poll(&with));
+        assert!(!poll(&without));
+        assert!(poll(&without));
+        // Never sent, or forgotten.
+        assert!(sent.gone(&answer("S3", "P", DEV)));
+        assert!(!sent.gone(&answer("S2", "P2", DEV)));
+    }
+
     #[test]
     fn a_full_claim_queue_drops_the_newest() {
         let (tx, mut rx) = mpsc::channel(CLAIM_QUEUE);
@@ -2480,7 +2645,10 @@ mod tests {
         }
         assert!(!queue_claim(&tx, answer("late", "P", DEV)));
         for i in 0..CLAIM_QUEUE {
-            assert_eq!(rx.try_recv().ok().map(|a| a.pair_session), Some(name(i)));
+            assert_eq!(
+                rx.try_recv().ok().map(|(a, _)| a.pair_session),
+                Some(name(i))
+            );
         }
         assert!(rx.try_recv().is_err());
     }

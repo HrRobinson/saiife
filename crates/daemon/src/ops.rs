@@ -1708,20 +1708,33 @@ async fn append(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     }
 }
 
+/// How long `status` waits for the user and group lookups that decide
+/// whether the peer sees the activity owner's name.
+const OWNER_NAME_WAIT: Duration = Duration::from_secs(1);
+
 /// Where the activity ownership stands, as `status` shows it to `peer`:
 /// `{state, user?}`, `state` one of `none`, `waiting` (for the hub's answer),
-/// `on` and `not_confirmed`. `user`, the owner's name, only for that user
-/// and for admins. Never the claim id.
+/// `on`, `not_confirmed` and `not_saved` (confirmed, but the owner could not
+/// be saved). `user`, the owner's name, only for that user and for admins,
+/// and not when the lookups take longer than [`OWNER_NAME_WAIT`]. Never the
+/// claim id.
 async fn activity_json(ctx: &Arc<Ctx>, peer: &PeerCred) -> Value {
     use crate::workspace::ActivityStatus;
     let owner = match ctx.workspace.activity_status(ctx.workspace.now()) {
         ActivityStatus::None => return json!({"state": "none"}),
         ActivityStatus::Waiting => return json!({"state": "waiting"}),
         ActivityStatus::NotConfirmed => return json!({"state": "not_confirmed"}),
+        ActivityStatus::NotSaved => return json!({"state": "not_saved"}),
         ActivityStatus::On(o) => o,
     };
-    let own = crate::workspace_link::is_activity_owner(ctx, peer, &owner).await;
-    if own || ctx.peer_is_admin(peer).await {
+    let named = async {
+        crate::workspace_link::is_activity_owner(ctx, peer, &owner).await
+            || ctx.peer_is_admin(peer).await
+    };
+    if tokio::time::timeout(OWNER_NAME_WAIT, named)
+        .await
+        .unwrap_or(false)
+    {
         json!({"state": "on", "user": owner.user})
     } else {
         json!({"state": "on"})

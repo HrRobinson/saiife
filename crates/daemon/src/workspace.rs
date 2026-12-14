@@ -185,6 +185,12 @@ pub enum ClaimOutcome {
     /// Another local user's claim waits for the hub's answer: no claim is
     /// sent. The device is paired locally only.
     RefusedOtherAttempt,
+    /// Somebody else accepted a further pairing of the user who already owns
+    /// the machine's hub claim: no claim is sent, and none is needed.
+    OwnerHasClaim,
+    /// The same while that user's own claim still waits for the hub's
+    /// answer: no second one is sent.
+    OwnerWaits,
     /// A hub release waits (or came after the device's request): no claim is
     /// sent. The device is paired locally only.
     ReleaseWaiting,
@@ -232,6 +238,9 @@ pub enum ActivityStatus {
     /// The hub refused an attempt of this daemon run or did not answer it
     /// in time, and there is no owner.
     NotConfirmed,
+    /// The hub confirmed a claim, but the owner could not be saved
+    /// ([`ClaimNoted::NotSaved`]), and there is no owner.
+    NotSaved,
 }
 
 /// A release of the hub claim waiting for the hub link.
@@ -283,6 +292,9 @@ struct Inner {
     /// An attempt was refused or lapsed since the last new attempt or
     /// release request.
     attempt_failed: bool,
+    /// The last owner the hub confirmed could not be saved. Until an owner is
+    /// saved, a new attempt or a release request.
+    owner_not_saved: bool,
     /// A release of the hub claim, waiting for the hub link.
     hub_release: Option<HubRelease>,
     /// Releases the hub confirmed, since this opened.
@@ -389,6 +401,7 @@ impl Workspace {
                 hub_sessions: Default::default(),
                 hub_claims: Vec::new(),
                 attempt_failed: false,
+                owner_not_saved: false,
                 hub_release: None,
                 hub_releases: 0,
                 activity_owner: None,
@@ -607,7 +620,9 @@ impl Workspace {
     ///   ([`ClaimOutcome::ReleaseWaiting`]);
     /// - an activity owner or a live attempt that is not the `accepter`'s
     ///   (or no `accepter`): no claim ([`ClaimOutcome::RefusedOtherOwner`],
-    ///   [`ClaimOutcome::RefusedOtherAttempt`]);
+    ///   [`ClaimOutcome::RefusedOtherAttempt`]; for somebody else's accept
+    ///   of a further offer of that very user
+    ///   [`ClaimOutcome::OwnerHasClaim`], [`ClaimOutcome::OwnerWaits`]);
     /// - an `accepter`: the claim is queued as that user's attempt
     ///   ([`ClaimOutcome::Pending`]), and claims queued for accepts by
     ///   others are dropped;
@@ -679,15 +694,32 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|(uid, sid)| c.is_attempt_of(*uid, sid.as_deref(), user))
         });
+        // No claim either way: this only tells whose pairing it is. An
+        // accepter that is not the owner stays another principal, whatever
+        // the name.
         if others_owner {
-            return Ok(Some((device, ClaimOutcome::RefusedOtherOwner)));
+            let same =
+                accepter.is_none() && g.activity_owner.as_ref().is_some_and(|o| o.user == user);
+            let outcome = if same {
+                ClaimOutcome::OwnerHasClaim
+            } else {
+                ClaimOutcome::RefusedOtherOwner
+            };
+            return Ok(Some((device, outcome)));
         }
         if others_attempt {
-            return Ok(Some((device, ClaimOutcome::RefusedOtherAttempt)));
+            let mut attempts = g.hub_claims.iter().filter(|c| c.accepter.is_some());
+            let outcome = if accepter.is_none() && attempts.all(|c| c.owner_user == user) {
+                ClaimOutcome::OwnerWaits
+            } else {
+                ClaimOutcome::RefusedOtherAttempt
+            };
+            return Ok(Some((device, outcome)));
         }
         let outcome = if accepter.is_some() {
             g.hub_claims.retain(|c| c.accepter.is_some());
             g.attempt_failed = false;
+            g.owner_not_saved = false;
             ClaimOutcome::Pending
         } else {
             ClaimOutcome::Queued
@@ -798,6 +830,10 @@ impl Workspace {
             ClaimAnswer::Refused => {
                 g.hub_claims.remove(at);
                 g.attempt_failed |= attempt;
+                // With no attempt left the refusal is what stands.
+                if g.hub_claims.iter().all(|c| c.accepter.is_none()) {
+                    g.owner_not_saved = false;
+                }
                 return ClaimNoted::Refused;
             }
             ClaimAnswer::Ok(c) if saiife_wire::events::is_claim_id(c) => c,
@@ -828,6 +864,7 @@ impl Workspace {
         };
         if let Err(e) = self.save_activity_owner(&owner) {
             g.activity_owner = None;
+            g.owner_not_saved = true;
             eprintln!(
                 "saiifed: warning: the activity owner was not saved ({e}); no activity is \
                  sent until the hub confirms the claim again"
@@ -843,6 +880,7 @@ impl Workspace {
             return ClaimNoted::NotSaved;
         }
         g.activity_owner = Some(owner);
+        g.owner_not_saved = false;
         g.hub_claims.remove(at);
         noted
     }
@@ -854,6 +892,7 @@ impl Workspace {
         g.expire(now);
         match &g.activity_owner {
             Some(o) => ActivityStatus::On(o.clone()),
+            None if g.owner_not_saved => ActivityStatus::NotSaved,
             None if g.hub_claims.iter().any(|c| c.accepter.is_some()) => ActivityStatus::Waiting,
             None if g.attempt_failed => ActivityStatus::NotConfirmed,
             None => ActivityStatus::None,
@@ -875,6 +914,7 @@ impl Workspace {
         let mut g = self.inner();
         g.hub_claims.clear();
         g.attempt_failed = false;
+        g.owner_not_saved = false;
         for s in g.hub_sessions.values_mut() {
             *s = None;
         }
@@ -2004,13 +2044,14 @@ mod tests {
             ws.device(&d.device_id()).unwrap().state,
             DeviceState::Active
         );
-        // An admin's accept, for bob or for alice: no claim either.
-        for user in ["bob", "alice"] {
+        // An admin's accept, for bob or for alice: no claim either. Alice's
+        // own one is the one that waits.
+        for (user, outcome) in [
+            ("bob", ClaimOutcome::RefusedOtherAttempt),
+            ("alice", ClaimOutcome::OwnerWaits),
+        ] {
             let (o, _) = finish_as(&ws, user, Some("S3"));
-            assert_eq!(
-                accept_by(&ws, &o, None).1,
-                ClaimOutcome::RefusedOtherAttempt
-            );
+            assert_eq!(accept_by(&ws, &o, None).1, outcome);
         }
         // A uid under another name is another user.
         let (o, _) = finish_as(&ws, "carol", Some("S4"));
@@ -2183,7 +2224,10 @@ mod tests {
         assert_eq!(ws.activity_owner(), None);
         assert!(!dir.join(ACTIVITY_OWNER_FILE).exists());
         assert_eq!(sessions(&ws), ["S1"]);
-        assert_eq!(ws.activity_status(NOW), ActivityStatus::Waiting);
+        // The status names the failed save, not the hub, also once the
+        // attempt lapsed.
+        let lapsed = NOW + HUB_CLAIM_TTL_SECS;
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::NotSaved);
         // The hub repeats its answer to the resent claim.
         std::fs::remove_dir(blocker).unwrap();
         assert_eq!(
@@ -2191,6 +2235,43 @@ mod tests {
             ClaimNoted::Confirmed
         );
         assert_eq!(ws.activity_owner(), Some(alice_owner()));
+        assert_eq!(
+            ws.activity_status(lapsed),
+            ActivityStatus::On(alice_owner())
+        );
+    }
+
+    #[test]
+    fn a_failed_owner_save_shows_until_something_newer() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        block_owner_save(&dir);
+        let lapsed = NOW + HUB_CLAIM_TTL_SECS;
+        let fails = |session: &str| {
+            let k = attempt(&ws, "alice", 1000, session);
+            assert_eq!(ws.activity_status(NOW), ActivityStatus::Waiting);
+            serve(&ws, 1000, NOW);
+            assert_eq!(
+                answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM), NOW),
+                ClaimNoted::NotSaved
+            );
+            assert_eq!(ws.activity_status(NOW), ActivityStatus::NotSaved);
+            k
+        };
+        // The hub then refuses that claim: that is what stands now.
+        let k = fails("S1");
+        answer(&ws, 1000, &k, ClaimAnswer::Refused, NOW);
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::NotConfirmed);
+        // A release request clears it.
+        fails("S2");
+        ws.request_hub_release(NOW - HUB_RELEASE_TTL_SECS, 0);
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::None);
+        // It outlasts the attempt; a new attempt (in `fails`) waits again.
+        fails("S3");
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::NotSaved);
+        fails("S4");
+        assert_eq!(ws.activity_status(lapsed), ActivityStatus::NotSaved);
     }
 
     #[test]
@@ -2343,6 +2424,10 @@ mod tests {
         // An accept with no accepter while an owner exists: no claim either.
         let (o, _) = finish_as(&ws, "bob", Some("S3"));
         assert_eq!(accept_by(&ws, &o, None).1, ClaimOutcome::RefusedOtherOwner);
+        // An admin accepts a further pairing of the owner's: no claim, and
+        // none is needed.
+        let (o, _) = finish_as(&ws, "alice", Some("S7"));
+        assert_eq!(accept_by(&ws, &o, None).1, ClaimOutcome::OwnerHasClaim);
         // The owner was set with no SID: an accepter with a SID is another
         // principal, even with the owner's uid.
         let (o, _) = finish_as(&ws, "alice", Some("S5"));

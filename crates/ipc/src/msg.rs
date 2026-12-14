@@ -233,8 +233,8 @@ pub const OP_WORKSPACE_PAIR_STATUS: &str = "workspace.pair.status";
 /// `{pair_id, accept: bool, auth?}` -> `{device_id, state, hub_claim?,
 /// warning?}` (`auth` as in [`OP_APPROVAL_DECIDE`]). `hub_claim` only for an
 /// accepted hub pairing: `pending` (the user owns the activity once the hub
-/// confirms the claim), `sent` (a claim that makes no activity owner) or
-/// `not_sent` (with the `warning` that says why).
+/// confirms the claim, or owns it already), `sent` (a claim that makes no
+/// activity owner) or `not_sent` (with the `warning` that says why).
 pub const OP_WORKSPACE_PAIR_CONFIRM: &str = "workspace.pair.confirm";
 /// Control socket: the paired devices. `{}` -> `{devices: [Device without
 /// public_key]}`.
@@ -270,22 +270,22 @@ pub const OP_WORKSPACE_WAKE: &str = "workspace.wake";
 /// link.sock only (hub claims and releases, security review 2026-12-01 M1):
 /// `{nonce: b64u}` (the hub's challenge of the current link connection,
 /// 16..=64 bytes) -> `{claims: [{pair_session, pair_id, device_id, sig}],
-/// release: b64u | null, release_id: string | null, events: {id, msg} | null}`. Each claim is a hub pairing the owner accepted
-/// (over a session whose device proved the offer's secret), signed as
+/// release: b64u | null, release_id: string | null, events: {id, msg} |
+/// null}`. Each claim is a hub pairing the owner accepted (over a session
+/// whose device proved the offer's secret), signed as
 /// `saiife_wire::seal::hub_claim_msg` (domain `HUB_CLAIM_DOMAIN`); only the
 /// claims of offers the peer's user began. `release` is the machine key's
 /// signature of `hub_release_msg(nonce, machine_id)` (domain
 /// `HUB_RELEASE_DOMAIN`) while a release asked for with
 /// [`OP_WORKSPACE_HUB_RELEASE`] waits, given only to a peer with the uid of
 /// the admin who asked for it, with `release_id` (fresh per release).
-/// `events` (plan T-R1; null for a peer who owns no active paired device)
-/// is the pending activity batch, `{id: u64, msg:
+/// `events` (null for a peer that is not the activity owner, the user whose
+/// claim the hub confirmed) is the pending activity batch, `{id: u64, msg:
 /// string}` with `msg` the whole `events` text to send (signed with
 /// `EVENTS_DOMAIN_V2` over `events_msg_v2(nonce, machine_id, items, epoch,
-/// n, claim)`),
-/// or null; report the hub's answer with [`OP_WORKSPACE_HUB_EVENTS`].
-/// `rules` (absent or empty when there is nothing to
-/// send) is a list of `{id: u64, msg: string}`, each `msg` a whole `rules_*`
+/// n, claim)`), or null; report the hub's answer with
+/// [`OP_WORKSPACE_HUB_EVENTS`]. `rules` (absent or empty when there is
+/// nothing to send) is a list of `{id: u64, msg: string}`, each `msg` a whole `rules_*`
 /// link text (contract 2026-12-09 sections 2.2-2.5) that link sends as is,
 /// once per id per connection; only for a peer who owns an active paired
 /// device, and the CLI's `rules` requests (drafts, draft, submit, probe)

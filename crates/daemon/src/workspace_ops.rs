@@ -35,8 +35,19 @@ pub const REVOKE_DETAIL: &str = "workspace revoke";
 const MAX_LABEL_CHARS: usize = 40;
 /// A hub pairing accepted while another local user owns the hub claim.
 pub const CLAIM_OF_ANOTHER_USER: &str = "the device is paired on this machine, but the hub \
-     claim was not sent: this machine's hub claim belongs to another local user; release \
-     it first (admin: saiife workspace hub release)";
+     claim was not sent: this machine's hub claim belongs to another local user and stays \
+     theirs; release it (admin: saiife workspace hub release) only to move the machine to \
+     another account";
+/// A further hub pairing of the user who owns the hub claim, accepted by
+/// somebody else.
+pub const CLAIM_STANDS: &str = "the device is paired on this machine; no hub claim was sent, \
+     because this machine's hub claim already belongs to the user of this pairing: nothing \
+     more is needed (if the machine was removed from its account, that user must pair again \
+     and accept it themselves)";
+/// The same while that user's own claim still waits for the hub's answer.
+pub const CLAIM_WAITS: &str = "the device is paired on this machine; no second hub claim was \
+     sent, because a claim of the same user already waits for the hub's answer: nothing more \
+     is needed unless the hub does not confirm it (saiife workspace activity status)";
 /// A hub pairing accepted while another local user's claim waits for the
 /// hub's answer (there is nothing to release yet).
 pub const CLAIM_OF_ANOTHER_WAITS: &str = "the device is paired on this machine, but the hub \
@@ -319,8 +330,9 @@ async fn status(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
 /// answer adds `hub_claim`: `"pending"` (that claim waits for the hub),
 /// `"sent"` (accepted by somebody else: a claim that makes no owner) or
 /// `"not_sent"`, with a `warning`, when another local user owns the hub
-/// claim or waits for it, or a release was requested: the device then pairs
-/// locally only.
+/// claim or waits for it, when the offer's user does and somebody else
+/// accepted, or when a release was requested: the device then pairs locally
+/// only.
 async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
     let pair_id = match str_arg(&req, "pair_id") {
@@ -555,6 +567,8 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         ClaimOutcome::Queued => (Some("sent"), None),
         ClaimOutcome::RefusedOtherOwner => (Some("not_sent"), Some(CLAIM_OF_ANOTHER_USER)),
         ClaimOutcome::RefusedOtherAttempt => (Some("not_sent"), Some(CLAIM_OF_ANOTHER_WAITS)),
+        ClaimOutcome::OwnerHasClaim => (Some("not_sent"), Some(CLAIM_STANDS)),
+        ClaimOutcome::OwnerWaits => (Some("not_sent"), Some(CLAIM_WAITS)),
         ClaimOutcome::ReleaseWaiting => (Some("not_sent"), Some(CLAIM_WHILE_RELEASING)),
     };
     let mut m = Map::new();
@@ -2234,6 +2248,83 @@ mod tests {
         assert!(dir.join(crate::workspace::ACTIVITY_OWNER_FILE).exists());
     }
 
+    /// An admin accepts a further pairing of the user whose claim waits or
+    /// stands: no claim, and the answer never advises a release, which would
+    /// undo that claim.
+    #[tokio::test]
+    async fn a_further_pairing_of_the_owner_accepted_by_an_admin_needs_no_claim() {
+        let (f, _dir) = fx_on_disk();
+        let ws = &f.ctx.workspace;
+        let b = call(&f, ALICE, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
+        finish_via_hub(&f, &b, "S1");
+        let id = b["pair_id"].as_str().unwrap();
+        ws.confirm_pair_with(id, true, ws.now(), &|_| Ok(()), Some((ALICE, None)))
+            .unwrap()
+            .unwrap();
+        for (session, why) in [("S2", CLAIM_WAITS), ("S3", CLAIM_STANDS)] {
+            let b = call(&f, ALICE, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
+            finish_via_hub(&f, &b, session);
+            let c = confirm_accept(&f, &b).await;
+            assert_eq!(c["state"], "active", "{c}");
+            assert_eq!(c["hub_claim"], "not_sent", "{c}");
+            assert_eq!(c["warning"], why, "{c}");
+            assert!(!why.contains("hub release"), "{why}");
+            if session == "S2" {
+                // Alice's own claim is the only one.
+                hub_confirms(&f, ALICE).await;
+            }
+            assert_eq!(ws.activity_owner().unwrap().uid, ALICE);
+            assert!(ws.hub_claims(ws.now()).is_empty());
+        }
+    }
+
+    /// A user lookup that hangs does not hold `status` up: the state comes
+    /// without the name.
+    #[tokio::test]
+    async fn status_does_not_wait_for_a_hung_user_lookup() {
+        struct Hung(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+        impl Hung {
+            fn hang(&self) {
+                // Until the test is over (its sender is gone).
+                let _ = self.0.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            }
+        }
+        impl saiife_policy::Directory for Hung {
+            fn user(&self, _: &str) -> Option<saiife_policy::UserEntry> {
+                self.hang();
+                None
+            }
+            fn name_of(&self, _: u32) -> Option<String> {
+                self.hang();
+                None
+            }
+            fn group(&self, _: &str) -> Option<saiife_policy::GroupEntry> {
+                self.hang();
+                None
+            }
+            fn groups_of(&self, _: &str) -> Vec<String> {
+                self.hang();
+                Vec::new()
+            }
+        }
+        let (mut f, _dir) = fx_on_disk();
+        let b = begin(&f).await;
+        finish_via_hub(&f, &b, "S1");
+        confirm_accept(&f, &b).await;
+        hub_confirms(&f, ADMIN).await;
+        let (over, hung) = std::sync::mpsc::channel::<()>();
+        Arc::get_mut(&mut f.ctx).unwrap().directory = Arc::new(Hung(hung.into()));
+        let r = req(saiife_ipc::msg::OP_STATUS, json!({}));
+        let peer = conn(ADMIN).peer;
+        let s = crate::ops::dispatch(&f.ctx, &peer, r);
+        let s = tokio::time::timeout(std::time::Duration::from_secs(10), s).await;
+        // First, so that a failure does not hang the runtime's end.
+        drop(over);
+        let s = s.expect("status waits for the lookup");
+        assert_eq!(s["ok"], true, "{s}");
+        assert_eq!(s["workspace"]["activity"], json!({"state": "on"}));
+    }
+
     /// The marker cannot be saved when the hub confirms: the device is
     /// paired, there is no owner, a `workspace` record says so (no path),
     /// and the claim waits for the next answer.
@@ -2256,6 +2347,9 @@ mod tests {
             assert!(line.contains(OWNER_NOT_SAVED), "{line}");
             assert!(line.contains(&d.device_id()), "{line}");
             assert!(!line.contains(dir.to_str().unwrap()), "{line}");
+            let r = req(saiife_ipc::msg::OP_STATUS, json!({}));
+            let s = crate::ops::dispatch(&f.ctx, &conn(BOB).peer, r).await;
+            assert_eq!(s["workspace"]["activity"], json!({"state": "not_saved"}));
         }
         assert!(record_lines(&f, "activity_owner_confirmed").is_empty());
         std::fs::remove_dir(&blocker).unwrap();

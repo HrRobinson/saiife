@@ -194,9 +194,22 @@ mod imp {
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    /// A hub pairing was accepted and its claim waits for the hub.
-    pub const CLAIM_PENDING: &str = "The hub still has to confirm this machine for your \
-         account; `saiife workspace activity status` shows when it has.";
+    /// A hub pairing was accepted and its claim goes to the hub. The accepter
+    /// may be the confirmed activity owner already (one more device).
+    pub const CLAIM_PENDING: &str = "This pairing's claim goes to the hub. If this machine \
+         has no activity owner yet, you are it once the hub confirms the claim; `saiife \
+         workspace activity status` shows where that stands.";
+    /// Nobody owns the activity. Also after a restart of the daemon between
+    /// the hub's claim and the report of it: then the machine is claimed, and
+    /// pairing once more repairs it.
+    pub const NO_OWNER: &str = "No activity is sent until you pair over the hub (`saiife \
+         workspace pair --hosted`) and accept that pairing yourself. If you did so before, \
+         pair once more.";
+    /// The daemon could not save the owner that the hub confirmed.
+    pub const NOT_SAVED: &str = "The hub confirmed this machine, but the daemon could not \
+         save the activity owner, so no activity is sent; the daemon's log says why. It is \
+         tried again for up to 10 minutes after the pairing. After that, pair again (`saiife \
+         workspace pair --hosted`).";
     /// An accept for another user's pairing: the claim makes no activity owner.
     pub const CLAIM_SENT: &str = "The claim goes to the hub, but no activity is sent \
          until a user pairs over the hub and accepts that pairing themselves.";
@@ -392,11 +405,14 @@ mod imp {
             .and_then(|w| w.get("activity"));
         let text = |k: &str| activity.and_then(|a| a.get(k)).and_then(Value::as_str);
         let what = match (text("state"), text("user")) {
-            (Some("none"), _) => "none".to_string(),
+            (Some("none"), _) => format!("none. {NO_OWNER}"),
             (Some("waiting"), _) => "waiting for the hub".to_string(),
             (Some("on"), Some(user)) => format!("{} (confirmed by the hub)", sanitize(user)),
-            (Some("on"), None) => "another user of this machine (confirmed by the hub)".to_string(),
+            (Some("on"), None) => "a user of this machine (confirmed by the hub; only that user \
+                                   and admins see the name, and not while user lookups are slow)"
+                .to_string(),
             (Some("not_confirmed"), _) => format!("not confirmed. {NOT_CONFIRMED}"),
+            (Some("not_saved"), _) => format!("not saved. {NOT_SAVED}"),
             _ if answer.is_none() => "not known (the daemon did not answer)".to_string(),
             _ => "not known (the running daemon does not say; if you updated saiife, restart \
                   the daemon)"
@@ -946,6 +962,11 @@ mod imp {
             let (out, err) = done(json!({"hub_claim": "pending"}));
             assert_eq!((out.trim_end(), err.as_str()), (CLAIM_PENDING, ""));
             assert!(out.contains("saiife workspace activity status"), "{out}");
+            // It fits a first pairing and one more of the confirmed owner.
+            assert!(
+                out.contains("If this machine has no activity owner yet"),
+                "{out}"
+            );
             let (out, err) = done(json!({"hub_claim": "sent"}));
             assert_eq!((out.trim_end(), err.as_str()), (CLAIM_SENT, ""));
             let (out, err) = done(json!({"hub_claim": "not_sent", "warning": "why"}));
@@ -973,7 +994,14 @@ mod imp {
                 let a = json!({"workspace": {"refused_unsigned": 0, "activity": activity}});
                 owner_line(a.as_object())
             };
-            assert_eq!(line(json!({"state": "none"})), "activity owner: none");
+            let l = line(json!({"state": "none"}));
+            assert_eq!(l, format!("activity owner: none. {NO_OWNER}"));
+            assert!(l.contains("No activity is sent"), "{l}");
+            assert!(l.contains("`saiife workspace pair --hosted`"), "{l}");
+            let l = line(json!({"state": "not_saved"}));
+            assert_eq!(l, format!("activity owner: not saved. {NOT_SAVED}"));
+            assert!(l.contains("the daemon's log"), "{l}");
+            assert!(l.contains("`saiife workspace pair --hosted`"), "{l}");
             assert_eq!(
                 line(json!({"state": "waiting"})),
                 "activity owner: waiting for the hub"
@@ -987,7 +1015,8 @@ mod imp {
             );
             assert_eq!(
                 line(json!({"state": "on"})),
-                "activity owner: another user of this machine (confirmed by the hub)"
+                "activity owner: a user of this machine (confirmed by the hub; only that user \
+                 and admins see the name, and not while user lookups are slow)"
             );
             let l = line(json!({"state": "not_confirmed"}));
             assert_eq!(l, format!("activity owner: not confirmed. {NOT_CONFIRMED}"));

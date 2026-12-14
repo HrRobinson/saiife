@@ -65,6 +65,9 @@ pub struct HubOpts {
     /// The pause before a claim answer the daemon did not take is reported
     /// again.
     pub claim_retry: std::time::Duration,
+    /// A claim answer the daemon did not take is given up this long after it
+    /// came.
+    pub claim_report_max: std::time::Duration,
     /// The longest one `workspace.hub.rules` call may take before the link
     /// moves on to the next account-rules message.
     pub rules_call_timeout: std::time::Duration,
