@@ -142,6 +142,8 @@ csv = "=1.4.0"
 # The methods tests drop a column from the fixture database (plan 47 T2b);
 # the version saiife-shield pins.
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
+# Writes the xlsx import fixtures, as in saiife-shield.
+zip = { version = "=9.2.2", default-features = false }
 
 [lints]
 workspace = true

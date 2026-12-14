@@ -229,6 +229,23 @@ mod tests {
         }
     }
 
+    /// Made by the first releases (ed25519-dalek 2.2) over [`EXPECTED`]
+    /// with the throwaway [`SEED`]: still verifies, and is still what
+    /// signing gives.
+    const OLD_SIGNATURE: &str = "ed25519:fe812c12f3ab4ce6:+u32+pitggvoyU5748d9OjlESemqQ5Atf/bmvHDOLTCjfO2dmsAEOeMe1tH01DEBrFxZceiuevTVbMxFMqSWDw==";
+
+    #[test]
+    fn a_signature_of_the_old_version_verifies() {
+        let public = public_key(&SEED);
+        let mut old = m();
+        assert_eq!(canonical(&old), EXPECTED.trim_end().as_bytes());
+        let mut again = m();
+        sign(&mut again, &SEED);
+        assert_eq!(again.signature.as_deref(), Some(OLD_SIGNATURE));
+        old.signature = Some(OLD_SIGNATURE.into());
+        assert_eq!(verify(&old, &[public]), Ok(key_id(&public)));
+    }
+
     /// The expected bytes are also asserted by the CLI test, where
     /// `serde_json/preserve_order` is unified on.
     pub const EXPECTED: &str = include_str!("../../tests/fixtures/canonical-manifest.json");

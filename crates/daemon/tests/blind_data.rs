@@ -8,6 +8,8 @@
 mod bins;
 #[path = "../../shield/tests/fixtures.rs"]
 mod fixtures;
+#[path = "../../shield/tests/common/xlsx.rs"]
+mod xlsx;
 
 use saiife_audit::{ChainWriter, WriterOptions};
 use saiife_daemon::audit_query::{self, Scope};
@@ -1756,4 +1758,66 @@ async fn restage_replaces_the_fingerprint() {
         data::source_fingerprints(&f.ctx, &crm()),
         vec![("b.csv".to_string(), sha256_of(two))]
     );
+}
+
+// ------------------------------------------------------- xlsx imports --
+
+/// Through the import operation: a newer or unknown error value, or a macro
+/// sheet, stages nothing; a normal workbook stages.
+#[tokio::test]
+async fn xlsx_stage_refuses_unknown_errors_and_macro_sheets() {
+    let t = scratch();
+    let f = fx(t.path());
+    let p = t.path().join("people.xlsx");
+    let stage = || {
+        call(
+            &f,
+            OP_BLIND_DATA_STAGE,
+            json!({"dataset": "crm", "kind": "xlsx", "file_name": "people.xlsx"}),
+            vec![fd_of(&p)],
+        )
+    };
+    let rows = |v| {
+        vec![
+            vec!["name", "amount"],
+            vec!["Ada Example", "10"],
+            vec!["Bo Test", v],
+        ]
+    };
+    for value in ["#SPILL!", "#FOO!"] {
+        xlsx::write_xlsx(&p, &[("People", rows(value))]);
+        assert_eq!(
+            err(&stage().await),
+            (
+                "bad_request".to_string(),
+                "people.xlsx, table People, column amount, row 3: a cell holds a spreadsheet error"
+                    .to_string()
+            )
+        );
+        assert!(!ds_root(&f).join("staged.json").exists());
+    }
+    let sheet = |name, kind, state| xlsx::Sheet {
+        name,
+        kind,
+        state,
+        rows: rows("20"),
+    };
+    xlsx::write_workbook(
+        &p,
+        &[
+            sheet("People", "worksheet", "visible"),
+            sheet("Macro1", "xlMacrosheet", "veryHidden"),
+        ],
+    );
+    assert_eq!(
+        err(&stage().await),
+        (
+            "bad_request".to_string(),
+            "people.xlsx: the file is not a readable xlsx workbook".to_string()
+        )
+    );
+    assert!(!ds_root(&f).join("staged.json").exists());
+    xlsx::write_xlsx(&p, &[("People", rows("20"))]);
+    ok(&stage().await);
+    assert!(ds_root(&f).join("staged.json").exists());
 }
