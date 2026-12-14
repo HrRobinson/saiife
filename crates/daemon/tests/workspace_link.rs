@@ -7,7 +7,7 @@
 #![cfg(unix)]
 
 use saiife_audit::{ChainWriter, WriterOptions};
-use saiife_daemon::activity::{build_batch, Answer, Pending};
+use saiife_daemon::activity::{to_activity, Answer, Mapped, Pending};
 use saiife_daemon::forwarder::{hub_state_path, Forwarders, Host, Setup, SystemClock};
 use saiife_daemon::ops::{self, Ctx, CtxInit, Mode as DaemonMode};
 use saiife_daemon::workspace::{dir_in, now_secs, Workspace};
@@ -6048,6 +6048,22 @@ fn done(p: &Pending) -> Answer {
     }
 }
 
+/// The items of `lines` for `owner`, one for each event record.
+fn items_of(lines: &[bytes::Bytes], owner: &saiife_daemon::workspace::ActivityOwner) -> Value {
+    let item = |l: &bytes::Bytes| {
+        let rec: saiife_audit::Record = serde_json::from_slice(l).unwrap();
+        match to_activity(&rec, "hub", Some(owner)) {
+            Mapped::Item(i) => Some(i.to_json()),
+            Mapped::NotEvent => None,
+            Mapped::Dropped => panic!("a dropped record: {l:?}"),
+        }
+    };
+    let items = Value::Array(lines.iter().filter_map(item).collect());
+    let now = saiife_daemon::workspace::now_secs();
+    assert_eq!(saiife_wire::events::validate_items(&items, now), Ok(()));
+    items
+}
+
 /// Makes a batch of `lines` for the current owner the pending one; with no
 /// owner, one that another owner's worker left there.
 fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<Answer>) {
@@ -6060,14 +6076,14 @@ fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<A
         since: 0,
         claim: CLAIM.into(),
     };
-    let b = build_batch(lines, "hub", now_secs(), owner.as_ref().or(Some(&any))).unwrap();
+    let items = items_of(lines, owner.as_ref().unwrap_or(&any));
     let p = Pending {
         id: w.ctx.activity.next_id(),
         epoch: EPOCH.into(),
         n: 42,
         claim: owner.as_ref().unwrap_or(&any).claim.clone(),
-        canonical: canonical_items(&b.items).unwrap(),
-        items: b.items,
+        canonical: canonical_items(&items).unwrap(),
+        items,
         owner,
     };
     let rx = w.ctx.activity.put(p.clone());
@@ -6578,18 +6594,16 @@ async fn audit_append_from_other_uid_never_reaches_a_batch() {
     let host: &dyn Host = w.ctx.as_ref();
     let owner = host.activity_owner().expect("an activity owner");
     assert_eq!(owner.uid, me());
-    let b = build_batch(&lines, "hub", now_secs(), Some(&owner)).unwrap();
-    let denied: Vec<&Value> = b
-        .items
+    let items = items_of(&lines, &owner);
+    let denied: Vec<&Value> = items
         .as_array()
         .unwrap()
         .iter()
         .filter(|i| i["kind"] == "guard_denied")
         .collect();
-    assert_eq!(denied.len(), 1, "{}", b.items);
-    assert_eq!(denied[0]["count"], 1, "{}", b.items);
+    assert_eq!(denied.len(), 1, "{items}");
+    assert_eq!(denied[0]["count"], 1, "{items}");
     assert_eq!(denied[0]["attrs"]["rule"], "core.git/force-push");
-    assert_eq!(b.dropped, 0);
 }
 
 /// The link of this test's uid is given no batch and cannot ack it; the

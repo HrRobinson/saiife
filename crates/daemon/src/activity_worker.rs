@@ -6,9 +6,10 @@
 //! - **What is sent does not show how much the machine logs.** A batch is
 //!   cut when it carries an approval, when it is full, or [`HOLD`] after the
 //!   last one was sent (at the start: after the worker started, or the claim
-//!   began), and only when it has an item. The worker always reads to the
-//!   end of the log before it looks at the time, so the number of records
-//!   never makes a batch go sooner, later or in other pieces. Records that
+//!   began), and only when it has an item. Before it looks at the time the
+//!   worker reads to the end the log had when it began to catch up, so the
+//!   number of records never makes a batch go sooner, later or in other
+//!   pieces, and a log that keeps growing holds nothing back. Records that
 //!   are no events move the local cursor only.
 //! - **A number names one content.** A batch is written to the state file
 //!   with its epoch and number before it is first sent, and is sent again
@@ -28,20 +29,25 @@
 //! owner, the cursor up to which every line is dealt with, and the batch
 //! that waits for its `events_ok`. The open batch is in memory only: a
 //! restart reads its lines again from the cursor. A file that is not
-//! exactly what this worker writes is not used at all.
+//! exactly what this worker writes is not used at all. The log is synced
+//! before each state that names one of its lines: else a power cut could
+//! take the line and leave the cursor, and the whole log would be sent
+//! again.
 //!
 //! The audit log is read as the other targets read it
 //! ([`crate::forwarder`]): after a retention gap or a new chain the worker
 //! goes on at the oldest line left, and a gap is one `backlog_dropped`
-//! record.
+//! record. Only a listed month file that cannot be opened is an error here
+//! ([`Listed::Strict`]).
 
 use crate::activity::{
     events_text, map_line, Answer, ClearOnDrop, Mapped, OpenBatch, Outbox, Pending, ANSWER_WAIT,
     DROPPED_REASON, HOLD, LATER_SECS, MAX_N, NO_ANSWER_FIRST, NO_ANSWER_MAX,
 };
 use crate::forwarder::{
-    blocking, hub_state_path, line_hash, locate, locate_end, read_batch, stopped, write_private,
-    Clock, Cursor, CursorGuard, Host, Pos, ReadErr, Setup, BACKOFF_MAX, BACKOFF_MIN, POLL,
+    blocking, hub_state_path, line_hash, locate, locate_end, log_end, read_batch, stopped,
+    write_private, Clock, Cursor, CursorGuard, Host, Listed, Pos, ReadErr, Setup, BACKOFF_MAX,
+    BACKOFF_MIN, POLL,
 };
 use crate::workspace::{now_secs, ActivityOwner};
 use saiife_audit::{store, Record};
@@ -303,6 +309,9 @@ pub struct HubWorker {
     need_end: bool,
     /// Where to read on; `None`: to be found from `read`.
     pos: Option<Pos>,
+    /// The end the log had when the worker began to catch up: there it
+    /// looks whether something is due.
+    goal: Option<Pos>,
     /// The last line read that has a `seq`.
     read: Option<Cursor>,
     /// Lines that were read but are not in a batch yet: the rest of one
@@ -352,6 +361,7 @@ impl HubWorker {
             run: None,
             need_end: false,
             pos: None,
+            goal: None,
             read: None,
             queue: VecDeque::new(),
             open: OpenBatch::new(MAX_MSG_BYTES),
@@ -412,6 +422,7 @@ impl HubWorker {
     fn reset_open(&mut self) {
         self.open = OpenBatch::new(self.limit);
         self.open_end = None;
+        self.goal = None;
     }
 
     /// Waits until the clock shows `until`, the next append (`on_append`),
@@ -501,14 +512,32 @@ impl HubWorker {
         }
     }
 
-    /// Replaces the state file with `s`. Never cancelled half-way. `false`:
-    /// another worker took over, nothing was written.
+    /// Replaces the state file with `s`, once every line `s` names is
+    /// durable. Never cancelled half-way. `false`: another worker took over,
+    /// nothing was written.
     async fn write(&self, s: &HubState) -> Result<bool, String> {
         let body = serde_json::to_vec(s).map_err(|_| "cannot encode the state".to_string())?;
+        if s.cursor.is_some() || s.in_flight.is_some() {
+            self.sync_log().await?;
+        }
         let (guard, gen, path) = (Arc::clone(&self.guard), self.gen, self.state_path.clone());
         blocking(move || guard.write_with(gen, || write_private(&path, &body)))
             .await?
             .map_err(|e| format!("cannot write the activity state: {e}"))
+    }
+
+    /// Makes the log durable up to every line read so far: its lines by the
+    /// audit writer, the name of a new month file here.
+    async fn sync_log(&self) -> Result<(), String> {
+        let synced = match self.host.upgrade() {
+            Some(h) => h.sync_log(),
+            None => return Err("the daemon is stopping".into()),
+        };
+        synced.await?;
+        let dir = self.audit_dir.clone();
+        blocking(move || crate::fsx::sync_dir(&dir))
+            .await?
+            .map_err(|e| format!("cannot sync the audit directory: {e}"))
     }
 
     /// One thing to do. Nothing is sent, read or cut before the owner was
@@ -606,7 +635,7 @@ impl HubWorker {
     async fn go_to_end(&mut self) -> Flow {
         let dir = self.audit_dir.clone();
         self.appended.borrow_and_update();
-        let end = match self.reading(move || locate_end(&dir)).await {
+        let end = match self.reading(move || locate_end(&dir, Listed::Strict)).await {
             Err(f) => return f,
             Ok(Ok(Ok(end))) => end,
             Ok(Ok(Err(e)) | Err(e)) => return self.trouble(Io::Read, &e).await,
@@ -629,7 +658,10 @@ impl HubWorker {
     async fn find(&mut self) -> Flow {
         let (dir, c) = (self.audit_dir.clone(), self.read.clone());
         self.appended.borrow_and_update();
-        match self.reading(move || locate(&dir, c.as_ref())).await {
+        match self
+            .reading(move || locate(&dir, c.as_ref(), Listed::Strict))
+            .await
+        {
             Err(f) => f,
             Ok(Ok(Ok(Some((pos, dropped))))) => {
                 self.reads = Trouble::NONE;
@@ -655,14 +687,27 @@ impl HubWorker {
         }
     }
 
-    /// Reads the next lines into the queue; at the end of the log, cuts the
-    /// open batch if it is due, else waits.
+    /// Reads the next lines into the queue. At the goal and at the end of
+    /// the log it does what is due there; at the end, it else waits.
     async fn read_on(&mut self, pos: Pos, owner: ActivityOwner) -> Flow {
+        if self.goal.as_ref().is_some_and(|g| pos.reached(g)) {
+            self.goal = None;
+            if let Some(f) = self.due().await {
+                return f;
+            }
+        }
         // Appends before this read are in it: only a later one wakes.
         self.appended.borrow_and_update();
         let (dir, name) = (self.audit_dir.clone(), self.name.clone());
         let now = now_secs();
+        let goal = self.goal.take();
         let work = move || {
+            // Looked up before the read: at the latest an empty read is
+            // past it.
+            let goal = match goal {
+                Some(g) => Some(g),
+                None => log_end(&dir)?,
+            };
             let b = read_batch(&dir, &pos, READ_LINES, READ_BYTES)?;
             let steps: VecDeque<Step> = b
                 .lines
@@ -676,9 +721,9 @@ impl HubWorker {
                     Step { cursor, mapped }
                 })
                 .collect();
-            Ok::<_, ReadErr>((steps, b.next))
+            Ok::<_, ReadErr>((steps, b.next, goal))
         };
-        let (steps, next) = match self.reading(work).await {
+        let (steps, next, goal) = match self.reading(work).await {
             Err(f) => return f,
             Ok(Ok(Ok(x))) => x,
             Ok(Ok(Err(ReadErr::Gone))) => {
@@ -697,20 +742,35 @@ impl HubWorker {
                 self.read = Some(c);
             }
             self.queue = steps;
+            self.goal = goal;
             return Flow::Go;
         }
+        if let Some(f) = self.due().await {
+            return f;
+        }
+        let nap = if self.open.is_empty() {
+            POLL
+        } else {
+            let hold = self.last_sent.saturating_add(HOLD);
+            POLL.min(hold.saturating_sub(self.clock.now()))
+        };
+        self.pause(nap, true).await
+    }
+
+    /// Cuts the open batch if it is time to; with no item in it, moves the
+    /// cursor on if it is time to. `None`: nothing is due.
+    async fn due(&mut self) -> Option<Flow> {
         let now = self.clock.now();
         if self.open.is_empty() {
-            if now >= self.last_saved.saturating_add(SAVE_EVERY) && self.pass_by() {
-                return Flow::Go;
-            }
-            return self.pause(POLL, true).await;
+            let save = now >= self.last_saved.saturating_add(SAVE_EVERY);
+            return (save && self.pass_by()).then_some(Flow::Go);
         }
-        let due = self.last_sent.saturating_add(HOLD);
-        if self.open.urgent() || self.open.is_full() || now >= due {
-            return self.cut().await;
+        let due =
+            self.open.urgent() || self.open.is_full() || now >= self.last_sent.saturating_add(HOLD);
+        if due {
+            return Some(self.cut().await);
         }
-        self.pause(POLL.min(due - now), true).await
+        None
     }
 
     /// With no item in the open batch: moves the cursor past its lines, to
@@ -869,10 +929,12 @@ impl HubWorker {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::forwarder::SyncFuture;
     use serde_json::json;
     use std::future::Future;
     use std::io::Write;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     const CLAIM: &str = "0123456789abcdef0123456789abcdef";
@@ -914,9 +976,43 @@ mod tests {
         }
     }
 
+    /// More owner checks than any test makes at one instant of the paused
+    /// time.
+    const SPIN: usize = 50_000;
+
     struct TestHost {
-        owner: Mutex<Option<ActivityOwner>>,
+        owner: Arc<Mutex<Option<ActivityOwner>>>,
         records: Mutex<Vec<Record>>,
+        /// Runs at each look at the owner: the worker looks before each
+        /// thing it does.
+        hook: Mutex<Option<Box<dyn FnMut() + Send>>>,
+        /// The instant of the last look, and the looks at that instant.
+        looks: Mutex<(Option<tokio::time::Instant>, usize)>,
+        spun: AtomicBool,
+        state_path: PathBuf,
+        /// What the state file held at each sync of the log.
+        syncs: Mutex<Vec<Option<Value>>>,
+        sync_fails: AtomicBool,
+    }
+
+    impl TestHost {
+        /// Paused time stands still while a worker never waits, and with it
+        /// every timeout of the test: such a worker panics here.
+        fn watch(&self) {
+            let now = tokio::time::Instant::now();
+            let n = {
+                let mut l = self.looks.lock().unwrap();
+                *l = match *l {
+                    (Some(at), n) if at == now => (Some(at), n + 1),
+                    _ => (Some(now), 1),
+                };
+                l.1
+            };
+            if n > SPIN {
+                self.spun.store(true, Ordering::SeqCst);
+                panic!("the worker never waits");
+            }
+        }
     }
 
     impl Host for TestHost {
@@ -931,7 +1027,23 @@ mod tests {
         }
         fn notify_forward_failing(&self, _target: &str, _summary: &str) {}
         fn activity_owner(&self) -> Option<ActivityOwner> {
+            self.watch();
+            if let Some(f) = &mut *self.hook.lock().unwrap() {
+                f();
+            }
             self.owner.lock().unwrap().clone()
+        }
+        fn sync_log(&self) -> SyncFuture {
+            let body = std::fs::read(&self.state_path).ok();
+            let state = body.and_then(|b| serde_json::from_slice(&b).ok());
+            self.syncs.lock().unwrap().push(state);
+            let fails = self.sync_fails.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if fails {
+                    return Err("no sync".into());
+                }
+                Ok(())
+            })
         }
     }
 
@@ -974,6 +1086,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let audit = tmp.path().join("audit");
             std::fs::create_dir_all(&audit).unwrap();
+            let state_path = hub_state_path(&tmp.path().join("root"), "hub");
             let mut w = W {
                 log: audit.join("2000-01.jsonl"),
                 tmp,
@@ -981,8 +1094,14 @@ mod tests {
                 tx: watch::channel(0).0,
                 outbox: Arc::default(),
                 host: Arc::new(TestHost {
-                    owner: Mutex::new(Some(owner())),
+                    owner: Arc::new(Mutex::new(Some(owner()))),
                     records: Mutex::default(),
+                    hook: Mutex::default(),
+                    looks: Mutex::default(),
+                    spun: AtomicBool::new(false),
+                    state_path,
+                    syncs: Mutex::default(),
+                    sync_fails: AtomicBool::new(false),
                 }),
                 clock: Arc::new(PausedClock(tokio::time::Instant::now())),
                 guard: Arc::default(),
@@ -1056,8 +1175,41 @@ mod tests {
             std::fs::rename(d.join("away"), d.join("state")).unwrap();
         }
 
-        async fn start(&mut self) {
-            assert!(self.live.is_none());
+        /// No log can be read (or written) until [`Self::mend_log`].
+        fn break_log(&self) {
+            let dir = self.log.parent().unwrap();
+            std::fs::rename(dir, dir.with_file_name("away")).unwrap();
+            std::fs::write(dir, "").unwrap();
+        }
+
+        fn mend_log(&self) {
+            let dir = self.log.parent().unwrap();
+            std::fs::remove_file(dir).unwrap();
+            std::fs::rename(dir.with_file_name("away"), dir).unwrap();
+        }
+
+        /// From now on the log grows by one record each time the worker
+        /// does something, `most` times; how many there are so far.
+        fn grows(&mut self, most: usize) -> Arc<AtomicUsize> {
+            let lines: Vec<String> = (0..most).map(|_| self.line(&allow())).collect();
+            let mut lines = lines.into_iter();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.log)
+                .unwrap();
+            let grown = Arc::new(AtomicUsize::new(0));
+            let n = Arc::clone(&grown);
+            *self.host.hook.lock().unwrap() = Some(Box::new(move || {
+                if let Some(l) = lines.next() {
+                    f.write_all(l.as_bytes()).unwrap();
+                    n.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+            grown
+        }
+
+        /// A worker that does not run, and its stop.
+        fn worker(&self) -> (watch::Sender<bool>, HubWorker) {
             let host: Arc<dyn Host> = self.host.clone();
             let setup = Setup {
                 audit_dir: self.log.parent().unwrap().to_path_buf(),
@@ -1073,6 +1225,12 @@ mod tests {
             let gen = self.guard.next_gen();
             let mut w = HubWorker::new("hub".into(), &setup, gen, Arc::clone(&self.guard), rx);
             w.limit = self.limit;
+            (tx, w)
+        }
+
+        async fn start(&mut self) {
+            assert!(self.live.is_none());
+            let (tx, w) = self.worker();
             self.live = Some((tx, tokio::spawn(w.run())));
             self.settle().await;
         }
@@ -1154,6 +1312,15 @@ mod tests {
             r.iter()
                 .map(|r| r.extra["event"].as_str().unwrap().to_string())
                 .collect()
+        }
+    }
+
+    impl Drop for W {
+        fn drop(&mut self) {
+            let spun = self.host.spun.load(Ordering::SeqCst);
+            if spun && !std::thread::panicking() {
+                panic!("the worker never waited");
+            }
         }
     }
 
@@ -1325,6 +1492,70 @@ mod tests {
         assert_eq!(w.state(), before);
     }
 
+    /// The state file is durable at once, the log is not: each state that
+    /// names a line is written after the log was synced.
+    #[tokio::test(start_paused = true)]
+    async fn the_log_is_synced_before_each_state_that_names_a_line() {
+        let mut w = W::started().await;
+        assert_eq!(w.state()["cursor"]["seq"], 2);
+        w.append([approval(1)]);
+        let p = w.now().await;
+        assert_eq!(w.state()["in_flight"]["end"]["seq"], 3);
+        w.ok(&p).await;
+        assert_eq!(w.state()["cursor"]["seq"], 3);
+        w.allows(1);
+        w.quiet(SAVE_EVERY + SEC).await;
+        assert_eq!(w.state()["cursor"]["seq"], 4);
+        w.allows(1);
+        w.settle().await;
+        w.stop().await;
+        assert_eq!(w.state()["cursor"]["seq"], 5);
+        // (cursor, end of the batch) in the file at each sync: always the
+        // state before.
+        let syncs = w.host.syncs.lock().unwrap();
+        let seen: Vec<_> = syncs
+            .iter()
+            .map(|s| {
+                let s = s.as_ref()?;
+                let seq = |v: &Value| v["seq"].as_u64();
+                Some((seq(&s["cursor"]), seq(&s["in_flight"]["end"])))
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                None,
+                Some((Some(2), None)),
+                Some((Some(2), Some(3))),
+                Some((Some(3), None)),
+                Some((Some(4), None)),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_sync_of_the_log_saves_and_sends_nothing() {
+        let mut w = W::started().await;
+        let before = w.state();
+        w.host.sync_fails.store(true, Ordering::SeqCst);
+        w.append([approval(1)]);
+        w.quiet(10 * MINUTE).await;
+        assert_eq!(w.state(), before);
+        // Tried again with growing waits.
+        let tries = w.host.syncs.lock().unwrap().len();
+        assert!((10..30).contains(&tries), "{tries}");
+        w.host.sync_fails.store(false, Ordering::SeqCst);
+        let (p, _) = w.next(BACKOFF_MAX + SEC).await;
+        assert_eq!((p.n, requests(&p)), (1, vec![1]));
+        // Nor is the first state of a claim written.
+        let mut w = W::new();
+        w.host.sync_fails.store(true, Ordering::SeqCst);
+        w.start().await;
+        w.append([approval(1)]);
+        w.quiet(10 * MINUTE).await;
+        assert!(!w.state_path().exists());
+    }
+
     // ---- the owner ----
 
     /// Each place the worker can wait in, reached with `approval(1)` (or a
@@ -1359,12 +1590,26 @@ mod tests {
                 w.quiet(5 * MINUTE).await;
                 w.mend();
             }
+            "read error" => {
+                w.break_log();
+                w.quiet(5 * MINUTE).await;
+                w.mend_log();
+                w.append([approval(1)]);
+            }
             _ => w.quiet(MINUTE).await,
         }
         w
     }
 
-    const PHASES: [&str; 6] = ["outbox", "backoff", "later", "hold", "write error", "idle"];
+    const PHASES: [&str; 7] = [
+        "outbox",
+        "backoff",
+        "later",
+        "hold",
+        "write error",
+        "read error",
+        "idle",
+    ];
 
     #[tokio::test(start_paused = true)]
     async fn a_new_claim_throws_the_stored_batch_away() {
@@ -1473,7 +1718,150 @@ mod tests {
         }
     }
 
+    /// The owner changes at any point of a start with a long log to catch
+    /// up on: nothing of the old claim stays, nothing goes to the new one.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_change_while_catching_up() {
+        let mut switched_late = false;
+        for (at, new) in (0..40).flat_map(|k| [(k, Some(owner2())), (k, None)]) {
+            let mut w = W::started().await;
+            w.append([deny("claude")]);
+            w.settle().await;
+            w.stop().await;
+            let before = w.state();
+            w.allows(700);
+            w.append([approval(1)]);
+            w.allows(600);
+            let (cell, to, mut n) = (Arc::clone(&w.host.owner), new.clone(), 0);
+            *w.host.hook.lock().unwrap() = Some(Box::new(move || {
+                if n == at {
+                    *cell.lock().unwrap() = to.clone();
+                }
+                n += 1;
+            }));
+            w.start().await;
+            switched_late |= w.outbox.pending().is_some_and(|p| p.claim == CLAIM);
+            tokio::time::sleep(MINUTE).await;
+            assert_eq!(w.outbox.pending(), None, "{at}");
+            let s = w.state();
+            w.append([approval(2)]);
+            if new.is_some() {
+                assert_eq!(s["claim"], CLAIM2, "{at}");
+                assert_eq!(s["in_flight"], Value::Null, "{at}");
+                assert_eq!(s["cursor"]["seq"], w.seq - 1, "{at}");
+                let p = w.now().await;
+                assert_eq!((p.claim.as_str(), p.n), (CLAIM2, 1), "{at}");
+                assert_eq!((requests(&p), len(&p)), (vec![2], 1), "{at}");
+            } else {
+                // At most the batch was stored before the change.
+                assert_eq!(s["cursor"], before["cursor"], "{at}");
+                w.quiet(10 * MINUTE).await;
+                assert_eq!(w.state(), s, "{at}");
+            }
+            w.stop().await;
+        }
+        assert!(switched_late, "every step before the batch is covered");
+    }
+
+    /// One long read of the log: another owner, or a stop, ends the wait
+    /// for it.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_change_ends_a_read_under_way() {
+        for stops in [false, true] {
+            let w = W::new();
+            let (stop, mut hw) = w.worker();
+            hw.begin(Some(owner()));
+            if stops {
+                stop.send(true).unwrap();
+            } else {
+                w.set_owner(Some(owner2()));
+            }
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let read = hw.reading(move || {
+                let _ = rx.recv_timeout(Duration::from_secs(20));
+            });
+            let (r, ()) = tokio::join!(read, tokio::time::advance(2 * POLL));
+            match r {
+                Err(Flow::Go) => assert!(!stops),
+                Err(Flow::Stop) => assert!(stops),
+                Ok(_) => panic!("the read was waited for"),
+            }
+            drop(tx);
+        }
+    }
+
+    /// The owner changes while the log cannot be read: the new claim starts
+    /// at the end once it can be.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_change_during_a_read_error() {
+        for new in [Some(owner2()), None] {
+            let mut w = W::started().await;
+            w.append([deny("claude")]);
+            w.settle().await;
+            w.break_log();
+            w.quiet(MINUTE).await;
+            let before = w.state();
+            w.set_owner(new.clone());
+            w.quiet(5 * MINUTE).await;
+            assert_eq!(w.state(), before);
+            w.mend_log();
+            w.append([approval(1)]);
+            w.quiet(BACKOFF_MAX + SEC).await;
+            if new.is_none() {
+                assert_eq!(w.state(), before);
+                continue;
+            }
+            let s = w.state();
+            assert_eq!(
+                (&s["claim"], &s["cursor"]["seq"]),
+                (&json!(CLAIM2), &json!(w.seq))
+            );
+            w.append([approval(2)]);
+            let p = w.now().await;
+            assert_eq!(
+                (p.claim.as_str(), requests(&p), len(&p)),
+                (CLAIM2, vec![2], 1)
+            );
+        }
+    }
+
+    /// The tests' own guard: paused time would stand still for ever.
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "the worker never waits")]
+    async fn a_worker_that_never_waits_fails_its_test() {
+        let w = W::new();
+        loop {
+            w.host.activity_owner();
+        }
+    }
+
     // ---- when a batch goes ----
+
+    /// The log grows as fast as it is read: what is due goes when the
+    /// worker reached the end there was when it began to catch up.
+    #[tokio::test(start_paused = true)]
+    async fn a_growing_log_does_not_hold_a_batch_back() {
+        const MOST: usize = 3000;
+        for rec in [approval(1), deny("claude")] {
+            let mut w = W::started().await;
+            w.quiet(2 * HOLD).await;
+            w.allows(600);
+            w.append([rec]);
+            let grown = w.grows(MOST);
+            let p = w.now().await;
+            let n = grown.load(Ordering::SeqCst);
+            assert!(n < 100, "{n} records later");
+            assert_eq!((p.n, len(&p)), (1, 1));
+        }
+        // Nor the cursor, when there are no events.
+        let mut w = W::started().await;
+        w.quiet(2 * HOLD).await;
+        w.allows(1);
+        w.grows(MOST);
+        w.settle().await;
+        let at = w.state()["cursor"]["seq"].as_u64().unwrap();
+        assert!(at > 2 && at < 100, "{at}");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn the_send_time_does_not_depend_on_the_record_count() {
@@ -1875,19 +2263,46 @@ mod tests {
         assert_eq!(requests(&w.now().await), [3]);
     }
 
+    /// A month file that is listed but cannot be opened is an error: the
+    /// worker waits, and never takes an earlier place for the end, nor the
+    /// start of the log for the place after its cursor.
+    #[tokio::test(start_paused = true)]
+    async fn a_month_file_that_cannot_be_opened_is_waited_for() {
+        // At the end of the log.
+        let mut w = W::new();
+        let next = w.log.with_file_name("2000-02.jsonl");
+        std::fs::create_dir(&next).unwrap();
+        w.start().await;
+        w.quiet(5 * MINUTE).await;
+        assert!(!w.state_path().exists());
+        std::fs::remove_dir(&next).unwrap();
+        w.log = next;
+        w.append([approval(1)]);
+        w.quiet(BACKOFF_MAX + SEC).await;
+        assert_eq!(w.state()["cursor"]["seq"], 3);
+        // At the cursor.
+        w.stop().await;
+        let away = w.tmp.path().join("away");
+        std::fs::rename(&w.log, &away).unwrap();
+        std::fs::create_dir(&w.log).unwrap();
+        w.start().await;
+        w.quiet(5 * MINUTE).await;
+        std::fs::remove_dir(&w.log).unwrap();
+        std::fs::rename(&away, &w.log).unwrap();
+        w.append([approval(2)]);
+        let (p, _) = w.next(BACKOFF_MAX + SEC).await;
+        assert_eq!((requests(&p), w.events().len()), (vec![2], 0));
+    }
+
     /// A log that cannot be read is tried again after a growing wait.
     #[tokio::test(start_paused = true)]
     async fn a_read_error_backs_off_and_recovers() {
         let mut w = W::started().await;
         w.append([deny("claude")]);
         w.settle().await;
-        let dir = w.log.parent().unwrap().to_path_buf();
-        let away = dir.with_file_name("away");
-        std::fs::rename(&dir, &away).unwrap();
-        std::fs::write(&dir, "").unwrap();
+        w.break_log();
         w.quiet(10 * MINUTE).await;
-        std::fs::remove_file(&dir).unwrap();
-        std::fs::rename(&away, &dir).unwrap();
+        w.mend_log();
         w.append([approval(1)]);
         let (p, _) = w.next(BACKOFF_MAX + SEC).await;
         assert_eq!((requests(&p), len(&p)), (vec![1], 2));

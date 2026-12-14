@@ -305,7 +305,13 @@ pub trait Host: Send + Sync + 'static {
     /// The local user whose guard denies are activity (the hub-claim
     /// owner); `None` when there is none.
     fn activity_owner(&self) -> Option<crate::workspace::ActivityOwner>;
+    /// Makes every record the log has by now durable, whatever its fsync
+    /// mode.
+    fn sync_log(&self) -> SyncFuture;
 }
+
+/// What [`Host::sync_log`] answers.
+pub type SyncFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 impl Host for crate::ops::Ctx {
     fn new_forward_record(&self, input: &str) -> Record {
@@ -327,6 +333,11 @@ impl Host for crate::ops::Ctx {
 
     fn activity_owner(&self) -> Option<crate::workspace::ActivityOwner> {
         self.workspace.activity_owner()
+    }
+
+    fn sync_log(&self) -> SyncFuture {
+        let w = self.writer.clone();
+        Box::pin(async move { w.sync().await })
     }
 }
 
@@ -366,6 +377,31 @@ fn hub_names(state_dir: &Path) -> Vec<String> {
         (!name.is_empty()).then(|| name.to_string())
     })
     .collect()
+}
+
+/// The temp files [`write_private`] left beside a `.hubstate` (a crash
+/// before the rename), each with the name of its target. They hold what the
+/// state file holds.
+fn hub_temps(state_dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(rd) = std::fs::read_dir(state_dir.join("state")) else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| {
+        let e = e.ok()?;
+        let n = e.file_name().into_string().ok()?;
+        Some((hub_temp_name(&n)?.to_string(), e.path()))
+    })
+    .collect()
+}
+
+/// The `<name>` of exactly `.forward-<name>.hubstate.<pid>.<n>.tmp`.
+fn hub_temp_name(file: &str) -> Option<&str> {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let rest = file.strip_prefix(".forward-")?.strip_suffix(".tmp")?;
+    let (rest, n) = rest.rsplit_once('.')?;
+    let (rest, pid) = rest.rsplit_once('.')?;
+    let name = rest.strip_suffix(".hubstate")?;
+    (number(n) && number(pid) && !name.is_empty()).then_some(name)
 }
 
 fn remove_if_there(path: &Path) {
@@ -467,6 +503,13 @@ pub(crate) struct Pos {
     pub(crate) offset: u64,
 }
 
+impl Pos {
+    /// Whether everything before `other` is before this place too.
+    pub(crate) fn reached(&self, other: &Pos) -> bool {
+        (self.file.file_name(), self.offset) >= (other.file.file_name(), other.offset)
+    }
+}
+
 /// What [`read_batch`] read.
 #[derive(Debug)]
 pub(crate) struct Batch {
@@ -504,6 +547,25 @@ pub(crate) fn line_hash(line: &[u8]) -> String {
     saiife_audit::chain::sha256_hex(line)
 }
 
+/// What a listed month file that cannot be opened is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Listed {
+    /// Passed over: the place found can then be an earlier one.
+    Skip,
+    /// An error.
+    Strict,
+}
+
+impl Listed {
+    /// `Ok(None)`: pass it over.
+    fn open(self, f: &Path) -> Result<Option<std::fs::File>, String> {
+        match store::open_regular(f) {
+            None if self == Listed::Strict => Err(format!("cannot open {}", f.display())),
+            file => Ok(file),
+        }
+    }
+}
+
 /// Where to go on, and the `(from_seq, to_seq)` retention took if any.
 pub(crate) type Located = (Pos, Option<(u64, u64)>);
 
@@ -521,7 +583,11 @@ pub(crate) type Located = (Pos, Option<(u64, u64)>);
 ///   recorded.
 ///
 /// `None`: no month file yet.
-pub(crate) fn locate(dir: &Path, cursor: Option<&Cursor>) -> Result<Option<Located>, String> {
+pub(crate) fn locate(
+    dir: &Path,
+    cursor: Option<&Cursor>,
+    listed: Listed,
+) -> Result<Option<Located>, String> {
     let files = store::month_files(dir)?;
     let Some(oldest) = files.first() else {
         return Ok(None);
@@ -537,7 +603,7 @@ pub(crate) fn locate(dir: &Path, cursor: Option<&Cursor>) -> Result<Option<Locat
     let mut first_seq: Option<u64> = None;
     let mut buf = Vec::new();
     for f in &files {
-        let Some(file) = store::open_regular(f) else {
+        let Some(file) = listed.open(f)? else {
             continue;
         };
         let mut r = io::BufReader::new(file);
@@ -588,14 +654,17 @@ pub(crate) fn locate(dir: &Path, cursor: Option<&Cursor>) -> Result<Option<Locat
 /// too). Same file order and completeness as [`read_batch`]: in the newest
 /// file a line without its `\n` is not complete. `None`: no complete
 /// non-blank line yet (nothing to skip).
-pub(crate) fn locate_end(dir: &Path) -> Result<Option<(Option<Cursor>, Pos)>, String> {
+pub(crate) fn locate_end(
+    dir: &Path,
+    listed: Listed,
+) -> Result<Option<(Option<Cursor>, Pos)>, String> {
     let files = store::month_files(dir)?;
     let mut end: Option<Pos> = None;
     let mut last: Option<(u64, Vec<u8>)> = None;
     let mut buf = Vec::new();
     for (i, f) in files.iter().enumerate() {
         let newest = i + 1 == files.len();
-        let Some(file) = store::open_regular(f) else {
+        let Some(file) = listed.open(f)? else {
             continue;
         };
         let mut r = io::BufReader::new(file);
@@ -632,6 +701,19 @@ pub(crate) fn locate_end(dir: &Path) -> Result<Option<(Option<Cursor>, Pos)>, St
             hash: Some(line_hash(&line)),
         });
         (cursor, pos)
+    }))
+}
+
+/// Where the log ends now: the newest month file and its length. `None`: no
+/// month file yet.
+pub(crate) fn log_end(dir: &Path) -> Result<Option<Pos>, ReadErr> {
+    let Some(file) = store::month_files(dir).map_err(ReadErr::Io)?.pop() else {
+        return Ok(None);
+    };
+    let md = std::fs::symlink_metadata(&file).map_err(|e| ReadErr::Io(e.to_string()))?;
+    Ok(Some(Pos {
+        file,
+        offset: md.len(),
     }))
 }
 
@@ -936,7 +1018,7 @@ impl Worker {
                 if need_end {
                     match blocking({
                         let dir = dir.clone();
-                        move || locate_end(&dir)
+                        move || locate_end(&dir, Listed::Skip)
                     })
                     .await
                     {
@@ -960,7 +1042,7 @@ impl Worker {
                     continue;
                 }
                 let c = cursor.clone();
-                match blocking(move || locate(&dir, c.as_ref())).await {
+                match blocking(move || locate(&dir, c.as_ref(), Listed::Skip)).await {
                     Ok(Ok(Some((p, dropped)))) => {
                         if let Some((from, to)) = dropped {
                             self.record("backlog_dropped", |r| {
@@ -1176,8 +1258,8 @@ impl Forwarders {
     /// the daemon was stopped) loses the other type's: a `hub` target goes
     /// on only from its own state file and else starts at the end of the
     /// log. A name that is no `hub` target any more (now, or since the
-    /// daemon was stopped) loses its state file. Does nothing before
-    /// [`Self::configure`].
+    /// daemon was stopped) loses its state file. Temp files a crash left
+    /// beside a state file go too. Does nothing before [`Self::configure`].
     pub async fn apply(&self, targets: &BTreeMap<String, ForwardCfg>) {
         let gone: Vec<(String, Running)> = {
             let mut g = lock(&self.inner);
@@ -1224,6 +1306,12 @@ impl Forwarders {
                 remove_if_there(&hub_marker_path(dir, &n));
                 // Last: it is what names the target as one to clean up.
                 remove_if_there(&hub_state_path(dir, &n));
+            }
+        }
+        // Also of a target about to start: its last worker writes no more.
+        for (n, tmp) in hub_temps(dir) {
+            if !running.contains_key(&n) {
+                remove_if_there(&tmp);
             }
         }
         // A `hub` worker reads neither of these, whoever wrote them.
@@ -1531,6 +1619,16 @@ mod tests {
 
         fn activity_owner(&self) -> Option<crate::workspace::ActivityOwner> {
             lock(&self.owner).clone()
+        }
+
+        fn sync_log(&self) -> SyncFuture {
+            let w = self.writer.clone();
+            Box::pin(async move {
+                match w {
+                    Some(w) => w.sync().await,
+                    None => Ok(()),
+                }
+            })
         }
     }
 
@@ -2875,5 +2973,74 @@ mod tests {
         fw.apply(&hub("a")).await;
         assert_eq!(hub_cursor(&h, "a"), Some(3));
         fw.stop_all().await;
+    }
+
+    /// Temp files a crash left beside a state file go before the target
+    /// starts, or when there is no such target; those of a running worker,
+    /// and whatever only looks like one, stay.
+    #[tokio::test]
+    async fn left_temp_files_of_the_hub_state_are_deleted() {
+        let h = hub_bare(1..=3);
+        let dir = h.state.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |n: &str| std::fs::write(dir.join(n), "{}").unwrap();
+        let mut others = [
+            ".forward-.hubstate.1.2.tmp",
+            ".forward-a.cursor.1.2.tmp",
+            ".forward-a.hubstate.1.2.tmp.bak",
+            ".forward-a.hubstate.1.tmp",
+            ".forward-a.hubstate.1.x.tmp",
+            ".forward-a.hubstate.1..tmp",
+            ".forward-a.hubstatex.1.2.tmp",
+            ".xforward-a.hubstate.1.2.tmp",
+            "forward-a.hubstate.1.2.tmp",
+        ];
+        others.sort();
+        others.iter().for_each(|n| put(n));
+        put(".forward-a.hubstate.1.2.tmp");
+        put(".forward-a.b.hubstate.12.345.tmp");
+        put(".forward-gone.hubstate.1.0.tmp");
+        put(".forward-a.hubstate.1.hubstate.3.4.tmp");
+        let left = |h: &H| {
+            let mut v = state_files(h);
+            v.retain(|n| n.ends_with(".tmp") || n.ends_with(".bak"));
+            v
+        };
+        let fw = h.forwarders(no_transport());
+        fw.apply(&hub("a")).await;
+        until("cursor at the end", || hub_cursor(&h, "a") == Some(3)).await;
+        assert_eq!(left(&h), others);
+        // `a` runs now: only the files of other names go, also of names that
+        // begin with it.
+        put(".forward-a.hubstate.1.2.tmp");
+        put(".forward-a.b.hubstate.1.2.tmp");
+        put(".forward-ab.hubstate.1.2.tmp");
+        fw.apply(&hub("a")).await;
+        let mut want = others.to_vec();
+        want.push(".forward-a.hubstate.1.2.tmp");
+        want.sort();
+        assert_eq!(left(&h), want);
+        // Stopped: gone.
+        fw.apply(&BTreeMap::new()).await;
+        assert_eq!(left(&h), others);
+    }
+
+    /// A target of another type goes on past a listed file it cannot open.
+    #[test]
+    fn only_a_strict_place_needs_every_listed_file() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("2000-01.jsonl");
+        std::fs::write(&f, line(1)).unwrap();
+        std::fs::create_dir(d.path().join("2000-02.jsonl")).unwrap();
+        let (c, pos) = locate_end(d.path(), Listed::Skip).unwrap().unwrap();
+        let end = line(1).len() as u64;
+        assert_eq!(
+            (c.as_ref().unwrap().seq, &pos.file, pos.offset),
+            (1, &f, end)
+        );
+        assert!(locate_end(d.path(), Listed::Strict).is_err());
+        let at = locate(d.path(), c.as_ref(), Listed::Skip).unwrap();
+        assert_eq!(at, Some((pos, None)));
+        assert!(locate(d.path(), c.as_ref(), Listed::Strict).is_err());
     }
 }

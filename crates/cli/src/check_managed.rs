@@ -2114,8 +2114,8 @@ mod imp {
 
         /// The guard record a managed hook writes for `command`, judged with
         /// the built-in packs only, as the daemon stores it, and the
-        /// activity batch of it: `(judged, batch)`.
-        fn hook_deny_batch(command: &str) -> (Judged, saiife_daemon::activity::Built) {
+        /// activity item of it: `(judged, item)`.
+        fn hook_deny_item(command: &str) -> (Judged, serde_json::Value) {
             let payload = serde_json::json!({
                 "session_id": "s", "cwd": "/home/alice/proj",
                 "hook_event_name": "PreToolUse", "tool_name": "Bash",
@@ -2154,8 +2154,7 @@ mod imp {
             m.insert("kind".into(), "guard".into());
             m.insert("uid".into(), 1000.into());
             m.insert("user".into(), "alice".into());
-            let line = saiife_daemon::rejudge::Bytes::from(serde_json::to_vec(&v).unwrap());
-            // 2026-12-10T10:20:00Z.
+            let rec: saiife_audit::Record = serde_json::from_value(v).unwrap();
             // The activity owner: alice, whose hub claim the hub confirmed.
             let owner = saiife_daemon::workspace::ActivityOwner {
                 v: 2,
@@ -2165,37 +2164,41 @@ mod imp {
                 since: 0,
                 claim: "0123456789abcdef0123456789abcdef".into(),
             };
-            let b =
-                saiife_daemon::activity::build_batch(&[line], "hub", 1_796_898_000, Some(&owner))
-                    .expect("the line has a seq");
-            (j, b)
+            use saiife_daemon::activity::{to_activity, Mapped};
+            let Mapped::Item(item) = to_activity(&rec, "hub", Some(&owner)) else {
+                panic!("a deny of the owner is an event");
+            };
+            let item = item.to_json();
+            // 2026-12-10T10:20:00Z.
+            assert_eq!(
+                saiife_wire::events::validate_item(&item, 1_796_898_000),
+                Ok(())
+            );
+            (j, item)
         }
 
         /// A real hook record carries the rule's pattern in `rule` and
         /// its id in `rule_id`; the activity item names the id.
         #[test]
         fn real_hook_deny_record_maps_to_its_builtin_label() {
-            let (j, b) = hook_deny_batch("git push --force origin main");
+            let (j, item) = hook_deny_item("git push --force origin main");
             assert_eq!(j.decision, DecisionKind::Deny);
             assert_eq!(j.pack.as_deref(), Some("core.git"));
             assert_eq!(j.rule_id.as_deref(), Some("force-push"));
             let rule = j.rule.as_deref().unwrap();
             assert_ne!(rule, "force-push");
             assert!(rule.starts_with("^git"), "{rule}");
-            assert_eq!(b.dropped, 0);
-            assert_eq!(b.items.as_array().unwrap().len(), 1, "{}", b.items);
-            assert_eq!(b.items[0]["kind"], "guard_denied");
-            assert_eq!(b.items[0]["attrs"]["rule"], "core.git/force-push");
+            assert_eq!(item["kind"], "guard_denied");
+            assert_eq!(item["attrs"]["rule"], "core.git/force-push");
 
-            // A built-in deny by a rule without an id: `user`, never the rule.
-            let (j, b) = hook_deny_batch("cat ~/.ssh/id_ed25519");
+            // A built-in deny by a rule without an id: the pack alone, never
+            // the rule.
+            let (j, item) = hook_deny_item("cat ~/.ssh/id_ed25519");
             assert_eq!(j.decision, DecisionKind::Deny);
             assert_eq!(j.pack.as_deref(), Some("core.secrets"));
             assert_eq!(j.rule_id, None);
-            assert_eq!(b.dropped, 0);
-            assert_eq!(b.items.as_array().unwrap().len(), 1, "{}", b.items);
-            assert_eq!(b.items[0]["kind"], "guard_denied");
-            assert_eq!(b.items[0]["attrs"]["rule"], "user");
+            assert_eq!(item["kind"], "guard_denied");
+            assert_eq!(item["attrs"]["rule"], "core.secrets");
         }
     }
 }

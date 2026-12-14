@@ -36,10 +36,9 @@
 //! records the machine wrote.
 
 use crate::workspace::ActivityOwner;
-use bytes::Bytes;
 use saiife_audit::{DecisionKind, Record};
 use saiife_wire::events::{
-    canonical_items, validate_item, BUILTIN_PACKS, MAX_ITEMS, MAX_MSG_BYTES, RULES_REASONS,
+    canonical_items, validate_item, BUILTIN_PACKS, MAX_ITEMS, RULES_REASONS,
 };
 use serde_json::{Map, Value};
 use std::sync::Mutex;
@@ -610,36 +609,6 @@ impl OpenBatch {
     }
 }
 
-/// One batch's items, how many records were dropped, and whether it
-/// carries an approval.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Built {
-    pub items: Value,
-    pub dropped: usize,
-    pub urgent: bool,
-}
-
-/// The first batch of `lines`, filled as the worker fills it; `None` when
-/// no line gives an item (an empty batch does not exist).
-pub fn build_batch(
-    lines: &[Bytes],
-    own_target: &str,
-    now: u64,
-    owner: Option<&ActivityOwner>,
-) -> Option<Built> {
-    let mut b = OpenBatch::new(MAX_MSG_BYTES);
-    for line in lines {
-        if !b.add(&map_line(line, own_target, now, owner).1) {
-            break;
-        }
-    }
-    (!b.is_empty()).then(|| Built {
-        items: b.items(),
-        dropped: b.dropped(),
-        urgent: b.urgent(),
-    })
-}
-
 // ---- the outbox ----
 
 /// How long a batch handed to the link waits for the hub's answer.
@@ -870,7 +839,8 @@ pub fn events_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use saiife_wire::events::{validate_items, TOUCH_CLASSES};
+    use bytes::Bytes;
+    use saiife_wire::events::{validate_items, MAX_MSG_BYTES, TOUCH_CLASSES};
     use serde_json::json;
 
     const NOW: u64 = 1_765_280_100;
@@ -918,6 +888,14 @@ mod tests {
 
     fn map(v: Value) -> Mapped {
         map_with(v, Some(&owner()))
+    }
+
+    /// What a batch came out as.
+    #[derive(Debug, PartialEq)]
+    struct Built {
+        items: Value,
+        dropped: usize,
+        urgent: bool,
     }
 
     /// The open batch `lines` make (all of them must fit), empty or not.
@@ -1271,8 +1249,7 @@ mod tests {
         assert_eq!(b.dropped, 0);
         // No owner: nothing.
         let b = fold(&lines, "hub", None);
-        assert_eq!((b.items, b.dropped), (json!([]), 0));
-        assert_eq!(build_batch(&lines, "hub", NOW, None), None);
+        assert_eq!((b.items, b.dropped, b.urgent), (json!([]), 0, false));
     }
 
     #[test]
@@ -1633,13 +1610,18 @@ mod tests {
     /// A line without a `seq` is no event: no cursor can name it.
     #[test]
     fn no_seq_lines_give_none() {
-        assert_eq!(build_batch(&[], "hub", NOW, Some(&owner())), None);
+        let none = Built {
+            items: json!([]),
+            dropped: 0,
+            urgent: false,
+        };
+        assert_eq!(batch(&[], "hub"), none);
         let lines = vec![
             line(json!({"decision": "deny"})),
             Bytes::from_static(b"not json"),
             Bytes::from_static(b"{\"kind\": \"approval\"}"),
         ];
-        assert_eq!(build_batch(&lines, "hub", NOW, Some(&owner())), None);
+        assert_eq!(batch(&lines, "hub"), none);
         let mut lines = lines;
         lines.push(deny_at(1, TS));
         let b = batch(&lines, "hub");
@@ -2281,11 +2263,7 @@ mod tests {
         let items = Value::Array(vec![longest.clone(); MAX_ITEMS]);
         let canonical = canonical_items(&items).unwrap();
         let text = events_text(EPOCH, max, &owner().claim, &canonical, &[0xff; 64]).unwrap();
-        assert!(
-            text.len() <= saiife_wire::events::MAX_MSG_BYTES,
-            "{} bytes",
-            text.len()
-        );
+        assert!(text.len() <= MAX_MSG_BYTES, "{} bytes", text.len());
         // The text is the contract's message, `items` byte for byte.
         let v: Value = serde_json::from_str(&text).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();

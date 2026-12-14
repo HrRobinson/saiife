@@ -11,7 +11,7 @@ use common::{args, control, me, world, World};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::RootCertStore;
-use saiife_daemon::activity::{build_batch, Answer, Pending};
+use saiife_daemon::activity::{to_activity, Answer, Mapped, Pending};
 use saiife_ipc::msg::{
     LINK_SOCKET_NAME, OP_WORKSPACE_HUB_RELEASE, OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM,
     OP_WORKSPACE_PAIR_FINISH,
@@ -1360,6 +1360,22 @@ fn events_ok(p: &Pending) -> Value {
     json!({"t": "events_ok", "v": 2, "epoch": p.epoch, "n": p.n})
 }
 
+/// The items of `lines` for `owner`, one for each event record.
+fn items_of(lines: &[bytes::Bytes], owner: &saiife_daemon::workspace::ActivityOwner) -> Value {
+    let item = |l: &bytes::Bytes| {
+        let rec: saiife_audit::Record = serde_json::from_slice(l).unwrap();
+        match to_activity(&rec, "hub", Some(owner)) {
+            Mapped::Item(i) => Some(i.to_json()),
+            Mapped::NotEvent => None,
+            Mapped::Dropped => panic!("a dropped record: {l:?}"),
+        }
+    };
+    let items = Value::Array(lines.iter().filter_map(item).collect());
+    let now = saiife_daemon::workspace::now_secs();
+    assert_eq!(saiife_wire::events::validate_items(&items, now), Ok(()));
+    items
+}
+
 /// Makes a batch the daemon's pending one, as its hub target's worker does;
 /// with no owner, one that another owner's worker left there.
 fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<Answer>) {
@@ -1373,15 +1389,14 @@ fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<A
         claim: "0123456789abcdef0123456789abcdef".into(),
     };
     let built_for = owner.as_ref().unwrap_or(&any);
-    let now = saiife_daemon::workspace::now_secs();
-    let b = build_batch(lines, "hub", now, Some(built_for)).unwrap();
+    let items = items_of(lines, built_for);
     let p = Pending {
         id: w.ctx.activity.next_id(),
         epoch: "00112233aabbccdd".into(),
         n: 42,
         claim: built_for.claim.clone(),
-        canonical: canonical_items(&b.items).unwrap(),
-        items: b.items,
+        canonical: canonical_items(&items).unwrap(),
+        items,
         owner,
     };
     let rx = w.ctx.activity.put(p.clone());
