@@ -6307,6 +6307,17 @@ async fn events_message_carries_no_free_text() {
         .await;
     assert_eq!(a["events"]["id"], p.id, "{a}");
     let text = a["events"]["msg"].as_str().unwrap().to_string();
+    // The signature is random and may hold a short marker by chance: the
+    // checks run over the message without exactly its value.
+    let text = {
+        let m: Value = serde_json::from_str(&text).unwrap();
+        let sig = m["sig"].as_str().unwrap();
+        let b64u = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_');
+        assert!(sig.len() == 86 && sig.bytes().all(b64u), "{text}");
+        let quoted = format!("\"sig\":\"{sig}\"");
+        assert_eq!(text.matches(&quoted).count(), 1, "{text}");
+        text.replace(&quoted, "\"sig\":\"\"")
+    };
     assert!(!text.contains("77700000"), "a seq in {text}");
     let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
     assert_eq!(a["ok"], true, "{a}");

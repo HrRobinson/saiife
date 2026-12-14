@@ -848,13 +848,40 @@ pub(crate) async fn stopped(rx: &mut watch::Receiver<bool>) {
 /// the cursor: its write either landed before that read or is skipped.
 /// The replacement may then start from an older cursor than the one the
 /// old worker last confirmed: duplicates, never a gap.
-#[derive(Default)]
 pub struct CursorGuard {
     lock: Mutex<()>,
     gen: std::sync::atomic::AtomicU64,
+    /// [`CursorGuard::blocking`].
+    work: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for CursorGuard {
+    fn default() -> CursorGuard {
+        CursorGuard {
+            lock: Mutex::default(),
+            gen: Default::default(),
+            work: Arc::new(tokio::sync::Semaphore::new(HUB_WORK)),
+        }
+    }
 }
 
 impl CursorGuard {
+    /// [`blocking`] for a hub target, at most [`HUB_WORK`] at once: `f` that
+    /// nobody waits for any more counts until it ended, so work that hangs
+    /// cannot pile up over owner changes and replaced workers.
+    pub(crate) async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let place = Arc::clone(&self.work).acquire_owned().await;
+        let place = place.map_err(|e| e.to_string())?;
+        blocking(move || {
+            let _place = place;
+            f()
+        })
+        .await
+    }
+
     /// Start a new generation (the previous worker's writes are void).
     pub(crate) fn next_gen(&self) -> u64 {
         let _g = lock(&self.lock);
@@ -890,6 +917,10 @@ impl CursorGuard {
         self.read_with(|| read_cursor(path))
     }
 }
+
+/// The blocking work of one hub target at once, over all its workers: what
+/// the worker waits for, and one that it or the worker before it left behind.
+pub(crate) const HUB_WORK: usize = 2;
 
 struct Worker {
     name: String,

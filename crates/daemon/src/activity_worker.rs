@@ -45,9 +45,8 @@ use crate::activity::{
     DROPPED_REASON, HOLD, LATER_SECS, MAX_N, NO_ANSWER_FIRST, NO_ANSWER_MAX,
 };
 use crate::forwarder::{
-    blocking, hub_state_path, line_hash, locate, locate_end, log_end, read_batch, stopped,
-    write_private, Clock, Cursor, CursorGuard, Host, Listed, Pos, ReadErr, Setup, BACKOFF_MAX,
-    BACKOFF_MIN, POLL,
+    hub_state_path, line_hash, locate, locate_end, log_end, read_batch, stopped, write_private,
+    Clock, Cursor, CursorGuard, Host, Listed, Pos, ReadErr, Setup, BACKOFF_MAX, BACKOFF_MIN, POLL,
 };
 use crate::workspace::{now_secs, ActivityOwner};
 use saiife_audit::{store, Record};
@@ -490,12 +489,14 @@ impl HubWorker {
 
     /// Work that only reads, off the async threads. `Err`: a stop, or
     /// another owner meanwhile (a whole log can take a while); the work ends
-    /// by itself and its result is not used.
+    /// by itself and its result is not used. How much of it can be left
+    /// behind is bounded ([`CursorGuard::blocking`]).
     async fn reading<T: Send + 'static>(
         &mut self,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Result<Result<T, String>, Flow> {
-        let work = blocking(f);
+        let guard = Arc::clone(&self.guard);
+        let work = guard.blocking(f);
         tokio::pin!(work);
         loop {
             let nap = self.clock.sleep(POLL);
@@ -521,7 +522,8 @@ impl HubWorker {
             self.sync_log().await?;
         }
         let (guard, gen, path) = (Arc::clone(&self.guard), self.gen, self.state_path.clone());
-        blocking(move || guard.write_with(gen, || write_private(&path, &body)))
+        self.guard
+            .blocking(move || guard.write_with(gen, || write_private(&path, &body)))
             .await?
             .map_err(|e| format!("cannot write the activity state: {e}"))
     }
@@ -535,7 +537,8 @@ impl HubWorker {
         };
         synced.await?;
         let dir = self.audit_dir.clone();
-        blocking(move || crate::fsx::sync_dir(&dir))
+        self.guard
+            .blocking(move || crate::fsx::sync_dir(&dir))
             .await?
             .map_err(|e| format!("cannot sync the audit directory: {e}"))
     }
@@ -1788,6 +1791,38 @@ mod tests {
             }
             drop(tx);
         }
+    }
+
+    /// Reads that hang are left behind when the owner changes, but at most
+    /// [`crate::forwarder::HUB_WORK`] run at once; the worker goes on once
+    /// one ended.
+    #[tokio::test(start_paused = true)]
+    async fn reads_left_behind_do_not_pile_up() {
+        let w = W::new();
+        let (_stop, mut hw) = w.worker();
+        let started = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..6 {
+            hw.begin(Some(owner()));
+            w.set_owner(Some(owner2()));
+            let (started, rx) = (Arc::clone(&started), Arc::clone(&rx));
+            let read = hw.reading(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                // Until the sender is gone.
+                let rx = rx.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = rx.recv_timeout(Duration::from_secs(20));
+            });
+            let (r, ()) = tokio::join!(read, tokio::time::advance(2 * POLL));
+            assert!(matches!(r, Err(Flow::Go)));
+        }
+        // Real time, for the blocking threads to start.
+        std::thread::sleep(Duration::from_millis(200));
+        let n = started.load(Ordering::SeqCst);
+        drop(tx);
+        assert_eq!(n, crate::forwarder::HUB_WORK);
+        hw.begin(Some(owner2()));
+        assert!(matches!(hw.reading(|| 7).await, Ok(Ok(7))));
     }
 
     /// The owner changes while the log cannot be read: the new claim starts

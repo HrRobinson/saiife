@@ -1428,8 +1428,9 @@ impl ClaimsSent {
     }
 
     /// Notes which claims one outbox answer lists, and forgets those it does
-    /// not list any more (answered or lapsed), once their last send is [`CLAIM_RESEND`] old: one missing
-    /// from a single poll is not sent again early.
+    /// not list any more (answered or lapsed), once their last send is
+    /// [`CLAIM_RESEND`] old: one missing from a single poll is not sent again
+    /// early.
     fn forget(&mut self, listed: &HashSet<(String, String)>, now: Instant) {
         let resend = self.resend;
         self.sent.retain(|key, c| {
@@ -2086,10 +2087,13 @@ mod tests {
             assert!(matches!(parse_hub(bad), Err(None)), "{bad}");
         }
         // One that names a session keeps today's rule: it closes it.
-        assert!(matches!(
-            parse_hub(r#"{"t":"events_ok","to":1,"session":"a"}"#),
-            Err(Some(s)) if s == "a"
-        ));
+        let v2 = format!(r#"{{"t":"events_ok","v":2,"epoch":"{EPOCH}","n":1,"session":"a"}}"#);
+        for named in [v2.as_str(), r#"{"t":"events_ok","to":1,"session":"a"}"#] {
+            assert!(
+                matches!(parse_hub(named), Err(Some(s)) if s == "a"),
+                "{named}"
+            );
+        }
     }
 
     #[test]

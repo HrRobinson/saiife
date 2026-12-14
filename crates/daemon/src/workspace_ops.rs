@@ -2278,51 +2278,198 @@ mod tests {
         }
     }
 
-    /// A user lookup that hangs does not hold `status` up: the state comes
-    /// without the name.
+    /// Holds blocking threads back until it is opened.
+    #[derive(Default)]
+    struct Gate(std::sync::Mutex<bool>, std::sync::Condvar);
+
+    impl Gate {
+        fn wait(&self) {
+            let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            drop(self.1.wait_while(g, |open| !*open));
+        }
+
+        fn open(&self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.1.notify_all();
+        }
+    }
+
+    /// Opens the gate when the test ends, also a failed one: the runtime
+    /// waits for its blocking threads.
+    struct Opens(Arc<Gate>);
+
+    impl Drop for Opens {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// A user directory whose lookups hang until the gate opens, and panic
+    /// while told so.
+    struct SlowDir {
+        gate: Arc<Gate>,
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        panics: Arc<std::sync::atomic::AtomicBool>,
+        real: saiife_policy::FixedDirectory,
+    }
+
+    impl SlowDir {
+        fn real(&self) -> &saiife_policy::FixedDirectory {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.started.fetch_add(1, SeqCst);
+            self.gate.wait();
+            assert!(!self.panics.load(SeqCst), "a lookup panics");
+            &self.real
+        }
+    }
+
+    impl saiife_policy::Directory for SlowDir {
+        fn user(&self, name: &str) -> Option<saiife_policy::UserEntry> {
+            self.real().user(name)
+        }
+        fn name_of(&self, uid: u32) -> Option<String> {
+            self.real().name_of(uid)
+        }
+        fn group(&self, name: &str) -> Option<saiife_policy::GroupEntry> {
+            self.real().group(name)
+        }
+        fn groups_of(&self, user: &str) -> Vec<String> {
+            self.real().groups_of(user)
+        }
+    }
+
+    /// User lookups that hang hold no `status` up (the state comes without
+    /// the name), and however many calls come, no more than the cap run;
+    /// once they end, or panic, the name shows again.
     #[tokio::test]
-    async fn status_does_not_wait_for_a_hung_user_lookup() {
-        struct Hung(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
-        impl Hung {
-            fn hang(&self) {
-                // Until the test is over (its sender is gone).
-                let _ = self.0.lock().unwrap_or_else(|e| e.into_inner()).recv();
-            }
-        }
-        impl saiife_policy::Directory for Hung {
-            fn user(&self, _: &str) -> Option<saiife_policy::UserEntry> {
-                self.hang();
-                None
-            }
-            fn name_of(&self, _: u32) -> Option<String> {
-                self.hang();
-                None
-            }
-            fn group(&self, _: &str) -> Option<saiife_policy::GroupEntry> {
-                self.hang();
-                None
-            }
-            fn groups_of(&self, _: &str) -> Vec<String> {
-                self.hang();
-                Vec::new()
-            }
-        }
+    async fn hung_status_lookups_are_capped() {
+        use std::sync::atomic::Ordering::SeqCst;
         let (mut f, _dir) = fx_on_disk();
         let b = begin(&f).await;
         finish_via_hub(&f, &b, "S1");
         confirm_accept(&f, &b).await;
         hub_confirms(&f, ADMIN).await;
-        let (over, hung) = std::sync::mpsc::channel::<()>();
-        Arc::get_mut(&mut f.ctx).unwrap().directory = Arc::new(Hung(hung.into()));
-        let r = req(saiife_ipc::msg::OP_STATUS, json!({}));
-        let peer = conn(ADMIN).peer;
-        let s = crate::ops::dispatch(&f.ctx, &peer, r);
-        let s = tokio::time::timeout(std::time::Duration::from_secs(10), s).await;
-        // First, so that a failure does not hang the runtime's end.
-        drop(over);
-        let s = s.expect("status waits for the lookup");
-        assert_eq!(s["ok"], true, "{s}");
-        assert_eq!(s["workspace"]["activity"], json!({"state": "on"}));
+        let gate = Arc::new(Gate::default());
+        let opens = Opens(Arc::clone(&gate));
+        let (started, panics) = (Arc::default(), Arc::default());
+        Arc::get_mut(&mut f.ctx).unwrap().directory = Arc::new(SlowDir {
+            gate,
+            started: Arc::clone(&started),
+            panics: Arc::clone(&panics),
+            real: saiife_policy::FixedDirectory::from_text(PASSWD, ""),
+        });
+        // A connection of its own each, as the activity owner.
+        let status = |ctx: &Arc<Ctx>| {
+            let ctx = Arc::clone(ctx);
+            async move {
+                let r = req(saiife_ipc::msg::OP_STATUS, json!({}));
+                let c = conn(ADMIN);
+                let s = crate::ops::dispatch(&ctx, &c.peer, r);
+                let s = tokio::time::timeout(std::time::Duration::from_secs(10), s).await;
+                let s = s.expect("status waits for the lookups");
+                assert_eq!(s["ok"], true, "{s}");
+                s["workspace"]["activity"].clone()
+            }
+        };
+        let unnamed = json!({"state": "on"});
+        for _ in 0..3 {
+            let calls: Vec<_> = (0..8).map(|_| tokio::spawn(status(&f.ctx))).collect();
+            for c in calls {
+                assert_eq!(c.await.unwrap(), unnamed);
+            }
+        }
+        assert_eq!(started.load(SeqCst), crate::ops::OWNER_NAME_LOOKUPS);
+        // They end: every place is back, and the name.
+        panics.store(true, SeqCst);
+        drop(opens);
+        let free = || f.ctx.owner_names.available_permits();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while free() < crate::ops::OWNER_NAME_LOOKUPS {
+            assert!(std::time::Instant::now() < end, "places are kept");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        for _ in 0..2 * crate::ops::OWNER_NAME_LOOKUPS {
+            status(&f.ctx).await;
+        }
+        panics.store(false, SeqCst);
+        assert_eq!(status(&f.ctx).await, json!({"state": "on", "user": "root"}));
+        assert_eq!(free(), crate::ops::OWNER_NAME_LOOKUPS);
+    }
+
+    /// Claim reports are taken in the order they came, also when the first
+    /// one hangs and its link gave up on it. Few may wait, and the outbox
+    /// does not wait for them.
+    #[tokio::test]
+    async fn a_slow_claim_report_is_not_overtaken() {
+        const CLAIM2: &str = "fedcba9876543210fedcba9876543210";
+        let (mut f, dir) = fx_on_disk();
+        // The clock hangs once while armed: the report's blocking part asks
+        // it first.
+        let gate = Arc::new(Gate::default());
+        let opens = Opens(Arc::clone(&gate));
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hangs = Arc::clone(&armed);
+        let clock = Arc::new(move || {
+            if hangs.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                gate.wait();
+            }
+            crate::workspace::now_secs()
+        });
+        let ws = crate::workspace::Workspace::open(dir).0.with_clock(clock);
+        Arc::get_mut(&mut f.ctx).unwrap().workspace = Arc::new(ws);
+        let ws = Arc::clone(&f.ctx.workspace);
+        for session in ["S1", "S2"] {
+            let b = begin(&f).await;
+            finish_via_hub(&f, &b, session);
+            let id = b["pair_id"].as_str().unwrap();
+            ws.confirm_pair_with(id, true, ws.now(), &|_| Ok(()), Some((ADMIN, None)))
+                .unwrap()
+                .unwrap();
+        }
+        let link = |op: &'static str, args: Value| {
+            let ctx = Arc::clone(&f.ctx);
+            async move {
+                let c = conn(ADMIN);
+                let r = crate::workspace_link::dispatch_link(&ctx, &c, req(op, args));
+                let r = tokio::time::timeout(std::time::Duration::from_secs(10), r).await;
+                r.expect("no answer in time")
+            }
+        };
+        let outbox = || {
+            let nonce = json!({"nonce": b64::enc(&[1u8; 32])});
+            link(saiife_ipc::msg::OP_WORKSPACE_HUB_OUTBOX, nonce)
+        };
+        let o = outbox().await;
+        let report = |i: usize, claim: &str| {
+            let mut args = o["claims"][i].clone();
+            args.as_object_mut().unwrap().remove("sig");
+            args["claim"] = claim.into();
+            link(saiife_ipc::msg::OP_WORKSPACE_HUB_CLAIM, args)
+        };
+        let soon = || tokio::time::sleep(std::time::Duration::from_millis(100));
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = tokio::spawn(report(0, CLAIM));
+        soon().await;
+        assert!(!armed.load(std::sync::atomic::Ordering::SeqCst));
+        // Whoever waited for it is gone; its blocking part is not.
+        first.abort();
+        let waiting: Vec<_> = (1..crate::workspace_link::CLAIM_REPORTS)
+            .map(|_| tokio::spawn(report(1, CLAIM2)))
+            .collect();
+        soon().await;
+        assert!(waiting.iter().all(|r| !r.is_finished()), "overtaken");
+        assert_eq!(ws.activity_owner(), None);
+        let full = report(1, CLAIM2).await;
+        assert_eq!(full["error"], "busy", "{full}");
+        // The outbox goes on, with both claims.
+        assert_eq!(outbox().await["claims"].as_array().map(Vec::len), Some(2));
+        drop(opens);
+        for r in waiting {
+            assert_eq!(r.await.unwrap()["ok"], true);
+        }
+        assert_eq!(ws.activity_owner().unwrap().claim, CLAIM2);
+        // The places are free again.
+        assert_eq!(report(1, CLAIM2).await["ok"], true);
     }
 
     /// The marker cannot be saved when the hub confirms: the device is
@@ -2341,8 +2488,9 @@ mod tests {
         for n in 1..=2 {
             hub_confirms(&f, ADMIN).await;
             assert_eq!(f.ctx.workspace.activity_owner(), None);
+            // Said once for this attempt, however often the hub repeats it.
             let lines = record_lines(&f, "activity_owner_not_saved");
-            assert_eq!(lines.len(), n, "{lines:?}");
+            assert_eq!(lines.len(), 1, "answer {n}: {lines:?}");
             let line = lines.last().unwrap();
             assert!(line.contains(OWNER_NOT_SAVED), "{line}");
             assert!(line.contains(&d.device_id()), "{line}");

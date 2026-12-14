@@ -303,7 +303,7 @@ pub const OP_WORKSPACE_HUB_RELEASED: &str = "workspace.hub.released";
 /// `claim_ok` (32 lowercase hex) or null for `claim_refused`. The same peers
 /// as [`OP_WORKSPACE_HUB_OUTBOX`]; it counts once, and only from the peer
 /// whose outbox answer had that claim. The answer is `{}` whether or not it
-/// counted.
+/// counted, or `busy` when too many reports of this user wait (report again).
 pub const OP_WORKSPACE_HUB_CLAIM: &str = "workspace.hub.claim";
 /// link.sock only: the hub answered the outbox's activity batch (plan
 /// T-R1). `{batch, epoch, n}` for `events_ok` (its `epoch`, 16 lowercase

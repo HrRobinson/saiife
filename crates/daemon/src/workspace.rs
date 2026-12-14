@@ -101,6 +101,8 @@ pub struct HubClaim {
     /// The peer whose outbox answer had this claim, on this daemon run; only
     /// that peer's link may report the hub's answer.
     pub served: Option<Principal>,
+    /// The owner it confirmed could not be saved; logged and recorded once.
+    pub save_failed: bool,
 }
 
 /// A peer as `(uid, sid)`; the SID on Windows only.
@@ -223,6 +225,8 @@ pub enum ClaimNoted {
     /// The owner could not be saved: there is none, and the claim stays for
     /// the next resend.
     NotSaved,
+    /// The same again for the same attempt: already said.
+    StillNotSaved,
 }
 
 /// Where the machine's activity ownership stands
@@ -732,6 +736,7 @@ impl Workspace {
             until: now + HUB_CLAIM_TTL_SECS,
             accepter,
             served: None,
+            save_failed: false,
         });
         Ok(Some((device, outcome)))
     }
@@ -830,8 +835,8 @@ impl Workspace {
             ClaimAnswer::Refused => {
                 g.hub_claims.remove(at);
                 g.attempt_failed |= attempt;
-                // With no attempt left the refusal is what stands.
-                if g.hub_claims.iter().all(|c| c.accepter.is_none()) {
+                // With no attempt left the refusal of one is what stands.
+                if attempt && g.hub_claims.iter().all(|c| c.accepter.is_none()) {
                     g.owner_not_saved = false;
                 }
                 return ClaimNoted::Refused;
@@ -865,13 +870,19 @@ impl Workspace {
         if let Err(e) = self.save_activity_owner(&owner) {
             g.activity_owner = None;
             g.owner_not_saved = true;
+            let voided = self.void_activity_owner();
+            // The hub repeats its answer every minute: said once for each
+            // attempt.
+            if std::mem::replace(&mut g.hub_claims[at].save_failed, true) {
+                return ClaimNoted::StillNotSaved;
+            }
             eprintln!(
                 "saiifed: warning: the activity owner was not saved ({e}); no activity is \
                  sent until the hub confirms the claim again"
             );
             // Neither the owner before nor a half-done save may come back
             // with a restart.
-            if let Err(e) = self.void_activity_owner() {
+            if let Err(e) = voided {
                 eprintln!(
                     "saiifed: warning: {ACTIVITY_OWNER_FILE} could not be removed or emptied \
                      ({e}); a daemon restart may bring back the owner it names"
@@ -2228,7 +2239,16 @@ mod tests {
         // attempt lapsed.
         let lapsed = NOW + HUB_CLAIM_TTL_SECS;
         assert_eq!(ws.activity_status(NOW), ActivityStatus::NotSaved);
-        // The hub repeats its answer to the resent claim.
+        // The hub repeats its answer to the resent claim: still not saved,
+        // which is new only for another attempt.
+        let again = |k| answer(&ws, 1000, k, ClaimAnswer::Ok(CLAIM), NOW);
+        assert_eq!(again(&k), ClaimNoted::StillNotSaved);
+        let k2 = attempt(&ws, "alice", 1000, "S2");
+        serve(&ws, 1000, NOW);
+        assert_eq!(again(&k2), ClaimNoted::NotSaved);
+        assert_eq!(again(&k2), ClaimNoted::StillNotSaved);
+        assert_eq!(again(&k), ClaimNoted::StillNotSaved);
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::NotSaved);
         std::fs::remove_dir(blocker).unwrap();
         assert_eq!(
             answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM), NOW),
@@ -2272,6 +2292,17 @@ mod tests {
         assert_eq!(ws.activity_status(NOW), ActivityStatus::NotSaved);
         fails("S4");
         assert_eq!(ws.activity_status(lapsed), ActivityStatus::NotSaved);
+        // Nor does the refusal of a claim that is no attempt (an admin's
+        // accept) end it.
+        let (o, d) = finish_as(&ws, "alice", Some("S5"));
+        assert_eq!(accept_by(&ws, &o, None).1, ClaimOutcome::Queued);
+        assert_eq!(serve(&ws, 1000, NOW), ["S5"]);
+        let k = ("S5".to_string(), o.pair_id, d.device_id());
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Refused, NOW),
+            ClaimNoted::Refused
+        );
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::NotSaved);
     }
 
     #[test]

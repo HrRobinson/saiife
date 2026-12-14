@@ -1629,6 +1629,57 @@ fn valid_device_id(s: &str) -> bool {
         .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
+/// The claim reports of one user at once: the one under way and those that
+/// wait for it. A further one is `busy`, and the link repeats it.
+pub(crate) const CLAIM_REPORTS: usize = 4;
+
+/// The turns of the claim reports, one after the other for each user in the
+/// order they came. A report that the daemon is slow to finish, and its link
+/// no longer waits for, can so not put an older claim in place after a newer
+/// one. By user, so that nobody waits for another user's reports.
+#[derive(Default)]
+pub struct ClaimTurns(std::sync::Mutex<HashMap<String, std::sync::Weak<UserTurns>>>);
+
+struct UserTurns {
+    places: Arc<tokio::sync::Semaphore>,
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// One report's turn, until it is dropped.
+struct ClaimTurn {
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+    _place: tokio::sync::OwnedSemaphorePermit,
+    _user: Arc<UserTurns>,
+}
+
+impl ClaimTurns {
+    /// Waits for the turn of `(uid, sid)`'s next report. `None`: too many
+    /// wait already.
+    async fn take(&self, uid: u32, sid: Option<&str>) -> Option<ClaimTurn> {
+        // As `same_principal`: the SID where there is one.
+        let who = sid.map_or_else(|| uid.to_string(), str::to_string);
+        let user = {
+            let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            g.retain(|_, t| t.strong_count() > 0);
+            g.get(&who).and_then(|t| t.upgrade()).unwrap_or_else(|| {
+                let t = Arc::new(UserTurns {
+                    places: Arc::new(tokio::sync::Semaphore::new(CLAIM_REPORTS)),
+                    turn: Arc::default(),
+                });
+                g.insert(who, Arc::downgrade(&t));
+                t
+            })
+        };
+        let place = Arc::clone(&user.places).try_acquire_owned().ok()?;
+        let turn = Arc::clone(&user.turn).lock_owned().await;
+        Some(ClaimTurn {
+            _turn: turn,
+            _place: place,
+            _user: user,
+        })
+    }
+}
+
 /// `workspace.hub.claim {pair_session, pair_id, device_id, claim}` -> `{}`:
 /// the hub answered a claim the outbox gave this link, with the claim id
 /// (`claim_ok`) or null (`claim_refused`). Counts once and only from the
@@ -1637,7 +1688,9 @@ fn valid_device_id(s: &str) -> bool {
 /// activity owner. The answer is `{}` whatever it did, so the link learns
 /// nothing. Recorded, never with the claim id: `activity_owner_confirmed`
 /// (a new owner, or the owner under a new claim), `hub_claim_refused` and
-/// `activity_owner_not_saved`; not an answer that changed no owner.
+/// `activity_owner_not_saved` (once for each attempt); not an answer that
+/// changed no owner. One user's reports are taken one at a time in the order
+/// they came ([`ClaimTurns`]); `busy` when too many wait.
 async fn hub_claim(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     const KEYS: [&str; 4] = ["pair_session", "pair_id", "device_id", "claim"];
     let id = req.id;
@@ -1664,6 +1717,15 @@ async fn hub_claim(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     if claim.is_none() && !args["claim"].is_null() {
         return bad("claim is 32 lowercase hex or null").answer(id);
     }
+    // Before the first lookup: the order is the one the reports came in.
+    let (uid, sid) = (conn.peer.uid, conn.peer.sid.clone());
+    let Some(turn) = ctx.claim_turns.take(uid, sid.as_deref()).await else {
+        return err(
+            id,
+            ErrorCode::Busy,
+            "too many reports of claim answers wait",
+        );
+    };
     if !may_hold_hub_link(ctx, conn).await {
         return forbidden(
             "no_active_device",
@@ -1674,8 +1736,9 @@ async fn hub_claim(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     // Blocking: it writes the owner's file under the workspace lock.
     let noted = {
         let (ctx, device_id) = (Arc::clone(ctx), device_id.clone());
-        let (uid, sid) = (conn.peer.uid, conn.peer.sid.clone());
         tokio::task::spawn_blocking(move || {
+            // Until this work ended, whoever still waits for it.
+            let _turn = turn;
             let answer = claim
                 .as_deref()
                 .map_or(ClaimAnswer::Refused, ClaimAnswer::Ok);
@@ -1703,9 +1766,10 @@ async fn hub_claim(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
             "activity_owner_not_saved",
             Some(crate::workspace_ops::OWNER_NOT_SAVED),
         ),
-        ClaimNoted::Unknown | ClaimNoted::Unchanged | ClaimNoted::ClaimedOnly => {
-            return ok(id, Map::new())
-        }
+        ClaimNoted::Unknown
+        | ClaimNoted::Unchanged
+        | ClaimNoted::ClaimedOnly
+        | ClaimNoted::StillNotSaved => return ok(id, Map::new()),
     };
     let mut rec = base_record(ctx, Some(conn), action).await;
     let device = ctx.workspace.device(&device_id);
