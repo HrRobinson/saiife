@@ -9,14 +9,12 @@ yanked = "warn"
 unmaintained = "all"
 unsound = "all"
 # No-fix informational advisories only, each to be reviewed by 2027-02-11.
-# Fixable ones (rustls and tokio bumps) are deliberately not listed here,
-# except time-boxed, owner-approved entries with a removal date.
+# Fixable ones (rustls and tokio bumps) are deliberately not listed here.
 ignore = [
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained, no patched release; used by the broker for PEM parsing. Review 2027-02-11" },
     { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained, no patched release; transitive via the Linux keychain (zbus). Review 2027-02-11" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained, no patched release; transitive via the Linux keychain (zbus). Review 2027-02-11" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained, no patched release; transitive via the Linux keychain (zbus). Review 2027-02-11" },
-    { id = "RUSTSEC-2026-0628", reason = "TIME-BOXED, owner-approved 2026-12-04. calamine 0.38.0 (saiife-shield): crafted .xls/.xlsb/.ods files can panic or allocate without bound. The only fixed release, calamine 0.39.0, came out 2026-11-29 and is younger than the 14-day crate-age rule. Data Shield only parses spreadsheet files the local user picks, so the exposure is self-DoS. REMOVE and bump calamine to 0.39.0 on or after 2026-12-13. CI fails after that date while this entry exists." },
 ]
 
 [licenses]

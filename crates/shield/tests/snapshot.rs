@@ -2,6 +2,8 @@
 
 #[path = "fixtures.rs"]
 mod fixtures;
+#[path = "common/xlsx.rs"]
+mod xlsx;
 
 use saiife_shield::schema::ColType;
 use saiife_shield::snapshot::{build_snapshot, open_ro, SnapshotInfo};
@@ -9,8 +11,8 @@ use saiife_shield::source::{
     Cell, CsvSource, RowSource, SourceTable, SqliteSource, VecSource, XlsxSource,
 };
 use saiife_shield::ShieldError;
-use std::io::Write;
 use std::path::Path;
+use xlsx::{write_workbook, write_xlsx, Sheet};
 
 fn csv_src(bytes: &[u8], name: &str) -> CsvSource {
     CsvSource::open(Box::new(std::io::Cursor::new(bytes.to_vec())), name).unwrap()
@@ -113,100 +115,7 @@ fn semicolon_csv_and_bom() {
     assert!(matches!(err, ShieldError::Source { .. }), "{err}");
 }
 
-// ---- a minimal xlsx, assembled here (no binary fixture is checked in) ----
-
-fn xml_esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn sheet_xml(rows: &[Vec<&str>], strings: &mut Vec<String>) -> String {
-    let mut x = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
-    );
-    for (ri, row) in rows.iter().enumerate() {
-        x.push_str(&format!(r#"<row r="{}">"#, ri + 1));
-        for (ci, v) in row.iter().enumerate() {
-            let r = format!("{}{}", (b'A' + ci as u8) as char, ri + 1);
-            if v.is_empty() {
-                continue;
-            }
-            if v.starts_with('#') {
-                // A spreadsheet error cell (`#DIV/0!`).
-                x.push_str(&format!(r#"<c r="{r}" t="e"><v>{}</v></c>"#, xml_esc(v)));
-            } else if v.parse::<f64>().is_ok() {
-                x.push_str(&format!(r#"<c r="{r}"><v>{v}</v></c>"#));
-            } else {
-                strings.push(v.to_string());
-                x.push_str(&format!(
-                    r#"<c r="{r}" t="s"><v>{}</v></c>"#,
-                    strings.len() - 1
-                ));
-            }
-        }
-        x.push_str("</row>");
-    }
-    x.push_str("</sheetData></worksheet>");
-    x
-}
-
-fn write_xlsx(path: &Path, sheets: &[(&str, Vec<Vec<&str>>)]) {
-    use zip::write::SimpleFileOptions;
-    let mut strings = Vec::new();
-    let sheet_xmls: Vec<String> = sheets
-        .iter()
-        .map(|(_, rows)| sheet_xml(rows, &mut strings))
-        .collect();
-    let opt = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
-    let mut put = |name: &str, body: &str| {
-        z.start_file(name, opt).unwrap();
-        z.write_all(body.as_bytes()).unwrap();
-    };
-    let mut ct = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>"#,
-    );
-    let mut wb = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#,
-    );
-    let mut rels = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
-    );
-    for (i, (name, _)) in sheets.iter().enumerate() {
-        let n = i + 1;
-        ct.push_str(&format!(r#"<Override PartName="/xl/worksheets/sheet{n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#));
-        wb.push_str(&format!(
-            r#"<sheet name="{}" sheetId="{n}" r:id="rId{n}"/>"#,
-            xml_esc(name)
-        ));
-        rels.push_str(&format!(r#"<Relationship Id="rId{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{n}.xml"/>"#));
-    }
-    let ss_id = sheets.len() + 1;
-    rels.push_str(&format!(r#"<Relationship Id="rId{ss_id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#));
-    ct.push_str("</Types>");
-    wb.push_str("</sheets></workbook>");
-    let mut ss = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="{0}" uniqueCount="{0}">"#,
-        strings.len()
-    );
-    for s in &strings {
-        ss.push_str(&format!("<si><t>{}</t></si>", xml_esc(s)));
-    }
-    ss.push_str("</sst>");
-    put("[Content_Types].xml", &ct);
-    put(
-        "_rels/.rels",
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
-    );
-    put("xl/workbook.xml", &wb);
-    put("xl/_rels/workbook.xml.rels", &rels);
-    for (i, x) in sheet_xmls.iter().enumerate() {
-        put(&format!("xl/worksheets/sheet{}.xml", i + 1), x);
-    }
-    put("xl/sharedStrings.xml", &ss);
-    z.finish().unwrap();
-}
+// ---- xlsx, written by common/xlsx.rs (no binary fixture is checked in) ----
 
 #[test]
 fn xlsx_two_sheets_two_tables() {
@@ -882,6 +791,158 @@ fn xlsx_error_cell_is_refused() {
         err.to_string(),
         "book.xlsx, table Ark, column beløb, row 3: a cell holds a spreadsheet error"
     );
+}
+
+/// Error values newer than the reader knows are refused like `#DIV/0!`.
+#[test]
+fn xlsx_unknown_error_cell_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("book.xlsx");
+    for value in ["#SPILL!", "#CALC!", "#GETTING_DATA", "#FOO!"] {
+        write_xlsx(
+            &p,
+            &[
+                ("Ok", vec![vec!["id"], vec!["1"]]),
+                (
+                    "Ark",
+                    vec![vec!["id", "beløb"], vec!["1", "10"], vec!["2", value]],
+                ),
+            ],
+        );
+        let mut src = XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx").unwrap();
+        let err = build(&mut src, dir.path()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "book.xlsx, table Ark, column beløb, row 3: a cell holds a spreadsheet error",
+            "{value}"
+        );
+        // In the header row too, at open.
+        write_xlsx(&p, &[("Ark", vec![vec!["id", value], vec!["1", "10"]])]);
+        let err = XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx")
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            "book.xlsx, table Ark, row 1: a cell holds a spreadsheet error",
+            "{value}"
+        );
+    }
+}
+
+const UNREADABLE: &str = "book.xlsx: the file is not a readable xlsx workbook";
+
+/// A workbook with a macro sheet is refused as a whole, whatever the
+/// sheet's state and place; chart and dialog sheets do not refuse it.
+#[test]
+fn xlsx_with_a_macro_sheet_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("book.xlsx");
+    let rows = || vec![vec!["id", "city"], vec!["1", "Aarhus"]];
+    let open = |kind: &str, state: &str, first: bool| {
+        let mut sheets = vec![
+            Sheet {
+                name: "Data",
+                kind: "worksheet",
+                state: "visible",
+                rows: rows(),
+            },
+            Sheet {
+                name: "Other",
+                kind,
+                state,
+                rows: rows(),
+            },
+        ];
+        if first {
+            sheets.reverse();
+        }
+        write_workbook(&p, &sheets);
+        XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx")
+    };
+    for state in ["visible", "hidden", "veryHidden"] {
+        for first in [false, true] {
+            for kind in ["xlMacrosheet", "xlIntlMacrosheet", "somethingElse"] {
+                let err = open(kind, state, first).err().unwrap();
+                assert_eq!(err.to_string(), UNREADABLE, "{kind} {state} {first}");
+            }
+            for kind in ["worksheet", "chartsheet", "dialogsheet"] {
+                let mut src = open(kind, state, first).unwrap();
+                assert_eq!(src.tables().len(), 2, "{kind} {state} {first}");
+                let out = tempfile::tempdir().unwrap();
+                assert_eq!(build(&mut src, out.path()).unwrap().tables.len(), 2);
+            }
+        }
+    }
+}
+
+/// An encrypted workbook's container (a compound file) stays refused with a
+/// readable workbook behind it, also when the encrypted part is not in the
+/// container's root folder.
+#[test]
+fn xlsx_behind_an_encrypted_container_is_refused() {
+    fn put(b: &mut [u8], at: usize, v: &[u8]) {
+        b[at..at + v.len()].copy_from_slice(v);
+    }
+    const NONE: [u8; 4] = [0xFF; 4];
+    const END: [u8; 4] = [0xFE, 0xFF, 0xFF, 0xFF];
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("book.xlsx");
+    write_xlsx(&p, &[("Data", vec![vec!["id"], vec!["1"]])]);
+    let zip = std::fs::read(&p).unwrap();
+    // Header, one sector table, one directory sector.
+    let mut bytes = vec![0u8; 1536];
+    put(
+        &mut bytes,
+        0,
+        &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1],
+    );
+    put(&mut bytes, 24, &[0x3E, 0, 3, 0, 0xFE, 0xFF, 9, 0, 6, 0]);
+    put(&mut bytes, 44, &[1]); // sector tables
+    put(&mut bytes, 48, &[1]); // the directory's sector
+    put(&mut bytes, 57, &[0x10]); // 4096: the small stream limit
+    put(&mut bytes, 60, &END);
+    put(&mut bytes, 68, &END);
+    for at in (80..512).step_by(4) {
+        put(&mut bytes, at, &NONE);
+    }
+    put(&mut bytes, 512, &[0xFD, 0xFF, 0xFF, 0xFF]);
+    put(&mut bytes, 516, &END);
+    for at in (520..1024).step_by(4) {
+        put(&mut bytes, at, &NONE);
+    }
+    for (i, (name, kind, child)) in [
+        ("Root Entry", 5, [1, 0, 0, 0]),
+        ("Store", 1, [2, 0, 0, 0]),
+        ("EncryptedPackage", 2, NONE),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = 1024 + i * 128;
+        for (j, c) in name.encode_utf16().enumerate() {
+            put(&mut bytes, at + 2 * j, &c.to_le_bytes());
+        }
+        put(
+            &mut bytes,
+            at + 64,
+            &[2 * (name.len() as u8 + 1), 0, kind, 1],
+        );
+        put(&mut bytes, at + 68, &NONE);
+        put(&mut bytes, at + 72, &NONE);
+        put(&mut bytes, at + 76, &child);
+        put(&mut bytes, at + 116, if kind == 1 { &[0; 4] } else { &END });
+    }
+    bytes.extend_from_slice(&zip);
+    std::fs::write(&p, &bytes).unwrap();
+    let err = XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx")
+        .err()
+        .unwrap();
+    assert_eq!(err.to_string(), UNREADABLE);
+    // The file is read from its start, wherever the caller left it.
+    std::fs::write(&p, &zip).unwrap();
+    let mut f = std::fs::File::open(&p).unwrap();
+    std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0)).unwrap();
+    assert!(XlsxSource::open(f, "book.xlsx").is_ok());
 }
 
 /// D2: `immutable=1` would ignore a hot rollback journal: refused like a

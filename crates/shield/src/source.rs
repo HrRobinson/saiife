@@ -5,7 +5,7 @@
 
 use crate::error::ShieldError;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 /// R43-4 limits. Over a limit is an error, never a truncation.
@@ -527,9 +527,20 @@ fn xlsx_cell(d: &calamine::Data) -> Option<Cell> {
     })
 }
 
+/// Whether the file starts as a compound file (password-protected workbooks,
+/// old `.xls`). An xlsx never does, also not with a zip behind it. The file
+/// is rewound.
+fn is_compound_file(mut f: &File) -> std::io::Result<bool> {
+    let mut head = Vec::with_capacity(8);
+    f.rewind()?;
+    f.take(8).read_to_end(&mut head)?;
+    f.rewind()?;
+    Ok(head == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+}
+
 impl XlsxSource {
     pub fn open(r: File, file_name: &str) -> Result<XlsxSource, ShieldError> {
-        use calamine::Reader;
+        use calamine::{Reader, SheetType};
         let file = base_name(file_name);
         let len = r
             .metadata()
@@ -538,7 +549,7 @@ impl XlsxSource {
         if len > MAX_FILE_BYTES {
             return Err(ShieldError::Limit("a file is larger than 16 GiB"));
         }
-        let mut wb = calamine::Xlsx::new(BufReader::new(r)).map_err(|_| {
+        let unreadable = || {
             src_err(
                 &file,
                 None,
@@ -546,7 +557,21 @@ impl XlsxSource {
                 None,
                 "the file is not a readable xlsx workbook",
             )
-        })?;
+        };
+        if is_compound_file(&r).map_err(|_| unreadable())? {
+            return Err(unreadable());
+        }
+        let mut wb = calamine::Xlsx::new(BufReader::new(r)).map_err(|_| unreadable())?;
+        // Only the sheet types listed here: a workbook with an Excel 4.0
+        // macro sheet, hidden or not, is refused as a whole.
+        if wb.sheets_metadata().iter().any(|s| {
+            !matches!(
+                s.typ,
+                SheetType::WorkSheet | SheetType::ChartSheet | SheetType::DialogSheet
+            )
+        }) {
+            return Err(unreadable());
+        }
         let names = wb.sheet_names();
         if names.len() > MAX_TABLES {
             return Err(ShieldError::Limit("more than 64 tables"));
