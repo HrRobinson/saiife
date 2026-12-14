@@ -1,29 +1,31 @@
 //! Whether the Claude Code hook may wait for a phone approval.
 //!
 //! The hook's entry sets `SAIIFE_HOOK_TIMEOUT=<n>` in front of the command
-//! (Linux and macOS), but the variable can also be inherited (an exported
+//! (off Windows), but the variable can also be inherited (an exported
 //! shell variable, a settings `env`). A hook that waits under an entry with
 //! a shorter timeout is killed by Claude Code, and the tool then runs. So
 //! the hook waits only when every source of hooks Claude Code may use was
 //! read and covers the wait; any doubt means no wait (the plain deny).
+//! Linux only: elsewhere the ancestor processes are not read, so the answer
+//! is always no (the caller does not even ask there).
 //!
 //! Checked: the settings files from the hook's folder and from the project
 //! root up, of a linked worktree's main checkout, and of the user; that no
-//! managed settings exist (files, the server-managed cache, macOS managed
-//! preferences; on WSL the Windows policy cannot be read, so never a wait);
+//! managed settings exist (files, the server-managed cache; on WSL the
+//! Windows policy cannot be read, so never a wait);
 //! that no plugin is enabled in those files, named by
 //! `CLAUDE_CODE_PLUGIN_DIRS`, in a `skills` folder or synced from the
 //! account; and that Claude Code (the ancestor process `CLAUDE_PID`) and the
 //! other ancestors were started without flags that add settings or plugins.
+//! A `.git` file that is not a linked worktree's means no wait: submodules
+//! and repositories with a separate git folder never wait.
 //!
 //! Known gaps (not checked here):
 //! - hooks declared in agent or skill frontmatter;
 //! - a session started before a later `saiife init` (it may still run the
 //!   entry it loaded at start while the file now says more);
 //! - a folder added during the session (`/add-dir`), whose settings can
-//!   enable plugins;
-//! - on macOS a rewritten process title, which hides the real arguments,
-//!   cannot be detected.
+//!   enable plugins.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -86,10 +88,8 @@ pub struct Sources<'a> {
     pub claude_pid: Option<&'a OsStr>,
     /// `CLAUDE_CODE_PLUGIN_DIRS`.
     pub plugin_dirs: Option<&'a OsStr>,
-    /// macOS: the folder of managed preferences.
-    pub mac_prefs: Option<&'a Path>,
-    /// Linux: the file naming the kernel release (WSL is told by it).
-    pub osrelease: Option<&'a Path>,
+    /// The file naming the kernel release (WSL is told by it).
+    pub osrelease: &'a Path,
 }
 
 /// Whether a hook that sees `SAIIFE_HOOK_TIMEOUT=n` may wait. All of:
@@ -97,7 +97,7 @@ pub struct Sources<'a> {
 ///   folder) and the hook's `cwd` are absolute and canonical, and the
 ///   `cwd` is at or under the root;
 /// - no managed settings are present ([`managed_present`],
-///   `remote_settings_empty`, `mac_prefs_absent`) and this is not WSL;
+///   `remote_settings_empty`) and this is not WSL;
 /// - every settings file from the `cwd`, from the root and from the main
 ///   checkout of a linked worktree (`main_checkouts`) up to `/`, and the
 ///   user settings (home and `CLAUDE_CONFIG_DIR`) is read and covers the
@@ -129,8 +129,7 @@ pub fn may_wait(n: u64, s: &Sources) -> bool {
         return false;
     }
     if managed_present(s.managed_dirs)
-        || !s.mac_prefs.is_none_or(mac_prefs_absent)
-        || !s.osrelease.is_none_or(is_not_wsl)
+        || !is_not_wsl(s.osrelease)
         || s.plugin_dirs.is_some_and(|v| !v.is_empty())
     {
         return false;
@@ -190,15 +189,14 @@ pub fn hook_covers_timeout(n: u64, hook_cwd: &Path) -> bool {
             ancestors: &process_chain,
             claude_pid: claude_pid.as_deref(),
             plugin_dirs: plugin_dirs.as_deref(),
-            mac_prefs: cfg!(target_os = "macos").then(|| Path::new("/Library/Managed Preferences")),
-            osrelease: cfg!(target_os = "linux").then(|| Path::new("/proc/sys/kernel/osrelease")),
+            osrelease: Path::new("/proc/sys/kernel/osrelease"),
         },
     )
 }
 
 /// Whether an argument starts Claude Code with more settings or plugins
-/// than the files say. A whitespace-joined command line (macOS `ps`) is
-/// split first. `--setting-sources` only leaves out files read here.
+/// than the files say. An argument that holds a whole command line
+/// (`sh -c`) is split first. `--setting-sources` only leaves out files read here.
 fn is_source_flag(arg: &str) -> bool {
     arg.split_whitespace().any(|w| {
         w.starts_with("--plugin-")
@@ -208,11 +206,6 @@ fn is_source_flag(arg: &str) -> bool {
                     .is_some_and(|r| r.is_empty() || r.starts_with('='))
             })
     })
-}
-
-/// Whether `path` certainly does not exist.
-fn absent(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The entries of folder `dir` (none when it does not exist). `None` when it
@@ -233,11 +226,15 @@ fn list(dir: &Path) -> Option<Vec<PathBuf>> {
     Some(out)
 }
 
-/// Whether no folder in `claude_dir/skills` is a plugin (a plugin there
-/// loads without an `enabledPlugins` entry).
+/// Whether nothing in `claude_dir/skills` is a plugin (a plugin there loads
+/// without an `enabledPlugins` entry). A plain file there is none.
 fn no_skill_plugin(claude_dir: &Path) -> bool {
-    list(&claude_dir.join("skills"))
-        .is_some_and(|skills| skills.iter().all(|s| absent(&s.join(".claude-plugin"))))
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let plain = |skill: &PathBuf| {
+        std::fs::symlink_metadata(skill.join(".claude-plugin"))
+            .is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+    };
+    list(&claude_dir.join("skills")).is_some_and(|skills| skills.iter().all(plain))
 }
 
 /// Whether the user folder `claude_dir` holds no plugin synced from the
@@ -267,14 +264,6 @@ fn remote_settings_empty(claude_dir: &Path) -> bool {
             .is_ok_and(|v| v.as_object().is_some_and(|o| o.is_empty())),
         Err(_) => false,
     }
-}
-
-/// Whether the macOS managed preferences in `dir` hold nothing for Claude
-/// Code, for the machine or for any user.
-fn mac_prefs_absent(dir: &Path) -> bool {
-    const PLIST: &str = "com.anthropic.claudecode.plist";
-    absent(&dir.join(PLIST))
-        && list(dir).is_some_and(|users| users.iter().all(|u| absent(&u.join(PLIST))))
 }
 
 /// Whether the kernel release in `osrelease` is known and not WSL's.
@@ -527,7 +516,7 @@ fn read_settings(path: &Path) -> Result<Option<String>, String> {
 }
 
 /// Up to [`MAX_ANCESTORS`] ancestor processes, from the parent up to pid 1
-/// (Claude Code can be pid 1 in a container). Linux: `/proc/<pid>/cmdline` and the
+/// (Claude Code can be pid 1 in a container): `/proc/<pid>/cmdline` and the
 /// parent from `/proc/<pid>/stat`. Any failure is an error.
 #[cfg(target_os = "linux")]
 pub fn process_chain() -> Chain {
@@ -554,7 +543,7 @@ pub fn process_chain() -> Chain {
 /// The arguments in a `/proc/<pid>/cmdline`, and whether it may be a
 /// rewritten title: the area of the old arguments is then padded with NULs
 /// (an empty argument looks the same: doubt) or its last NUL is gone.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn parse_cmdline(cmd: &[u8]) -> (Vec<String>, bool) {
     let argv = cmd
         .split(|b| *b == 0)
@@ -567,7 +556,7 @@ fn parse_cmdline(cmd: &[u8]) -> (Vec<String>, bool) {
 
 /// The parent pid in a `/proc/<pid>/stat` line: the second field after the
 /// command name's closing parenthesis.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn parse_ppid(stat: &str) -> Option<u32> {
     let rest = &stat[stat.rfind(')')? + 1..];
     let mut fields = rest.split_whitespace();
@@ -575,81 +564,14 @@ fn parse_ppid(stat: &str) -> Option<u32> {
     fields.next()?.parse().ok()
 }
 
-/// macOS (no `/proc`): `/bin/ps -o ppid=,args= -p <pid>` per process, each
-/// within 2 s. A rewritten title cannot be told here (`hidden` is false).
-/// Any failure is an error.
-#[cfg(target_os = "macos")]
-pub fn process_chain() -> Chain {
-    let mut pid = std::os::unix::process::parent_id();
-    let mut out = Vec::new();
-    for _ in 0..MAX_ANCESTORS {
-        if pid == 0 {
-            break;
-        }
-        let (ppid, argv) = ps_line(pid)?;
-        out.push(Proc {
-            pid,
-            argv,
-            hidden: false,
-        });
-        pid = ppid;
-    }
-    Ok(out)
-}
-
-/// One `ps` line for `pid`: its parent and its command line (split at
-/// whitespace).
-#[cfg(target_os = "macos")]
-fn ps_line(pid: u32) -> Result<(u32, Vec<String>), String> {
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    let mut child = Command::new("/bin/ps")
-        .args(["-o", "ppid=,args=", "-p", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) if st.success() => break,
-            Ok(Some(_)) => return Err(format!("ps failed for process {pid}")),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("ps took too long".into());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    let mut text = String::new();
-    child
-        .stdout
-        .take()
-        .ok_or("no ps output")?
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
-    let mut words = text.split_whitespace();
-    let ppid: u32 = words
-        .next()
-        .and_then(|p| p.parse().ok())
-        .ok_or_else(|| format!("bad ps output for process {pid}"))?;
-    let args: Vec<String> = words.map(str::to_string).collect();
-    if args.is_empty() {
-        return Err(format!("process {pid} has no command line"));
-    }
-    Ok((ppid, args))
-}
-
 /// Elsewhere the chain cannot be read: no wait.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 pub fn process_chain() -> Chain {
     Err("the process chain cannot be read on this platform".into())
 }
 
-#[cfg(test)]
+// The wait exists on Linux only.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::claude::{MATCHER, SETTINGS_REL};
@@ -703,7 +625,6 @@ mod tests {
         project: PathBuf,
         managed: Vec<PathBuf>,
         osrelease: PathBuf,
-        prefs: PathBuf,
     }
 
     impl Setup {
@@ -714,7 +635,6 @@ mod tests {
                 project: t.path().join("home/shop"),
                 managed: vec![t.path().join("managed")],
                 osrelease: t.path().join("osrelease"),
-                prefs: t.path().join("prefs"),
                 t,
             };
             fs::create_dir_all(s.project().join(".claude")).unwrap();
@@ -760,8 +680,7 @@ mod tests {
                 ancestors: chain,
                 claude_pid: Some(OsStr::new(PID)),
                 plugin_dirs: None,
-                mac_prefs: Some(&self.prefs),
-                osrelease: Some(&self.osrelease),
+                osrelease: &self.osrelease,
             }
         }
         fn waits_with(
@@ -1237,6 +1156,15 @@ mod tests {
             fs::create_dir_all(skill.join(".claude-plugin")).unwrap();
             assert!(!waits(), "{skill:?}");
         }
+        // A plain file among the skills is not a plugin; a folder whose
+        // `.claude-plugin` cannot be looked at may be one.
+        let s = Setup::new();
+        let skills = s.project().join(".claude/skills");
+        fs::create_dir_all(&skills).unwrap();
+        fs::write(skills.join(".DS_Store"), "").unwrap();
+        assert!(s.waits());
+        std::os::unix::fs::symlink("loop", skills.join("loop")).unwrap();
+        assert!(!s.waits());
         // Not a folder that can be listed.
         let s = Setup::new();
         fs::write(s.project().join(".claude/skills"), "").unwrap();
@@ -1288,23 +1216,6 @@ mod tests {
         fs::remove_file(&f).unwrap();
         fs::create_dir_all(&f).unwrap();
         assert!(!s.waits(), "unreadable");
-    }
-
-    #[test]
-    fn macos_managed_preferences_mean_no_wait() {
-        const PLIST: &str = "com.anthropic.claudecode.plist";
-        let s = Setup::new();
-        fs::create_dir_all(s.prefs.join("alice")).unwrap();
-        assert!(s.waits());
-        fs::write(s.prefs.join("alice").join(PLIST), "").unwrap();
-        assert!(!s.waits(), "for one user");
-        let s = Setup::new();
-        fs::create_dir_all(&s.prefs).unwrap();
-        fs::write(s.prefs.join(PLIST), "").unwrap();
-        assert!(!s.waits(), "for the machine");
-        let s = Setup::new();
-        fs::write(&s.prefs, "").unwrap();
-        assert!(!s.waits(), "unlistable");
     }
 
     #[test]

@@ -33,8 +33,9 @@ pub fn matcher_is_outdated(m: &str) -> bool {
 pub const TIMEOUT_SECS: u64 = 10;
 
 /// Seconds: the project entry's timeout on Linux and macOS, also set in
-/// front of the command as `SAIIFE_HOOK_TIMEOUT`. The hook waits at most
-/// `min(120, this - 30)` seconds for a phone approval.
+/// front of the command as `SAIIFE_HOOK_TIMEOUT`. On Linux the hook waits at
+/// most `min(120, this - 30)` seconds for a phone approval; on macOS it
+/// never waits, but the entry is the same, since teammates share the file.
 pub const CLAUDE_TIMEOUT_SECS: u64 = 150;
 
 pub const NEXT_STEP: &str = "Claude Code holds back project hooks until you accept the workspace trust prompt: start `claude` in this folder and accept it. `/hooks` shows the saiife hook.";
@@ -358,7 +359,7 @@ fn group() -> Value {
 /// saiife's group for a platform. Linux and macOS: the hook's timeout in
 /// front of today's command (`SAIIFE_HOOK_TIMEOUT=150 saiife check ...`)
 /// and `timeout` [`CLAUDE_TIMEOUT_SECS`], so the hook can wait for a phone
-/// approval. Shell form (no `args`): Claude Code runs it with `sh -c`,
+/// approval on Linux (macOS never waits; the shared entry is the same). Shell form (no `args`): Claude Code runs it with `sh -c`,
 /// which reads the prefix as the variable. Windows: unchanged.
 fn group_on(windows: bool) -> Value {
     let (command, timeout) = if windows {

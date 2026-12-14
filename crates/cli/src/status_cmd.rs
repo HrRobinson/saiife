@@ -237,7 +237,8 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
                     });
                     continue;
                 }
-                if cfg!(unix)
+                // Where the hook never waits, the general line below is right.
+                if crate::check::PLATFORM_MAY_WAIT
                     && agent == Agent::Claude
                     && claude_cannot_wait(saiife_agents::claude::project_command(&root).as_deref())
                 {
@@ -1297,8 +1298,8 @@ mod tests {
         assert!(mcp_lines(&serde_json::Value::Null).is_empty());
     }
 
-    /// Linux and macOS: a Claude Code entry without the timeout prefix
-    /// (written by an older saiife) gets its own line.
+    /// A Claude Code entry without the timeout prefix (written by an older
+    /// saiife) gets its own line (printed on Linux only).
     #[test]
     fn an_old_claude_entry_cannot_wait() {
         assert!(claude_cannot_wait(Some(

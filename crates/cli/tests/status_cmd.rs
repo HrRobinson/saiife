@@ -83,7 +83,8 @@ fn hook_from_an_older_saiife_is_reported_and_init_updates_it() {
 
 /// Linux and macOS: a Claude Code hook written before the phone wait (no
 /// `SAIIFE_HOOK_TIMEOUT=` prefix, timeout 10) is reported, and `saiife
-/// init` brings it up to date.
+/// init` brings it up to date. Only Linux waits, so only there the line says
+/// it cannot.
 #[cfg(unix)]
 #[test]
 fn an_old_claude_hook_says_it_cannot_wait() {
@@ -104,11 +105,14 @@ fn an_old_claude_hook_says_it_cannot_wait() {
     }
     let (c, text) = status(&env);
     assert_eq!(c, 1, "{text}");
-    assert!(
-        text.contains("The saiife hook for Claude Code in .claude/settings.json cannot wait for a phone approval yet; run saiife init to update"),
+    let cannot_wait = "The saiife hook for Claude Code in .claude/settings.json cannot wait for a phone approval yet; run saiife init to update";
+    let linux = cfg!(target_os = "linux");
+    assert_eq!(text.contains(cannot_wait), linux, "{text}");
+    assert_eq!(
+        text.contains("written by an older saiife"),
+        !linux,
         "{text}"
     );
-    assert!(!text.contains("written by an older saiife"), "{text}");
     let out = env.saiife(&["init"]);
     assert_eq!(code(&out), 0, "{}", stdout(&out));
     assert_eq!(env.read(".claude/settings.json"), new);
