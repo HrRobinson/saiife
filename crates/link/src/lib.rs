@@ -59,6 +59,12 @@ pub struct HubOpts {
     /// How often the daemon is asked for hub claims and a release to send
     /// (`workspace.hub.outbox`) while the hub link is up.
     pub outbox_poll: std::time::Duration,
+    /// A claim the outbox still lists is sent again on the same connection
+    /// once its last send is this old.
+    pub claim_resend: std::time::Duration,
+    /// The pause before a claim answer the daemon did not take is reported
+    /// again.
+    pub claim_retry: std::time::Duration,
     /// The longest one `workspace.hub.rules` call may take before the link
     /// moves on to the next account-rules message.
     pub rules_call_timeout: std::time::Duration,

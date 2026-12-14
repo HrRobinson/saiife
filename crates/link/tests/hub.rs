@@ -30,7 +30,7 @@ use saiife_wire::sig::{verify_p256_domain, TestDevice};
 use saiife_wire::{b64, pair};
 use serde_json::{json, Value};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -344,17 +344,52 @@ async fn paired_with(w: &World, key: Option<&saiife_touch::soft::SoftAuthenticat
 }
 
 /// [`paired`] as link reports a request that came over the hub pairing
-/// session `S-hub`, accepted through the op by the user who began it: this
-/// test's uid becomes the activity owner, and the claim for `S-hub` is
-/// queued. Returns the device and its pair id.
-async fn paired_via_hub(w: &World) -> (TestDevice, String) {
+/// session `S-hub`, accepted through the op by the user who began it. The
+/// claim for `S-hub` goes out on `c`, the hub answers `claim_ok`, and only
+/// that makes this test's uid the activity owner.
+async fn paired_via_hub(w: &World, c: &mut Conn) {
     let (d, pair_id) = paired_over(w, None, Some("S-hub")).await;
+    let device_id = expect_claim(c, w, "S-hub", &pair_id).await;
+    assert_eq!(device_id, d.device_id());
     assert_eq!(
-        w.ctx.workspace.activity_owner().map(|o| o.uid),
-        Some(me()),
-        "the accepter owns the activity"
+        w.ctx.workspace.activity_owner(),
+        None,
+        "no owner before the hub's answer"
     );
-    (d, pair_id)
+    c.send(claim_ok("S-hub", &pair_id, &device_id, CLAIM_A))
+        .await;
+    owned_under(w, CLAIM_A).await;
+}
+
+const CLAIM_A: &str = "0123456789abcdef0123456789abcdef";
+const CLAIM_B: &str = "fedcba9876543210fedcba9876543210";
+
+fn claim_ok(session: &str, pair_id: &str, device_id: &str, claim: &str) -> Value {
+    json!({"t": "claim_ok", "pair_session": session, "pair_id": pair_id,
+           "device_id": device_id, "claim": claim})
+}
+
+fn claim_refused(session: &str, pair_id: &str, device_id: &str) -> Value {
+    json!({"t": "claim_refused", "pair_session": session, "pair_id": pair_id,
+           "device_id": device_id})
+}
+
+/// Waits (at most [`WAIT`]) until `done`.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Waits until this test's uid owns the activity under `claim`.
+async fn owned_under(w: &World, claim: &str) {
+    until("the activity owner is confirmed", || {
+        let o = w.ctx.workspace.activity_owner();
+        o.is_some_and(|o| o.uid == me() && o.claim == claim)
+    })
+    .await;
 }
 
 async fn paired_over(
@@ -1175,10 +1210,11 @@ async fn no_wake_for_events_from_before_the_link() {
 
 // ---- hub claims and releases (security review 2026-12-01, M1) ---------------------------
 
-/// The outbox polled every 20 ms.
+/// The outbox polled and a failed claim report repeated every 20 ms.
 fn claim_opts() -> HubOpts {
     HubOpts {
         outbox_poll: Duration::from_millis(20),
+        claim_retry: Duration::from_millis(20),
         ..HubOpts::default()
     }
 }
@@ -1249,7 +1285,7 @@ async fn a_hub_pairing_claims_only_after_the_proof_and_the_owners_yes() {
     // The claim names the session the proof came over, never the attacker's.
     let device_id = expect_claim(&mut c, &w, "po", &pair_id).await;
     assert_eq!(device_id, d.device_id());
-    // Once per connection.
+    // Not again soon, however often the outbox is polled.
     quiet_for(&mut c, Duration::from_millis(300)).await;
 }
 
@@ -1337,6 +1373,274 @@ async fn release_is_machine_signed_and_confirmed_by_the_hub() {
     assert_eq!(a["released"], true, "{a}");
     // Nothing more: the claim it dropped is not sent again.
     quiet_for(&mut c, Duration::from_millis(300)).await;
+}
+
+// ---- the hub's claim answers ----------------------------------------------------------------
+
+/// A `link.sock` in front of the daemon's that breaks every
+/// `workspace.hub.claim` call while it is closed, and keeps the args of
+/// those it let through.
+struct ClaimGate {
+    dir: tempfile::TempDir,
+    closed: Arc<AtomicBool>,
+    broken: Arc<AtomicUsize>,
+    passed: Arc<Mutex<Vec<Value>>>,
+}
+
+impl ClaimGate {
+    fn start(w: &World, closed: bool) -> ClaimGate {
+        let dir = common::scratch();
+        let l = tokio::net::UnixListener::bind(dir.path().join(LINK_SOCKET_NAME)).unwrap();
+        let gate = ClaimGate {
+            dir,
+            closed: Arc::new(AtomicBool::new(closed)),
+            broken: Arc::default(),
+            passed: Arc::default(),
+        };
+        let real = w.run.join(LINK_SOCKET_NAME);
+        let (closed, broken, passed) = (
+            Arc::clone(&gate.closed),
+            Arc::clone(&gate.broken),
+            Arc::clone(&gate.passed),
+        );
+        tokio::spawn(async move {
+            while let Ok((a, _)) = l.accept().await {
+                let real = real.clone();
+                let (closed, broken, passed) = (
+                    Arc::clone(&closed),
+                    Arc::clone(&broken),
+                    Arc::clone(&passed),
+                );
+                tokio::spawn(async move {
+                    let Ok(b) = tokio::net::UnixStream::connect(&real).await else {
+                        return;
+                    };
+                    gated(a, b, &closed, &broken, &passed).await;
+                });
+            }
+        });
+        gate
+    }
+
+    fn open(&self) {
+        self.closed.store(false, Ordering::SeqCst);
+    }
+
+    fn broken(&self) -> usize {
+        self.broken.load(Ordering::SeqCst)
+    }
+
+    /// (session, claim) of the reports let through, in order.
+    fn passed(&self) -> Vec<(String, Option<String>)> {
+        let text = |v: &Value| v.as_str().map(str::to_string);
+        let g = self.passed.lock().unwrap();
+        g.iter()
+            .map(|v| (text(&v["pair_session"]).unwrap(), text(&v["claim"])))
+            .collect()
+    }
+}
+
+/// Relays one connection of a [`ClaimGate`]; dropping both ends breaks it.
+async fn gated(
+    a: tokio::net::UnixStream,
+    b: tokio::net::UnixStream,
+    closed: &AtomicBool,
+    broken: &AtomicUsize,
+    passed: &Mutex<Vec<Value>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut ar, mut aw) = a.into_split();
+    let (mut br, mut bw) = b.into_split();
+    let up = async {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n) = ar.read(&mut buf).await {
+            if n == 0 {
+                return;
+            }
+            if find(&buf[..n], "\"workspace.hub.claim\"").is_some() {
+                if closed.load(Ordering::SeqCst) {
+                    broken.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                let at = find(&buf[..n], "{").unwrap();
+                let v = serde_json::from_slice(&buf[at..n]).expect("one whole request");
+                passed.lock().unwrap().push(v);
+            }
+            if bw.write_all(&buf[..n]).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = up => {}
+        _ = tokio::io::copy(&mut br, &mut aw) => {}
+    }
+}
+
+/// [`up_with`] through a [`ClaimGate`].
+async fn up_gated(opts: HubOpts, closed: bool) -> (World, FakeHub, Conn, ClaimGate) {
+    let w = world().await;
+    let gate = ClaimGate::start(&w, closed);
+    let ca = ca();
+    let mut hub = FakeHub::start(&ca).await;
+    let daemon = Daemon::new(gate.dir.path().to_path_buf(), me());
+    tokio::spawn(hub::run(hub.config(&ca.roots, opts), daemon));
+    let conn = hub.next().await;
+    (w, hub, conn, gate)
+}
+
+/// Two pairings of this test's user over the hub sessions `S-a` and `S-b`:
+/// their (pair id, device id).
+async fn two_hub_pairings(w: &World) -> [(String, String); 2] {
+    let key = local_key(w);
+    let (da, pa) = paired_over(w, Some(&key), Some("S-a")).await;
+    let (db, pb) = paired_over(w, Some(&key), Some("S-b")).await;
+    [(pa, da.device_id()), (pb, db.device_id())]
+}
+
+/// Reads until a claim for `session` came; claims only.
+async fn claim_for(c: &mut Conn, session: &str) {
+    loop {
+        let v = c.recv().await;
+        assert_eq!(v["t"], "claim", "{v}");
+        if v["pair_session"] == session {
+            return;
+        }
+    }
+}
+
+/// The answers reach the daemon one after the other in the order they came,
+/// also when the first one fails at first.
+#[tokio::test]
+async fn claim_answers_are_reported_in_order() {
+    let (w, hub, mut c, gate) = up_gated(claim_opts(), true).await;
+    let [(pa, da), (pb, db)] = two_hub_pairings(&w).await;
+    claim_for(&mut c, "S-a").await;
+    claim_for(&mut c, "S-b").await;
+    c.send(claim_ok("S-a", &pa, &da, CLAIM_A)).await;
+    c.send(claim_ok("S-b", &pb, &db, CLAIM_B)).await;
+    until("the first report is repeated", || gate.broken() >= 3).await;
+    assert_eq!(gate.passed(), []);
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    gate.open();
+    // The later answer is the one that stays.
+    owned_under(&w, CLAIM_B).await;
+    let want = [("S-a", CLAIM_A), ("S-b", CLAIM_B)];
+    assert_eq!(
+        gate.passed(),
+        want.map(|(s, c)| (s.to_string(), Some(c.to_string())))
+    );
+    // The connection stayed.
+    quiet_for(&mut c, Duration::from_millis(200)).await;
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// While the outbox lists a claim it goes again on the same connection, once
+/// answered it does not.
+#[tokio::test]
+async fn an_answered_claim_is_not_sent_again() {
+    let resend = Duration::from_secs(1);
+    let opts = HubOpts {
+        claim_resend: resend,
+        ..claim_opts()
+    };
+    let (w, hub, mut c, _) = up_with(opts).await;
+    let (d, pair_id) = paired_over(&w, None, Some("S-hub")).await;
+    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    quiet_for(&mut c, resend / 2).await;
+    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    c.send(claim_ok("S-hub", &pair_id, &d.device_id(), CLAIM_A))
+        .await;
+    owned_under(&w, CLAIM_A).await;
+    quiet_for(&mut c, resend * 2).await;
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// Only an answer whose three ids are those of a claim sent on this
+/// connection reaches the daemon.
+#[tokio::test]
+async fn an_answer_to_a_claim_never_sent_is_not_reported() {
+    let (w, hub, mut c, gate) = up_gated(claim_opts(), false).await;
+    let (d, p) = (TestDevice::generate().device_id(), b64::enc(&[7; 8]));
+    // Nothing was sent yet.
+    c.send(claim_ok("S-hub", &p, &d, CLAIM_B)).await;
+    let (dev, pair_id) = paired_over(&w, None, Some("S-hub")).await;
+    let dev = dev.device_id();
+    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    for (s, p, d) in [
+        ("S-other", pair_id.as_str(), dev.as_str()),
+        ("S-hub", p.as_str(), dev.as_str()),
+        ("S-hub", pair_id.as_str(), d.as_str()),
+    ] {
+        c.send(claim_ok(s, p, d, CLAIM_B)).await;
+        c.send(claim_refused(s, p, d)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(gate.passed(), []);
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    // The connection stays, and the right one counts.
+    c.send(claim_ok("S-hub", &pair_id, &dev, CLAIM_A)).await;
+    owned_under(&w, CLAIM_A).await;
+    assert_eq!(gate.passed().len(), 1);
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// With the queue full an answer is dropped; its claim is still in the
+/// outbox, so it is sent again and the next answer counts.
+#[tokio::test]
+async fn a_dropped_claim_answer_is_repaired_by_the_resend() {
+    let opts = HubOpts {
+        claim_resend: Duration::from_millis(500),
+        ..claim_opts()
+    };
+    let (w, hub, mut c, gate) = up_gated(opts, true).await;
+    let [(pa, da), (pb, db)] = two_hub_pairings(&w).await;
+    claim_for(&mut c, "S-b").await;
+    // One more than the queue and the report under way hold, then the one
+    // that is dropped.
+    for _ in 0..hub::CLAIM_QUEUE + 2 {
+        c.send(claim_refused("S-a", &pa, &da)).await;
+    }
+    c.send(claim_ok("S-b", &pb, &db, CLAIM_A)).await;
+    // The connection is not held up meanwhile: the claim comes again.
+    claim_for(&mut c, "S-b").await;
+    assert!(gate.broken() >= 1);
+    gate.open();
+    until("the queue is empty", || {
+        gate.passed().len() > hub::CLAIM_QUEUE
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(gate.passed().iter().all(|(s, c)| s == "S-a" && c.is_none()));
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    claim_for(&mut c, "S-b").await;
+    c.send(claim_ok("S-b", &pb, &db, CLAIM_B)).await;
+    owned_under(&w, CLAIM_B).await;
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// An answer not reported when its connection ended is gone: the next
+/// connection sends the claim again and reports only its own answer.
+#[tokio::test]
+async fn a_claim_answer_of_an_old_connection_is_not_reported_on_a_new_one() {
+    let (w, mut hub, mut c, gate) = up_gated(claim_opts(), true).await;
+    let (d, pair_id) = paired_over(&w, None, Some("S-hub")).await;
+    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    c.send(claim_ok("S-hub", &pair_id, &d.device_id(), CLAIM_A))
+        .await;
+    until("the report failed", || gate.broken() >= 1).await;
+    c.ws.send(Message::Close(Some(1000))).await.unwrap();
+    drop(c);
+    let mut c2 = hub.next().await;
+    gate.open();
+    expect_claim(&mut c2, &w, "S-hub", &pair_id).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(gate.passed(), []);
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    c2.send(claim_ok("S-hub", &pair_id, &d.device_id(), CLAIM_B))
+        .await;
+    owned_under(&w, CLAIM_B).await;
+    assert_eq!(gate.passed().len(), 1);
 }
 
 // ---- activity batches (plan T-R1 Task 6) ---------------------------------------------------
@@ -1448,10 +1752,9 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     let daemon = Daemon::new(w.run.clone(), me());
     tokio::spawn(hub::run(hub.config(&ca.roots, claim_opts()), daemon));
     let mut c = hub.next().await;
-    // Only the activity owner (who accepted the hub pairing) is given the
-    // batch; its claim goes first.
-    let (_, pair_id) = paired_via_hub(&w).await;
-    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    // Only the activity owner (whose claim the hub confirmed) is given the
+    // batch.
+    paired_via_hub(&w, &mut c).await;
     let (p, mut rx) = put_batch(
         &w,
         &[
@@ -1475,11 +1778,11 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     c.ws.send(Message::Close(Some(1000))).await.unwrap();
     drop(c);
     let mut c2 = hub.next().await;
-    expect_claim(&mut c2, &w, "S-hub", &pair_id).await;
+    // The first message: the answered claim is not sent again.
     expect_events(&mut c2, &w, &p).await;
     quiet_for(&mut c2, Duration::from_millis(300)).await;
-    // Answers that do not fit are not reported: another `n`, a float, an
-    // extra key, an `after` out of range.
+    // Answers that do not fit are not reported: another `n` or epoch, a
+    // float, an extra key, a v1 answer, an `after` out of range.
     let wrong = |k: &str, x: Value| {
         let mut v = events_ok(&p);
         v[k] = x;
@@ -1487,7 +1790,10 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     };
     c2.send(wrong("n", json!(p.n + 1))).await;
     c2.send(wrong("n", json!(p.n as f64))).await;
+    c2.send(wrong("epoch", json!("00112233aabbccde"))).await;
     c2.send(wrong("x", json!(1))).await;
+    c2.send(wrong("v", json!(1))).await;
+    c2.send(json!({"t": "events_ok", "to": p.n})).await;
     c2.send(json!({"t": "events_later", "after": 0})).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
@@ -1514,8 +1820,7 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
 #[tokio::test]
 async fn events_later_reaches_the_daemon() {
     let (w, _hub, mut c, _) = up_with(claim_opts()).await;
-    let (_, pair_id) = paired_via_hub(&w).await;
-    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    paired_via_hub(&w, &mut c).await;
     let (p, rx) = put_batch(
         &w,
         &[activity_line(
