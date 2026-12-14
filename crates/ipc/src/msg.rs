@@ -230,8 +230,11 @@ pub const OP_WORKSPACE_PAIR_BEGIN: &str = "workspace.pair.begin";
 /// JSON of saiife-wire.
 pub const OP_WORKSPACE_PAIR_STATUS: &str = "workspace.pair.status";
 /// Control socket: the machine owner accepts or rejects a pairing.
-/// `{pair_id, accept: bool, auth?}` -> `{device_id, state}` (`auth` as in
-/// [`OP_APPROVAL_DECIDE`]).
+/// `{pair_id, accept: bool, auth?}` -> `{device_id, state, hub_claim?,
+/// warning?}` (`auth` as in [`OP_APPROVAL_DECIDE`]). `hub_claim` only for an
+/// accepted hub pairing: `pending` (the user owns the activity once the hub
+/// confirms the claim), `sent` (a claim that makes no activity owner) or
+/// `not_sent` (with the `warning` that says why).
 pub const OP_WORKSPACE_PAIR_CONFIRM: &str = "workspace.pair.confirm";
 /// Control socket: the paired devices. `{}` -> `{devices: [Device without
 /// public_key]}`.
@@ -293,6 +296,14 @@ pub const OP_WORKSPACE_HUB_OUTBOX: &str = "workspace.hub.outbox";
 /// [`OP_WORKSPACE_HUB_OUTBOX`]; it counts only from the uid of the admin
 /// who asked for the release and only with that release's id.
 pub const OP_WORKSPACE_HUB_RELEASED: &str = "workspace.hub.released";
+/// link.sock only: the hub answered a claim of the outbox (`claim_ok` or
+/// `claim_refused`). `{pair_session, pair_id, device_id, claim}` -> `{}`,
+/// with the first three as the outbox gave them and `claim` the claim id of
+/// `claim_ok` (32 lowercase hex) or null for `claim_refused`. The same peers
+/// as [`OP_WORKSPACE_HUB_OUTBOX`]; it counts once, and only from the peer
+/// whose outbox answer had that claim. The answer is `{}` whether or not it
+/// counted.
+pub const OP_WORKSPACE_HUB_CLAIM: &str = "workspace.hub.claim";
 /// link.sock only: the hub answered the outbox's activity batch (plan
 /// T-R1, contract 2026-12-09 section 1.2). `{batch, to}` for `events_ok`
 /// or `{batch, after}` for `events_later` (`batch` = the outbox's
@@ -514,6 +525,7 @@ pub const LINK_OPS: &[&str] = &[
     OP_WORKSPACE_WAKE,
     OP_WORKSPACE_HUB_OUTBOX,
     OP_WORKSPACE_HUB_RELEASED,
+    OP_WORKSPACE_HUB_CLAIM,
     OP_WORKSPACE_HUB_EVENTS,
     OP_WORKSPACE_HUB_RULES,
 ];
@@ -702,7 +714,7 @@ mod tests {
 
     #[test]
     fn link_ops_are_few() {
-        assert_eq!(LINK_OPS.len(), 10);
+        assert_eq!(LINK_OPS.len(), 11);
         assert!(!LINK_OPS.contains(&OP_WORKSPACE_HUB_RELEASE));
         for op in LINK_OPS {
             assert!(

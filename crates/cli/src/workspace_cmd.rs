@@ -70,7 +70,7 @@ pub enum ActivityAction {
     On,
     /// Stop sending activity counts.
     Off,
-    /// Say whether activity counts are on.
+    /// Say whether activity counts are on, and who owns the activity.
     Status,
 }
 
@@ -181,8 +181,9 @@ mod imp {
     use crate::secret_cmd::linux::{call_to, Stop};
     use crate::text::sanitize;
     use saiife_ipc::msg::{
-        OP_TOUCH_BEGIN, OP_WORKSPACE_DEVICES, OP_WORKSPACE_HUB_RELEASE, OP_WORKSPACE_PAIR_BEGIN,
-        OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_STATUS, OP_WORKSPACE_REVOKE,
+        OP_STATUS, OP_TOUCH_BEGIN, OP_WORKSPACE_DEVICES, OP_WORKSPACE_HUB_RELEASE,
+        OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_STATUS,
+        OP_WORKSPACE_REVOKE,
     };
     use saiife_touch::TouchRequest;
     use serde_json::{json, Map, Value};
@@ -192,6 +193,17 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// A hub pairing was accepted and its claim waits for the hub.
+    pub const CLAIM_PENDING: &str = "The hub still has to confirm this machine for your \
+         account; `saiife workspace activity status` shows when it has.";
+    /// An accept for another user's pairing: the claim makes no activity owner.
+    pub const CLAIM_SENT: &str = "The claim goes to the hub, but no activity is sent \
+         until a user pairs over the hub and accepts that pairing themselves.";
+    /// The hub refused the claim or did not answer it. It gives no reason.
+    pub const NOT_CONFIRMED: &str = "The hub did not confirm this machine. Pair again \
+         (`saiife workspace pair --hosted`), check your plan, or run `saiife workspace hub \
+         release` as an admin. If you updated saiife, restart `saiife workspace serve --hub`.";
 
     /// A control call: `(op, args)` to the daemon.
     type Call<'a> = dyn FnMut(&str, Map<String, Value>) -> Result<Map<String, Value>, Stop> + 'a;
@@ -350,7 +362,9 @@ mod imp {
         }
     }
 
-    /// `saiife workspace activity on|off|status`.
+    /// `saiife workspace activity on|off|status`. `status` also shows the
+    /// activity owner; without an answer from the daemon it still says what
+    /// the config says.
     fn activity(t: &Target, action: ActivityAction) -> Result<(), Stop> {
         let line = match action {
             ActivityAction::Status => activity_cfg::status_line(t.config()),
@@ -359,7 +373,36 @@ mod imp {
         }
         .map_err(|e| Stop::Refused(e.message().to_string()))?;
         outln!("{line}");
+        if action == ActivityAction::Status {
+            outln!(
+                "{}",
+                owner_line(call_to(t, OP_STATUS, Map::new()).ok().as_ref())
+            );
+        }
         Ok(())
+    }
+
+    /// Where the activity ownership stands, from the daemon's `status` answer
+    /// (`workspace.activity`; `None` when there is no answer). Anything this
+    /// version cannot read is "not known", never a state: an older daemon
+    /// sends no such key.
+    pub fn owner_line(answer: Option<&Map<String, Value>>) -> String {
+        let activity = answer
+            .and_then(|a| a.get("workspace"))
+            .and_then(|w| w.get("activity"));
+        let text = |k: &str| activity.and_then(|a| a.get(k)).and_then(Value::as_str);
+        let what = match (text("state"), text("user")) {
+            (Some("none"), _) => "none".to_string(),
+            (Some("waiting"), _) => "waiting for the hub".to_string(),
+            (Some("on"), Some(user)) => format!("{} (confirmed by the hub)", sanitize(user)),
+            (Some("on"), None) => "another user of this machine (confirmed by the hub)".to_string(),
+            (Some("not_confirmed"), _) => format!("not confirmed. {NOT_CONFIRMED}"),
+            _ if answer.is_none() => "not known (the daemon did not answer)".to_string(),
+            _ => "not known (the running daemon does not say; if you updated saiife, restart \
+                  the daemon)"
+                .to_string(),
+        };
+        format!("activity owner: {what}")
     }
 
     fn now_secs() -> u64 {
@@ -553,8 +596,15 @@ mod imp {
         // Paired on this machine all the same: a warning, not a failure.
         if let Some(w) = done.get("warning").and_then(Value::as_str) {
             let _ = writeln!(io.err, "saiife: warning: {}", sanitize(w));
-        } else if done.get("hub_claim").and_then(Value::as_str) == Some("not_sent") {
-            let _ = writeln!(io.err, "saiife: warning: the hub claim was not sent");
+        } else {
+            let _ = match done.get("hub_claim").and_then(Value::as_str) {
+                Some("pending") => writeln!(io.out, "{CLAIM_PENDING}"),
+                Some("sent") => writeln!(io.out, "{CLAIM_SENT}"),
+                Some("not_sent") => {
+                    writeln!(io.err, "saiife: warning: the hub claim was not sent")
+                }
+                _ => Ok(()),
+            };
         }
         text(&done, "device_id")
     }
@@ -846,6 +896,120 @@ mod imp {
             );
             assert!(!err.contains('\u{1b}'), "sanitized: {err:?}");
             assert!(!String::from_utf8(out).unwrap().contains("warning"));
+        }
+
+        /// What `pair` says for the daemon's answer `confirm`: (stdout,
+        /// stderr) after the prompt.
+        fn pair_says(confirm: Value) -> (String, String) {
+            let mut calls = Vec::new();
+            let mut base = waiting_daemon(json!({"needed": false}), &mut calls);
+            let mut call = |op: &str, a: Map<String, Value>| {
+                let r = base(op, a);
+                if op == OP_WORKSPACE_PAIR_CONFIRM {
+                    return Ok(confirm.as_object().unwrap().clone());
+                }
+                r
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = std::io::Cursor::new(b"y\n".to_vec());
+            let cancel = Cancel::default();
+            let mut touch = |_: &TouchRequest| -> Result<Value, Stop> { panic!("no touch") };
+            let mut io = PairIo {
+                out: &mut out,
+                err: &mut err,
+                input: &mut input,
+                tty: false,
+                now: &|| 0,
+                sleep: &|| {},
+                cancel: &cancel,
+                touch: &mut touch,
+            };
+            let r = pair_flow(&mut call, &mut io, None, true, 47810);
+            assert_eq!(r.ok().as_deref(), Some("d-1"));
+            let out = String::from_utf8(out).unwrap();
+            let (_, after) = out.split_once("[y/N] ").unwrap();
+            (after.to_string(), String::from_utf8(err).unwrap())
+        }
+
+        /// `hub_claim` of the confirm answer: waiting for the hub, sent
+        /// without an owner, or not sent (a warning, with or without the
+        /// daemon's text). Anything else says nothing.
+        #[test]
+        fn pair_says_where_the_hub_claim_stands() {
+            let done = |extra: Value| {
+                let mut v = json!({"device_id": "d-1", "state": "active"});
+                for (k, x) in extra.as_object().unwrap() {
+                    v[k] = x.clone();
+                }
+                pair_says(v)
+            };
+            let (out, err) = done(json!({"hub_claim": "pending"}));
+            assert_eq!((out.trim_end(), err.as_str()), (CLAIM_PENDING, ""));
+            assert!(out.contains("saiife workspace activity status"), "{out}");
+            let (out, err) = done(json!({"hub_claim": "sent"}));
+            assert_eq!((out.trim_end(), err.as_str()), (CLAIM_SENT, ""));
+            let (out, err) = done(json!({"hub_claim": "not_sent", "warning": "why"}));
+            assert_eq!((out.as_str(), err.as_str()), ("", "saiife: warning: why\n"));
+            let (out, err) = done(json!({"hub_claim": "not_sent"}));
+            assert_eq!(
+                (out.as_str(), err.as_str()),
+                ("", "saiife: warning: the hub claim was not sent\n")
+            );
+            // An older daemon, or one that says something new.
+            for other in [
+                json!({}),
+                json!({"hub_claim": "x"}),
+                json!({"hub_claim": 1}),
+            ] {
+                assert_eq!(done(other), (String::new(), String::new()));
+            }
+        }
+
+        /// One line for each state the daemon names, and "not known" for
+        /// anything else (an older daemon, no answer).
+        #[test]
+        fn activity_owner_line_says_where_it_stands() {
+            let line = |activity: Value| {
+                let a = json!({"workspace": {"refused_unsigned": 0, "activity": activity}});
+                owner_line(a.as_object())
+            };
+            assert_eq!(line(json!({"state": "none"})), "activity owner: none");
+            assert_eq!(
+                line(json!({"state": "waiting"})),
+                "activity owner: waiting for the hub"
+            );
+            assert_eq!(
+                line(json!({"state": "on", "user": "al\u{1b}ice"})),
+                format!(
+                    "activity owner: {} (confirmed by the hub)",
+                    sanitize("al\u{1b}ice")
+                )
+            );
+            assert_eq!(
+                line(json!({"state": "on"})),
+                "activity owner: another user of this machine (confirmed by the hub)"
+            );
+            let l = line(json!({"state": "not_confirmed"}));
+            assert_eq!(l, format!("activity owner: not confirmed. {NOT_CONFIRMED}"));
+            for c in [
+                "saiife workspace pair --hosted",
+                "saiife workspace hub release",
+                "saiife workspace serve --hub",
+            ] {
+                assert!(l.contains(&format!("`{c}`")), "{l}");
+            }
+            // An older daemon, an answer this CLI does not know, no daemon.
+            let unknown = [
+                owner_line(json!({"workspace": {"refused_unsigned": 0}}).as_object()),
+                owner_line(json!({}).as_object()),
+                line(json!({"state": "later"})),
+                line(json!("on")),
+                line(Value::Null),
+                owner_line(None),
+            ];
+            for l in unknown {
+                assert!(l.starts_with("activity owner: not known ("), "{l}");
+            }
         }
 
         #[test]

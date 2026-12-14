@@ -179,9 +179,12 @@ pub enum ClaimOutcome {
     /// The claim is queued for an accept by somebody else than the user who
     /// began the offer: it never makes an activity owner.
     Queued,
-    /// Another local user owns the machine's hub claim or waits for it: no
-    /// claim is sent. The device is paired locally only.
+    /// Another local user owns the machine's hub claim: no claim is sent.
+    /// The device is paired locally only.
     RefusedOtherOwner,
+    /// Another local user's claim waits for the hub's answer: no claim is
+    /// sent. The device is paired locally only.
+    RefusedOtherAttempt,
     /// A hub release waits (or came after the device's request): no claim is
     /// sent. The device is paired locally only.
     ReleaseWaiting,
@@ -603,7 +606,8 @@ impl Workspace {
     /// - a hub release waits, or dropped this pairing's session: no claim
     ///   ([`ClaimOutcome::ReleaseWaiting`]);
     /// - an activity owner or a live attempt that is not the `accepter`'s
-    ///   (or no `accepter`): no claim ([`ClaimOutcome::RefusedOtherOwner`]);
+    ///   (or no `accepter`): no claim ([`ClaimOutcome::RefusedOtherOwner`],
+    ///   [`ClaimOutcome::RefusedOtherAttempt`]);
     /// - an `accepter`: the claim is queued as that user's attempt
     ///   ([`ClaimOutcome::Pending`]), and claims queued for accepts by
     ///   others are dropped;
@@ -675,8 +679,11 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|(uid, sid)| c.is_attempt_of(*uid, sid.as_deref(), user))
         });
-        if others_owner || others_attempt {
+        if others_owner {
             return Ok(Some((device, ClaimOutcome::RefusedOtherOwner)));
+        }
+        if others_attempt {
+            return Ok(Some((device, ClaimOutcome::RefusedOtherAttempt)));
         }
         let outcome = if accepter.is_some() {
             g.hub_claims.retain(|c| c.accepter.is_some());
@@ -905,11 +912,11 @@ impl Workspace {
     /// release or fake its confirmation, and a stale one does not count.
     ///
     /// A confirmed release also ends the activity owner: its file is
-    /// removed, then the memory copy. When the removal fails the owner
-    /// stays in memory, and on disk when the file itself remains, and a
-    /// warning is logged: a leftover marker only keeps the old owner, which
-    /// refuses every other user's hub claim, never grants anyone activity.
-    /// The next confirmed release tries again.
+    /// removed (or emptied, when it cannot be removed), then the memory
+    /// copy. When both fail the owner stays in memory, and on disk when the
+    /// file itself remains, and a warning is logged: a leftover marker only
+    /// keeps the old owner, which refuses every other user's hub claim,
+    /// never grants anyone activity. The next confirmed release tries again.
     pub fn note_hub_released(&self, uid: u32, id: &str) {
         let mut g = self.inner();
         if g.hub_release
@@ -918,12 +925,12 @@ impl Workspace {
         {
             g.hub_release = None;
             g.hub_releases += 1;
-            match self.remove_activity_owner() {
+            match self.void_activity_owner() {
                 Ok(()) => g.activity_owner = None,
                 Err(e) => eprintln!(
                     "saiifed: warning: the hub claim is released, but {ACTIVITY_OWNER_FILE} \
-                     could not be removed ({e}); its owner stays the activity owner \
-                     until a later release removes it"
+                     could not be removed or emptied ({e}); its owner stays the \
+                     activity owner until a later release removes it"
                 ),
             }
         }
@@ -1990,7 +1997,7 @@ mod tests {
         let (o, d) = finish_as(&ws, "bob", Some("S2"));
         assert_eq!(
             accept_by(&ws, &o, Some((1001, None))).1,
-            ClaimOutcome::RefusedOtherOwner
+            ClaimOutcome::RefusedOtherAttempt
         );
         // Paired locally all the same.
         assert_eq!(
@@ -2000,13 +2007,16 @@ mod tests {
         // An admin's accept, for bob or for alice: no claim either.
         for user in ["bob", "alice"] {
             let (o, _) = finish_as(&ws, user, Some("S3"));
-            assert_eq!(accept_by(&ws, &o, None).1, ClaimOutcome::RefusedOtherOwner);
+            assert_eq!(
+                accept_by(&ws, &o, None).1,
+                ClaimOutcome::RefusedOtherAttempt
+            );
         }
         // A uid under another name is another user.
         let (o, _) = finish_as(&ws, "carol", Some("S4"));
         assert_eq!(
             accept_by(&ws, &o, Some((1000, None))).1,
-            ClaimOutcome::RefusedOtherOwner
+            ClaimOutcome::RefusedOtherAttempt
         );
         assert_eq!(sessions(&ws), ["S1"]);
         // Once alice's attempt is over, bob may try.
@@ -2032,7 +2042,7 @@ mod tests {
         });
         let count = |w| outcomes.iter().filter(|o| **o == w).count();
         assert_eq!(count(ClaimOutcome::Pending), 1, "{outcomes:?}");
-        assert_eq!(count(ClaimOutcome::RefusedOtherOwner), 1, "{outcomes:?}");
+        assert_eq!(count(ClaimOutcome::RefusedOtherAttempt), 1, "{outcomes:?}");
         assert_eq!(ws.hub_claims(NOW).len(), 1);
     }
 
@@ -2428,6 +2438,34 @@ mod tests {
         assert_eq!(
             accept_by(&ws, &o, Some((1000, None))).1,
             ClaimOutcome::RefusedOtherOwner
+        );
+    }
+
+    /// The directory takes no change, but the file does: a confirmed
+    /// release empties it, so the owner is gone, also after a restart.
+    #[test]
+    fn a_released_owner_file_that_cannot_be_removed_is_emptied() {
+        if rustix::process::geteuid().is_root() {
+            return; // root writes to any directory
+        }
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        confirmed(&ws, "alice", 1000, "S1", CLAIM);
+        ws.request_hub_release(NOW, 1000);
+        let id = ws.hub_release_for(1000, NOW).unwrap();
+        let set = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        set(0o500);
+        ws.note_hub_released(1000, &id);
+        let again = Workspace::open(dir.clone()).0.activity_owner();
+        set(0o700);
+        assert_eq!(ws.activity_owner(), None);
+        assert_eq!(again, None);
+        // Another user's pairing is free to claim.
+        confirmed(&ws, "bob", 1001, "S2", CLAIM2);
+        assert_eq!(
+            Workspace::open(dir).0.activity_owner().map(|o| o.uid),
+            Some(1001)
         );
     }
 

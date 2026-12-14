@@ -1410,7 +1410,7 @@ pub async fn dispatch_conn(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         OP_AUDIT_APPEND => Box::pin(append(ctx, conn, req)).await,
         OP_HOOK_BEGIN => hook_begin(ctx, conn, req),
         OP_HOOK_BIND => hook_bind(ctx, conn, req),
-        OP_STATUS => status(ctx, req.id),
+        OP_STATUS => Box::pin(status(ctx, peer, req.id)).await,
         OP_AUDIT_ROTATE_KEY => Box::pin(rotate_key(ctx, peer, req.id)).await,
         saiife_ipc::msg::OP_AUDIT_QUERY => {
             Box::pin(crate::audit_query::handle(ctx, peer, req)).await
@@ -1708,7 +1708,28 @@ async fn append(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     }
 }
 
-fn status(ctx: &Ctx, id: u64) -> Value {
+/// Where the activity ownership stands, as `status` shows it to `peer`:
+/// `{state, user?}`, `state` one of `none`, `waiting` (for the hub's answer),
+/// `on` and `not_confirmed`. `user`, the owner's name, only for that user
+/// and for admins. Never the claim id.
+async fn activity_json(ctx: &Arc<Ctx>, peer: &PeerCred) -> Value {
+    use crate::workspace::ActivityStatus;
+    let owner = match ctx.workspace.activity_status(ctx.workspace.now()) {
+        ActivityStatus::None => return json!({"state": "none"}),
+        ActivityStatus::Waiting => return json!({"state": "waiting"}),
+        ActivityStatus::NotConfirmed => return json!({"state": "not_confirmed"}),
+        ActivityStatus::On(o) => o,
+    };
+    let own = crate::workspace_link::is_activity_owner(ctx, peer, &owner).await;
+    if own || ctx.peer_is_admin(peer).await {
+        json!({"state": "on", "user": owner.user})
+    } else {
+        json!({"state": "on"})
+    }
+}
+
+async fn status(ctx: &Arc<Ctx>, peer: &PeerCred, id: u64) -> Value {
+    let activity = activity_json(ctx, peer).await;
     let snap = ctx.writer.snapshot();
     let p = ctx.policy();
     let mut m = Map::new();
@@ -1757,10 +1778,13 @@ fn status(ctx: &Ctx, id: u64) -> Value {
         m.insert("hooks_rejudge_denied".into(), c.rejudge_denied_status());
     }
     // Workspace (plan 29): frames refused before their signature verified
-    // (never recorded).
+    // (never recorded), and the activity owner.
     m.insert(
         "workspace".into(),
-        json!({"refused_unsigned": ctx.workspace.refused_unsigned()}),
+        json!({
+            "refused_unsigned": ctx.workspace.refused_unsigned(),
+            "activity": activity,
+        }),
     );
     ok(id, m)
 }

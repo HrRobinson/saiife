@@ -2156,7 +2156,7 @@ mod imp {
             m.insert("user".into(), "alice".into());
             let line = saiife_daemon::rejudge::Bytes::from(serde_json::to_vec(&v).unwrap());
             // 2026-12-10T10:20:00Z.
-            // The activity owner: alice, who accepted the hub pairing.
+            // The activity owner: alice, whose hub claim the hub confirmed.
             let owner = saiife_daemon::workspace::ActivityOwner {
                 v: 2,
                 user: "alice".into(),

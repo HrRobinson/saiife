@@ -37,10 +37,21 @@ const MAX_LABEL_CHARS: usize = 40;
 pub const CLAIM_OF_ANOTHER_USER: &str = "the device is paired on this machine, but the hub \
      claim was not sent: this machine's hub claim belongs to another local user; release \
      it first (admin: saiife workspace hub release)";
-/// A hub pairing accepted while a release of the hub claim waits.
+/// A hub pairing accepted while another local user's claim waits for the
+/// hub's answer (there is nothing to release yet).
+pub const CLAIM_OF_ANOTHER_WAITS: &str = "the device is paired on this machine, but the hub \
+     claim was not sent: another local user's pairing is waiting for the hub's answer (10 \
+     minutes at most); pair again after that";
+/// A hub pairing accepted while a release of the hub claim waits, or begun
+/// before one that is already over.
 pub const CLAIM_WHILE_RELEASING: &str = "the device is paired on this machine, but the hub \
-     claim was not sent: this machine's hub claim is being released; pair again when the \
-     release is done";
+     claim was not sent: a release of the hub claim was requested; pair again once it is done";
+
+/// The hub confirmed a claim, but the activity owner could not be saved (the
+/// reason of the `activity_owner_not_saved` record; no path).
+pub const OWNER_NOT_SAVED: &str = "the hub confirmed the claim, but the activity owner could \
+     not be saved; no activity is sent until the daemon's state dir is writable and the hub \
+     confirms the claim again";
 
 /// `workspace.pair.begin | .pair.status | .pair.confirm | workspace.devices |
 /// workspace.revoke` on the control socket.
@@ -304,9 +315,12 @@ async fn status(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
 /// `touch`: a touch of a local security key (see [`pair_touch_needed`]).
 /// A hub pairing accepted by the user who began it queues a claim; the hub's
 /// answer to it, not this accept, makes that uid the activity owner
-/// ([`crate::workspace::ActivityOwner`]). When another local user owns the
-/// hub claim (or waits for it), or a release of it waits, the device pairs
-/// locally only and the answer adds `hub_claim: "not_sent"` and `warning`.
+/// ([`crate::workspace::ActivityOwner`]). For an accepted hub pairing the
+/// answer adds `hub_claim`: `"pending"` (that claim waits for the hub),
+/// `"sent"` (accepted by somebody else: a claim that makes no owner) or
+/// `"not_sent"`, with a `warning`, when another local user owns the hub
+/// claim or waits for it, or a release was requested: the device then pairs
+/// locally only.
 async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
     let pair_id = match str_arg(&req, "pair_id") {
@@ -535,16 +549,21 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     if let Err(e) = ctx.writer.append(rec).await {
         return unrecorded(id, &format!("the device is {state}"), &e);
     }
-    let hub_warning = match claim {
-        ClaimOutcome::RefusedOtherOwner => Some(CLAIM_OF_ANOTHER_USER),
-        ClaimOutcome::ReleaseWaiting => Some(CLAIM_WHILE_RELEASING),
-        ClaimOutcome::NotHub | ClaimOutcome::Pending | ClaimOutcome::Queued => None,
+    let (hub_claim, hub_warning) = match claim {
+        ClaimOutcome::NotHub => (None, None),
+        ClaimOutcome::Pending => (Some("pending"), None),
+        ClaimOutcome::Queued => (Some("sent"), None),
+        ClaimOutcome::RefusedOtherOwner => (Some("not_sent"), Some(CLAIM_OF_ANOTHER_USER)),
+        ClaimOutcome::RefusedOtherAttempt => (Some("not_sent"), Some(CLAIM_OF_ANOTHER_WAITS)),
+        ClaimOutcome::ReleaseWaiting => (Some("not_sent"), Some(CLAIM_WHILE_RELEASING)),
     };
     let mut m = Map::new();
     m.insert("device_id".into(), device_id.into());
     m.insert("state".into(), state.into());
+    if let Some(c) = hub_claim {
+        m.insert("hub_claim".into(), c.into());
+    }
     if let Some(w) = hub_warning {
-        m.insert("hub_claim".into(), "not_sent".into());
         m.insert("warning".into(), w.into());
     }
     if let Some(p) = passkey {
@@ -2149,25 +2168,29 @@ mod tests {
 
     const CLAIM: &str = "0123456789abcdef0123456789abcdef";
 
-    /// Hands the only waiting claim to the admin's link and reports the
-    /// hub's `claim_ok` for it.
-    fn hub_confirms(f: &Fx) -> crate::workspace::ClaimNoted {
-        let ws = &f.ctx.workspace;
-        let now = ws.now();
-        let claims = ws.hub_claims(now);
-        let [c] = claims.as_slice() else {
-            panic!("{claims:?}")
+    /// The link of `uid` takes the only waiting claim from the outbox and
+    /// reports the hub's `claim_ok` for it.
+    async fn hub_confirms(f: &Fx, uid: u32) {
+        let link = |op, args| {
+            let (ctx, conn) = (&f.ctx, conn(uid));
+            async move { crate::workspace_link::dispatch_link(ctx, &conn, req(op, args)).await }
         };
-        assert!(ws.hand_out_claim(c, ADMIN, None, now));
-        ws.note_hub_claim(
-            ADMIN,
-            None,
-            &c.pair_session,
-            &c.pair_id,
-            &c.device_id,
-            crate::workspace::ClaimAnswer::Ok(CLAIM),
-            now,
-        )
+        let nonce = json!({"nonce": b64::enc(&[1u8; 32])});
+        let o = link(saiife_ipc::msg::OP_WORKSPACE_HUB_OUTBOX, nonce).await;
+        assert_eq!(o["claims"].as_array().map(Vec::len), Some(1), "{o}");
+        let mut args = o["claims"][0].clone();
+        args.as_object_mut().unwrap().remove("sig");
+        args["claim"] = CLAIM.into();
+        let a = link(saiife_ipc::msg::OP_WORKSPACE_HUB_CLAIM, args).await;
+        assert_eq!(a, json!({"id": 1, "ok": true}));
+    }
+
+    /// The audit records of `action`, one line each.
+    fn record_lines(f: &Fx, action: &str) -> Vec<String> {
+        let named = format!("\"{action}\"");
+        let text = audit_text(f);
+        let lines = text.lines().filter(|l| l.contains(&named));
+        lines.map(str::to_string).collect()
     }
 
     /// The user who began a hub pairing and accepts it waits for the hub;
@@ -2181,15 +2204,16 @@ mod tests {
         finish_via_hub(&f, &b, "S1");
         let c = confirm_accept(&f, &b).await;
         assert_eq!(c["ok"], true, "{c}");
-        assert!(
-            c.get("warning").is_none() && c.get("hub_claim").is_none(),
-            "{c}"
-        );
+        assert_eq!(c["hub_claim"], "pending", "{c}");
+        assert!(c.get("warning").is_none(), "{c}");
         assert_eq!(f.ctx.workspace.activity_owner(), None);
         assert!(!dir.join(crate::workspace::ACTIVITY_OWNER_FILE).exists());
         // alice's offer, accepted by the admin (not its owner): no claim,
         // before the hub's answer and after it.
-        for session in ["S2", "S3"] {
+        for (session, why) in [
+            ("S2", CLAIM_OF_ANOTHER_WAITS),
+            ("S3", CLAIM_OF_ANOTHER_USER),
+        ] {
             let b2 = call(&f, ALICE, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
             assert_eq!(b2["ok"], true, "{b2}");
             let d2 = finish_via_hub(&f, &b2, session);
@@ -2197,11 +2221,11 @@ mod tests {
             assert_eq!(c["ok"], true, "{c}");
             assert_eq!(c["state"], "active", "{c}");
             assert_eq!(c["hub_claim"], "not_sent", "{c}");
-            assert_eq!(c["warning"], CLAIM_OF_ANOTHER_USER, "{c}");
+            assert_eq!(c["warning"], why, "{c}");
             assert!(f.ctx.workspace.device(&d2.device_id()).is_some());
             if session == "S2" {
                 // The admin's claim is the only one.
-                assert_eq!(hub_confirms(&f), crate::workspace::ClaimNoted::Confirmed);
+                hub_confirms(&f, ADMIN).await;
             }
             let o = f.ctx.workspace.activity_owner().unwrap();
             assert_eq!((o.uid, o.user.as_str(), o.sid), (ADMIN, "root", None));
@@ -2211,9 +2235,10 @@ mod tests {
     }
 
     /// The marker cannot be saved when the hub confirms: the device is
-    /// paired, there is no owner, and the claim waits for the next answer.
+    /// paired, there is no owner, a `workspace` record says so (no path),
+    /// and the claim waits for the next answer.
     #[tokio::test]
-    async fn activity_owner_not_saved_leaves_no_owner_and_keeps_the_claim() {
+    async fn activity_owner_not_saved_is_recorded_and_keeps_the_claim() {
         let (f, dir) = fx_on_disk();
         let b = begin(&f).await;
         let d = finish_via_hub(&f, &b, "S1");
@@ -2222,12 +2247,89 @@ mod tests {
         let c = confirm_accept(&f, &b).await;
         assert_eq!(c["ok"], true, "{c}");
         assert!(f.ctx.workspace.device(&d.device_id()).is_some());
-        assert_eq!(hub_confirms(&f), crate::workspace::ClaimNoted::NotSaved);
-        assert_eq!(f.ctx.workspace.activity_owner(), None);
-        assert_eq!(hub_confirms(&f), crate::workspace::ClaimNoted::NotSaved);
+        for n in 1..=2 {
+            hub_confirms(&f, ADMIN).await;
+            assert_eq!(f.ctx.workspace.activity_owner(), None);
+            let lines = record_lines(&f, "activity_owner_not_saved");
+            assert_eq!(lines.len(), n, "{lines:?}");
+            let line = lines.last().unwrap();
+            assert!(line.contains(OWNER_NOT_SAVED), "{line}");
+            assert!(line.contains(&d.device_id()), "{line}");
+            assert!(!line.contains(dir.to_str().unwrap()), "{line}");
+        }
+        assert!(record_lines(&f, "activity_owner_confirmed").is_empty());
         std::fs::remove_dir(&blocker).unwrap();
-        assert_eq!(hub_confirms(&f), crate::workspace::ClaimNoted::Confirmed);
+        hub_confirms(&f, ADMIN).await;
+        assert_eq!(f.ctx.workspace.activity_owner().unwrap().uid, ADMIN);
+        assert_eq!(record_lines(&f, "activity_owner_confirmed").len(), 1);
         assert!(!audit_text(&f).contains(CLAIM));
+    }
+
+    /// An admin accepts another user's hub offer with nothing in the way:
+    /// the claim is sent, but the hub's answer makes nobody the owner.
+    #[tokio::test]
+    async fn hub_pairing_accepted_by_an_admin_is_sent_without_an_owner() {
+        let (f, _dir) = fx_on_disk();
+        let b = call(&f, ALICE, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
+        finish_via_hub(&f, &b, "S1");
+        let c = confirm_accept(&f, &b).await;
+        assert_eq!(c["hub_claim"], "sent", "{c}");
+        assert!(c.get("warning").is_none(), "{c}");
+        hub_confirms(&f, ALICE).await;
+        let ws = &f.ctx.workspace;
+        assert!(ws.hub_claims(ws.now()).is_empty());
+        assert_eq!(ws.activity_owner(), None);
+        assert!(record_lines(&f, "activity_owner_confirmed").is_empty());
+    }
+
+    /// A pairing that is not over the hub, and a reject, say nothing about
+    /// a hub claim.
+    #[tokio::test]
+    async fn confirm_without_a_hub_session_names_no_claim() {
+        let f = fx("deny", ReauthResult::Authorized);
+        let b = begin(&f).await;
+        finish(&f, &b, &TestDevice::generate());
+        let c = confirm_accept(&f, &b).await;
+        assert_eq!(c["ok"], true, "{c}");
+        assert!(c.get("hub_claim").is_none(), "{c}");
+        let b = begin(&f).await;
+        finish_via_hub(&f, &b, "S1");
+        let args = json!({"pair_id": b["pair_id"], "accept": false});
+        let c = call(&f, ADMIN, OP_WORKSPACE_PAIR_CONFIRM, args).await;
+        assert_eq!(c["state"], "rejected", "{c}");
+        assert!(c.get("hub_claim").is_none(), "{c}");
+    }
+
+    /// `status`: the activity owner's name is for that user and for admins;
+    /// another user, also one with the owner's uid under another name, sees
+    /// only that there is one.
+    #[tokio::test]
+    async fn activity_owner_name_is_for_the_owner_and_admins() {
+        let (mut f, _dir) = fx_on_disk();
+        let b = call(&f, ALICE, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
+        finish_via_hub(&f, &b, "S1");
+        let ws = Arc::clone(&f.ctx.workspace);
+        let id = b["pair_id"].as_str().unwrap();
+        ws.confirm_pair_with(id, true, ws.now(), &|_| Ok(()), Some((ALICE, None)))
+            .unwrap()
+            .unwrap();
+        hub_confirms(&f, ALICE).await;
+        assert_eq!(ws.activity_owner().unwrap().uid, ALICE);
+        let seen = |ctx: Arc<Ctx>, uid: u32| async move {
+            let r = req(saiife_ipc::msg::OP_STATUS, json!({}));
+            let s = crate::ops::dispatch(&ctx, &conn(uid).peer, r).await;
+            s["workspace"]["activity"].clone()
+        };
+        let named = json!({"state": "on", "user": "alice"});
+        let unnamed = json!({"state": "on"});
+        assert_eq!(seen(Arc::clone(&f.ctx), ALICE).await, named);
+        assert_eq!(seen(Arc::clone(&f.ctx), ADMIN).await, named);
+        assert_eq!(seen(Arc::clone(&f.ctx), BOB).await, unnamed);
+        assert_eq!(seen(Arc::clone(&f.ctx), MALLORY).await, unnamed);
+        let renamed = PASSWD.replace("alice", "carol");
+        Arc::get_mut(&mut f.ctx).unwrap().directory =
+            Arc::new(saiife_policy::FixedDirectory::from_text(&renamed, ""));
+        assert_eq!(seen(Arc::clone(&f.ctx), ALICE).await, unnamed);
     }
 
     /// While a hub release waits, a hub pairing is paired locally and the
