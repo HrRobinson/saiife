@@ -94,16 +94,38 @@ pub struct HubClaim {
     pub owner_user: String,
     /// Dropped from then on.
     pub until: u64,
+    /// The accepter when it began the offer itself: the claim is then that
+    /// user's attempt to own the activity. `None` for an accept by anybody
+    /// else, which never makes an owner.
+    pub accepter: Option<Principal>,
+    /// The peer whose outbox answer had this claim, on this daemon run; only
+    /// that peer's link may report the hub's answer.
+    pub served: Option<Principal>,
+}
+
+/// A peer as `(uid, sid)`; the SID on Windows only.
+pub type Principal = (u32, Option<String>);
+
+impl HubClaim {
+    /// Whether this is the attempt of `(uid, sid)`, known as `user`.
+    fn is_attempt_of(&self, uid: u32, sid: Option<&str>, user: &str) -> bool {
+        self.owner_user == user
+            && self
+                .accepter
+                .as_ref()
+                .is_some_and(|(u, s)| crate::ops::same_principal(*u, s.as_deref(), uid, sid))
+    }
 }
 
 /// The local user whose hub link owns the machine's activity: the uid that
-/// accepted a hub pairing it began itself. Only that uid (and, on Windows,
-/// that SID) reads or acks the activity batches. The first accepted hub
-/// pairing sets it; only a confirmed hub release clears it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// accepted a hub pairing it began itself, once the hub confirmed the claim
+/// ([`Workspace::note_hub_claim`]). Only that uid (and, on Windows, that
+/// SID) reads or acks the activity batches. Only a confirmed hub release
+/// clears it.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActivityOwner {
-    /// Always 1.
+    /// Always [`ACTIVITY_OWNER_VERSION`].
     pub v: u32,
     /// The offer's owner (the device's `owner_user`).
     pub user: String,
@@ -111,8 +133,28 @@ pub struct ActivityOwner {
     /// Windows: the accepting token's user SID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<String>,
-    /// When the hub pairing was accepted (seconds since the epoch).
+    /// When the hub confirmed the claim (seconds since the epoch).
     pub since: u64,
+    /// The hub's id of the claim. Never shown, logged or recorded.
+    #[serde(default)]
+    pub claim: String,
+}
+
+/// The version of `activity-owner.json`. Version 1 was written before the
+/// hub confirmed the claim, so it names no owner.
+pub const ACTIVITY_OWNER_VERSION: u32 = 2;
+
+/// Without the claim id.
+impl std::fmt::Debug for ActivityOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActivityOwner")
+            .field("v", &self.v)
+            .field("user", &self.user)
+            .field("uid", &self.uid)
+            .field("sid", &self.sid)
+            .field("since", &self.since)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ActivityOwner {
@@ -131,16 +173,62 @@ impl ActivityOwner {
 pub enum ClaimOutcome {
     /// Not a hub pairing: no claim.
     NotHub,
-    /// The claim is queued; the activity owner did not change.
+    /// The claim is queued; the accepter becomes the activity owner when
+    /// the hub confirms it.
+    Pending,
+    /// The claim is queued for an accept by somebody else than the user who
+    /// began the offer: it never makes an activity owner.
     Queued,
-    /// The accepter became the activity owner, then the claim was queued.
-    OwnerSet,
-    /// Another local user owns the machine's hub claim: no claim is sent.
-    /// The device is paired locally only.
+    /// Another local user owns the machine's hub claim or waits for it: no
+    /// claim is sent. The device is paired locally only.
     RefusedOtherOwner,
-    /// The activity-owner marker could not be saved: no claim is sent. The
-    /// device is paired locally only.
-    OwnerNotSaved,
+    /// A hub release waits (or came after the device's request): no claim is
+    /// sent. The device is paired locally only.
+    ReleaseWaiting,
+}
+
+/// The hub's answer to a claim, as the link reports it. No `Debug`: it
+/// holds the claim id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClaimAnswer<'a> {
+    /// Confirmed, with the claim id.
+    Ok(&'a str),
+    Refused,
+}
+
+/// What a reported claim answer did ([`Workspace::note_hub_claim`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimNoted {
+    /// No live claim of this peer fits the answer: nothing changed.
+    Unknown,
+    /// The peer became the activity owner.
+    Confirmed,
+    /// The peer already owns the activity under this claim.
+    Unchanged,
+    /// The peer owns the activity under a new claim.
+    Replaced,
+    /// The hub has the claim, but it makes no activity owner.
+    ClaimedOnly,
+    /// The claim is over; an activity owner stays as it was.
+    Refused,
+    /// The owner could not be saved: there is none, and the claim stays for
+    /// the next resend.
+    NotSaved,
+}
+
+/// Where the machine's activity ownership stands
+/// ([`Workspace::activity_status`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivityStatus {
+    /// No owner and no attempt.
+    None,
+    /// A user's claim waits for the hub's answer.
+    Waiting,
+    /// Confirmed by the hub.
+    On(ActivityOwner),
+    /// The hub refused an attempt of this daemon run or did not answer it
+    /// in time, and there is no owner.
+    NotConfirmed,
 }
 
 /// A release of the hub claim waiting for the hub link.
@@ -183,16 +271,37 @@ struct Inner {
     passkeys: std::collections::HashMap<String, Credential>,
     /// The hub pairing session a device's request came over (`pair_id ->
     /// session`), held with the offer until the owner decides; only a
-    /// request whose proof verified is held.
-    hub_sessions: std::collections::HashMap<String, String>,
-    /// Accepted hub pairings whose claim the link sends.
+    /// request whose proof verified is held. `None`: a hub release dropped
+    /// the session, so the pairing claims nothing.
+    hub_sessions: std::collections::HashMap<String, Option<String>>,
+    /// Accepted hub pairings whose claim the link sends; read only after
+    /// [`Inner::expire`].
     hub_claims: Vec<HubClaim>,
+    /// An attempt was refused or lapsed since the last new attempt or
+    /// release request.
+    attempt_failed: bool,
     /// A release of the hub claim, waiting for the hub link.
     hub_release: Option<HubRelease>,
     /// Releases the hub confirmed, since this opened.
     hub_releases: u64,
     /// The local user whose hub link owns the activity (`activity-owner.json`).
     activity_owner: Option<ActivityOwner>,
+}
+
+impl Inner {
+    /// Drops the lapsed claims and a lapsed release, and notes a lapsed
+    /// attempt.
+    fn expire(&mut self, now: u64) {
+        let failed = &mut self.attempt_failed;
+        self.hub_claims.retain(|c| {
+            let live = now < c.until;
+            *failed |= !live && c.accepter.is_some();
+            live
+        });
+        if self.hub_release.as_ref().is_some_and(|r| now >= r.until) {
+            self.hub_release = None;
+        }
+    }
 }
 
 pub struct Workspace {
@@ -276,6 +385,7 @@ impl Workspace {
                 passkeys: Default::default(),
                 hub_sessions: Default::default(),
                 hub_claims: Vec::new(),
+                attempt_failed: false,
                 hub_release: None,
                 hub_releases: 0,
                 activity_owner: None,
@@ -451,7 +561,8 @@ impl Workspace {
                     g.passkeys.insert(req.pair_id.clone(), c);
                 }
                 if let Some(s) = hub_session {
-                    g.hub_sessions.insert(req.pair_id.clone(), s.to_string());
+                    g.hub_sessions
+                        .insert(req.pair_id.clone(), Some(s.to_string()));
                 }
                 Ok((device, short_code))
             }
@@ -486,17 +597,19 @@ impl Workspace {
     /// reject (or a lapsed offer) drops the held passkey and stores nothing.
     ///
     /// `accepter` is the accepting peer's `(uid, sid)`, given only when it
-    /// is the user who began the offer. On an accepted hub pairing:
-    /// - no activity owner yet and an `accepter`: the marker is saved first,
-    ///   then the claim is queued ([`ClaimOutcome::OwnerSet`]); a marker
-    ///   that cannot be saved queues no claim ([`ClaimOutcome::OwnerNotSaved`]);
-    /// - an owner that is the `accepter`, or no owner and no `accepter`: the
-    ///   claim is queued ([`ClaimOutcome::Queued`]);
-    /// - an owner that is not the `accepter` (or no `accepter`): no claim
-    ///   ([`ClaimOutcome::RefusedOtherOwner`]), so no other uid's claim is
-    ///   sent while an owner exists.
+    /// is the user who began the offer. This never sets the activity owner:
+    /// only the hub's answer does ([`Workspace::note_hub_claim`]). On an
+    /// accepted hub pairing, the first that fits:
+    /// - a hub release waits, or dropped this pairing's session: no claim
+    ///   ([`ClaimOutcome::ReleaseWaiting`]);
+    /// - an activity owner or a live attempt that is not the `accepter`'s
+    ///   (or no `accepter`): no claim ([`ClaimOutcome::RefusedOtherOwner`]);
+    /// - an `accepter`: the claim is queued as that user's attempt
+    ///   ([`ClaimOutcome::Pending`]), and claims queued for accepts by
+    ///   others are dropped;
+    /// - no `accepter`: the claim is queued ([`ClaimOutcome::Queued`]).
     ///
-    /// In the last two refusals the device is paired locally all the same.
+    /// Without a claim the device is paired locally all the same.
     pub fn confirm_pair_with(
         &self,
         pair_id: &str,
@@ -546,48 +659,41 @@ impl Workspace {
         let Some(pair_session) = hub_session else {
             return Ok(Some((device, ClaimOutcome::NotHub)));
         };
-        let outcome = match (&g.activity_owner, accepter) {
-            (Some(o), Some((uid, sid))) if o.is(uid, sid.as_deref()) => ClaimOutcome::Queued,
-            (Some(_), _) => ClaimOutcome::RefusedOtherOwner,
-            (None, None) => ClaimOutcome::Queued,
-            (None, Some((uid, sid))) => {
-                let owner = ActivityOwner {
-                    v: 1,
-                    user: device.owner_user.clone(),
-                    uid,
-                    sid,
-                    since: now,
-                };
-                // The marker first: a claim never goes out for an owner
-                // that is not on disk.
-                match self.save_activity_owner(&owner) {
-                    Ok(()) => {
-                        // A claim queued before there was an owner (an
-                        // admin's accept of another user's offer) is not
-                        // sent once the owner is someone else.
-                        g.hub_claims.retain(|c| c.owner_user == owner.user);
-                        g.activity_owner = Some(owner);
-                        ClaimOutcome::OwnerSet
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "saiifed: warning: the activity owner was not saved ({e}); \
-                             no hub claim is sent for this pairing"
-                        );
-                        ClaimOutcome::OwnerNotSaved
-                    }
-                }
-            }
+        g.expire(now);
+        let Some(pair_session) = pair_session.filter(|_| g.hub_release.is_none()) else {
+            return Ok(Some((device, ClaimOutcome::ReleaseWaiting)));
         };
-        if matches!(outcome, ClaimOutcome::Queued | ClaimOutcome::OwnerSet) {
-            g.hub_claims.push(HubClaim {
-                pair_session,
-                pair_id: pair_id.to_string(),
-                device_id: device.id.clone(),
-                owner_user: device.owner_user.clone(),
-                until: now + HUB_CLAIM_TTL_SECS,
-            });
+        let user = device.owner_user.as_str();
+        let others_owner = g.activity_owner.as_ref().is_some_and(|o| {
+            !accepter
+                .as_ref()
+                .is_some_and(|(uid, sid)| o.user == user && o.is(*uid, sid.as_deref()))
+        });
+        let others_attempt = g.hub_claims.iter().any(|c| {
+            c.accepter.is_some()
+                && !accepter
+                    .as_ref()
+                    .is_some_and(|(uid, sid)| c.is_attempt_of(*uid, sid.as_deref(), user))
+        });
+        if others_owner || others_attempt {
+            return Ok(Some((device, ClaimOutcome::RefusedOtherOwner)));
         }
+        let outcome = if accepter.is_some() {
+            g.hub_claims.retain(|c| c.accepter.is_some());
+            g.attempt_failed = false;
+            ClaimOutcome::Pending
+        } else {
+            ClaimOutcome::Queued
+        };
+        g.hub_claims.push(HubClaim {
+            pair_session,
+            pair_id: pair_id.to_string(),
+            device_id: device.id.clone(),
+            owner_user: device.owner_user.clone(),
+            until: now + HUB_CLAIM_TTL_SECS,
+            accepter,
+            served: None,
+        });
         Ok(Some((device, outcome)))
     }
 
@@ -596,30 +702,163 @@ impl Workspace {
         self.inner().activity_owner.clone()
     }
 
-    /// The accepted hub pairings whose claims the link sends (lapsed ones
-    /// are dropped first). While an activity owner exists only that user's
-    /// claims are kept: no other user's claim is ever sent (fail closed).
+    /// The accepted hub pairings whose claims wait for the hub's answer
+    /// (lapsed ones are dropped first), of every user. Listing them hands
+    /// nothing out: [`Workspace::hand_out_claim`] does.
     pub fn hub_claims(&self, now: u64) -> Vec<HubClaim> {
         let mut g = self.inner();
+        g.expire(now);
+        // While an activity owner exists, no other user's claim is ever
+        // sent (fail closed: none should be queued).
         let Inner {
             hub_claims,
             activity_owner,
             ..
         } = &mut *g;
-        hub_claims.retain(|c| {
-            now < c.until
-                && activity_owner
-                    .as_ref()
-                    .is_none_or(|o| c.owner_user == o.user)
-        });
-        g.hub_claims.clone()
+        if let Some(o) = activity_owner {
+            hub_claims.retain(|c| c.owner_user == o.user);
+        }
+        hub_claims.clone()
     }
 
-    /// The owner gives up the machine's hub claim: claims not sent yet and
-    /// hub pairings not decided yet are dropped (they would claim again),
-    /// and the link of `requester` (the admin's uid) sends the hub a release
-    /// until the hub confirms it or [`HUB_RELEASE_TTL_SECS`] pass. Each
-    /// release gets a fresh random id that its confirmation must carry.
+    /// Whether the claim `c` may go into the outbox answer of `(uid, sid)`.
+    /// If so, the answer to it counts from then on, from that peer only. No
+    /// for a claim that is gone (answered, lapsed, released), for an attempt
+    /// of another user and for a claim another peer already got.
+    pub fn hand_out_claim(&self, c: &HubClaim, uid: u32, sid: Option<&str>, now: u64) -> bool {
+        let mut g = self.inner();
+        g.expire(now);
+        if g.hub_release.is_some() {
+            return false;
+        }
+        let Some(e) = g.hub_claims.iter_mut().find(|e| {
+            e.pair_session == c.pair_session && e.pair_id == c.pair_id && e.device_id == c.device_id
+        }) else {
+            return false;
+        };
+        let is_peer = |p: &Option<Principal>| {
+            p.as_ref()
+                .is_none_or(|(u, s)| crate::ops::same_principal(*u, s.as_deref(), uid, sid))
+        };
+        if !is_peer(&e.accepter) || !is_peer(&e.served) {
+            return false;
+        }
+        e.served = Some((uid, sid.map(str::to_string)));
+        true
+    }
+
+    /// The link of `(uid, sid)` reports the hub's answer to the claim for
+    /// the pairing session `session`, the offer `pair_id` and the device
+    /// `device_id`. It counts once, for that claim only, while it is live
+    /// and only from the peer it was handed to
+    /// ([`Workspace::hand_out_claim`]); anything else changes nothing.
+    ///
+    /// A `claim_ok` for an attempt is the only thing that makes an activity
+    /// owner. The owner is saved first: when that fails there is no owner,
+    /// not even the one of the claim before (the hub said it is over), and
+    /// the attempt stays for the next resend.
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_hub_claim(
+        &self,
+        uid: u32,
+        sid: Option<&str>,
+        session: &str,
+        pair_id: &str,
+        device_id: &str,
+        answer: ClaimAnswer<'_>,
+        now: u64,
+    ) -> ClaimNoted {
+        let is_peer = |p: &Option<Principal>| {
+            p.as_ref()
+                .is_some_and(|(u, s)| crate::ops::same_principal(*u, s.as_deref(), uid, sid))
+        };
+        let mut g = self.inner();
+        g.expire(now);
+        if g.hub_release.is_some() {
+            return ClaimNoted::Unknown;
+        }
+        let Some(at) = g.hub_claims.iter().position(|c| {
+            c.pair_session == session
+                && c.pair_id == pair_id
+                && c.device_id == device_id
+                && is_peer(&c.served)
+                && (c.accepter.is_none() || is_peer(&c.accepter))
+        }) else {
+            return ClaimNoted::Unknown;
+        };
+        let attempt = g.hub_claims[at].accepter.is_some();
+        let claim = match answer {
+            ClaimAnswer::Refused => {
+                g.hub_claims.remove(at);
+                g.attempt_failed |= attempt;
+                return ClaimNoted::Refused;
+            }
+            ClaimAnswer::Ok(c) if saiife_wire::events::is_claim_id(c) => c,
+            ClaimAnswer::Ok(_) => return ClaimNoted::Unknown,
+        };
+        if !attempt {
+            g.hub_claims.remove(at);
+            return ClaimNoted::ClaimedOnly;
+        }
+        let user = g.hub_claims[at].owner_user.clone();
+        let noted = match &g.activity_owner {
+            None => ClaimNoted::Confirmed,
+            // No attempt is queued beside another user's ownership.
+            Some(o) if o.user != user || !o.is(uid, sid) => return ClaimNoted::Unknown,
+            Some(o) if o.claim == claim => {
+                g.hub_claims.remove(at);
+                return ClaimNoted::Unchanged;
+            }
+            Some(_) => ClaimNoted::Replaced,
+        };
+        let owner = ActivityOwner {
+            v: ACTIVITY_OWNER_VERSION,
+            user,
+            uid,
+            sid: sid.map(str::to_string),
+            since: now,
+            claim: claim.to_string(),
+        };
+        if let Err(e) = self.save_activity_owner(&owner) {
+            g.activity_owner = None;
+            eprintln!(
+                "saiifed: warning: the activity owner was not saved ({e}); no activity is \
+                 sent until the hub confirms the claim again"
+            );
+            // Neither the owner before nor a half-done save may come back
+            // with a restart.
+            if let Err(e) = self.void_activity_owner() {
+                eprintln!(
+                    "saiifed: warning: {ACTIVITY_OWNER_FILE} could not be removed or emptied \
+                     ({e}); a daemon restart may bring back the owner it names"
+                );
+            }
+            return ClaimNoted::NotSaved;
+        }
+        g.activity_owner = Some(owner);
+        g.hub_claims.remove(at);
+        noted
+    }
+
+    /// Where the activity ownership stands now. Notices a lapsed attempt
+    /// itself.
+    pub fn activity_status(&self, now: u64) -> ActivityStatus {
+        let mut g = self.inner();
+        g.expire(now);
+        match &g.activity_owner {
+            Some(o) => ActivityStatus::On(o.clone()),
+            None if g.hub_claims.iter().any(|c| c.accepter.is_some()) => ActivityStatus::Waiting,
+            None if g.attempt_failed => ActivityStatus::NotConfirmed,
+            None => ActivityStatus::None,
+        }
+    }
+
+    /// The owner gives up the machine's hub claim: claims not answered yet
+    /// and the sessions of hub pairings not decided yet are dropped (they
+    /// would claim again; a late answer counts for nothing), and the link of
+    /// `requester` (the admin's uid) sends the hub a release until the hub
+    /// confirms it or [`HUB_RELEASE_TTL_SECS`] pass. Each release gets a
+    /// fresh random id that its confirmation must carry.
     /// Returns [`Workspace::hub_releases`] as it was, so the caller can wait
     /// for it to grow.
     pub fn request_hub_release(&self, now: u64, requester: u32) -> u64 {
@@ -628,7 +867,10 @@ impl Workspace {
         ring::rand::SecureRandom::fill(&self.rng, &mut id).expect("system randomness");
         let mut g = self.inner();
         g.hub_claims.clear();
-        g.hub_sessions.clear();
+        g.attempt_failed = false;
+        for s in g.hub_sessions.values_mut() {
+            *s = None;
+        }
         g.hub_release = Some(HubRelease {
             until: now + HUB_RELEASE_TTL_SECS,
             requester,
@@ -640,9 +882,7 @@ impl Workspace {
     /// Whether a release waits for the hub link.
     pub fn hub_release_pending(&self, now: u64) -> bool {
         let mut g = self.inner();
-        if g.hub_release.as_ref().is_some_and(|r| now >= r.until) {
-            g.hub_release = None;
-        }
+        g.expire(now);
         g.hub_release.is_some()
     }
 
@@ -794,16 +1034,43 @@ impl Workspace {
             Err(e) => Err(e),
         }
     }
+
+    /// [`Self::remove_activity_owner`]; a file that cannot be removed is
+    /// emptied, which names no owner either.
+    fn void_activity_owner(&self) -> io::Result<()> {
+        let Err(e) = self.remove_activity_owner() else {
+            return Ok(());
+        };
+        let Some(dir) = &self.dir else {
+            return Err(e);
+        };
+        let path = dir.join(ACTIVITY_OWNER_FILE);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|md| md.file_type().is_file()) {
+            return Err(e);
+        }
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        let f = o.open(&path)?;
+        f.set_len(0)?;
+        f.sync_all()
+    }
 }
 
 /// `activity-owner.json`: missing is no owner; a file that is not a
-/// regular file, cannot be read, does not parse or is not `v: 1` is no
-/// owner too, with one warning (fail closed: no activity is sent).
+/// regular file, cannot be read, does not parse, has another version or no
+/// valid claim id is no owner too, with one warning (fail closed: no
+/// activity is sent). It is left for the next write. The warning quotes
+/// nothing from the file: it may hold a claim id.
 fn load_activity_owner(path: &Path) -> Option<ActivityOwner> {
     let warn = |why: &str| {
         eprintln!(
             "saiifed: warning: {ACTIVITY_OWNER_FILE} is not usable ({why}); no activity \
-             is sent until the hub claim's owner pairs over the hub again"
+             is sent until a user pairs over the hub again"
         );
         None
     };
@@ -818,9 +1085,10 @@ fn load_activity_owner(path: &Path) -> Option<ActivityOwner> {
         Err(e) => return warn(&e.to_string()),
     };
     match serde_json::from_slice::<ActivityOwner>(&bytes) {
-        Ok(o) if o.v == 1 => Some(o),
-        Ok(o) => warn(&format!("version {}", o.v)),
-        Err(e) => warn(&e.to_string()),
+        Ok(o) if o.v != ACTIVITY_OWNER_VERSION => warn(&format!("version {}", o.v)),
+        Ok(o) if !saiife_wire::events::is_claim_id(&o.claim) => warn("no valid claim"),
+        Ok(o) => Some(o),
+        Err(e) => warn(&format!("line {} column {}", e.line(), e.column())),
     }
 }
 
@@ -1396,6 +1664,9 @@ mod tests {
 
     // ---- the activity owner -----------------------------------------------------------
 
+    const CLAIM: &str = "0123456789abcdef0123456789abcdef";
+    const CLAIM2: &str = "fedcba9876543210fedcba9876543210";
+
     fn finish_as(ws: &Workspace, user: &str, session: Option<&str>) -> (PairOffer, TestDevice) {
         let d = TestDevice::generate();
         let o = ws.begin_pair(user, None, NOW).unwrap();
@@ -1416,36 +1687,618 @@ mod tests {
 
     fn alice_owner() -> ActivityOwner {
         ActivityOwner {
-            v: 1,
+            v: ACTIVITY_OWNER_VERSION,
             user: "alice".into(),
             uid: 1000,
             sid: None,
             since: NOW,
+            claim: CLAIM.into(),
         }
     }
 
+    /// What a claim and its answer name: `(session, pair id, device id)`.
+    type Key = (String, String, String);
+
+    /// `user` (`uid`) hub-pairs over `session` and accepts it: the attempt.
+    fn attempt(ws: &Workspace, user: &str, uid: u32, session: &str) -> Key {
+        let (o, d) = finish_as(ws, user, Some(session));
+        assert_eq!(
+            accept_by(ws, &o, Some((uid, None))).1,
+            ClaimOutcome::Pending
+        );
+        (session.into(), o.pair_id, d.device_id())
+    }
+
+    /// Hands every claim `uid`'s link may get to it, as its outbox does;
+    /// the sessions it got.
+    fn serve(ws: &Workspace, uid: u32, now: u64) -> Vec<String> {
+        ws.hub_claims(now)
+            .into_iter()
+            .filter(|c| ws.hand_out_claim(c, uid, None, now))
+            .map(|c| c.pair_session)
+            .collect()
+    }
+
+    /// `uid`'s link reports the hub's answer to the claim `k`.
+    fn answer(ws: &Workspace, uid: u32, k: &Key, a: ClaimAnswer<'_>, now: u64) -> ClaimNoted {
+        ws.note_hub_claim(uid, None, &k.0, &k.1, &k.2, a, now)
+    }
+
+    /// `uid` as `user` owns the activity under `claim`.
+    fn confirmed(ws: &Workspace, user: &str, uid: u32, session: &str, claim: &str) {
+        let k = attempt(ws, user, uid, session);
+        assert_eq!(serve(ws, uid, NOW), [session]);
+        assert_eq!(
+            answer(ws, uid, &k, ClaimAnswer::Ok(claim), NOW),
+            ClaimNoted::Confirmed
+        );
+    }
+
+    fn sessions(ws: &Workspace) -> Vec<String> {
+        ws.hub_claims(NOW)
+            .into_iter()
+            .map(|c| c.pair_session)
+            .collect()
+    }
+
+    /// A directory where the owner's temp file goes: no save can be staged.
+    fn block_owner_save(dir: &Path) -> PathBuf {
+        let b = dir.join(format!(".{ACTIVITY_OWNER_FILE}.tmp"));
+        std::fs::create_dir(&b).unwrap();
+        b
+    }
+
     #[test]
-    fn hub_pairing_accept_by_its_owner_sets_the_activity_owner() {
+    fn a_local_accept_sets_no_owner() {
         let t = tempfile::tempdir().unwrap();
         let dir = dir_in(t.path());
         let (ws, _) = Workspace::open(dir.clone());
-        assert_eq!(ws.activity_owner(), None);
         let (o, d) = finish_as(&ws, "alice", Some("S1"));
         let (dev, outcome) = accept_by(&ws, &o, Some((1000, None)));
-        assert_eq!(outcome, ClaimOutcome::OwnerSet);
+        assert_eq!(outcome, ClaimOutcome::Pending);
         assert_eq!(dev.id, d.device_id());
-        assert_eq!(ws.activity_owner(), Some(alice_owner()));
-        assert_eq!(ws.hub_claims(NOW).len(), 1);
+        // Not by the accept, and not by handing the claim to the link.
+        assert_eq!(ws.activity_owner(), None);
+        assert_eq!(serve(&ws, 1000, NOW), ["S1"]);
+        assert_eq!(ws.activity_owner(), None);
+        assert!(!dir.join(ACTIVITY_OWNER_FILE).exists());
+    }
+
+    #[test]
+    fn claim_ok_confirms_the_owner_and_saves_it() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        let k = attempt(&ws, "alice", 1000, "S1");
+        serve(&ws, 1000, NOW);
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM), NOW + 5),
+            ClaimNoted::Confirmed
+        );
+        // Owner since the confirmation, not since the accept.
+        let want = ActivityOwner {
+            since: NOW + 5,
+            ..alice_owner()
+        };
+        assert_eq!(ws.activity_owner(), Some(want.clone()));
+        assert!(ws.hub_claims(NOW + 5).is_empty());
         let file = dir.join(ACTIVITY_OWNER_FILE);
         assert_eq!(mode(&file), 0o600);
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(
             v,
-            serde_json::json!({"v": 1, "user": "alice", "uid": 1000, "since": NOW})
+            serde_json::json!({"v": 2, "user": "alice", "uid": 1000, "since": NOW + 5,
+                "claim": CLAIM})
         );
         let (again, w) = Workspace::open(dir);
         assert!(w.is_none());
-        assert_eq!(again.activity_owner(), Some(alice_owner()));
+        assert_eq!(again.activity_owner(), Some(want));
+    }
+
+    #[test]
+    fn a_refused_claim_leaves_no_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        let k = attempt(&ws, "alice", 1000, "S1");
+        serve(&ws, 1000, NOW);
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Refused, NOW),
+            ClaimNoted::Refused
+        );
+        assert_eq!(ws.activity_owner(), None);
+        assert!(!dir.join(ACTIVITY_OWNER_FILE).exists());
+        assert!(ws.hub_claims(NOW).is_empty());
+        // The attempt is over: a late `claim_ok` does not revive it.
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM), NOW),
+            ClaimNoted::Unknown
+        );
+        assert_eq!(ws.activity_owner(), None);
+    }
+
+    #[test]
+    fn a_refused_claim_keeps_a_confirmed_owner() {
+        let ws = Workspace::memory();
+        confirmed(&ws, "alice", 1000, "S1", CLAIM);
+        let k = attempt(&ws, "alice", 1000, "S2");
+        serve(&ws, 1000, NOW);
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Refused, NOW),
+            ClaimNoted::Refused
+        );
+        assert_eq!(ws.activity_owner(), Some(alice_owner()));
+        assert!(ws.hub_claims(NOW).is_empty());
+    }
+
+    #[test]
+    fn claim_ok_for_an_admin_accept_makes_no_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        let (o, d) = finish_as(&ws, "alice", Some("S1"));
+        assert_eq!(accept_by(&ws, &o, None).1, ClaimOutcome::Queued);
+        assert_eq!(serve(&ws, 1000, NOW), ["S1"]);
+        let k = ("S1".to_string(), o.pair_id, d.device_id());
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM), NOW),
+            ClaimNoted::ClaimedOnly
+        );
+        assert_eq!(ws.activity_owner(), None);
+        assert!(!dir.join(ACTIVITY_OWNER_FILE).exists());
+        assert!(ws.hub_claims(NOW).is_empty());
+    }
+
+    #[test]
+    fn claim_ok_never_served_is_ignored() {
+        let ws = Workspace::memory();
+        let k = attempt(&ws, "alice", 1000, "S1");
+        // Listing the claims is not handing them out.
+        assert_eq!(ws.hub_claims(NOW).len(), 1);
+        for a in [ClaimAnswer::Ok(CLAIM), ClaimAnswer::Refused] {
+            assert_eq!(answer(&ws, 1000, &k, a, NOW), ClaimNoted::Unknown);
+        }
+        assert_eq!(ws.activity_owner(), None);
+        assert_eq!(sessions(&ws), ["S1"], "the attempt is still there");
+        serve(&ws, 1000, NOW);
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM), NOW),
+            ClaimNoted::Confirmed
+        );
+    }
+
+    #[test]
+    fn claim_ok_from_another_users_link_is_ignored() {
+        let ws = Workspace::memory();
+        let k = attempt(&ws, "alice", 1000, "S1");
+        // Another user's link does not even get it.
+        assert!(serve(&ws, 1001, NOW).is_empty());
+        serve(&ws, 1000, NOW);
+        let note = |uid, sid, a| ws.note_hub_claim(uid, sid, &k.0, &k.1, &k.2, a, NOW);
+        for a in [ClaimAnswer::Ok(CLAIM), ClaimAnswer::Refused] {
+            assert_eq!(note(1001, None, a), ClaimNoted::Unknown);
+            assert_eq!(note(1000, Some("S-1-5-21-1"), a), ClaimNoted::Unknown);
+        }
+        assert_eq!(ws.activity_owner(), None);
+        assert_eq!(sessions(&ws), ["S1"]);
+        // An admin's accept: only the link that got the claim reports it.
+        let ws = Workspace::memory();
+        let (o, d) = finish_as(&ws, "alice", Some("S2"));
+        accept_by(&ws, &o, None);
+        serve(&ws, 1000, NOW);
+        assert!(serve(&ws, 1001, NOW).is_empty(), "handed out to one peer");
+        let k = ("S2".to_string(), o.pair_id, d.device_id());
+        assert_eq!(
+            answer(&ws, 1001, &k, ClaimAnswer::Ok(CLAIM), NOW),
+            ClaimNoted::Unknown
+        );
+        assert_eq!(sessions(&ws), ["S2"]);
+    }
+
+    #[test]
+    fn an_attempt_with_a_sid_is_answered_by_that_sid() {
+        let ws = Workspace::memory();
+        let (o, d) = finish_as(&ws, "alice", Some("S1"));
+        let sid = "S-1-5-21-1";
+        accept_by(&ws, &o, Some((7, Some(sid.into()))));
+        let c = ws.hub_claims(NOW).remove(0);
+        for (uid, s) in [(7, None), (7, Some("S-1-5-21-2"))] {
+            assert!(!ws.hand_out_claim(&c, uid, s, NOW));
+        }
+        // The uid is only a label there.
+        assert!(ws.hand_out_claim(&c, 8, Some(sid), NOW));
+        let note = |uid, s| {
+            let a = ClaimAnswer::Ok(CLAIM);
+            ws.note_hub_claim(uid, s, "S1", &o.pair_id, &d.device_id(), a, NOW)
+        };
+        assert_eq!(note(7, None), ClaimNoted::Unknown);
+        assert_eq!(note(7, Some("S-1-5-21-2")), ClaimNoted::Unknown);
+        assert_eq!(note(9, Some(sid)), ClaimNoted::Confirmed);
+        assert_eq!(ws.activity_owner().unwrap().sid.as_deref(), Some(sid));
+    }
+
+    #[test]
+    fn claim_ok_for_another_session_offer_or_device_is_ignored() {
+        let ws = Workspace::memory();
+        let k = attempt(&ws, "alice", 1000, "S1");
+        serve(&ws, 1000, NOW);
+        let x = || "x".to_string();
+        for other in [
+            (x(), k.1.clone(), k.2.clone()),
+            (k.0.clone(), x(), k.2.clone()),
+            (k.0.clone(), k.1.clone(), x()),
+        ] {
+            for a in [ClaimAnswer::Ok(CLAIM), ClaimAnswer::Refused] {
+                assert_eq!(answer(&ws, 1000, &other, a, NOW), ClaimNoted::Unknown);
+            }
+        }
+        // Nor is something that is not a claim id.
+        for bad in ["", "x", &CLAIM[1..], &CLAIM.to_uppercase()] {
+            assert_eq!(
+                answer(&ws, 1000, &k, ClaimAnswer::Ok(bad), NOW),
+                ClaimNoted::Unknown
+            );
+        }
+        assert_eq!(ws.activity_owner(), None);
+        assert_eq!(sessions(&ws), ["S1"]);
+    }
+
+    #[test]
+    fn a_second_claim_ok_for_the_same_attempt_is_ignored() {
+        let ws = Workspace::memory();
+        let k = attempt(&ws, "alice", 1000, "S1");
+        // Two links of the same user both got the claim.
+        serve(&ws, 1000, NOW);
+        serve(&ws, 1000, NOW);
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM), NOW),
+            ClaimNoted::Confirmed
+        );
+        for a in [
+            ClaimAnswer::Ok(CLAIM),
+            ClaimAnswer::Ok(CLAIM2),
+            ClaimAnswer::Refused,
+        ] {
+            assert_eq!(answer(&ws, 1000, &k, a, NOW + 1), ClaimNoted::Unknown);
+        }
+        assert_eq!(ws.activity_owner(), Some(alice_owner()));
+    }
+
+    #[test]
+    fn two_attempts_of_one_user_are_answered_on_their_own() {
+        let ws = Workspace::memory();
+        let a = attempt(&ws, "alice", 1000, "S1");
+        let b = attempt(&ws, "alice", 1000, "S2");
+        assert_eq!(serve(&ws, 1000, NOW), ["S1", "S2"]);
+        assert_eq!(
+            answer(&ws, 1000, &a, ClaimAnswer::Refused, NOW),
+            ClaimNoted::Refused
+        );
+        assert_eq!(ws.activity_owner(), None);
+        assert_eq!(sessions(&ws), ["S2"]);
+        assert_eq!(
+            answer(&ws, 1000, &b, ClaimAnswer::Ok(CLAIM), NOW),
+            ClaimNoted::Confirmed
+        );
+        assert_eq!(ws.activity_owner(), Some(alice_owner()));
+    }
+
+    #[test]
+    fn an_attempt_of_another_user_queues_no_claim() {
+        let ws = Workspace::memory();
+        let k = attempt(&ws, "alice", 1000, "S1");
+        let (o, d) = finish_as(&ws, "bob", Some("S2"));
+        assert_eq!(
+            accept_by(&ws, &o, Some((1001, None))).1,
+            ClaimOutcome::RefusedOtherOwner
+        );
+        // Paired locally all the same.
+        assert_eq!(
+            ws.device(&d.device_id()).unwrap().state,
+            DeviceState::Active
+        );
+        // An admin's accept, for bob or for alice: no claim either.
+        for user in ["bob", "alice"] {
+            let (o, _) = finish_as(&ws, user, Some("S3"));
+            assert_eq!(accept_by(&ws, &o, None).1, ClaimOutcome::RefusedOtherOwner);
+        }
+        // A uid under another name is another user.
+        let (o, _) = finish_as(&ws, "carol", Some("S4"));
+        assert_eq!(
+            accept_by(&ws, &o, Some((1000, None))).1,
+            ClaimOutcome::RefusedOtherOwner
+        );
+        assert_eq!(sessions(&ws), ["S1"]);
+        // Once alice's attempt is over, bob may try.
+        serve(&ws, 1000, NOW);
+        answer(&ws, 1000, &k, ClaimAnswer::Refused, NOW);
+        attempt(&ws, "bob", 1001, "S5");
+    }
+
+    #[test]
+    fn concurrent_accepts_leave_one_users_attempt() {
+        let ws = Workspace::memory();
+        let offers = [("alice", 1000), ("bob", 1001)]
+            .map(|(user, uid)| (finish_as(&ws, user, Some(user)).0, uid));
+        let outcomes: Vec<ClaimOutcome> = std::thread::scope(|s| {
+            let ws = &ws;
+            offers
+                .iter()
+                .map(|(o, uid)| s.spawn(move || accept_by(ws, o, Some((*uid, None))).1))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        let count = |w| outcomes.iter().filter(|o| **o == w).count();
+        assert_eq!(count(ClaimOutcome::Pending), 1, "{outcomes:?}");
+        assert_eq!(count(ClaimOutcome::RefusedOtherOwner), 1, "{outcomes:?}");
+        assert_eq!(ws.hub_claims(NOW).len(), 1);
+    }
+
+    #[test]
+    fn claim_ok_with_another_claim_replaces_the_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        confirmed(&ws, "alice", 1000, "S1", CLAIM);
+        // Another device under the same claim: the owner stays as it was.
+        let k = attempt(&ws, "alice", 1000, "S2");
+        serve(&ws, 1000, NOW);
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM), NOW + 1),
+            ClaimNoted::Unchanged
+        );
+        assert_eq!(ws.activity_owner(), Some(alice_owner()));
+        assert!(ws.hub_claims(NOW).is_empty());
+        let k = attempt(&ws, "alice", 1000, "S3");
+        serve(&ws, 1000, NOW);
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM2), NOW + 2),
+            ClaimNoted::Replaced
+        );
+        let want = ActivityOwner {
+            since: NOW + 2,
+            claim: CLAIM2.into(),
+            ..alice_owner()
+        };
+        assert_eq!(ws.activity_owner(), Some(want.clone()));
+        assert!(ws.hub_claims(NOW).is_empty());
+        assert_eq!(Workspace::open(dir).0.activity_owner(), Some(want));
+    }
+
+    #[test]
+    fn claim_ok_after_the_ttl_is_ignored() {
+        let ws = Workspace::memory();
+        let k = attempt(&ws, "alice", 1000, "S1");
+        serve(&ws, 1000, NOW);
+        let late = NOW + HUB_CLAIM_TTL_SECS;
+        // Nobody listed the claims since: the answer itself finds it lapsed.
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM), late),
+            ClaimNoted::Unknown
+        );
+        assert_eq!(ws.activity_owner(), None);
+        // Nor is a lapsed claim handed out.
+        let ws = Workspace::memory();
+        attempt(&ws, "alice", 1000, "S1");
+        let c = ws.hub_claims(NOW).remove(0);
+        assert!(!ws.hand_out_claim(&c, 1000, None, late));
+        // It blocks nobody any more.
+        let d = TestDevice::generate();
+        let o = ws.begin_pair("bob", None, late).unwrap();
+        ws.finish_pair_via(&request(&o, &d, "phone"), None, Some("S2"), late)
+            .unwrap();
+        let (_, outcome) = ws
+            .confirm_pair_with(&o.pair_id, true, late, &|_| Ok(()), Some((1001, None)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, ClaimOutcome::Pending);
+    }
+
+    #[test]
+    fn a_release_request_ends_every_attempt() {
+        let ws = Workspace::memory();
+        let a = attempt(&ws, "alice", 1000, "S1");
+        let b = attempt(&ws, "alice", 1000, "S2");
+        let listed = ws.hub_claims(NOW);
+        serve(&ws, 1000, NOW);
+        ws.request_hub_release(NOW, 0);
+        assert!(ws.hub_claims(NOW).is_empty());
+        // An outbox answer being built does not hand them out any more.
+        assert!(!ws.hand_out_claim(&listed[0], 1000, None, NOW));
+        assert_eq!(
+            answer(&ws, 1000, &a, ClaimAnswer::Ok(CLAIM), NOW),
+            ClaimNoted::Unknown
+        );
+        // Nor does an answer count once the release is done.
+        let id = ws.hub_release_for(0, NOW).unwrap();
+        ws.note_hub_released(0, &id);
+        assert_eq!(
+            answer(&ws, 1000, &b, ClaimAnswer::Ok(CLAIM), NOW),
+            ClaimNoted::Unknown
+        );
+        assert_eq!(ws.activity_owner(), None);
+    }
+
+    #[test]
+    fn a_claim_while_a_release_waits_is_not_queued() {
+        let ws = Workspace::memory();
+        // Before the release: a request nobody accepted yet.
+        let (early, _) = finish_as(&ws, "alice", Some("S0"));
+        let (late, _) = finish_as(&ws, "alice", Some("S1"));
+        ws.request_hub_release(NOW, 0);
+        assert_eq!(
+            accept_by(&ws, &early, Some((1000, None))).1,
+            ClaimOutcome::ReleaseWaiting
+        );
+        // During the release, by its owner and by an admin.
+        for accepter in [Some((1000, None)), None] {
+            let (o, d) = finish_as(&ws, "alice", Some("S2"));
+            assert_eq!(accept_by(&ws, &o, accepter).1, ClaimOutcome::ReleaseWaiting);
+            assert_eq!(
+                ws.device(&d.device_id()).unwrap().state,
+                DeviceState::Active
+            );
+        }
+        assert!(ws.hub_claims(NOW).is_empty());
+        // Done: the request from before it still claims nothing (its
+        // session was dropped), a new one does.
+        let id = ws.hub_release_for(0, NOW).unwrap();
+        ws.note_hub_released(0, &id);
+        assert_eq!(
+            accept_by(&ws, &late, Some((1000, None))).1,
+            ClaimOutcome::ReleaseWaiting
+        );
+        assert!(ws.hub_claims(NOW).is_empty());
+        attempt(&ws, "alice", 1000, "S3");
+        // A release that lapsed blocks nothing.
+        let ws = Workspace::memory();
+        ws.request_hub_release(NOW - HUB_RELEASE_TTL_SECS, 0);
+        attempt(&ws, "alice", 1000, "S1");
+    }
+
+    #[test]
+    fn owner_write_failure_leaves_no_owner_and_keeps_the_attempt() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        let k = attempt(&ws, "alice", 1000, "S1");
+        serve(&ws, 1000, NOW);
+        let blocker = block_owner_save(&dir);
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM), NOW),
+            ClaimNoted::NotSaved
+        );
+        assert_eq!(ws.activity_owner(), None);
+        assert!(!dir.join(ACTIVITY_OWNER_FILE).exists());
+        assert_eq!(sessions(&ws), ["S1"]);
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::Waiting);
+        // The hub repeats its answer to the resent claim.
+        std::fs::remove_dir(blocker).unwrap();
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM), NOW),
+            ClaimNoted::Confirmed
+        );
+        assert_eq!(ws.activity_owner(), Some(alice_owner()));
+    }
+
+    #[test]
+    fn a_failed_replacement_removes_the_old_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        confirmed(&ws, "alice", 1000, "S1", CLAIM);
+        let k = attempt(&ws, "alice", 1000, "S2");
+        serve(&ws, 1000, NOW);
+        let blocker = block_owner_save(&dir);
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM2), NOW),
+            ClaimNoted::NotSaved
+        );
+        // Its claim is over: gone from memory and disk.
+        assert_eq!(ws.activity_owner(), None);
+        assert!(!dir.join(ACTIVITY_OWNER_FILE).exists());
+        assert_eq!(Workspace::open(dir.clone()).0.activity_owner(), None);
+        assert_eq!(sessions(&ws), ["S2"]);
+        std::fs::remove_dir(blocker).unwrap();
+        assert_eq!(
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM2), NOW),
+            ClaimNoted::Confirmed
+        );
+        assert_eq!(ws.activity_owner().unwrap().claim, CLAIM2);
+    }
+
+    /// The directory takes no change, so the old file can be neither
+    /// replaced nor removed: it is emptied, which a restart reads as no
+    /// owner.
+    #[test]
+    fn an_owner_file_that_cannot_be_removed_is_emptied() {
+        if rustix::process::geteuid().is_root() {
+            return; // root writes to any directory
+        }
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        let (ws, _) = Workspace::open(dir.clone());
+        confirmed(&ws, "alice", 1000, "S1", CLAIM);
+        let k = attempt(&ws, "alice", 1000, "S2");
+        serve(&ws, 1000, NOW);
+        let set = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        set(0o500);
+        let noted = answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM2), NOW);
+        let again = Workspace::open(dir.clone()).0.activity_owner();
+        set(0o700);
+        assert_eq!(noted, ClaimNoted::NotSaved);
+        assert_eq!(ws.activity_owner(), None);
+        assert_eq!(again, None);
+    }
+
+    #[test]
+    fn a_v1_owner_file_is_no_owner() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = dir_in(t.path());
+        drop(Workspace::open(dir.clone()));
+        let file = dir.join(ACTIVITY_OWNER_FILE);
+        let v1 = br#"{"v":1,"user":"alice","uid":1000,"since":1000}"#;
+        std::fs::write(&file, v1).unwrap();
+        let (ws, w) = Workspace::open(dir.clone());
+        assert!(w.is_none(), "the Workspace itself stays usable");
+        assert_eq!(ws.activity_owner(), None);
+        assert_eq!(std::fs::read(&file).unwrap(), v1, "left as it is");
+        // It blocks nobody; the next confirmed claim replaces it.
+        confirmed(&ws, "bob", 1001, "S1", CLAIM);
+        assert_eq!(
+            Workspace::open(dir).0.activity_owner().map(|o| o.uid),
+            Some(1001)
+        );
+    }
+
+    #[test]
+    fn activity_status_follows_the_attempts() {
+        let ws = Workspace::memory();
+        let lapsed = NOW + HUB_CLAIM_TTL_SECS;
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::None);
+        attempt(&ws, "alice", 1000, "S1");
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::Waiting);
+        // The status itself notices the lapse.
+        assert_eq!(ws.activity_status(lapsed), ActivityStatus::NotConfirmed);
+        // A new attempt waits again; refused, it is not confirmed.
+        let k = attempt(&ws, "alice", 1000, "S2");
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::Waiting);
+        serve(&ws, 1000, NOW);
+        answer(&ws, 1000, &k, ClaimAnswer::Refused, NOW);
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::NotConfirmed);
+        // A release request clears that, and ends attempts quietly.
+        attempt(&ws, "alice", 1000, "S3");
+        ws.request_hub_release(NOW, 0);
+        assert_eq!(ws.activity_status(lapsed), ActivityStatus::None);
+        let ws = Workspace::memory();
+        confirmed(&ws, "alice", 1000, "S4", CLAIM);
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::On(alice_owner()));
+        // A further attempt changes nothing while there is an owner.
+        attempt(&ws, "alice", 1000, "S5");
+        assert_eq!(
+            ws.activity_status(lapsed),
+            ActivityStatus::On(alice_owner())
+        );
+        // An admin's accept is no attempt: nobody waits for an owner.
+        let ws = Workspace::memory();
+        let (o, _) = finish_as(&ws, "alice", Some("S6"));
+        accept_by(&ws, &o, None);
+        assert_eq!(ws.activity_status(NOW), ActivityStatus::None);
+        assert_eq!(ws.activity_status(lapsed), ActivityStatus::None);
+    }
+
+    #[test]
+    fn debug_output_has_no_claim_id() {
+        let o = alice_owner();
+        for s in [
+            format!("{o:?}"),
+            format!("{o:#?}"),
+            format!("{:?}", ActivityStatus::On(o.clone())),
+        ] {
+            assert!(s.contains("alice") && !s.contains(CLAIM), "{s}");
+        }
     }
 
     #[test]
@@ -1462,31 +2315,11 @@ mod tests {
     }
 
     #[test]
-    fn accept_by_another_uid_sets_no_owner() {
+    fn second_hub_pairing_does_not_move_the_confirmed_owner() {
         let t = tempfile::tempdir().unwrap();
         let dir = dir_in(t.path());
         let (ws, _) = Workspace::open(dir.clone());
-        let (o, _) = finish_as(&ws, "alice", Some("S1"));
-        // An admin who did not begin the offer: no accepter.
-        let (_, outcome) = accept_by(&ws, &o, None);
-        assert_eq!(outcome, ClaimOutcome::Queued);
-        assert_eq!(ws.activity_owner(), None);
-        let c = ws.hub_claims(NOW);
-        assert_eq!(c.len(), 1);
-        assert_eq!(c[0].pair_session, "S1");
-        assert!(!dir.join(ACTIVITY_OWNER_FILE).exists());
-    }
-
-    #[test]
-    fn second_hub_pairing_does_not_move_the_activity_owner() {
-        let t = tempfile::tempdir().unwrap();
-        let dir = dir_in(t.path());
-        let (ws, _) = Workspace::open(dir.clone());
-        let (o, _) = finish_as(&ws, "alice", Some("S1"));
-        assert_eq!(
-            accept_by(&ws, &o, Some((1000, None))).1,
-            ClaimOutcome::OwnerSet
-        );
+        confirmed(&ws, "alice", 1000, "S1", CLAIM);
         // bob hub-pairs and accepts his own offer: paired, but no claim.
         let (o, d) = finish_as(&ws, "bob", Some("S2"));
         let (dev, outcome) = accept_by(&ws, &o, Some((1001, None)));
@@ -1509,44 +2342,38 @@ mod tests {
             ClaimOutcome::RefusedOtherOwner,
             "a SID on only one side is not the same principal"
         );
-        // The owner's uid with no SID: the same principal.
-        let (o, _) = finish_as(&ws, "alice", Some("S4"));
-        let (_, outcome) = accept_by(&ws, &o, Some((1000, None)));
+        // The owner's uid under another name is not the owner.
+        let (o, _) = finish_as(&ws, "carol", Some("S6"));
         assert_eq!(
-            outcome,
-            ClaimOutcome::Queued,
-            "no SID on either side: uid decides"
+            accept_by(&ws, &o, Some((1000, None))).1,
+            ClaimOutcome::RefusedOtherOwner
         );
-        let sessions: Vec<String> = ws
-            .hub_claims(NOW)
-            .into_iter()
-            .map(|c| c.pair_session)
-            .collect();
-        assert_eq!(sessions, ["S1", "S4"]);
+        assert!(ws.hub_claims(NOW).is_empty());
+        // The owner's uid with no SID: the same principal.
+        attempt(&ws, "alice", 1000, "S4");
+        assert_eq!(sessions(&ws), ["S4"]);
+        assert_eq!(ws.activity_owner(), Some(alice_owner()));
         let (again, _) = Workspace::open(dir);
         assert_eq!(again.activity_owner(), Some(alice_owner()));
     }
 
     #[test]
-    fn a_claim_queued_before_the_owner_is_dropped_for_another_owner() {
-        let t = tempfile::tempdir().unwrap();
-        let (ws, _) = Workspace::open(dir_in(t.path()));
-        // An admin accepts alice's hub offer: no accepter, so no owner.
-        let (o, _) = finish_as(&ws, "alice", Some("S1"));
+    fn a_claim_of_an_admin_accept_is_dropped_for_an_attempt() {
+        let ws = Workspace::memory();
+        // An admin accepts alice's hub offer: a claim, but no attempt.
+        let (o, d) = finish_as(&ws, "alice", Some("S1"));
         assert_eq!(accept_by(&ws, &o, None).1, ClaimOutcome::Queued);
-        assert_eq!(ws.hub_claims(NOW).len(), 1);
-        // bob then accepts his own hub offer and becomes the owner.
-        let (o, _) = finish_as(&ws, "bob", Some("S2"));
+        assert_eq!(serve(&ws, 1000, NOW), ["S1"]);
+        // bob then accepts his own hub offer: only his claim is sent.
+        attempt(&ws, "bob", 1001, "S2");
+        assert_eq!(sessions(&ws), ["S2"]);
+        // The answer to the dropped one counts for nothing.
+        let k = ("S1".to_string(), o.pair_id, d.device_id());
         assert_eq!(
-            accept_by(&ws, &o, Some((1001, None))).1,
-            ClaimOutcome::OwnerSet
+            answer(&ws, 1000, &k, ClaimAnswer::Ok(CLAIM), NOW),
+            ClaimNoted::Unknown
         );
-        let sessions: Vec<String> = ws
-            .hub_claims(NOW)
-            .into_iter()
-            .map(|c| c.pair_session)
-            .collect();
-        assert_eq!(sessions, ["S2"]);
+        assert_eq!(ws.activity_owner(), None);
     }
 
     #[test]
@@ -1567,31 +2394,11 @@ mod tests {
     }
 
     #[test]
-    fn owner_write_failure_queues_no_claim() {
+    fn only_a_confirmed_release_clears_the_confirmed_owner() {
         let t = tempfile::tempdir().unwrap();
         let dir = dir_in(t.path());
         let (ws, _) = Workspace::open(dir.clone());
-        // A directory where the temp file goes: the marker cannot be staged.
-        std::fs::create_dir(dir.join(format!(".{ACTIVITY_OWNER_FILE}.tmp"))).unwrap();
-        let (o, d) = finish_as(&ws, "alice", Some("S1"));
-        let (_, outcome) = accept_by(&ws, &o, Some((1000, None)));
-        assert_eq!(outcome, ClaimOutcome::OwnerNotSaved);
-        assert!(ws.hub_claims(NOW).is_empty());
-        assert_eq!(ws.activity_owner(), None);
-        assert_eq!(
-            ws.device(&d.device_id()).unwrap().state,
-            DeviceState::Active
-        );
-        assert!(!dir.join(ACTIVITY_OWNER_FILE).exists());
-    }
-
-    #[test]
-    fn confirmed_release_clears_the_owner() {
-        let t = tempfile::tempdir().unwrap();
-        let dir = dir_in(t.path());
-        let (ws, _) = Workspace::open(dir.clone());
-        let (o, _) = finish_as(&ws, "alice", Some("S1"));
-        accept_by(&ws, &o, Some((1000, None)));
+        confirmed(&ws, "alice", 1000, "S1", CLAIM);
         // Asked for, not confirmed: the owner stays.
         ws.request_hub_release(NOW, 1000);
         let id = ws.hub_release_for(1000, NOW).unwrap();
@@ -1608,11 +2415,7 @@ mod tests {
         // users' claims), and on disk only when the file itself remains
         // (here a directory took its place, which a restart reads as no
         // owner).
-        let (o, _) = finish_as(&ws, "bob", Some("S2"));
-        assert_eq!(
-            accept_by(&ws, &o, Some((1001, None))).1,
-            ClaimOutcome::OwnerSet
-        );
+        confirmed(&ws, "bob", 1001, "S2", CLAIM2);
         let file = dir.join(ACTIVITY_OWNER_FILE);
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
@@ -1634,27 +2437,32 @@ mod tests {
         let dir = dir_in(t.path());
         drop(Workspace::open(dir.clone()));
         let file = dir.join(ACTIVITY_OWNER_FILE);
-        let good = br#"{"v":1,"user":"alice","uid":1000,"since":1000}"#;
+        let full = |v: u32, claim: &str| {
+            format!(r#"{{"v":{v},"user":"alice","uid":1000,"since":1000,"claim":"{claim}"}}"#)
+        };
+        let good = full(2, CLAIM);
         for bad in [
-            &b"{"[..],
-            br#"{"v":1,"user":"alice","uid":1000,"since":1000,"x":1}"#,
-            br#"{"v":2,"user":"alice","uid":1000,"since":1000}"#,
-            br#"{"v":1,"user":"alice","since":1000}"#,
-            br#"{"v":1,"user":"alice","uid":"1000","since":1000}"#,
+            "",
+            "{",
+            &good.replace("}", r#","x":1}"#),
+            r#"{"v":2,"user":"alice","uid":1000,"since":1000}"#,
+            &good.replace(r#""uid":1000,"#, ""),
+            &good.replace("1000,\"since", "\"1000\",\"since"),
+            &full(1, CLAIM),
+            &full(3, CLAIM),
+            &full(2, ""),
+            &full(2, &CLAIM[1..]),
+            &full(2, &CLAIM.to_uppercase()),
         ] {
+            assert_ne!(bad, good);
             std::fs::write(&file, bad).unwrap();
             let (ws, w) = Workspace::open(dir.clone());
             assert!(w.is_none(), "the Workspace itself stays usable");
-            assert_eq!(
-                ws.activity_owner(),
-                None,
-                "{}",
-                String::from_utf8_lossy(bad)
-            );
+            assert_eq!(ws.activity_owner(), None, "{bad}");
         }
         // A link to a good file is not the marker.
         let real = dir.join("owner.json");
-        std::fs::write(&real, good).unwrap();
+        std::fs::write(&real, &good).unwrap();
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink(&real, &file).unwrap();
         assert_eq!(Workspace::open(dir.clone()).0.activity_owner(), None);

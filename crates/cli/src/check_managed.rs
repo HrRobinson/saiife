@@ -2158,11 +2158,12 @@ mod imp {
             // 2026-12-10T10:20:00Z.
             // The activity owner: alice, who accepted the hub pairing.
             let owner = saiife_daemon::workspace::ActivityOwner {
-                v: 1,
+                v: 2,
                 user: "alice".into(),
                 uid: 1000,
                 sid: None,
                 since: 0,
+                claim: "0123456789abcdef0123456789abcdef".into(),
             };
             let b =
                 saiife_daemon::activity::build_batch(&[line], "hub", 1_796_898_000, Some(&owner))

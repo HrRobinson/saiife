@@ -5592,6 +5592,41 @@ async fn hub_outbox_is_strict_and_sign_makes_no_claims() {
     assert_eq!(records(&w).len(), before);
 }
 
+/// The answer to a claim counts only once the outbox gave that claim to the
+/// link: the outbox marks what it hands out.
+#[tokio::test]
+async fn a_claim_answer_counts_only_after_the_outbox_handed_it_out() {
+    use saiife_daemon::workspace::{ClaimAnswer, ClaimNoted};
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    pair_device_via_hub(&w, &mut link).await;
+    let ws = &w.ctx.workspace;
+    let c = ws.hub_claims(ws.now()).remove(0);
+    let claim = "0123456789abcdef0123456789abcdef";
+    let note = || {
+        ws.note_hub_claim(
+            me(),
+            None,
+            &c.pair_session,
+            &c.pair_id,
+            &c.device_id,
+            ClaimAnswer::Ok(claim),
+            ws.now(),
+        )
+    };
+    assert_eq!(note(), ClaimNoted::Unknown);
+    let nonce = json!({"nonce": b64::enc(&[1u8; 32])});
+    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
+    assert_eq!(a["claims"].as_array().unwrap().len(), 1, "{a}");
+    assert_eq!(a["claims"][0]["pair_session"], "S-hub", "{a}");
+    assert_eq!(ws.activity_owner(), None);
+    assert_eq!(note(), ClaimNoted::Confirmed);
+    assert_eq!(ws.activity_owner().map(|o| o.uid), Some(me()));
+    // Answered: not handed out again.
+    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
+    assert_eq!(a["claims"], json!([]), "{a}");
+}
+
 /// Only a user who may hold the hub link reads the outbox.
 #[tokio::test]
 async fn hub_outbox_needs_a_device_or_pairing_right() {

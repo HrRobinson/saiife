@@ -999,11 +999,12 @@ mod tests {
 
     fn owner() -> ActivityOwner {
         ActivityOwner {
-            v: 1,
+            v: 2,
             user: "alice".into(),
             uid: OWNER_UID,
             sid: None,
             since: 0,
+            claim: "0123456789abcdef0123456789abcdef".into(),
         }
     }
 

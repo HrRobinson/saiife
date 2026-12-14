@@ -1315,8 +1315,8 @@ async fn may_hold_hub_link(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// Whether the peer's link gets and answers the machine's activity batches
 /// (`events` in the outbox, `workspace.hub.events`): only the activity
 /// owner ([`crate::workspace::ActivityOwner`]), the uid (and, on Windows,
-/// the SID) that accepted the hub pairing it began, recorded when the
-/// pairing was accepted and kept until a confirmed hub release. The peer
+/// the SID) that accepted the hub pairing it began, recorded when the hub
+/// confirmed its claim and kept until a confirmed hub release. The peer
 /// is matched as [`crate::ops::same_principal`] (by SID on Windows). The
 /// marker's user must still be its principal's name: on Windows its SID
 /// must resolve to that name, elsewhere the name must resolve to its uid
@@ -1354,7 +1354,8 @@ async fn may_pass_rules(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// events}`: what the hub link sends on its current connection (whose
 /// challenge was `nonce`). A claim exists only for a hub pairing whose
 /// device proved the offer's secret and that the owner then accepted; the
-/// peer gets the claims of offers its own user began. `events` is the
+/// peer gets the claims of offers its own user began, and only its report of
+/// the hub's answer to them counts ([`crate::workspace::Workspace::hand_out_claim`]). `events` is the
 /// pending activity batch (`{id, msg}`, `msg` the whole signed `events`
 /// text), only for a peer that [`may_send_activity`] and only when the
 /// batch was built for the current owner (one built for another owner is
@@ -1389,7 +1390,7 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     }
     let now = ctx.workspace.now();
     let mid = ctx.workspace.machine_id();
-    let mut claims = Vec::new();
+    let mut signed = Vec::new();
     for c in ctx.workspace.hub_claims(now) {
         if uid_of(ctx, &c.owner_user).await != Some(conn.peer.uid) {
             continue;
@@ -1400,12 +1401,7 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         let Ok(sig) = ctx.workspace.sign(SignPurpose::HubClaim, &msg) else {
             return locked().answer(id);
         };
-        claims.push(json!({
-            "pair_session": c.pair_session,
-            "pair_id": c.pair_id,
-            "device_id": c.device_id,
-            "sig": b64::enc(&sig),
-        }));
+        signed.push((c, b64::enc(&sig)));
     }
     // Only the link of the admin who asked for the release gets it.
     let (release, release_id) = match ctx.workspace.hub_release_for(conn.peer.uid, now) {
@@ -1448,6 +1444,22 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     } else {
         Vec::new()
     };
+    // Last: nothing below fails, so what is marked as handed out is sent. A
+    // claim that ended meanwhile (a release request) is left out.
+    let now = ctx.workspace.now();
+    let (uid, sid) = (conn.peer.uid, conn.peer.sid.as_deref());
+    let claims = signed
+        .into_iter()
+        .filter(|(c, _)| ctx.workspace.hand_out_claim(c, uid, sid, now))
+        .map(|(c, sig)| {
+            json!({
+                "pair_session": c.pair_session,
+                "pair_id": c.pair_id,
+                "device_id": c.device_id,
+                "sig": sig,
+            })
+        })
+        .collect();
     let mut m = Map::new();
     m.insert("claims".into(), Value::Array(claims));
     m.insert("release".into(), release);

@@ -33,15 +33,14 @@ pub const PAIR_DETAIL: &str = "workspace pair";
 pub const REVOKE_DETAIL: &str = "workspace revoke";
 /// The longest label a person gives an offer (as the wire's device labels).
 const MAX_LABEL_CHARS: usize = 40;
-/// A hub pairing accepted while the activity-owner marker could not be
-/// saved (the answer's `warning` and the record's reason; no path).
-pub const OWNER_NOT_SAVED: &str = "the device is paired on this machine, but the hub claim \
-     was not sent: the activity owner could not be saved; pair over the hub again once \
-     the daemon's state dir is writable";
 /// A hub pairing accepted while another local user owns the hub claim.
 pub const CLAIM_OF_ANOTHER_USER: &str = "the device is paired on this machine, but the hub \
      claim was not sent: this machine's hub claim belongs to another local user; release \
      it first (admin: saiife workspace hub release)";
+/// A hub pairing accepted while a release of the hub claim waits.
+pub const CLAIM_WHILE_RELEASING: &str = "the device is paired on this machine, but the hub \
+     claim was not sent: this machine's hub claim is being released; pair again when the \
+     release is done";
 
 /// `workspace.pair.begin | .pair.status | .pair.confirm | workspace.devices |
 /// workspace.revoke` on the control socket.
@@ -303,9 +302,10 @@ async fn status(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
 /// re-authentication; an accept does (an approver passes `may_turn_off`),
 /// and in the personal broker, once the user has a touch credential, also
 /// `touch`: a touch of a local security key (see [`pair_touch_needed`]).
-/// A hub pairing accepted by the user who began it makes that uid the
-/// activity owner ([`crate::workspace::ActivityOwner`]); when the marker is
-/// not saved, or another local user owns the hub claim, the device pairs
+/// A hub pairing accepted by the user who began it queues a claim; the hub's
+/// answer to it, not this accept, makes that uid the activity owner
+/// ([`crate::workspace::ActivityOwner`]). When another local user owns the
+/// hub claim (or waits for it), or a release of it waits, the device pairs
 /// locally only and the answer adds `hub_claim: "not_sent"` and `warning`.
 async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
@@ -536,15 +536,9 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         return unrecorded(id, &format!("the device is {state}"), &e);
     }
     let hub_warning = match claim {
-        ClaimOutcome::OwnerNotSaved => {
-            let mut rec = record(ctx, conn, "activity_owner_not_saved").await;
-            rec.extra.insert("device".into(), device_id.clone().into());
-            rec.reason = Some(OWNER_NOT_SAVED.into());
-            append(ctx, rec).await;
-            Some(OWNER_NOT_SAVED)
-        }
         ClaimOutcome::RefusedOtherOwner => Some(CLAIM_OF_ANOTHER_USER),
-        ClaimOutcome::NotHub | ClaimOutcome::Queued | ClaimOutcome::OwnerSet => None,
+        ClaimOutcome::ReleaseWaiting => Some(CLAIM_WHILE_RELEASING),
+        ClaimOutcome::NotHub | ClaimOutcome::Pending | ClaimOutcome::Queued => None,
     };
     let mut m = Map::new();
     m.insert("device_id".into(), device_id.into());
@@ -2153,11 +2147,35 @@ mod tests {
         d
     }
 
-    /// The user who began a hub pairing and
-    /// accepts it owns the activity; a later hub pairing of another user is
-    /// paired locally, its claim is not sent and the answer says why.
+    const CLAIM: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Hands the only waiting claim to the admin's link and reports the
+    /// hub's `claim_ok` for it.
+    fn hub_confirms(f: &Fx) -> crate::workspace::ClaimNoted {
+        let ws = &f.ctx.workspace;
+        let now = ws.now();
+        let claims = ws.hub_claims(now);
+        let [c] = claims.as_slice() else {
+            panic!("{claims:?}")
+        };
+        assert!(ws.hand_out_claim(c, ADMIN, None, now));
+        ws.note_hub_claim(
+            ADMIN,
+            None,
+            &c.pair_session,
+            &c.pair_id,
+            &c.device_id,
+            crate::workspace::ClaimAnswer::Ok(CLAIM),
+            now,
+        )
+    }
+
+    /// The user who began a hub pairing and accepts it waits for the hub;
+    /// only the hub's answer makes the activity owner. Meanwhile a hub
+    /// pairing of another user is paired locally, its claim is not sent and
+    /// the answer says why.
     #[tokio::test]
-    async fn hub_pairing_sets_the_activity_owner_once() {
+    async fn hub_pairing_makes_an_owner_only_when_the_hub_confirms() {
         let (f, dir) = fx_on_disk();
         let b = begin(&f).await;
         finish_via_hub(&f, &b, "S1");
@@ -2167,35 +2185,35 @@ mod tests {
             c.get("warning").is_none() && c.get("hub_claim").is_none(),
             "{c}"
         );
-        let o = f.ctx.workspace.activity_owner().unwrap();
-        assert_eq!((o.uid, o.user.as_str(), o.sid), (ADMIN, "root", None));
+        assert_eq!(f.ctx.workspace.activity_owner(), None);
+        assert!(!dir.join(crate::workspace::ACTIVITY_OWNER_FILE).exists());
+        // alice's offer, accepted by the admin (not its owner): no claim,
+        // before the hub's answer and after it.
+        for session in ["S2", "S3"] {
+            let b2 = call(&f, ALICE, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
+            assert_eq!(b2["ok"], true, "{b2}");
+            let d2 = finish_via_hub(&f, &b2, session);
+            let c = confirm_accept(&f, &b2).await;
+            assert_eq!(c["ok"], true, "{c}");
+            assert_eq!(c["state"], "active", "{c}");
+            assert_eq!(c["hub_claim"], "not_sent", "{c}");
+            assert_eq!(c["warning"], CLAIM_OF_ANOTHER_USER, "{c}");
+            assert!(f.ctx.workspace.device(&d2.device_id()).is_some());
+            if session == "S2" {
+                // The admin's claim is the only one.
+                assert_eq!(hub_confirms(&f), crate::workspace::ClaimNoted::Confirmed);
+            }
+            let o = f.ctx.workspace.activity_owner().unwrap();
+            assert_eq!((o.uid, o.user.as_str(), o.sid), (ADMIN, "root", None));
+        }
+        assert!(f.ctx.workspace.hub_claims(f.ctx.workspace.now()).is_empty());
         assert!(dir.join(crate::workspace::ACTIVITY_OWNER_FILE).exists());
-        // alice's offer, accepted by the admin (not its owner): no claim.
-        let b2 = call(&f, ALICE, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
-        assert_eq!(b2["ok"], true, "{b2}");
-        let d2 = finish_via_hub(&f, &b2, "S2");
-        let c = confirm_accept(&f, &b2).await;
-        assert_eq!(c["ok"], true, "{c}");
-        assert_eq!(c["state"], "active", "{c}");
-        assert_eq!(c["hub_claim"], "not_sent", "{c}");
-        assert_eq!(c["warning"], CLAIM_OF_ANOTHER_USER, "{c}");
-        assert!(f.ctx.workspace.device(&d2.device_id()).is_some());
-        let now = f.ctx.workspace.now();
-        let sessions: Vec<String> = f
-            .ctx
-            .workspace
-            .hub_claims(now)
-            .into_iter()
-            .map(|c| c.pair_session)
-            .collect();
-        assert_eq!(sessions, ["S1"]);
-        assert_eq!(f.ctx.workspace.activity_owner().unwrap().uid, ADMIN);
     }
 
-    /// The marker cannot be saved: the device is paired, no claim is sent,
-    /// a `workspace` record says so (no path) and the answer warns.
+    /// The marker cannot be saved when the hub confirms: the device is
+    /// paired, there is no owner, and the claim waits for the next answer.
     #[tokio::test]
-    async fn activity_owner_not_saved_is_recorded_and_answered() {
+    async fn activity_owner_not_saved_leaves_no_owner_and_keeps_the_claim() {
         let (f, dir) = fx_on_disk();
         let b = begin(&f).await;
         let d = finish_via_hub(&f, &b, "S1");
@@ -2203,18 +2221,32 @@ mod tests {
         std::fs::create_dir(&blocker).unwrap();
         let c = confirm_accept(&f, &b).await;
         assert_eq!(c["ok"], true, "{c}");
-        assert_eq!(c["hub_claim"], "not_sent", "{c}");
-        assert_eq!(c["warning"], OWNER_NOT_SAVED, "{c}");
         assert!(f.ctx.workspace.device(&d.device_id()).is_some());
-        assert!(f.ctx.workspace.hub_claims(f.ctx.workspace.now()).is_empty());
+        assert_eq!(hub_confirms(&f), crate::workspace::ClaimNoted::NotSaved);
         assert_eq!(f.ctx.workspace.activity_owner(), None);
-        let text = audit_text(&f);
-        let line = text
-            .lines()
-            .find(|l| l.contains("\"activity_owner_not_saved\""))
-            .unwrap_or_else(|| panic!("no record: {text}"));
-        assert!(line.contains(OWNER_NOT_SAVED), "{line}");
-        assert!(!line.contains(dir.to_str().unwrap()), "{line}");
+        assert_eq!(hub_confirms(&f), crate::workspace::ClaimNoted::NotSaved);
+        std::fs::remove_dir(&blocker).unwrap();
+        assert_eq!(hub_confirms(&f), crate::workspace::ClaimNoted::Confirmed);
+        assert!(!audit_text(&f).contains(CLAIM));
+    }
+
+    /// While a hub release waits, a hub pairing is paired locally and the
+    /// answer says to pair again later.
+    #[tokio::test]
+    async fn hub_pairing_during_a_release_sends_no_claim() {
+        let (f, _dir) = fx_on_disk();
+        let b = begin(&f).await;
+        let d = finish_via_hub(&f, &b, "S1");
+        let ws = &f.ctx.workspace;
+        ws.request_hub_release(ws.now(), ADMIN);
+        let c = confirm_accept(&f, &b).await;
+        assert_eq!(c["ok"], true, "{c}");
+        assert_eq!(c["state"], "active", "{c}");
+        assert_eq!(c["hub_claim"], "not_sent", "{c}");
+        assert_eq!(c["warning"], CLAIM_WHILE_RELEASING, "{c}");
+        assert!(ws.device(&d.device_id()).is_some());
+        assert!(ws.hub_claims(ws.now()).is_empty());
+        assert_eq!(ws.activity_owner(), None);
     }
 
     #[tokio::test]
