@@ -61,7 +61,7 @@ pub(crate) enum Parked {
 /// command): a decimal `n` (1 to 4 digits) in 31..=600. Anything else:
 /// `None` (no wait). The value alone is not trusted: the caller waits only
 /// when the entry that runs the hook carries it
-/// (`saiife_agents::claude::hook_covers_timeout`).
+/// (`saiife_agents::claude_wait::hook_covers_timeout`).
 pub(crate) fn hook_timeout(v: Option<&OsStr>) -> Option<u64> {
     let s = v?.to_str()?;
     if s.is_empty() || s.len() > 4 || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -452,7 +452,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, Parked::Granted(5));
-        // The consume after `sent` resends the same arguments (R3 binding).
+        // The consume after `sent` resends the same arguments.
         assert_eq!(f.seen[5].1, the_args());
         assert_eq!(f.seen[0].1, f.seen[1].1);
         assert_eq!(f.seen[2].1, {

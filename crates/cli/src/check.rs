@@ -173,10 +173,14 @@ pub fn run(
                 std::env::var_os("SAIIFE_HOOK_TIMEOUT").as_deref(),
             );
             let park = |c: &crate::dev_park::Call, late: &Late| {
-                let wait = timeout
-                    .filter(|n| saiife_agents::claude::hook_covers_timeout(*n, c.cwd))
-                    .filter(|n| late.arm(watchdog_at(started, *n)))
-                    .map(crate::dev_park::wait_for);
+                let cwd = c.cwd.to_path_buf();
+                let wait = plan_wait(
+                    timeout,
+                    late,
+                    |n| watchdog_at(started, n),
+                    move |n| saiife_agents::claude_wait::hook_covers_timeout(n, &cwd),
+                )
+                .map(crate::dev_park::wait_for);
                 crate::dev_park::park(c, &park_config, wait, &|n| late.created(n))
             };
             // Built inside `decide`'s unwind guard: a panic while reading
@@ -780,13 +784,20 @@ fn asked(
     };
     let late_audit = audit.clone();
     let late_command = command.to_string();
-    let late = Late::new(Box::new(move |req| {
-        use std::io::Write as _;
-        let code = late_deny(&late_audit, &late_command, hook_exit, &owned, req);
-        let _ = std::io::stdout().flush();
-        let _ = std::io::stderr().flush();
-        std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 2 });
-    }));
+    let late = Late::new(
+        Box::new(move |req| {
+            use std::io::Write as _;
+            let code = late_deny(&late_audit, &late_command, hook_exit, &owned, req);
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            if code == ExitCode::SUCCESS {
+                0
+            } else {
+                2
+            }
+        }),
+        Box::new(|code| std::process::exit(code)),
+    );
     let parked = std::panic::catch_unwind(AssertUnwindSafe(|| park(&call, &late)))
         .unwrap_or_else(|_| Err("saiife crashed".into()));
     if !late.claim() {
@@ -879,6 +890,44 @@ fn hook_timeout_for(
     crate::dev_park::hook_timeout(v)
 }
 
+/// The `timeout` when the hook may wait under it: the watchdog is armed for
+/// `at` first (what `verify` reads can hang), then `verify` must say yes
+/// within [`VERIFY_LIMIT`]. No timeout or no watchdog: `None`, nothing
+/// verified. Not verified: `None` with the watchdog off again.
+fn plan_wait(
+    timeout: Option<u64>,
+    late: &Late,
+    at: impl FnOnce(u64) -> Instant,
+    verify: impl FnOnce(u64) -> bool + Send + 'static,
+) -> Option<u64> {
+    let n = timeout?;
+    if !late.arm(at(n)) {
+        return None;
+    }
+    if !within(VERIFY_LIMIT, move || verify(n)) {
+        late.disarm();
+        return None;
+    }
+    Some(n)
+}
+
+/// How long the check that the hook may wait can take: the entry may really
+/// be an old one, so the plain deny must still land well inside 10 s.
+const VERIFY_LIMIT: Duration = Duration::from_secs(2);
+
+/// Whether `f` says yes within `limit`, on its own thread. No thread, no
+/// answer in time or a panic: false.
+fn within(limit: Duration, f: impl FnOnce() -> bool + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("hook-verify".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .is_ok()
+        && rx.recv_timeout(limit).unwrap_or(false)
+}
+
 /// [`AskDeny`], owned, for the watchdog's thread.
 struct OwnedDeny {
     pack: String,
@@ -916,8 +965,12 @@ fn late_deny(
     }
 }
 
-/// What the watchdog runs when it fires, with the request id if known.
-type LateFire = Box<dyn FnOnce(Option<u64>) + Send>;
+/// What the watchdog runs when it fires, with the request id if known: it
+/// answers and returns the exit code that goes with the answer.
+type LateFire = Box<dyn FnOnce(Option<u64>) -> i32 + Send>;
+
+/// Ends the process with an exit code (a fake in tests).
+type LateExit = Box<dyn FnOnce(i32) + Send>;
 
 /// The backstop of a waiting hook: once armed, a thread answers with
 /// [`late_deny`] at the given time unless the main thread has finished
@@ -927,16 +980,16 @@ struct Late {
     done: Arc<AtomicBool>,
     request: Arc<Mutex<Option<u64>>>,
     cancel: Arc<(Mutex<bool>, Condvar)>,
-    fire: Mutex<Option<LateFire>>,
+    fire: Mutex<Option<(LateFire, LateExit)>>,
 }
 
 impl Late {
-    fn new(fire: LateFire) -> Self {
+    fn new(fire: LateFire, exit: LateExit) -> Self {
         Late {
             done: Arc::new(AtomicBool::new(false)),
             request: Arc::new(Mutex::new(None)),
             cancel: Arc::new((Mutex::new(false), Condvar::new())),
-            fire: Mutex::new(Some(fire)),
+            fire: Mutex::new(Some((fire, exit))),
         }
     }
 
@@ -948,7 +1001,7 @@ impl Late {
     /// Starts the watchdog to fire at `at`. False when it cannot run
     /// (already armed, no thread): then the hook must not wait.
     fn arm(&self, at: Instant) -> bool {
-        let Some(fire) = self.fire.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+        let Some((fire, exit)) = self.fire.lock().unwrap_or_else(|p| p.into_inner()).take() else {
             return false;
         };
         let (done, request, cancel) = (
@@ -978,8 +1031,19 @@ impl Late {
                 if done.swap(true, Ordering::SeqCst) {
                     return;
                 }
-                let req = *request.lock().unwrap_or_else(|p| p.into_inner());
-                fire(req);
+                // This thread has the only answer now: it must end the
+                // process whatever happens, with the deny code (2) when the
+                // handler panics. Nothing here may panic unguarded.
+                let code = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                    let req = *request.lock().unwrap_or_else(|p| p.into_inner());
+                    fire(req)
+                }))
+                .unwrap_or_else(|panic| {
+                    // Dropping a panic's payload could panic again.
+                    std::mem::forget(panic);
+                    2
+                });
+                exit(code);
             })
             .is_ok()
     }
@@ -988,10 +1052,16 @@ impl Late {
     /// it (then the main thread must not answer). Stops the watchdog.
     fn claim(&self) -> bool {
         let won = !self.done.swap(true, Ordering::SeqCst);
+        self.disarm();
+        won
+    }
+
+    /// Stops the watchdog without taking the answer: if it has fired by
+    /// now, [`Late::claim`] still says so.
+    fn disarm(&self) {
         let (m, cv) = &*self.cancel;
         *m.lock().unwrap_or_else(|p| p.into_inner()) = true;
         cv.notify_all();
-        won
     }
 }
 
@@ -1722,6 +1792,17 @@ reason = "drops the thing"
         assert_eq!(recs[0].reason.as_deref(), Some("approved: request #12"));
     }
 
+    /// A watchdog that runs `fire` and does not end the test process.
+    fn quiet(fire: impl FnOnce(Option<u64>) + Send + 'static) -> Late {
+        Late::new(
+            Box::new(move |r| {
+                fire(r);
+                2
+            }),
+            Box::new(|_| {}),
+        )
+    }
+
     /// The watchdog of a waiting hook fires 10 s before the hook's own
     /// timeout, even while the main thread is stuck (a hung broker call),
     /// and then the main thread may not write. Finished first: it never
@@ -1737,9 +1818,9 @@ reason = "drops the thing"
         let ms = std::time::Duration::from_millis;
         for req in [Some(7), None] {
             let (tx, rx) = std::sync::mpsc::channel();
-            let late = Late::new(Box::new(move |r| {
+            let late = quiet(move |r| {
                 let _ = tx.send(r);
-            }));
+            });
             if let Some(n) = req {
                 late.created(n);
             }
@@ -1749,14 +1830,14 @@ reason = "drops the thing"
             assert!(!late.claim(), "no second answer after the watchdog");
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let late = Late::new(Box::new(move |r| {
+        let late = quiet(move |r| {
             let _ = tx.send(r);
-        }));
+        });
         assert!(late.arm(std::time::Instant::now() + ms(30)));
         assert!(late.claim());
         assert!(rx.recv_timeout(ms(200)).is_err(), "finished first");
         // Not armed: the main thread always has its end.
-        assert!(Late::new(Box::new(|_| {})).claim());
+        assert!(quiet(|_| {}).claim());
 
         // What the watchdog writes: the pending deny when the request is
         // known, else the plain deny; never an allow.
@@ -1787,6 +1868,117 @@ reason = "drops the thing"
             recs[2].reason.as_deref(),
             Some("r (needs approval; not parked: the hook ran out of time)")
         );
+    }
+
+    /// The check that the hook may wait reads files that can hang: the
+    /// watchdog already runs while it does, and its answer is the only one.
+    #[test]
+    fn watchdog_armed_before_verification() {
+        let ms = std::time::Duration::from_millis;
+        let soon = move |_| std::time::Instant::now() + ms(20);
+        for verdict in [true, false] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let late = quiet(move |r| {
+                let _ = tx.send(r);
+            });
+            let (seen_tx, seen) = std::sync::mpsc::channel();
+            plan_wait(Some(150), &late, soon, move |n| {
+                assert_eq!(n, 150);
+                let _ = seen_tx.send(rx.recv_timeout(ms(1500)).is_ok());
+                verdict
+            });
+            assert!(seen.recv().unwrap(), "fired during the verification");
+            assert!(!late.claim(), "no second answer after the watchdog");
+        }
+        // Covered, and the watchdog still runs after the verification.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let late = quiet(move |r| {
+            let _ = tx.send(r);
+        });
+        let at = std::time::Instant::now() + ms(300);
+        assert_eq!(plan_wait(Some(150), &late, |_| at, |_| true), Some(150));
+        assert_eq!(rx.recv_timeout(ms(5000)).unwrap(), None);
+        // The watchdog cannot run (already used): not even a verification.
+        let asked = Arc::new(AtomicBool::new(false));
+        let a = Arc::clone(&asked);
+        let verify = move |_| {
+            a.store(true, Ordering::SeqCst);
+            true
+        };
+        assert_eq!(plan_wait(Some(150), &late, soon, verify), None);
+        assert!(!asked.load(Ordering::SeqCst));
+        // No timeout: nothing is armed.
+        let late = quiet(|_| {});
+        assert_eq!(plan_wait(None, &late, soon, |_| true), None);
+        assert!(late.arm(std::time::Instant::now() + ms(5000)), "not armed");
+        assert!(late.claim());
+    }
+
+    /// Not covered: no wait, and the watchdog is off, so the plain path
+    /// keeps the answer.
+    #[test]
+    fn failed_verification_disarms_the_watchdog() {
+        let ms = std::time::Duration::from_millis;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let late = quiet(move |r| {
+            let _ = tx.send(r);
+        });
+        let at = std::time::Instant::now() + ms(500);
+        assert_eq!(plan_wait(Some(150), &late, |_| at, |_| false), None);
+        // Armed and cancelled: its handler is gone without having run.
+        assert_eq!(
+            rx.recv_timeout(ms(5000)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(std::time::Instant::now() < at, "cancelled, not fired");
+        assert!(!late.arm(at), "it was armed");
+        assert!(late.claim(), "the main thread keeps the answer");
+    }
+
+    /// A verification that hangs or panics is no wait, soon enough for the
+    /// plain deny under an old entry's 10 s timeout.
+    #[test]
+    fn slow_or_panicking_verification_means_no_wait() {
+        let ms = std::time::Duration::from_millis;
+        assert!(VERIFY_LIMIT <= ms(2000));
+        let far = move |_| std::time::Instant::now() + ms(60_000);
+        let t0 = std::time::Instant::now();
+        let late = quiet(|_| {});
+        let slow = move |_| {
+            std::thread::sleep(ms(6000));
+            true
+        };
+        assert_eq!(plan_wait(Some(150), &late, far, slow), None);
+        assert!(t0.elapsed() < ms(5000));
+        assert!(late.claim());
+        let late = quiet(|_| {});
+        assert_eq!(
+            plan_wait(Some(150), &late, far, |_| panic!("verification")),
+            None
+        );
+        assert!(late.claim());
+    }
+
+    /// The watchdog has taken the only answer, so it must end the process:
+    /// with the answer's code, or the deny code when the answer panics.
+    #[test]
+    fn watchdog_handler_panic_still_exits() {
+        let ms = std::time::Duration::from_millis;
+        let fires: [(LateFire, i32); 3] = [
+            (Box::new(|_| panic!("handler")), 2),
+            (Box::new(|_| 0), 0),
+            (Box::new(|_| 2), 2),
+        ];
+        for (fire, want) in fires {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let exit = move |code| {
+                let _ = tx.send(code);
+            };
+            let late = Late::new(fire, Box::new(exit));
+            assert!(late.arm(std::time::Instant::now()));
+            assert_eq!(rx.recv_timeout(ms(5000)), Ok(want));
+            assert!(!late.claim());
+        }
     }
 
     /// Never a wait on Windows, under the box profile, for another agent
