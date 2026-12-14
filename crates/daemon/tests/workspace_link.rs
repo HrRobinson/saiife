@@ -4403,6 +4403,11 @@ async fn personal_command_without_class_refuses_passkey_and_unattested_key() {
     .await;
     assert_eq!(a["error"], "forbidden", "{a}");
     assert_eq!(a["rule"], "command_needs_app", "{a}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Pending
+    );
+    assert!(command_records(&w, r.id, "approved").is_empty());
     let w = world().await;
     let mut link = Link::open(&w).await;
     approvals_on(&w);

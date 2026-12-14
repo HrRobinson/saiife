@@ -3965,7 +3965,7 @@ pub(crate) mod touch_tests {
         let m = w.ctx.approvals.as_ref().unwrap().get(marked).unwrap();
         assert_eq!(remote_class(&w.ctx, &m), Some(C::Deploy));
         // MCP calls are not connector asks: no fallback. A personal command
-        // with no class is `ask` (1B, intended change); never weaker.
+        // with no class is `ask`; never weaker.
         r.kind = ApprovalType::Command;
         assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
         r.kind = ApprovalType::Mcp;
@@ -4352,8 +4352,8 @@ pub(crate) mod touch_tests {
         assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
         r.touch_class = Some("deploy".into());
         assert_eq!(remote_class(&w.ctx, &r), Some(C::Deploy));
-        // Intended change (1B, personal mode): no stored class is `ask`, no
-        // longer none, so the attested phone app can approve it with UV.
+        // Personal mode: no stored class is `ask`, not none, so the attested
+        // phone app can approve it with UV.
         r.touch_class = None;
         assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
     }
