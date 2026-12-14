@@ -1,7 +1,7 @@
-//! The `events-v1` contract (link -> hub `events`, contract 2026-12-09
-//! section 1): the signing domain, the signed message, the canonical item
-//! bytes and the item vocabulary exactly as the hub accepts it. Fail closed:
-//! anything outside the vocabulary is refused.
+//! The `events` contract (link -> hub `events`; v1 contract 2026-12-09
+//! section 1, v2 contract 2026-12-14 section 8): the signing domains, the signed
+//! messages, the canonical item bytes and the item vocabulary exactly as the
+//! hub accepts it. Fail closed: anything outside the vocabulary is refused.
 
 use crate::WireError;
 use serde_json::{Map, Value};
@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 
 /// Domain of the machine key's signature over [`events_msg`].
 pub const EVENTS_DOMAIN: &[u8] = b"saiife-events-v1\n";
+
+/// Domain of the machine key's signature over [`events_msg_v2`].
+pub const EVENTS_DOMAIN_V2: &[u8] = b"saiife-events-v2\n";
 
 /// Most items in one batch.
 pub const MAX_ITEMS: usize = 256;
@@ -114,6 +117,51 @@ pub fn events_msg(
     Ok(v)
 }
 
+/// A batch epoch: exactly 16 lowercase hex characters.
+pub fn is_epoch(s: &str) -> bool {
+    s.len() == 16 && is_lower_hex(s)
+}
+
+/// A claim id: exactly 32 lowercase hex characters.
+pub fn is_claim_id(s: &str) -> bool {
+    s.len() == 32 && is_lower_hex(s)
+}
+
+/// What the machine key signs (domain [`EVENTS_DOMAIN_V2`]): len8(nonce) ‖
+/// machine_id (32 ASCII) ‖ SHA-256(canonical_items) ‖ len8(epoch) ‖
+/// u64be(n) ‖ len8(claim). `n` is `1..=2^53-1`.
+pub fn events_msg_v2(
+    nonce: &[u8],
+    machine_id: &str,
+    canonical_items: &[u8],
+    epoch: &str,
+    n: u64,
+    claim: &str,
+) -> Result<Vec<u8>, WireError> {
+    if machine_id.len() != 32 || !is_lower_hex(machine_id) {
+        return Err(WireError::Malformed(
+            "machine_id is 32 lowercase hex".into(),
+        ));
+    }
+    if !is_epoch(epoch) {
+        return Err(WireError::Malformed("epoch is 16 lowercase hex".into()));
+    }
+    if !is_claim_id(claim) {
+        return Err(WireError::Malformed("claim is 32 lowercase hex".into()));
+    }
+    if !(1..=MAX_SAFE).contains(&n) {
+        return Err(WireError::Malformed("n is outside 1..=2^53-1".into()));
+    }
+    let mut v = Vec::with_capacity(1 + nonce.len() + 32 + 32 + 1 + 16 + 8 + 1 + 32);
+    push_len8(&mut v, nonce, "nonce")?;
+    v.extend_from_slice(machine_id.as_bytes());
+    v.extend_from_slice(&Sha256::digest(canonical_items));
+    push_len8(&mut v, epoch.as_bytes(), "epoch")?;
+    v.extend_from_slice(&n.to_be_bytes());
+    push_len8(&mut v, claim.as_bytes(), "claim")?;
+    Ok(v)
+}
+
 fn write_value(out: &mut Vec<u8>, v: &Value) -> Result<(), WireError> {
     match v {
         Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
@@ -195,6 +243,9 @@ fn int_in(v: &Value, lo: u64, hi: u64) -> bool {
 fn is_rule(v: &Value) -> bool {
     let Some(s) = v.as_str() else { return false };
     if s == "user" || s == "acct" {
+        return true;
+    }
+    if BUILTIN_PACKS.contains(&s) {
         return true;
     }
     let Some((pack, rule)) = s.split_once('/') else {
@@ -286,10 +337,10 @@ pub fn validate_item(item: &Value, now: u64) -> Result<(), &'static str> {
     }
 }
 
-/// Validates a whole batch: an array of at most [`MAX_ITEMS`] valid items.
+/// Validates a whole batch: an array of 1 to [`MAX_ITEMS`] valid items.
 pub fn validate_items(items: &Value, now: u64) -> Result<(), &'static str> {
     let a = items.as_array().ok_or("items")?;
-    if a.len() > MAX_ITEMS {
+    if a.is_empty() || a.len() > MAX_ITEMS {
         return Err("items");
     }
     a.iter().try_for_each(|i| validate_item(i, now))
@@ -556,7 +607,10 @@ mod tests {
     #[test]
     fn batches() {
         let one = it("lockdown", AT, 1, json!({"on":false}));
-        assert_eq!(validate_items(&json!([]), NOW), Ok(()));
+        assert_eq!(
+            validate_items(&Value::Array(vec![one.clone(); 1]), NOW),
+            Ok(())
+        );
         assert_eq!(
             validate_items(&Value::Array(vec![one.clone(); 256]), NOW),
             Ok(())
@@ -570,6 +624,56 @@ mod tests {
             validate_items(&json!([one, {"kind":"x"}]), NOW),
             Err("shape")
         );
+    }
+
+    #[test]
+    fn empty_items_are_invalid() {
+        assert_eq!(validate_items(&json!([]), NOW), Err("items"));
+    }
+
+    #[test]
+    fn a_bare_builtin_pack_is_a_rule() {
+        let a = |r: &str| json!({"rule":r,"agent":"claude"});
+        for p in BUILTIN_PACKS {
+            ok(it("guard_denied", HR, 1, a(p)));
+        }
+        for r in [
+            "core.unknown",
+            "core.git/",
+            "acct.x",
+            "user.x",
+            "core.git\n",
+            "Core.git",
+            "",
+        ] {
+            bad(it("guard_denied", HR, 1, a(r)), "attrs");
+        }
+    }
+
+    #[test]
+    fn epoch_and_claim_id_are_strict() {
+        assert!(is_epoch("00112233aabbccdd"));
+        assert!(is_claim_id("0123456789abcdef0123456789abcdef"));
+        for e in [
+            "00112233AABBCCDD",
+            "00112233aabbccd",
+            "00112233aabbccdde",
+            "00112233aabbccd\n",
+            "00112233aabbccdg",
+            "",
+        ] {
+            assert!(!is_epoch(e), "{e:?}");
+        }
+        for c in [
+            "0123456789ABCDEF0123456789abcdef",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "0123456789abcdef0123456789abcde\n",
+            "0123456789abcdef0123456789abcdeg",
+            "",
+        ] {
+            assert!(!is_claim_id(c), "{c:?}");
+        }
     }
 
     #[test]

@@ -1,0 +1,47 @@
+{
+  "canonical_items": "[{\"at\":1765278000,\"attrs\":{\"agent\":\"claude\",\"rule\":\"core.git/force-push\"},\"count\":3,\"kind\":\"guard_denied\"},{\"at\":1765278000,\"attrs\":{\"agent\":\"other\",\"rule\":\"core.secrets\"},\"count\":2,\"kind\":\"guard_denied\"},{\"at\":1765280040,\"attrs\":{\"outcome\":\"approved\",\"request\":42,\"touch\":true,\"via\":\"app\"},\"count\":1,\"kind\":\"approval_decided\"}]",
+  "claim": "0123456789abcdef0123456789abcdef",
+  "comment": "events v2 (link -> hub, contract section 8.3). events_msg_v2 = len8(nonce) || nonce || machine_id (32 ASCII) || SHA-256(canonical_items) || len8(epoch) || epoch || u64be(n) || len8(claim) || claim; signed by the machine key under the domain (ECDSA P-256 SHA-256, raw r||s over domain||msg, randomized). canonical_items = compact JSON, object keys sorted. text = one valid message, events_ok = the hub's answer to it. Same file in saiife-hub backend/tests/relay/vectors and saiife-cli crates/wire/tests/vectors.",
+  "domain": "saiife-events-v2\n",
+  "epoch": "00112233aabbccdd",
+  "events_ok": "{\"t\":\"events_ok\",\"v\":2,\"epoch\":\"00112233aabbccdd\",\"n\":42}",
+  "items": [
+    {
+      "at": 1765278000,
+      "attrs": {
+        "agent": "claude",
+        "rule": "core.git/force-push"
+      },
+      "count": 3,
+      "kind": "guard_denied"
+    },
+    {
+      "at": 1765278000,
+      "attrs": {
+        "agent": "other",
+        "rule": "core.secrets"
+      },
+      "count": 2,
+      "kind": "guard_denied"
+    },
+    {
+      "at": 1765280040,
+      "attrs": {
+        "outcome": "approved",
+        "request": 42,
+        "touch": true,
+        "via": "app"
+      },
+      "count": 1,
+      "kind": "approval_decided"
+    }
+  ],
+  "items_sha256_hex": "48db456e946bd06cd88454f048253a5607f8ec26a9161bb089a3fc36e5be4faa",
+  "machine_id": "2f5e98f77d588d563d39a3f82e0a0c6f",
+  "msg_hex": "20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f326635653938663737643538386435363364333961336638326530613063366648db456e946bd06cd88454f048253a5607f8ec26a9161bb089a3fc36e5be4faa1030303131323233336161626263636464000000000000002a203031323334353637383961626364656630313233343536373839616263646566",
+  "n": 42,
+  "nonce_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "pub_b64u": "BOuq8gVkuXiga5nTl5A_qAGMQvTbadcFk6SON40jan63HQzcSNEkr6eniUmXs_wuqrKgzFG134QPzBQr1i_mA1Y",
+  "sig_b64u": "MrPQ5wLjh14wUZO-Ybe_5vuLEcS2MSYc06cSd6yoP9mehacoVM4xx-R4rziioTJZRnHM5ZRvzljtsPFjniBdQg",
+  "text": "{\"t\":\"events\",\"v\":2,\"claim\":\"0123456789abcdef0123456789abcdef\",\"epoch\":\"00112233aabbccdd\",\"n\":42,\"items\":[{\"at\":1765278000,\"attrs\":{\"agent\":\"claude\",\"rule\":\"core.git/force-push\"},\"count\":3,\"kind\":\"guard_denied\"},{\"kind\":\"guard_denied\",\"at\":1765278000,\"count\":2,\"attrs\":{\"rule\":\"core.secrets\",\"agent\":\"other\"}},{\"at\":1765280040,\"attrs\":{\"outcome\":\"approved\",\"request\":42,\"touch\":true,\"via\":\"app\"},\"count\":1,\"kind\":\"approval_decided\"}],\"sig\":\"MrPQ5wLjh14wUZO-Ybe_5vuLEcS2MSYc06cSd6yoP9mehacoVM4xx-R4rziioTJZRnHM5ZRvzljtsPFjniBdQg\"}"
+}
