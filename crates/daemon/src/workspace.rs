@@ -62,8 +62,8 @@ pub enum SignPurpose {
     /// A hub release statement (`saiife_wire::seal::HUB_RELEASE_DOMAIN`,
     /// over `saiife_wire::seal::hub_release_msg`).
     HubRelease,
-    /// An activity batch (`saiife_wire::events::EVENTS_DOMAIN`, over
-    /// `saiife_wire::events::events_msg`); only `workspace.hub.outbox`
+    /// An activity batch (`saiife_wire::events::EVENTS_DOMAIN_V2`, over
+    /// `saiife_wire::events::events_msg_v2`); only `workspace.hub.outbox`
     /// signs one.
     HubEvents,
     /// An account-rules ack (`saiife_wire::rules::RULES_ACK_DOMAIN`, over
@@ -253,7 +253,7 @@ impl SignPurpose {
             SignPurpose::HubHello => saiife_wire::seal::HUB_HELLO_DOMAIN,
             SignPurpose::HubClaim => saiife_wire::seal::HUB_CLAIM_DOMAIN,
             SignPurpose::HubRelease => saiife_wire::seal::HUB_RELEASE_DOMAIN,
-            SignPurpose::HubEvents => saiife_wire::events::EVENTS_DOMAIN,
+            SignPurpose::HubEvents => saiife_wire::events::EVENTS_DOMAIN_V2,
             SignPurpose::RulesAck => saiife_wire::rules::RULES_ACK_DOMAIN,
         }
     }
@@ -2519,7 +2519,10 @@ mod tests {
                 SignPurpose::HubRelease,
                 saiife_wire::seal::HUB_RELEASE_DOMAIN,
             ),
-            (SignPurpose::HubEvents, saiife_wire::events::EVENTS_DOMAIN),
+            (
+                SignPurpose::HubEvents,
+                saiife_wire::events::EVENTS_DOMAIN_V2,
+            ),
             (SignPurpose::RulesAck, saiife_wire::rules::RULES_ACK_DOMAIN),
         ] {
             let sig = ws.sign(p, b"x").unwrap();

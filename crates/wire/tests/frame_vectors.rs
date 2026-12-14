@@ -173,7 +173,7 @@ fn hub_claim_and_release_messages() {
         HUB_RELEASE_DOMAIN,
         HUB_HELLO_DOMAIN,
         MACHINE_HELLO_DOMAIN,
-        saiife_wire::events::EVENTS_DOMAIN,
+        saiife_wire::events::EVENTS_DOMAIN_V2,
     ] {
         assert!(!verify_p256_domain(&pk, other, &claim, &sig));
     }

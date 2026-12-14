@@ -8,6 +8,7 @@
 
 pub mod account_rules;
 pub mod activity;
+pub mod activity_worker;
 pub mod api_ops;
 pub mod approval_ops;
 pub mod approvals;

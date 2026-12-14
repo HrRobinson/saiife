@@ -1,14 +1,12 @@
-//! The `events` contract (link -> hub `events`; v1 contract 2026-12-09
-//! section 1, v2 contract 2026-12-14 section 8): the signing domains, the signed
-//! messages, the canonical item bytes and the item vocabulary exactly as the
-//! hub accepts it. Fail closed: anything outside the vocabulary is refused.
+//! The `events` contract (link -> hub `events` v2, contract 2026-12-14
+//! section 8; its items are those of contract 2026-12-09 section 1.3): the
+//! signing domain, the signed message, the canonical item bytes and the item
+//! vocabulary exactly as the hub accepts it. Fail closed: anything outside
+//! the vocabulary is refused.
 
 use crate::WireError;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-
-/// Domain of the machine key's signature over [`events_msg`].
-pub const EVENTS_DOMAIN: &[u8] = b"saiife-events-v1\n";
 
 /// Domain of the machine key's signature over [`events_msg_v2`].
 pub const EVENTS_DOMAIN_V2: &[u8] = b"saiife-events-v2\n";
@@ -88,33 +86,6 @@ pub(crate) fn push_len8(v: &mut Vec<u8>, field: &[u8], what: &str) -> Result<(),
 
 fn is_lower_hex(s: &str) -> bool {
     s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// What the machine key signs (domain [`EVENTS_DOMAIN`]): len8(nonce) ‖
-/// machine_id (32 ASCII) ‖ SHA-256(canonical_items) ‖ u64be(from) ‖
-/// u64be(to).
-pub fn events_msg(
-    nonce: &[u8],
-    machine_id: &str,
-    canonical_items: &[u8],
-    from: u64,
-    to: u64,
-) -> Result<Vec<u8>, WireError> {
-    if machine_id.len() != 32 || !is_lower_hex(machine_id) {
-        return Err(WireError::Malformed(
-            "machine_id is 32 lowercase hex".into(),
-        ));
-    }
-    if from > to {
-        return Err(WireError::Malformed("from is after to".into()));
-    }
-    let mut v = Vec::with_capacity(1 + nonce.len() + 32 + 32 + 16);
-    push_len8(&mut v, nonce, "nonce")?;
-    v.extend_from_slice(machine_id.as_bytes());
-    v.extend_from_slice(&Sha256::digest(canonical_items));
-    v.extend_from_slice(&from.to_be_bytes());
-    v.extend_from_slice(&to.to_be_bytes());
-    Ok(v)
 }
 
 /// A batch epoch: exactly 16 lowercase hex characters.

@@ -32,17 +32,15 @@
 //!   re-reads from the same position. A transport that says
 //!   [`Transport::start_at_end`] starts a target with no cursor file at the
 //!   current end of the log instead of at the oldest line.
-//! - A `hub` target sends only activity from while it is configured: its
-//!   worker writes `state/forward-<name>.hub` (a marker) with its first
-//!   cursor, and resumes only a cursor that has its marker. A `hub` target
-//!   that starts without the marker (new, or retyped from another type now
-//!   or while the daemon was stopped) has its old cursor deleted and starts
-//!   at the end of the log; a cursor whose delete failed is still ignored.
-//!   When the target is removed (a reload, or an edit while the daemon was
-//!   stopped, seen at the next start) its cursor and marker are deleted, so
-//!   adding it again starts at the end of the log. Known limit: removed and
-//!   added again while the daemon was stopped, it keeps the old cursor and
-//!   marker and goes on where it was.
+//! - A `hub` target has its own worker ([`crate::activity_worker`]), with
+//!   no [`Transport`] and no `.cursor`: it keeps `state/forward-<name>.hubstate`
+//!   and sends only activity from while it is configured. With no such file
+//!   (a new target, or one retyped from another type now or while the daemon
+//!   was stopped) it starts at the end of the log. When the target is removed
+//!   or gets another type (a reload, or an edit while the daemon was stopped,
+//!   seen at the next start) the file is deleted, so adding it again starts
+//!   at the end of the log. Known limit: removed and added again while the
+//!   daemon was stopped, it goes on where it was.
 //! - Records are lost only when retention deleted the month file holding
 //!   the cursor's next `seq`: the worker goes on at the oldest line left
 //!   and records `backlog_dropped` with `from_seq`/`to_seq`.
@@ -192,16 +190,8 @@ pub fn transport_for(
             path.clone(),
             saiife_audit::chain::host_id().unwrap_or_else(|| "unknown".into()),
         ))),
-        ForwardCfg::Hub { .. } => {
-            let daemon = ctx.upgrade().ok_or("the daemon is stopping")?;
-            let host: Weak<dyn Host> = ctx.clone();
-            Ok(Box::new(crate::activity::HubTransport::new(
-                Arc::clone(&daemon.activity),
-                host,
-                name.to_string(),
-                Arc::new(SystemClock::default()),
-            )))
-        }
+        // [`Forwarders::apply`] starts its own worker for it.
+        ForwardCfg::Hub { .. } => Err(format!("hub target {name} has no transport")),
         ForwardCfg::Https {
             url,
             auth_secret,
@@ -347,21 +337,32 @@ pub fn cursor_path(state_dir: &Path, name: &str) -> PathBuf {
         .join(format!("forward-{name}.cursor"))
 }
 
-/// `<state>/state/forward-<name>.hub`: written beside the cursor of a
-/// `hub` target, so its cursor is deleted once the target is gone, even
-/// when that happened while the daemon was stopped.
-pub fn hub_marker_path(state_dir: &Path, name: &str) -> PathBuf {
+/// `<state>/state/forward-<name>.hubstate`: what a `hub` target keeps
+/// ([`crate::activity_worker`]).
+pub fn hub_state_path(state_dir: &Path, name: &str) -> PathBuf {
+    state_dir
+        .join("state")
+        .join(format!("forward-{name}.hubstate"))
+}
+
+/// `<state>/state/forward-<name>.hub`: an earlier version wrote this empty
+/// file beside the cursor of a `hub` target. Only ever deleted now.
+fn hub_marker_path(state_dir: &Path, name: &str) -> PathBuf {
     state_dir.join("state").join(format!("forward-{name}.hub"))
 }
 
-/// The names of the `forward-<name>.hub` markers in `<state>/state`.
-fn hub_marked(state_dir: &Path) -> Vec<String> {
+/// The names with a `forward-<name>.hubstate` (or an earlier version's
+/// `.hub` marker) in `<state>/state`.
+fn hub_names(state_dir: &Path) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(state_dir.join("state")) else {
         return Vec::new();
     };
     rd.filter_map(|e| {
         let n = e.ok()?.file_name().into_string().ok()?;
-        let name = n.strip_prefix("forward-")?.strip_suffix(".hub")?;
+        let n = n.strip_prefix("forward-")?;
+        let name = n
+            .strip_suffix(".hubstate")
+            .or_else(|| n.strip_suffix(".hub"))?;
         (!name.is_empty()).then(|| name.to_string())
     })
     .collect()
@@ -425,15 +426,20 @@ pub fn read_cursor(path: &Path) -> Result<Option<Cursor>, String> {
 /// same target (one stopping, one starting) never share one.
 static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Write the cursor: a 0600 temp file, fsync, rename, fsync of the dir
-/// (created 0700 when missing). A cursor without a hash is refused.
+/// Write the cursor ([`write_private`]). One without a hash is refused.
 pub fn write_cursor(path: &Path, c: &Cursor) -> io::Result<()> {
     let Some(hash) = &c.hash else {
         return Err(io::Error::other("a cursor needs the hash of its line"));
     };
+    write_private(path, format!("{} {hash}\n", c.seq).as_bytes())
+}
+
+/// Replace the file at `path`: a 0600 temp file, fsync, rename, fsync of
+/// the dir (created 0700 when missing).
+pub(crate) fn write_private(path: &Path, body: &[u8]) -> io::Result<()> {
     let dir = path
         .parent()
-        .ok_or_else(|| io::Error::other("cursor path has no directory"))?;
+        .ok_or_else(|| io::Error::other("the path has no directory"))?;
     crate::fsx::create_private_dirs(dir)?;
     let name = path
         .file_name()
@@ -441,10 +447,9 @@ pub fn write_cursor(path: &Path, c: &Cursor) -> io::Result<()> {
         .unwrap_or_default();
     let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
-    let body = format!("{} {hash}\n", c.seq);
     let staged = (|| {
         let mut f = crate::fsx::new_private_file(&tmp)?;
-        f.write_all(body.as_bytes())?;
+        f.write_all(body)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
     })();
@@ -457,23 +462,23 @@ pub fn write_cursor(path: &Path, c: &Cursor) -> io::Result<()> {
 
 /// A place in the log: a month file and a byte offset at a line start.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Pos {
-    file: PathBuf,
-    offset: u64,
+pub(crate) struct Pos {
+    pub(crate) file: PathBuf,
+    pub(crate) offset: u64,
 }
 
 /// What [`read_batch`] read.
 #[derive(Debug)]
-struct Batch {
-    lines: Vec<Bytes>,
+pub(crate) struct Batch {
+    pub(crate) lines: Vec<Bytes>,
     /// The last line in the batch that has a `seq`.
     last: Option<Cursor>,
     /// Where the next batch starts.
-    next: Pos,
+    pub(crate) next: Pos,
 }
 
 #[derive(Debug)]
-enum ReadErr {
+pub(crate) enum ReadErr {
     /// The file at the position is gone or was replaced (retention): find
     /// the place again from the cursor.
     Gone,
@@ -495,12 +500,12 @@ fn blank(line: &[u8]) -> bool {
 }
 
 /// The SHA-256 (hex) a cursor keeps of its line.
-fn line_hash(line: &[u8]) -> String {
+pub(crate) fn line_hash(line: &[u8]) -> String {
     saiife_audit::chain::sha256_hex(line)
 }
 
 /// Where to go on, and the `(from_seq, to_seq)` retention took if any.
-type Located = (Pos, Option<(u64, u64)>);
+pub(crate) type Located = (Pos, Option<(u64, u64)>);
 
 /// Where to go on after `cursor`, reading the log line by line (oldest
 /// file first, never a whole file in memory):
@@ -516,7 +521,7 @@ type Located = (Pos, Option<(u64, u64)>);
 ///   recorded.
 ///
 /// `None`: no month file yet.
-fn locate(dir: &Path, cursor: Option<&Cursor>) -> Result<Option<Located>, String> {
+pub(crate) fn locate(dir: &Path, cursor: Option<&Cursor>) -> Result<Option<Located>, String> {
     let files = store::month_files(dir)?;
     let Some(oldest) = files.first() else {
         return Ok(None);
@@ -583,7 +588,7 @@ fn locate(dir: &Path, cursor: Option<&Cursor>) -> Result<Option<Located>, String
 /// too). Same file order and completeness as [`read_batch`]: in the newest
 /// file a line without its `\n` is not complete. `None`: no complete
 /// non-blank line yet (nothing to skip).
-fn locate_end(dir: &Path) -> Result<Option<(Option<Cursor>, Pos)>, String> {
+pub(crate) fn locate_end(dir: &Path) -> Result<Option<(Option<Cursor>, Pos)>, String> {
     let files = store::month_files(dir)?;
     let mut end: Option<Pos> = None;
     let mut last: Option<(u64, Vec<u8>)> = None;
@@ -644,7 +649,12 @@ fn next_file(dir: &Path, file: &Path) -> Result<Option<PathBuf>, ReadErr> {
 /// left for later; in a complete file such an unterminated tail (a crash
 /// mid-line) is sent as its last line and the reader moves on, so it never
 /// waits on a line that will not be finished.
-fn read_batch(dir: &Path, pos: &Pos, max_n: usize, max_bytes: usize) -> Result<Batch, ReadErr> {
+pub(crate) fn read_batch(
+    dir: &Path,
+    pos: &Pos,
+    max_n: usize,
+    max_bytes: usize,
+) -> Result<Batch, ReadErr> {
     let mut lines: Vec<Bytes> = Vec::new();
     let mut bytes = 0usize;
     let mut last_idx: Option<(usize, u64)> = None;
@@ -728,7 +738,9 @@ fn read_batch(dir: &Path, pos: &Pos, max_n: usize, max_bytes: usize) -> Result<B
     })
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| format!("forwarder task failed: {e}"))
@@ -743,7 +755,7 @@ struct Outage {
 }
 
 /// Resolves once the worker is asked to stop (or its stopper is gone).
-async fn stopped(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|v| *v).await;
 }
 
@@ -762,51 +774,38 @@ pub struct CursorGuard {
 
 impl CursorGuard {
     /// Start a new generation (the previous worker's writes are void).
-    fn next_gen(&self) -> u64 {
+    pub(crate) fn next_gen(&self) -> u64 {
         let _g = lock(&self.lock);
         self.gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
     }
 
-    /// Write `c` if `gen` is still current; `Ok(false)` when skipped. With
-    /// a `marker`, that file is made first when missing (a cursor of a
-    /// `hub` target never exists without its marker).
-    fn write(&self, gen: u64, path: &Path, c: &Cursor, marker: Option<&Path>) -> io::Result<bool> {
+    /// Run `write` if `gen` is still current; `Ok(false)` when skipped.
+    pub(crate) fn write_with(
+        &self,
+        gen: u64,
+        write: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
         let _g = lock(&self.lock);
         if self.gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Ok(false);
         }
-        if let Some(m) = marker {
-            if !m.exists() {
-                if let Some(dir) = m.parent() {
-                    crate::fsx::create_private_dirs(dir)?;
-                }
-                match crate::fsx::new_private_file(m) {
-                    Ok(f) => f.sync_all()?,
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        write_cursor(path, c).map(|()| true)
+        write().map(|()| true)
     }
 
-    /// Delete the cursor and the marker (after [`Self::next_gen`], so no
-    /// stopped worker writes them again).
-    fn forget(&self, path: &Path, marker: &Path) {
-        let _g = lock(&self.lock);
-        remove_if_there(path);
-        remove_if_there(marker);
+    /// Write `c` if `gen` is still current; `Ok(false)` when skipped.
+    fn write(&self, gen: u64, path: &Path, c: &Cursor) -> io::Result<bool> {
+        self.write_with(gen, || write_cursor(path, c))
     }
 
-    /// The cursor at `path`. With a `marker` (a `hub` target) that is
-    /// missing, `None`: no hub worker wrote that cursor, so it is never
-    /// resumed, even when [`Self::forget`] could not delete it.
-    fn read(&self, path: &Path, marker: Option<&Path>) -> Result<Option<Cursor>, String> {
+    /// Run `read` while no write is under way.
+    pub(crate) fn read_with<T>(&self, read: impl FnOnce() -> T) -> T {
         let _g = lock(&self.lock);
-        if marker.is_some_and(|m| !m.exists()) {
-            return Ok(None);
-        }
-        read_cursor(path)
+        read()
+    }
+
+    /// The cursor at `path`.
+    fn read(&self, path: &Path) -> Result<Option<Cursor>, String> {
+        self.read_with(|| read_cursor(path))
     }
 }
 
@@ -817,8 +816,6 @@ struct Worker {
     transport: Box<dyn Transport>,
     audit_dir: PathBuf,
     cursor_path: PathBuf,
-    /// [`hub_marker_path`] for a `hub` target.
-    marker: Option<PathBuf>,
     host: Weak<dyn Host>,
     clock: Arc<dyn Clock>,
     send_timeout: Duration,
@@ -861,9 +858,8 @@ impl Worker {
     /// Never cancelled half-way: a stop is honoured only between steps.
     async fn save_cursor(&self, c: Cursor) {
         let p = self.cursor_path.clone();
-        let m = self.marker.clone();
         let (guard, gen) = (Arc::clone(&self.guard), self.gen);
-        match blocking(move || guard.write(gen, &p, &c, m.as_deref())).await {
+        match blocking(move || guard.write(gen, &p, &c)).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => eprintln!(
                 "saiife: warning: forward {}: cannot write the cursor: {e}",
@@ -902,10 +898,9 @@ impl Worker {
 
     async fn run(mut self) {
         let p = self.cursor_path.clone();
-        let m = self.marker.clone();
         let guard = Arc::clone(&self.guard);
         let start_at_end = self.transport.start_at_end();
-        let mut cursor = match blocking(move || guard.read(&p, m.as_deref())).await {
+        let mut cursor = match blocking(move || guard.read(&p)).await {
             Ok(Ok(c)) => c,
             Ok(Err(e)) | Err(e) if start_at_end => {
                 // No history to a target that must not get any.
@@ -1115,6 +1110,8 @@ pub struct Setup {
     pub clock: Arc<dyn Clock>,
     pub host: Weak<dyn Host>,
     pub make: MakeTransport,
+    /// Where a `hub` target puts its batches for the hub link.
+    pub activity: Arc<crate::activity::Outbox>,
     /// [`BATCH_TIMEOUT`] (tests use less).
     pub send_timeout: Duration,
 }
@@ -1175,12 +1172,11 @@ impl Forwarders {
     /// Make the running workers match `targets` (start and reload): a
     /// target that is gone or changed is stopped, and waited for, before a
     /// new or changed one starts from its cursor. A changed target keeps
-    /// its cursor, except that a `hub` target with no marker starts with no
-    /// cursor: one that was another type (retyped now, or while the daemon
-    /// was stopped) never resumes that type's cursor, so it starts at the
-    /// end. A `hub` target that is gone loses its cursor and marker, and so
-    /// does every marked name that is not a configured `hub` target
-    /// (removed while the daemon was stopped). Does nothing before
+    /// its cursor, except that a target that becomes `hub` (now, or while
+    /// the daemon was stopped) loses the other type's: a `hub` target goes
+    /// on only from its own state file and else starts at the end of the
+    /// log. A name that is no `hub` target any more (now, or since the
+    /// daemon was stopped) loses its state file. Does nothing before
     /// [`Self::configure`].
     pub async fn apply(&self, targets: &BTreeMap<String, ForwardCfg>) {
         let gone: Vec<(String, Running)> = {
@@ -1197,9 +1193,9 @@ impl Forwarders {
         };
         let names: Vec<String> = gone.iter().map(|(n, _)| n.clone()).collect();
         let is_hub = |c: &ForwardCfg| matches!(c, ForwardCfg::Hub { .. });
-        let mut forget: std::collections::BTreeSet<String> = gone
+        let mut left: std::collections::BTreeSet<String> = gone
             .iter()
-            .filter(|(n, r)| is_hub(&r.cfg) && !targets.contains_key(n))
+            .filter(|(_, r)| is_hub(&r.cfg))
             .map(|(n, _)| n.clone())
             .collect();
         stop_tasks(gone.into_iter().filter_map(|(_, r)| r.task).collect()).await;
@@ -1218,48 +1214,53 @@ impl Forwarders {
         let Some(setup) = setup.as_ref() else {
             return;
         };
-        // Start-at-end must not resume after an off: a later on starts at
-        // the end. A running (unchanged) target is never touched.
-        forget.extend(
-            hub_marked(&setup.state_dir)
-                .into_iter()
-                .filter(|n| !running.contains_key(n) && !targets.get(n).is_some_and(is_hub)),
-        );
-        // A `hub` target about to start (a changed one is stopped by now)
-        // resumes only a cursor that a hub worker wrote, i.e. one with its
-        // marker. If the delete fails, the worker still ignores the cursor
-        // (see `CursorGuard::read`).
-        forget.extend(
-            targets
-                .iter()
-                .filter(|(n, c)| {
-                    is_hub(c)
-                        && !running.contains_key(*n)
-                        && !hub_marker_path(&setup.state_dir, n).exists()
-                })
-                .map(|(n, _)| n.clone()),
-        );
-        for n in &forget {
-            let (p, m) = (
-                cursor_path(&setup.state_dir, n),
-                hub_marker_path(&setup.state_dir, n),
-            );
-            match guards.get(n) {
-                Some(guard) => guard.forget(&p, &m),
-                None => {
-                    remove_if_there(&p);
-                    remove_if_there(&m);
-                }
+        // A running (unchanged) target is never touched, and every stopped
+        // worker's writes are void by now.
+        let dir = &setup.state_dir;
+        left.extend(hub_names(dir));
+        for n in left {
+            if !running.contains_key(&n) && !targets.get(&n).is_some_and(is_hub) {
+                remove_if_there(&cursor_path(dir, &n));
+                remove_if_there(&hub_marker_path(dir, &n));
+                // Last: it is what names the target as one to clean up.
+                remove_if_there(&hub_state_path(dir, &n));
+            }
+        }
+        // A `hub` worker reads neither of these, whoever wrote them.
+        for (n, _) in targets.iter().filter(|(_, c)| is_hub(c)) {
+            if !running.contains_key(n) {
+                remove_if_there(&cursor_path(dir, n));
+                remove_if_there(&hub_marker_path(dir, n));
             }
         }
         for (name, cfg) in targets {
             if running.contains_key(name) {
                 continue;
             }
+            let (stop_tx, stop) = watch::channel(false);
+            let guard = Arc::clone(guards.entry(name.clone()).or_default());
+            if is_hub(cfg) {
+                let w = crate::activity_worker::HubWorker::new(
+                    name.clone(),
+                    setup,
+                    guard.next_gen(),
+                    guard,
+                    stop,
+                );
+                running.insert(
+                    name.clone(),
+                    Running {
+                        cfg: cfg.clone(),
+                        task: Some(Task {
+                            stop: stop_tx,
+                            join: tokio::spawn(w.run()),
+                        }),
+                    },
+                );
+                continue;
+            }
             let task = match (setup.make)(name, cfg) {
                 Ok(transport) => {
-                    let (stop_tx, stop) = watch::channel(false);
-                    let guard = Arc::clone(guards.entry(name.clone()).or_default());
                     let w = Worker {
                         name: name.clone(),
                         gen: guard.next_gen(),
@@ -1267,7 +1268,6 @@ impl Forwarders {
                         transport,
                         audit_dir: setup.audit_dir.clone(),
                         cursor_path: cursor_path(&setup.state_dir, name),
-                        marker: is_hub(cfg).then(|| hub_marker_path(&setup.state_dir, name)),
                         host: setup.host.clone(),
                         clock: Arc::clone(&setup.clock),
                         send_timeout: setup.send_timeout,
@@ -1506,6 +1506,7 @@ mod tests {
         writer: Option<WriterHandle>,
         records: Mutex<Vec<Record>>,
         notes: Mutex<Vec<String>>,
+        owner: Mutex<Option<crate::workspace::ActivityOwner>>,
     }
 
     impl Host for TestHost {
@@ -1529,7 +1530,7 @@ mod tests {
         }
 
         fn activity_owner(&self) -> Option<crate::workspace::ActivityOwner> {
-            None
+            lock(&self.owner).clone()
         }
     }
 
@@ -1577,6 +1578,7 @@ mod tests {
         host: Arc<TestHost>,
         clock: Arc<FakeClock>,
         appended: watch::Receiver<u64>,
+        activity: Arc<crate::activity::Outbox>,
     }
 
     impl H {
@@ -1609,11 +1611,13 @@ mod tests {
                     writer: Some(w.clone()),
                     records: Mutex::default(),
                     notes: Mutex::default(),
+                    owner: Mutex::default(),
                 }),
                 writer: Some(w),
                 join: Some(join),
                 clock: Arc::default(),
                 appended,
+                activity: Arc::default(),
             }
         }
 
@@ -1635,9 +1639,11 @@ mod tests {
                     writer: None,
                     records: Mutex::default(),
                     notes: Mutex::default(),
+                    owner: Mutex::default(),
                 }),
                 clock: Arc::default(),
                 appended,
+                activity: Arc::default(),
             }
         }
 
@@ -1655,6 +1661,7 @@ mod tests {
                 clock: self.clock.clone(),
                 host: Arc::downgrade(&host),
                 make,
+                activity: Arc::clone(&self.activity),
                 send_timeout,
             });
             f
@@ -1703,6 +1710,7 @@ mod tests {
                 writer: None,
                 records: Mutex::default(),
                 notes: Mutex::default(),
+                owner: Mutex::default(),
             });
             // Not joined: a spawned append still holding a writer handle
             // would never run while this thread waits (a failed test
@@ -2145,29 +2153,14 @@ mod tests {
         let p = cursor_path(d.path(), "a");
         let g = CursorGuard::default();
         let old = g.next_gen();
-        assert!(g.write(old, &p, &hashed("x", 1), None).unwrap());
+        assert!(g.write(old, &p, &hashed("x", 1)).unwrap());
         // The replacement starts: the old worker's late write is void.
         let new = g.next_gen();
-        assert_eq!(g.read(&p, None).unwrap(), Some(hashed("x", 1)));
-        assert!(!g.write(old, &p, &hashed("x", 9), None).unwrap());
-        assert_eq!(g.read(&p, None).unwrap(), Some(hashed("x", 1)));
-        assert!(g.write(new, &p, &hashed("x", 2), None).unwrap());
-        assert_eq!(g.read(&p, None).unwrap(), Some(hashed("x", 2)));
-    }
-
-    #[test]
-    fn a_hub_cursor_is_read_only_with_its_marker() {
-        // The cursor a failed delete left behind is still never resumed.
-        let d = tempfile::tempdir().unwrap();
-        let (p, m) = (cursor_path(d.path(), "a"), hub_marker_path(d.path(), "a"));
-        write_cursor(&p, &hashed("x", 1)).unwrap();
-        let g = CursorGuard::default();
-        assert_eq!(g.read(&p, Some(&m)).unwrap(), None);
-        assert_eq!(g.read(&p, None).unwrap(), Some(hashed("x", 1)));
-        let gen = g.next_gen();
-        assert!(g.write(gen, &p, &hashed("x", 2), Some(&m)).unwrap());
-        assert!(m.exists());
-        assert_eq!(g.read(&p, Some(&m)).unwrap(), Some(hashed("x", 2)));
+        assert_eq!(g.read(&p).unwrap(), Some(hashed("x", 1)));
+        assert!(!g.write(old, &p, &hashed("x", 9)).unwrap());
+        assert_eq!(g.read(&p).unwrap(), Some(hashed("x", 1)));
+        assert!(g.write(new, &p, &hashed("x", 2)).unwrap());
+        assert_eq!(g.read(&p).unwrap(), Some(hashed("x", 2)));
     }
 
     #[test]
@@ -2412,6 +2405,11 @@ mod tests {
         for cfg in &cfgs {
             assert!(transport_for("a", cfg, &Weak::new()).is_ok(), "{cfg:?}");
         }
+        // A hub target has a worker of its own, never a generic transport.
+        let hub = ForwardCfg::Hub {
+            level: Default::default(),
+        };
+        assert!(transport_for("a", &hub, &Weak::new()).is_err());
     }
 
     #[test]
@@ -2658,58 +2656,140 @@ mod tests {
         .collect()
     }
 
+    /// A line that is an event of its own and goes at once: an approval
+    /// whose id is its `seq`.
+    fn event_line(seq: u64) -> String {
+        format!(
+            "{{\"v\":2,\"seq\":{seq},\"ts\":\"2025-12-09T11:34:56.789Z\",\"uid\":1,\
+             \"agent\":\"claude\",\"project\":\"/p\",\"tool\":\"approval\",\"input\":\"x\",\
+             \"decision\":\"ask\",\"kind\":\"approval\",\"action\":\"created\",\
+             \"type\":\"command\",\"id\":{seq},\"saiife\":\"t\"}}\n"
+        )
+    }
+
+    /// [`H::bare`] with an activity owner and a log of `event_line`s.
+    fn hub_bare(seqs: std::ops::RangeInclusive<u64>) -> H {
+        let h = H::bare();
+        *lock(&h.host.owner) = Some(crate::workspace::ActivityOwner {
+            v: 2,
+            user: "alice".into(),
+            uid: 1000,
+            sid: None,
+            since: 0,
+            claim: "0123456789abcdef0123456789abcdef".into(),
+        });
+        let f = h.audit.join("2000-01.jsonl");
+        std::fs::write(f, seqs.map(event_line).collect::<String>()).unwrap();
+        h
+    }
+
     fn append_line(h: &H, seq: u64) {
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(h.audit.join("2000-01.jsonl"))
             .unwrap();
-        f.write_all(line(seq).as_bytes()).unwrap();
+        f.write_all(event_line(seq).as_bytes()).unwrap();
+    }
+
+    /// The `seq` a hub target's state file is at, once it is there.
+    fn hub_cursor(h: &H, name: &str) -> Option<u64> {
+        let b = std::fs::read(hub_state_path(&h.state, name)).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        v["cursor"]["seq"].as_u64()
+    }
+
+    /// Answers the next batch `events_ok`; the approval ids it has.
+    async fn hub_batch(h: &H) -> Vec<u64> {
+        until("a batch", || h.activity.pending().is_some()).await;
+        let p = h.activity.pending().unwrap();
+        let ok = crate::activity::Answer::Ok {
+            epoch: p.epoch.clone(),
+            n: p.n,
+        };
+        assert!(h.activity.answer(p.id, ok, p.owner.as_ref().unwrap()));
+        let items = p.items.as_array().unwrap();
+        items
+            .iter()
+            .map(|i| i["attrs"]["request"].as_u64().unwrap())
+            .collect()
+    }
+
+    /// The `forward-*` files in the state dir.
+    fn state_files(h: &H) -> Vec<String> {
+        let Ok(rd) = std::fs::read_dir(h.state.join("state")) else {
+            return Vec::new();
+        };
+        let mut v: Vec<String> = rd
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// No transport is ever asked for.
+    fn no_transport() -> MakeTransport {
+        Arc::new(|name, _| panic!("a transport for {name}"))
     }
 
     #[tokio::test]
     async fn a_hub_target_turned_off_and_on_starts_fresh() {
-        let h = H::bare();
-        month(&h, "2000-01.jsonl", 1..=3);
-        let t = MemoryTransport::new((500, 1 << 20));
-        let fw = h.forwarders(make_with(EndTransport(t.clone())));
+        let h = hub_bare(1..=3);
+        let fw = h.forwarders(no_transport());
         fw.apply(&hub("a")).await;
-        until("cursor at the end", || h.cursor("a") == Some(3)).await;
-        assert!(hub_marker_path(&h.state, "a").exists());
-        // Off: the cursor and marker go.
+        until("cursor at the end", || hub_cursor(&h, "a") == Some(3)).await;
+        assert_eq!(state_files(&h), ["forward-a.hubstate"]);
+        // Off: the state goes.
         fw.apply(&BTreeMap::new()).await;
-        assert!(!cursor_path(&h.state, "a").exists());
-        assert!(!hub_marker_path(&h.state, "a").exists());
+        assert!(state_files(&h).is_empty());
         for seq in 4..=6 {
             append_line(&h, seq);
         }
         // On again: what was logged while off is never sent.
         fw.apply(&hub("a")).await;
-        until("cursor at the new end", || h.cursor("a") == Some(6)).await;
+        until("cursor at the new end", || hub_cursor(&h, "a") == Some(6)).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(t.got().is_empty(), "{:?}", seqs(&t.got()));
+        assert_eq!(h.activity.pending(), None);
         append_line(&h, 7);
-        until("line 7 forwarded", || !t.got().is_empty()).await;
-        assert_eq!(seqs(&t.got()), [7]);
+        assert_eq!(hub_batch(&h).await, [7]);
         fw.stop_all().await;
+    }
+
+    /// Removed with a batch that waits: nothing stays, in the outbox or on
+    /// disk, and the next start does not bring it back.
+    #[tokio::test]
+    async fn a_removed_target_leaves_no_state() {
+        let h = hub_bare(1..=3);
+        let fw = h.forwarders(no_transport());
+        fw.apply(&hub("a")).await;
+        until("cursor at the end", || hub_cursor(&h, "a") == Some(3)).await;
+        append_line(&h, 4);
+        until("a batch", || h.activity.pending().is_some()).await;
+        let old = h.activity.pending().unwrap();
+        let s = std::fs::read_to_string(hub_state_path(&h.state, "a")).unwrap();
+        assert!(s.contains(&old.epoch));
+        fw.apply(&BTreeMap::new()).await;
+        assert_eq!(h.activity.pending(), None);
+        assert!(state_files(&h).is_empty());
+        // The same when it gets another type.
+        fw.apply(&hub("a")).await;
+        until("cursor at the end", || hub_cursor(&h, "a") == Some(4)).await;
+        let t = MemoryTransport::new((500, 1 << 20));
+        let fw2 = h.forwarders(make_with(t.clone()));
+        fw.stop_all().await;
+        assert_eq!(state_files(&h), ["forward-a.hubstate"]);
+        fw2.apply(&one("a")).await;
+        assert!(!hub_state_path(&h.state, "a").exists());
+        until("the whole log", || t.got().len() == 4).await;
+        fw2.stop_all().await;
+        assert_eq!(state_files(&h), ["forward-a.cursor"]);
     }
 
     #[tokio::test]
     async fn an_http_target_turned_hub_starts_at_the_end() {
-        let h = H::bare();
-        month(&h, "2000-01.jsonl", 1..=1);
+        let h = hub_bare(1..=1);
         // A non-hub target that confirms line 1, then fails every send.
         let flaky = FlakyTransport::new(0);
-        let t = MemoryTransport::new((500, 1 << 20));
-        let make: MakeTransport = {
-            let (flaky, t) = (flaky.clone(), t.clone());
-            Arc::new(move |_, cfg| {
-                Ok(match cfg {
-                    ForwardCfg::Hub { .. } => Box::new(EndTransport(t.clone())),
-                    _ => Box::new(flaky.clone()) as Box<dyn Transport>,
-                })
-            })
-        };
-        let fw = h.forwarders(make);
+        let fw = h.forwarders(make_with(flaky.clone()));
         fw.apply(&one("a")).await;
         until("cursor at 1", || h.cursor("a") == Some(1)).await;
         flaky.down.store(true, Ordering::SeqCst);
@@ -2721,84 +2801,79 @@ mod tests {
         })
         .await;
         assert_eq!(h.cursor("a"), Some(1));
-        assert!(!hub_marker_path(&h.state, "a").exists());
         // Retyped to hub: lines 2..=3 are history and never sent.
         fw.apply(&hub("a")).await;
-        until("cursor at the end", || h.cursor("a") == Some(3)).await;
+        until("cursor at the end", || hub_cursor(&h, "a") == Some(3)).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(t.got().is_empty(), "{:?}", seqs(&t.got()));
-        assert!(hub_marker_path(&h.state, "a").exists());
+        assert_eq!(h.activity.pending(), None);
+        assert_eq!(state_files(&h), ["forward-a.hubstate"]);
         append_line(&h, 4);
-        until("line 4 forwarded", || !t.got().is_empty()).await;
-        assert_eq!(seqs(&t.got()), [4]);
+        assert_eq!(hub_batch(&h).await, [4]);
         fw.stop_all().await;
     }
 
+    /// A cursor (of another type, or of an earlier version with its marker)
+    /// is nothing a hub target goes on from.
     #[tokio::test]
-    async fn a_cursor_without_marker_is_dropped_for_a_hub_target() {
-        let h = H::bare();
-        month(&h, "2000-01.jsonl", 1..=3);
-        // Left by a non-hub target retyped to hub while the daemon was
-        // stopped: a cursor and no marker.
-        write_cursor(&cursor_path(&h.state, "a"), &at(1)).unwrap();
-        let t = MemoryTransport::new((500, 1 << 20));
-        let fw = h.forwarders(make_with(EndTransport(t.clone())));
+    async fn a_cursor_without_hub_state_is_dropped_for_a_hub_target() {
+        for marker in [false, true] {
+            let h = hub_bare(1..=3);
+            write_cursor(&cursor_path(&h.state, "a"), &at(1)).unwrap();
+            if marker {
+                std::fs::write(hub_marker_path(&h.state, "a"), "").unwrap();
+            }
+            let fw = h.forwarders(no_transport());
+            fw.apply(&hub("a")).await;
+            until("cursor at the end", || hub_cursor(&h, "a") == Some(3)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(h.activity.pending(), None);
+            assert_eq!(state_files(&h), ["forward-a.hubstate"]);
+            append_line(&h, 4);
+            assert_eq!(hub_batch(&h).await, [4]);
+            fw.stop_all().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hub_target_resumes_from_its_state() {
+        let h = hub_bare(1..=1);
+        let fw = h.forwarders(no_transport());
         fw.apply(&hub("a")).await;
-        until("cursor at the end", || h.cursor("a") == Some(3)).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(t.got().is_empty(), "{:?}", seqs(&t.got()));
-        assert!(hub_marker_path(&h.state, "a").exists());
-        append_line(&h, 4);
-        until("line 4 forwarded", || !t.got().is_empty()).await;
-        assert_eq!(seqs(&t.got()), [4]);
+        until("cursor at the end", || hub_cursor(&h, "a") == Some(1)).await;
         fw.stop_all().await;
-    }
-
-    #[tokio::test]
-    async fn a_marked_hub_cursor_still_resumes() {
-        let h = H::bare();
-        month(&h, "2000-01.jsonl", 1..=3);
-        let (p, m) = (cursor_path(&h.state, "a"), hub_marker_path(&h.state, "a"));
-        write_cursor(&p, &at(1)).unwrap();
-        std::fs::write(&m, "").unwrap();
-        let t = MemoryTransport::new((500, 1 << 20));
-        let fw = h.forwarders(make_with(EndTransport(t.clone())));
+        append_line(&h, 2);
+        append_line(&h, 3);
+        let fw = h.forwarders(no_transport());
         fw.apply(&hub("a")).await;
-        until("forwarded", || t.got().len() == 2).await;
-        assert_eq!(seqs(&t.got()), [2, 3]);
-        until("cursor", || h.cursor("a") == Some(3)).await;
-        assert!(m.exists());
+        assert_eq!(hub_batch(&h).await, [2, 3]);
+        until("cursor", || hub_cursor(&h, "a") == Some(3)).await;
         fw.stop_all().await;
     }
 
     #[tokio::test]
-    async fn a_marked_cursor_without_its_hub_target_is_deleted() {
-        let h = H::bare();
-        month(&h, "2000-01.jsonl", 1..=3);
-        // Left by a hub target removed while the daemon was stopped.
-        let (p, m) = (cursor_path(&h.state, "a"), hub_marker_path(&h.state, "a"));
-        write_cursor(&p, &at(3)).unwrap();
-        std::fs::write(&m, "").unwrap();
-        // An unmarked cursor (another type of target) stays.
-        let other = cursor_path(&h.state, "b");
-        write_cursor(&other, &at(2)).unwrap();
-        let t = MemoryTransport::new((500, 1 << 20));
-        let fw = h.forwarders(make_with(t));
+    async fn hub_state_without_its_target_is_deleted() {
+        let h = hub_bare(1..=3);
+        // Left by hub targets removed while the daemon was stopped, one of
+        // them by an earlier version.
+        std::fs::create_dir_all(h.state.join("state")).unwrap();
+        std::fs::write(hub_state_path(&h.state, "a"), "{}").unwrap();
+        write_cursor(&cursor_path(&h.state, "c"), &at(3)).unwrap();
+        std::fs::write(hub_marker_path(&h.state, "c"), "").unwrap();
+        // Another type's cursor stays.
+        write_cursor(&cursor_path(&h.state, "b"), &at(2)).unwrap();
+        let fw = h.forwarders(no_transport());
         fw.apply(&BTreeMap::new()).await;
-        assert!(!p.exists());
-        assert!(!m.exists());
-        assert!(other.exists());
-        // Still a configured hub target: both stay.
-        write_cursor(&p, &at(3)).unwrap();
-        std::fs::write(&m, "").unwrap();
-        let fw2 = h.forwarders(make_with(EndTransport(MemoryTransport::new((
-            500,
-            1 << 20,
-        )))));
-        fw2.apply(&hub("a")).await;
-        assert!(p.exists());
-        assert!(m.exists());
+        assert_eq!(state_files(&h), ["forward-b.cursor"]);
+        // Still a configured hub target: its state stays, also when the
+        // same config is applied again.
+        fw.apply(&hub("a")).await;
+        until("cursor at the end", || hub_cursor(&h, "a") == Some(3)).await;
+        fw.apply(&hub("a")).await;
+        assert_eq!(hub_cursor(&h, "a"), Some(3));
         fw.stop_all().await;
-        fw2.stop_all().await;
+        let fw = h.forwarders(no_transport());
+        fw.apply(&hub("a")).await;
+        assert_eq!(hub_cursor(&h, "a"), Some(3));
+        fw.stop_all().await;
     }
 }

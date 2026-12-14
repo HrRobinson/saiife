@@ -281,7 +281,8 @@ pub const OP_WORKSPACE_WAKE: &str = "workspace.wake";
 /// `events` (plan T-R1; null for a peer who owns no active paired device)
 /// is the pending activity batch, `{id: u64, msg:
 /// string}` with `msg` the whole `events` text to send (signed with
-/// `EVENTS_DOMAIN` over `events_msg(nonce, machine_id, items, from, to)`),
+/// `EVENTS_DOMAIN_V2` over `events_msg_v2(nonce, machine_id, items, epoch,
+/// n, claim)`),
 /// or null; report the hub's answer with [`OP_WORKSPACE_HUB_EVENTS`].
 /// `rules` (absent or empty when there is nothing to
 /// send) is a list of `{id: u64, msg: string}`, each `msg` a whole `rules_*`
@@ -305,11 +306,12 @@ pub const OP_WORKSPACE_HUB_RELEASED: &str = "workspace.hub.released";
 /// counted.
 pub const OP_WORKSPACE_HUB_CLAIM: &str = "workspace.hub.claim";
 /// link.sock only: the hub answered the outbox's activity batch (plan
-/// T-R1, contract 2026-12-09 section 1.2). `{batch, to}` for `events_ok`
-/// or `{batch, after}` for `events_later` (`batch` = the outbox's
-/// `events.id`; exactly one of `to` and `after`; integers) -> `{}`. Only from a peer who owns an active paired device
-/// (else `forbidden`); an answer for another batch than the pending one is
-/// ignored.
+/// T-R1). `{batch, epoch, n}` for `events_ok` (its `epoch`, 16 lowercase
+/// hex, and `n`, 1..=2^53-1) or `{batch, after}` for `events_later`; `batch`
+/// is the outbox's `events.id`, and `batch`, `n` and `after` are integers.
+/// Exactly one of the two key sets -> `{}`. Only from the activity owner's
+/// link (else `forbidden`); an answer for another batch than the pending
+/// one, or with another `epoch` or `n`, is ignored.
 pub const OP_WORKSPACE_HUB_EVENTS: &str = "workspace.hub.events";
 /// link.sock only: an account-rules message from the hub (`t` one of `saiife_wire::rules::RULES_TYPES`), passed on by link as
 /// is. `{msg: string}` (the whole hub text, at most 768 KiB so the request

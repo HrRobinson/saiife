@@ -20,7 +20,7 @@ use saiife_link::hub::{self, Backoff, HUB_PATH, MAX_SESSIONS};
 use saiife_link::ws::server_side::{accept, AcceptOpts, ServerWs};
 use saiife_link::ws::Message;
 use saiife_link::{Daemon, HubConfig, HubOpts, Rate, MAX_DAEMON_CALLS};
-use saiife_wire::events::{canonical_items, events_msg, EVENTS_DOMAIN};
+use saiife_wire::events::{canonical_items, events_msg_v2, EVENTS_DOMAIN_V2};
 use saiife_wire::frame::{Frame, SignedFrame};
 use saiife_wire::seal::{
     hub_claim_msg, hub_release_msg, BrowserChannel, SealBinding, TestBrowserEnd, HUB_CLAIM_DOMAIN,
@@ -1355,20 +1355,31 @@ fn activity_line(v: Value) -> bytes::Bytes {
     bytes::Bytes::from(serde_json::to_vec(&base).unwrap())
 }
 
-/// Makes a batch the daemon's pending one, as its hub transport does.
+/// The hub's `events_ok` for `p`.
+fn events_ok(p: &Pending) -> Value {
+    json!({"t": "events_ok", "v": 2, "epoch": p.epoch, "n": p.n})
+}
+
+/// Makes a batch the daemon's pending one, as its hub target's worker does;
+/// with no owner, one that another owner's worker left there.
 fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<Answer>) {
     let owner = w.ctx.workspace.activity_owner();
-    let b = build_batch(
-        lines,
-        "hub",
-        saiife_daemon::workspace::now_secs(),
-        owner.as_ref(),
-    )
-    .unwrap();
+    let any = saiife_daemon::workspace::ActivityOwner {
+        v: 2,
+        user: "nobody".into(),
+        uid: me(),
+        sid: None,
+        since: 0,
+        claim: "0123456789abcdef0123456789abcdef".into(),
+    };
+    let built_for = owner.as_ref().unwrap_or(&any);
+    let now = saiife_daemon::workspace::now_secs();
+    let b = build_batch(lines, "hub", now, Some(built_for)).unwrap();
     let p = Pending {
         id: w.ctx.activity.next_id(),
-        from: b.from,
-        to: b.to,
+        epoch: "00112233aabbccdd".into(),
+        n: 42,
+        claim: built_for.claim.clone(),
         canonical: canonical_items(&b.items).unwrap(),
         items: b.items,
         owner,
@@ -1392,27 +1403,28 @@ async fn expect_events(c: &mut Conn, w: &World, p: &Pending) {
     assert_eq!(v["t"], "events", "{v}");
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["from", "items", "sig", "t", "to", "v"]);
+    assert_eq!(keys, ["claim", "epoch", "items", "n", "sig", "t", "v"]);
     assert_eq!(
-        (v["from"].as_u64(), v["to"].as_u64()),
-        (Some(p.from), Some(p.to))
+        (v["epoch"].as_str(), v["n"].as_u64()),
+        (Some(p.epoch.as_str()), Some(p.n))
     );
     let canon = std::str::from_utf8(&p.canonical).unwrap();
     assert!(text.contains(&format!("\"items\":{canon},")), "{text}");
-    let msg = events_msg(&c.nonce, &machine_id(w), &p.canonical, p.from, p.to).unwrap();
+    let mid = machine_id(w);
+    let msg = events_msg_v2(&c.nonce, &mid, &p.canonical, &p.epoch, p.n, &p.claim).unwrap();
     let sig = b64::dec_n::<64>(v["sig"].as_str().unwrap()).unwrap();
     assert!(verify_p256_domain(
         &machine_pub(w),
-        EVENTS_DOMAIN,
+        EVENTS_DOMAIN_V2,
         &msg,
         &sig
     ));
 }
 
 /// The outbox's batch goes once per connection, again on a new connection
-/// signed over its nonce, and the hub's `events_ok` with the batch's `to`
-/// reaches the daemon as `workspace.hub.events {batch, to}`; another `to`
-/// or a malformed answer does not.
+/// signed over its nonce, and the hub's `events_ok` with the batch's epoch
+/// and `n` reaches the daemon as `workspace.hub.events {batch, epoch, n}`;
+/// another number or a malformed answer does not.
 #[tokio::test]
 async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     let w = world().await;
@@ -1434,7 +1446,6 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
             activity_line(json!({"seq": 9, "kind": "lockdown", "action": "on"})),
         ],
     );
-    assert_eq!((p.from, p.to), (7, 9));
     assert_eq!(p.items[0]["kind"], "guard_denied", "{}", p.items);
     assert_eq!(
         p.items[0]["attrs"]["rule"], "core.git/force-push",
@@ -1452,11 +1463,16 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     expect_claim(&mut c2, &w, "S-hub", &pair_id).await;
     expect_events(&mut c2, &w, &p).await;
     quiet_for(&mut c2, Duration::from_millis(300)).await;
-    // Answers that do not fit are not reported: another `to`, a float, an
+    // Answers that do not fit are not reported: another `n`, a float, an
     // extra key, an `after` out of range.
-    c2.send(json!({"t": "events_ok", "to": p.to + 1})).await;
-    c2.send(json!({"t": "events_ok", "to": p.to as f64})).await;
-    c2.send(json!({"t": "events_ok", "to": p.to, "x": 1})).await;
+    let wrong = |k: &str, x: Value| {
+        let mut v = events_ok(&p);
+        v[k] = x;
+        v
+    };
+    c2.send(wrong("n", json!(p.n + 1))).await;
+    c2.send(wrong("n", json!(p.n as f64))).await;
+    c2.send(wrong("x", json!(1))).await;
     c2.send(json!({"t": "events_later", "after": 0})).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
@@ -1465,9 +1481,13 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     );
     assert_eq!(w.ctx.activity.pending().map(|x| x.id), Some(p.id));
     // The hub's `events_ok` for the batch: the daemon gets it.
-    c2.send(json!({"t": "events_ok", "to": p.to})).await;
+    c2.send(events_ok(&p)).await;
     let a = tokio::time::timeout(WAIT, &mut rx).await.unwrap().unwrap();
-    assert_eq!(a, Answer::Ok(p.to));
+    let done = Answer::Ok {
+        epoch: p.epoch.clone(),
+        n: p.n,
+    };
+    assert_eq!(a, done);
     assert_eq!(w.ctx.activity.pending(), None);
     // Nothing more goes out, and the link stays.
     quiet_for(&mut c2, Duration::from_millis(300)).await;
@@ -1505,7 +1525,7 @@ async fn no_events_without_a_paired_device() {
         )],
     );
     quiet_for(&mut c, Duration::from_millis(300)).await;
-    c.send(json!({"t": "events_ok", "to": p.to})).await;
+    c.send(events_ok(&p)).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(rx.try_recv().is_err());
     quiet_for(&mut c, Duration::from_millis(200)).await;

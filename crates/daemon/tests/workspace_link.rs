@@ -7,8 +7,8 @@
 #![cfg(unix)]
 
 use saiife_audit::{ChainWriter, WriterOptions};
-use saiife_daemon::activity::{build_batch, Answer, HubTransport, Pending};
-use saiife_daemon::forwarder::{Host, SystemClock, Transport};
+use saiife_daemon::activity::{build_batch, Answer, Pending};
+use saiife_daemon::forwarder::{hub_state_path, Forwarders, Host, Setup, SystemClock};
 use saiife_daemon::ops::{self, Ctx, CtxInit, Mode as DaemonMode};
 use saiife_daemon::workspace::{dir_in, now_secs, Workspace};
 use saiife_daemon::workspace_ops::{HANDLED, LATER};
@@ -23,7 +23,7 @@ use saiife_ipc::msg::{
 };
 use saiife_ipc::peer::PeerCred;
 use saiife_policy::{Directory, Fsync, GroupEntry, UserEntry};
-use saiife_wire::events::{canonical_items, events_msg, EVENTS_DOMAIN};
+use saiife_wire::events::{canonical_items, events_msg_v2, EVENTS_DOMAIN_V2};
 use saiife_wire::fake::{FakeBoxSource, FakeCall};
 use saiife_wire::frame::{Frame, SignedFrame};
 use saiife_wire::level::{Level, REMOTE};
@@ -6033,13 +6033,39 @@ fn activity_line(v: Value) -> bytes::Bytes {
     bytes::Bytes::from(serde_json::to_vec(&base).unwrap())
 }
 
+/// The epoch of the batches the tests make.
+const EPOCH: &str = "00112233aabbccdd";
+
+/// The args of `workspace.hub.events` for an `events_ok` for `p`.
+fn ok_for(p: &Pending) -> Value {
+    json!({"batch": p.id, "epoch": p.epoch, "n": p.n})
+}
+
+fn done(p: &Pending) -> Answer {
+    Answer::Ok {
+        epoch: p.epoch.clone(),
+        n: p.n,
+    }
+}
+
+/// Makes a batch of `lines` for the current owner the pending one; with no
+/// owner, one that another owner's worker left there.
 fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<Answer>) {
     let owner = w.ctx.workspace.activity_owner();
-    let b = build_batch(lines, "hub", now_secs(), owner.as_ref()).unwrap();
+    let any = saiife_daemon::workspace::ActivityOwner {
+        v: 2,
+        user: ME.into(),
+        uid: me(),
+        sid: None,
+        since: 0,
+        claim: CLAIM.into(),
+    };
+    let b = build_batch(lines, "hub", now_secs(), owner.as_ref().or(Some(&any))).unwrap();
     let p = Pending {
         id: w.ctx.activity.next_id(),
-        from: b.from,
-        to: b.to,
+        epoch: EPOCH.into(),
+        n: 42,
+        claim: owner.as_ref().unwrap_or(&any).claim.clone(),
         canonical: canonical_items(&b.items).unwrap(),
         items: b.items,
         owner,
@@ -6054,7 +6080,7 @@ fn exact_keys(v: &Value, keys: &[&str]) -> bool {
 }
 
 /// The outbox hands the link the pending batch as the contract's `events`
-/// text, signed by the machine key under `EVENTS_DOMAIN` over this
+/// text, signed by the machine key under `EVENTS_DOMAIN_V2` over this
 /// connection's nonce; `workspace.sign` cannot sign one. Never recorded.
 #[tokio::test]
 async fn hub_outbox_signs_events_over_nonce() {
@@ -6084,12 +6110,13 @@ async fn hub_outbox_signs_events_over_nonce() {
     let text = a["events"]["msg"].as_str().unwrap();
     let m: Value = serde_json::from_str(text).unwrap();
     assert!(
-        exact_keys(&m, &["t", "v", "from", "to", "items", "sig"]),
+        exact_keys(&m, &["t", "v", "claim", "epoch", "n", "items", "sig"]),
         "{m}"
     );
     assert_eq!(m["t"], "events");
-    assert!(m["v"].is_u64() && m["v"] == 1, "{m}");
-    assert_eq!((m["from"].as_u64(), m["to"].as_u64()), (Some(7), Some(9)));
+    assert!(m["v"].is_u64() && m["v"] == 2, "{m}");
+    assert_eq!((&m["claim"], &m["epoch"]), (&json!(CLAIM), &json!(EPOCH)));
+    assert_eq!(m["n"].as_u64(), Some(42));
     assert_eq!(m["items"], p.items);
     assert_eq!(m["items"].as_array().unwrap().len(), 2);
     let guard = m["items"]
@@ -6106,18 +6133,18 @@ async fn hub_outbox_signs_events_over_nonce() {
     assert_eq!(canonical, p.canonical);
     let sig = b64::dec_n::<64>(m["sig"].as_str().unwrap()).unwrap();
     let mid = w.ctx.workspace.machine_id();
-    let msg = events_msg(&raw, &mid, &canonical, 7, 9).unwrap();
+    let msg = events_msg_v2(&raw, &mid, &canonical, EPOCH, 42, CLAIM).unwrap();
     let key = machine_pub(&w);
     assert!(saiife_wire::sig::verify_p256_domain(
         &key,
-        EVENTS_DOMAIN,
+        EVENTS_DOMAIN_V2,
         &msg,
         &sig
     ));
-    let other = events_msg(&[4u8; 32], &mid, &canonical, 7, 9).unwrap();
+    let other = events_msg_v2(&[4u8; 32], &mid, &canonical, EPOCH, 42, CLAIM).unwrap();
     assert!(!saiife_wire::sig::verify_p256_domain(
         &key,
-        EVENTS_DOMAIN,
+        EVENTS_DOMAIN_V2,
         &other,
         &sig
     ));
@@ -6139,9 +6166,9 @@ async fn hub_outbox_signs_events_over_nonce() {
     assert_eq!(records(&w).len(), before);
 }
 
-/// End to end: records full of free text go through the hub transport,
-/// the outbox and the answer op; the message the link sends holds only
-/// vocabulary, and the hub's `events_ok` ends the send.
+/// End to end: records full of free text go through the hub target's
+/// worker, the outbox and the answer op; the message the link sends holds
+/// only vocabulary, and no `seq`; the hub's `events_ok` moves the cursor.
 #[tokio::test]
 async fn events_message_carries_no_free_text() {
     let (w, mut link, _d) = paired_via_hub().await;
@@ -6166,7 +6193,7 @@ async fn events_message_carries_no_free_text() {
         "AKIAZZZZZZZZZZZZZZZZ",
     ];
     let mut lines = Vec::new();
-    let mut seq = 0;
+    let mut seq = 77_700_000_000u64;
     let mut add = |v: Value| {
         seq += 1;
         let mut v = v;
@@ -6211,36 +6238,70 @@ async fn events_message_carries_no_free_text() {
     add(
         json!({"decision": "deny", "ts": "zqts", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
     );
+    // A hub target of its own, on a log of its own.
+    let tmp = scratch();
+    let (audit, state) = (tmp.path().join("log"), tmp.path().join("root"));
+    std::fs::create_dir_all(&audit).unwrap();
     let ctx_host: Arc<dyn Host> = w.ctx.clone();
-    let t = HubTransport::new(
-        Arc::clone(&w.ctx.activity),
-        Arc::downgrade(&ctx_host),
-        "hub".into(),
-        Arc::new(SystemClock::default()),
-    );
-    let hub = async {
-        let p = loop {
-            if let Some(p) = w.ctx.activity.pending() {
-                break p;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        };
-        let a = link
-            .call(
-                OP_WORKSPACE_HUB_OUTBOX,
-                json!({"nonce": b64::enc(&[5u8; 32])}),
-            )
-            .await;
-        assert_eq!(a["events"]["id"], p.id, "{a}");
-        let text = a["events"]["msg"].as_str().unwrap().to_string();
-        let a = link
-            .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
-            .await;
-        assert_eq!(a["ok"], true, "{a}");
-        text
+    let (appended, rx) = tokio::sync::watch::channel(0u64);
+    let fw = Forwarders::default();
+    fw.configure(Setup {
+        audit_dir: audit.clone(),
+        state_dir: state.clone(),
+        appended: rx,
+        clock: Arc::new(SystemClock::default()),
+        host: Arc::downgrade(&ctx_host),
+        make: Arc::new(|_, _| Err("no transport".into())),
+        activity: Arc::clone(&w.ctx.activity),
+        send_timeout: Duration::from_secs(1),
+    });
+    let cfg = saiife_policy::ForwardCfg::Hub {
+        level: Default::default(),
     };
-    let (r, text) = tokio::join!(t.send(&lines), hub);
-    assert_eq!(r, Ok(()));
+    fw.apply(&[("hub".to_string(), cfg)].into_iter().collect())
+        .await;
+    let end = Instant::now() + Duration::from_secs(20);
+    let wait = |what: &'static str| {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(5))
+    };
+    // Its first state: from here on every line is read.
+    let file = hub_state_path(&state, "hub");
+    while !file.exists() {
+        wait("the state file").await;
+    }
+    let mut log = Vec::new();
+    for l in &lines {
+        log.extend_from_slice(l);
+        log.push(b'\n');
+    }
+    std::fs::write(audit.join("2000-01.jsonl"), log).unwrap();
+    appended.send_modify(|n| *n += 1);
+    let p = loop {
+        match w.ctx.activity.pending() {
+            Some(p) => break p,
+            None => wait("a batch").await,
+        }
+    };
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_OUTBOX,
+            json!({"nonce": b64::enc(&[5u8; 32])}),
+        )
+        .await;
+    assert_eq!(a["events"]["id"], p.id, "{a}");
+    let text = a["events"]["msg"].as_str().unwrap().to_string();
+    assert!(!text.contains("77700000"), "a seq in {text}");
+    let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
+    assert_eq!(a["ok"], true, "{a}");
+    loop {
+        let s: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        if s["in_flight"].is_null() && s["cursor"]["seq"] == seq {
+            break;
+        }
+        wait("the cursor").await;
+    }
+    fw.stop_all().await;
     assert_eq!(w.ctx.activity.pending(), None);
     for m in markers {
         assert!(!text.contains(m), "{m} in {text}");
@@ -6296,9 +6357,9 @@ async fn events_message_carries_no_free_text() {
     assert_eq!(rules, ["acct", "core.git/force-push", "user"], "{text}");
 }
 
-/// `workspace.hub.events`: exact keys, integers, exactly one of `to` and
-/// `after`; only for the pending batch (and its `to`); only from a peer
-/// that may hold the hub link.
+/// `workspace.hub.events`: exactly `{batch, epoch, n}` or `{batch, after}`;
+/// only for the pending batch (and its `epoch` and `n`); only from the
+/// activity owner's link.
 #[tokio::test]
 async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
     let (w, mut link, _d) = paired_via_hub().await;
@@ -6313,25 +6374,38 @@ async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
     for bad in [
         json!({}),
         json!({"batch": id}),
-        json!({"to": 5}),
+        json!({"epoch": EPOCH, "n": 42}),
         json!({"after": 5}),
-        json!({"batch": id, "to": 5, "after": 3}),
-        json!({"batch": id, "to": 5, "x": 1}),
-        json!({"batch": id, "to": 5, "release": "x"}),
-        json!({"batch": id.to_string(), "to": 5}),
-        json!({"batch": id, "to": -1}),
-        json!({"batch": id, "to": 5.0}),
-        json!({"batch": id, "to": Value::Null}),
+        json!({"batch": id, "epoch": EPOCH}),
+        json!({"batch": id, "n": 42}),
+        json!({"batch": id, "to": 5}),
+        json!({"batch": id, "epoch": EPOCH, "n": 42, "after": 3}),
+        json!({"batch": id, "n": 42, "after": 3}),
+        json!({"batch": id, "epoch": EPOCH, "n": 42, "to": 5}),
+        json!({"batch": id, "epoch": EPOCH, "n": 42, "release": "x"}),
+        json!({"batch": id, "epoch": EPOCH, "n": 42, "claim": CLAIM}),
+        json!({"batch": id.to_string(), "epoch": EPOCH, "n": 42}),
+        json!({"batch": id, "epoch": EPOCH, "n": -1}),
+        json!({"batch": id, "epoch": EPOCH, "n": 0}),
+        json!({"batch": id, "epoch": EPOCH, "n": 1u64 << 53}),
+        json!({"batch": id, "epoch": EPOCH, "n": 42.0}),
+        json!({"batch": id, "epoch": EPOCH, "n": Value::Null}),
+        json!({"batch": id, "epoch": EPOCH.to_uppercase(), "n": 42}),
+        json!({"batch": id, "epoch": "0011", "n": 42}),
+        json!({"batch": id, "epoch": 11, "n": 42}),
         json!({"batch": id, "after": "3"}),
+        json!({"batch": id, "after": Value::Null}),
     ] {
         let a = link.call(OP_WORKSPACE_HUB_EVENTS, bad.clone()).await;
         assert_eq!(a["error"], "bad_request", "{bad} {a}");
+        assert!(!a.to_string().contains(CLAIM), "{a}");
     }
     assert_eq!(w.ctx.activity.pending(), Some(p.clone()));
-    // Another batch, or another `to`: ignored, still `{}`.
+    // Another batch, epoch or number: ignored, still `{}`.
     for other in [
-        json!({"batch": id + 1, "to": 5}),
-        json!({"batch": id, "to": 4}),
+        json!({"batch": id + 1, "epoch": EPOCH, "n": 42}),
+        json!({"batch": id, "epoch": EPOCH, "n": 41}),
+        json!({"batch": id, "epoch": "00112233aabbccde", "n": 42}),
     ] {
         let a = link.call(OP_WORKSPACE_HUB_EVENTS, other.clone()).await;
         assert!(exact_keys(&a, &["id", "ok"]), "{other} {a}");
@@ -6360,9 +6434,7 @@ async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
             json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
         )],
     );
-    let a = link
-        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": 5}))
-        .await;
+    let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
     assert_eq!(a["error"], "forbidden", "{a}");
     assert_eq!(a["rule"], "not_activity_owner", "{a}");
     assert_eq!(w.ctx.activity.pending(), Some(p));
@@ -6388,10 +6460,7 @@ async fn activity_batch_only_for_the_device_owner() {
     let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["events"], Value::Null, "{a}");
-    for ack in [
-        json!({"batch": p.id, "to": p.to}),
-        json!({"batch": p.id, "after": 1}),
-    ] {
+    for ack in [ok_for(&p), json!({"batch": p.id, "after": 1})] {
         let a = link.call(OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
         assert_eq!(a["error"], "forbidden", "{ack} {a}");
         assert_eq!(a["rule"], "not_activity_owner", "{ack} {a}");
@@ -6410,12 +6479,7 @@ async fn activity_batch_only_for_the_device_owner() {
     let a = l2.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["events"], Value::Null, "{a}");
-    let a = l2
-        .call(
-            OP_WORKSPACE_HUB_EVENTS,
-            json!({"batch": p2.id, "to": p2.to}),
-        )
-        .await;
+    let a = l2.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p2)).await;
     assert_eq!(a["error"], "forbidden", "{a}");
     assert_eq!(a["rule"], "not_activity_owner", "{a}");
     assert_eq!(w2.ctx.activity.pending(), Some(p2));
@@ -6423,11 +6487,9 @@ async fn activity_batch_only_for_the_device_owner() {
     w.users.set(ME, me());
     let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
     assert_eq!(a["events"]["id"], p.id, "{a}");
-    let a = link
-        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
-        .await;
+    let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
     assert_eq!(a["ok"], true, "{a}");
-    assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
+    assert_eq!(rx.try_recv(), Ok(done(&p)));
     assert_eq!(w.ctx.activity.pending(), None);
 }
 
@@ -6547,10 +6609,7 @@ async fn no_batch_for(w: &World, link: &mut Link) {
         .await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["events"], Value::Null, "{a}");
-    for ack in [
-        json!({"batch": p.id, "to": p.to}),
-        json!({"batch": p.id, "after": 1}),
-    ] {
+    for ack in [ok_for(&p), json!({"batch": p.id, "after": 1})] {
         let a = link.call(OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
         assert_eq!(a["error"], "forbidden", "{ack} {a}");
         assert_eq!(a["rule"], "not_activity_owner", "{ack} {a}");
@@ -6606,10 +6665,7 @@ async fn approver_who_pairs_a_device_gets_no_activity() {
     let a = link_as(&w, other, OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["events"], Value::Null, "{a}");
-    for ack in [
-        json!({"batch": p.id, "to": p.to}),
-        json!({"batch": p.id, "after": 1}),
-    ] {
+    for ack in [ok_for(&p), json!({"batch": p.id, "after": 1})] {
         let a = link_as(&w, other, OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
         assert_eq!(a["error"], "forbidden", "{ack} {a}");
         assert_eq!(a["rule"], "not_activity_owner", "{ack} {a}");
@@ -6619,11 +6675,9 @@ async fn approver_who_pairs_a_device_gets_no_activity() {
     // The owner's link gets the batch and acks it.
     let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
     assert_eq!(a["events"]["id"], p.id, "{a}");
-    let a = link
-        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
-        .await;
+    let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
     assert_eq!(a["ok"], true, "{a}");
-    assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
+    assert_eq!(rx.try_recv(), Ok(done(&p)));
     assert_eq!(w.ctx.activity.pending(), None);
 }
 
@@ -6647,9 +6701,7 @@ async fn no_marker_no_activity() {
         .await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["events"], Value::Null, "{a}");
-    let a = link
-        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
-        .await;
+    let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
     assert_eq!(a["error"], "forbidden", "{a}");
     assert_eq!(a["rule"], "not_activity_owner", "{a}");
     assert_eq!(w.ctx.activity.pending(), Some(p));
@@ -6658,49 +6710,54 @@ async fn no_marker_no_activity() {
 
 /// A batch built for another activity owner than the current one (here:
 /// the same user, but owner since another time) is never served or acked
-/// by the current owner's link: it is dropped and its transport told to
-/// build it again.
+/// by the current owner's link: it is dropped and its worker told so. The
+/// same for another claim confirmed in the same second.
 #[tokio::test]
 async fn a_batch_of_another_owner_is_neither_served_nor_acked() {
     let (w, mut link, _d) = paired_via_hub().await;
     let lines = [activity_line(
         json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
     )];
+    let by_claim = std::cell::Cell::new(false);
     let stale = |w: &World| {
         let (mut p, _) = put_batch(w, &lines);
-        let o = w.ctx.workspace.activity_owner().unwrap();
-        p.owner = Some(saiife_daemon::workspace::ActivityOwner {
-            since: o.since.saturating_sub(1),
-            ..o
-        });
+        let mut o = w.ctx.workspace.activity_owner().unwrap();
+        if by_claim.get() {
+            o.claim = CLAIM2.into();
+            p.claim = CLAIM2.into();
+        } else {
+            o.since = o.since.saturating_sub(1);
+        }
+        p.owner = Some(o);
         let rx = w.ctx.activity.put(p.clone());
         (p, rx)
     };
     let nonce = json!({"nonce": b64::enc(&[11u8; 32])});
-    let (_p, mut rx) = stale(&w);
-    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
-    assert_eq!(a["ok"], true, "{a}");
-    assert_eq!(a["events"], Value::Null, "{a}");
-    assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
-    assert_eq!(w.ctx.activity.pending(), None);
-    for ack in [json!({"to": 5}), json!({"after": 1})] {
-        let (p, mut rx) = stale(&w);
-        let mut args = ack.clone();
-        args["batch"] = p.id.into();
-        let a = link.call(OP_WORKSPACE_HUB_EVENTS, args).await;
-        assert_eq!(a["ok"], true, "{ack} {a}");
-        assert_eq!(rx.try_recv(), Ok(Answer::Rebuild), "{ack}");
-        assert_eq!(w.ctx.activity.pending(), None, "{ack}");
+    for claim in [false, true] {
+        by_claim.set(claim);
+        let (_p, mut rx) = stale(&w);
+        let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
+        assert_eq!(a["ok"], true, "{a}");
+        assert_eq!(a["events"], Value::Null, "{a}");
+        assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
+        assert_eq!(w.ctx.activity.pending(), None);
+        for ack in [json!({"epoch": EPOCH, "n": 42}), json!({"after": 1})] {
+            let (p, mut rx) = stale(&w);
+            let mut args = ack.clone();
+            args["batch"] = p.id.into();
+            let a = link.call(OP_WORKSPACE_HUB_EVENTS, args).await;
+            assert_eq!(a["ok"], true, "{ack} {a}");
+            assert_eq!(rx.try_recv(), Ok(Answer::Rebuild), "{ack}");
+            assert_eq!(w.ctx.activity.pending(), None, "{ack}");
+        }
     }
     // Built for the current owner: served and acked.
     let (p, mut rx) = put_batch(&w, &lines);
     let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
     assert_eq!(a["events"]["id"], p.id, "{a}");
-    let a = link
-        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
-        .await;
+    let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
     assert_eq!(a["ok"], true, "{a}");
-    assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
+    assert_eq!(rx.try_recv(), Ok(done(&p)));
 }
 
 // ---- account rules over the hub link ----

@@ -3,7 +3,7 @@
 //! `backend/tests/relay/vectors/rules-ack-v1.json`; and the link messages.
 
 use saiife_wire::b64;
-use saiife_wire::events::EVENTS_DOMAIN;
+use saiife_wire::events::EVENTS_DOMAIN_V2;
 use saiife_wire::rules::{
     ack_text, draft_text, drafts_text, parse_hub_rules, rules_ack_msg, submit_text, want_text,
     DraftInfo, HubRules, RULES_ACK_DOMAIN,
@@ -93,7 +93,7 @@ fn vector_signature_verifies_under_its_domain_only() {
     let msg = msg_of_vector();
     assert!(verify_p256_domain(&pk, RULES_ACK_DOMAIN, &msg, &sig));
     for other in [
-        EVENTS_DOMAIN,
+        EVENTS_DOMAIN_V2,
         HUB_CLAIM_DOMAIN,
         HUB_RELEASE_DOMAIN,
         HUB_HELLO_DOMAIN,

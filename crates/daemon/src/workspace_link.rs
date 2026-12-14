@@ -1427,7 +1427,7 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         },
         None => (Value::Null, Value::Null),
     };
-    // Only a batch built for the current owner (another is built again).
+    // Only a batch built for the current owner and claim.
     let pending = match may_send_activity(ctx, conn).await {
         Some(o) => ctx.activity.pending_for(&o),
         None => None,
@@ -1491,18 +1491,20 @@ fn hub_events_msg(
     mid: &str,
     p: &crate::activity::Pending,
 ) -> Result<Value, ()> {
-    let msg = match saiife_wire::events::events_msg(nonce, mid, &p.canonical, p.from, p.to) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("saiifed: warning: activity batch {} not sent: {e}", p.id);
-            return Ok(Value::Null);
-        }
-    };
+    let msg =
+        match saiife_wire::events::events_msg_v2(nonce, mid, &p.canonical, &p.epoch, p.n, &p.claim)
+        {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("saiifed: warning: activity batch {} not sent: {e}", p.id);
+                return Ok(Value::Null);
+            }
+        };
     let sig = ctx
         .workspace
         .sign(SignPurpose::HubEvents, &msg)
         .map_err(|_| ())?;
-    match crate::activity::events_text(p.from, p.to, &p.canonical, &sig) {
+    match crate::activity::events_text(&p.epoch, p.n, &p.claim, &p.canonical, &sig) {
         Some(t) if t.len() <= saiife_wire::events::MAX_MSG_BYTES => {
             Ok(json!({"id": p.id, "msg": t}))
         }
@@ -1517,28 +1519,43 @@ fn hub_events_msg(
     }
 }
 
-/// `workspace.hub.events {batch, to}` or `{batch, after}` -> `{}`: the hub
-/// answered the outbox's activity batch (`batch` = the outbox's
-/// `events.id`; `id` is the request's own) with `events_ok` (`to`) or
-/// `events_later` (`after` seconds). Exactly one of `to` and `after`, all
-/// integers. Only a peer that [`may_send_activity`] (else `forbidden`,
-/// rule `not_activity_owner`); an answer for another batch than the
-/// pending one (or an `events_ok` with another `to`) is ignored, still
-/// `{}`, and so is one for a batch built for another owner (that batch is
-/// built again). Never recorded.
+/// `workspace.hub.events {batch, epoch, n}` or `{batch, after}` -> `{}`:
+/// the hub answered the outbox's activity batch (`batch` = the outbox's
+/// `events.id`; `id` is the request's own) with `events_ok` (its `epoch`
+/// and `n`) or `events_later` (`after` seconds). Exactly one of the two key
+/// sets. Only a peer that [`may_send_activity`] (else `forbidden`, rule
+/// `not_activity_owner`); an answer for another batch than the pending one
+/// (or an `events_ok` with another `epoch` or `n`) is ignored, still `{}`,
+/// and so is one for a batch built for another owner or claim (that batch
+/// is dropped). Never recorded.
 async fn hub_events(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
-    const KEYS: [&str; 3] = ["batch", "to", "after"];
+    const KEYS: [&str; 4] = ["batch", "epoch", "n", "after"];
     if let Some(k) = req.args.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return bad(format!("workspace.hub.events does not take {k:?}")).answer(req.id);
     }
-    let int = |k: &str| req.args.get(k).map(Value::as_u64);
-    let Some(Some(batch)) = int("batch") else {
+    let int = |k: &str| req.args.get(k).and_then(Value::as_u64);
+    let Some(batch) = int("batch") else {
         return bad("batch is the id of the outbox's events").answer(req.id);
     };
-    let answer = match (int("to"), int("after")) {
-        (Some(Some(to)), None) => crate::activity::Answer::Ok(to),
-        (None, Some(Some(after))) => crate::activity::Answer::Later(after),
-        _ => return bad("exactly one of to and after, an integer").answer(req.id),
+    let answer = if req.args.contains_key("after") {
+        match int("after") {
+            Some(after) if req.args.len() == 2 => crate::activity::Answer::Later(after),
+            _ => return bad("after is an integer, without epoch and n").answer(req.id),
+        }
+    } else {
+        let epoch = req.args.get("epoch").and_then(Value::as_str);
+        match (epoch, int("n")) {
+            (Some(e), Some(n))
+                if saiife_wire::events::is_epoch(e)
+                    && (1..=crate::activity::MAX_N).contains(&n) =>
+            {
+                crate::activity::Answer::Ok {
+                    epoch: e.to_string(),
+                    n,
+                }
+            }
+            _ => return bad("epoch and n are those of the events_ok, or after").answer(req.id),
+        }
     };
     let Some(owner) = may_send_activity(ctx, conn).await else {
         return forbidden(
