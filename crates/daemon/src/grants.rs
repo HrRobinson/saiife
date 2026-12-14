@@ -3,6 +3,13 @@
 //! tool, input, raw_sha256); the next hook call with exactly that key uses
 //! it up and is allowed once.
 //!
+//! The grant is kept in a **slot**: [`slot_key`] binds that call key to
+//! the folder the call was asked in (the record's `project`, the cwd) and
+//! its agent session, so the same command from another folder or another
+//! session finds no grant. The request still stores the call key; the
+//! daemon derives the slot from the request (insert, revoke) and from the
+//! hook's fields (`grant.consume`).
+//!
 //! The **daemon** computes the key, from the peer uid and what the hook
 //! sends (`grant.consume`, `approval.create`): the record's `agent`, `tool`
 //! and `input`, the canonical project root, and `raw_sha256`, the SHA-256
@@ -82,6 +89,32 @@ fn key_of(
         // Every part is far below 4 GiB (records are at most 64 KiB).
         h.update((part.len() as u32).to_be_bytes());
         h.update(part);
+    }
+    h.finalize().into()
+}
+
+/// Domain of [`slot_key`]: a slot key is never a call key.
+const SLOT_DOMAIN: &[u8] = b"saiife-grant-slot-v1";
+
+/// The slot a grant is kept in: the call key bound to the folder the call
+/// was asked in (the record's `project`, the cwd) and its agent session.
+/// SHA-256 over `"saiife-grant-slot-v1"`, `call_key`, the cwd prefixed by
+/// its length (u32 big-endian), then `0x00` for no session or `0x01`, the
+/// session's length (u32 big-endian) and the session.
+pub fn slot_key(call_key: &[u8; 32], cwd: &str, session: Option<&str>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(SLOT_DOMAIN);
+    h.update(call_key);
+    // Every part is far below 4 GiB (records are at most 64 KiB).
+    h.update((cwd.len() as u32).to_be_bytes());
+    h.update(cwd.as_bytes());
+    match session {
+        None => h.update([0u8]),
+        Some(s) => {
+            h.update([1u8]);
+            h.update((s.len() as u32).to_be_bytes());
+            h.update(s.as_bytes());
+        }
     }
     h.finalize().into()
 }
@@ -411,6 +444,27 @@ mod tests {
         let want: [u8; 32] = h.finalize().into();
         assert_eq!(key(UID, CMD), want);
         assert_eq!(unhex(&hex(&want)), Some(want));
+    }
+
+    #[test]
+    fn slot_key_separates_cwd_and_session() {
+        let k = key(UID, CMD);
+        // A folder below is another slot.
+        assert_ne!(slot_key(&k, "/p", None), slot_key(&k, "/p/sub", None));
+        // No session is not the empty session.
+        assert_ne!(slot_key(&k, "/p", None), slot_key(&k, "/p", Some("")));
+        // The cwd is length-prefixed: a byte cannot move into the session.
+        assert_ne!(slot_key(&k, "ab", None), slot_key(&k, "a", Some("b")));
+        // Another call key: another slot.
+        assert_ne!(
+            slot_key(&k, "/p", Some("s1")),
+            slot_key(&key(UID + 1, CMD), "/p", Some("s1"))
+        );
+        // Stable: grants on disk must keep matching across versions.
+        assert_eq!(
+            hex(&slot_key(&[7; 32], "/p", Some("s1"))),
+            "1be92760a47c64f32dc4ac7f3bc665fdc0b6e8b2971b0e2107c4a0528e18ff9e"
+        );
     }
 
     #[test]

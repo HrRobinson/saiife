@@ -562,7 +562,8 @@ async fn reads_are_not_recorded() {
     let who = send(&w, &mut link, &d, "workspace.whoami", json!({})).await;
     assert_eq!(
         who["result"],
-        json!({"device_id": d.device_id(), "label": "phone", "owner_user": ME, "passkeys": [], "touch_key": null})
+        json!({"device_id": d.device_id(), "label": "phone", "owner_user": ME, "passkeys": [], "touch_key": null,
+            "touch_instance": hex16(&w.ctx.touch.instance_id())})
     );
     let inbox = send(&w, &mut link, &d, "box.inbox", json!({})).await;
     let items = inbox["result"]["items"].as_array().unwrap();
@@ -1704,6 +1705,42 @@ async fn whoami_lists_the_passkeys_the_daemon_holds() {
     assert_eq!(who["result"]["passkeys"], json!([]), "{who}");
 }
 
+fn hex16(b: &[u8; 16]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The phone learns which touch store it is talking to: `whoami` names the
+/// touch instance, the one its action records carry.
+#[tokio::test]
+async fn whoami_names_the_touch_instance() {
+    let (w, mut link, d) = paired().await;
+    let who = send(&w, &mut link, &d, "workspace.whoami", json!({})).await;
+    let got = who["result"]["touch_instance"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{who}"));
+    assert_eq!(got, hex16(&w.ctx.touch.instance_id()), "{who}");
+    assert_eq!(got.len(), 32);
+    assert!(got.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+}
+
+/// An unreadable touch store makes its instance id a random one: not
+/// named (fail closed).
+#[tokio::test]
+async fn whoami_leaves_out_an_unreliable_instance() {
+    let (w, link, d) = paired().await;
+    drop(link);
+    let touch_dir = w.state.join("state").join("touch");
+    std::fs::remove_dir_all(&touch_dir).unwrap();
+    std::fs::write(&touch_dir, b"not a directory").unwrap();
+    let w2 = world_in(Some(w.state.clone())).await;
+    assert!(w2.ctx.touch.is_unreadable());
+    let mut link2 = Link::open(&w2).await;
+    let who = send(&w2, &mut link2, &d, "workspace.whoami", json!({})).await;
+    assert_eq!(who["ok"], true, "{who}");
+    assert!(who["result"].get("touch_instance").is_none(), "{who}");
+    assert_eq!(who["result"]["owner_user"], ME, "{who}");
+}
+
 fn begin_args(action: &str, args: Value) -> Value {
     json!({"action": action, "args": args})
 }
@@ -1955,6 +1992,8 @@ fn new_connector(touch_class: Option<&str>) -> saiife_daemon::approvals::NewRequ
         scope: None,
         ask_rule: None,
         touch_class: touch_class.map(String::from),
+        tool: None,
+        host: None,
         // As the daemon stores a request whose display masking left alone.
         send: saiife_daemon::approvals::SendDisplay {
             faithful: true,
@@ -1984,6 +2023,8 @@ fn new_command(touch_class: Option<&str>) -> saiife_daemon::approvals::NewReques
         scope: Some("/w".into()),
         ask_rule: None,
         touch_class: touch_class.map(String::from),
+        tool: Some("Bash".into()),
+        host: Some("laptop".into()),
         send: Default::default(),
     }
 }
@@ -4320,6 +4361,152 @@ async fn passkey_cannot_approve_a_command() {
         approval_state(&w, r.id),
         saiife_daemon::approvals::State::Rejected
     );
+}
+
+/// A command request made before any key existed carries no class. Once
+/// an attested app key is paired it is approvable from the app (personal
+/// mode): begun as class `ask` with UV, approved, the grant kept.
+#[tokio::test]
+async fn personal_command_made_before_any_key_is_app_approvable() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    approvals_on(&w);
+    let r = make_command(&w, None);
+    assert_eq!(r.touch_class, None);
+    let ph = pair_app(&w, &mut link).await;
+    let a = send(
+        &w,
+        &mut link,
+        &ph.d,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": r.id})),
+    )
+    .await;
+    assert_eq!(a["result"]["class"], "ask", "{a}");
+    let tr = touch_request(&a);
+    assert!(tr.uv, "{a}");
+    let rid: u64 = a["result"]["request_id"].as_str().unwrap().parse().unwrap();
+    let a = send_touch(
+        &w,
+        &mut link,
+        &ph.d,
+        "approval.approve",
+        json!({"id": r.id}),
+        ph.proof(rid, &tr.challenge),
+    )
+    .await;
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["result"]["state"], "approved", "{a}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Sent
+    );
+    let rec = command_records(&w, r.id, "approved");
+    assert_eq!(rec.len(), 1, "{rec:?}");
+    assert_eq!(field(&rec[0], "touch")["via"], "app", "{rec:?}");
+    assert_eq!(field(&rec[0], "touch")["uv"], true, "{rec:?}");
+}
+
+/// Without a stored class a personal command is still not approvable by a
+/// browser passkey or an unattested app key: `command_needs_app`, and the
+/// request stays pending.
+#[tokio::test]
+async fn personal_command_without_class_refuses_passkey_and_unattested_key() {
+    let (w, mut link, d, _soft) = paired_soft().await;
+    approvals_on(&w);
+    let r = make_command(&w, None);
+    let a = send(
+        &w,
+        &mut link,
+        &d,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": r.id})),
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "command_needs_app", "{a}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Pending
+    );
+    assert!(command_records(&w, r.id, "approved").is_empty());
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    approvals_on(&w);
+    let ph = pair_unattested_app(&w, &mut link).await;
+    let r = make_command(&w, None);
+    let a = send(
+        &w,
+        &mut link,
+        &ph.d,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": r.id})),
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    assert_eq!(a["rule"], "command_needs_app", "{a}");
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Pending
+    );
+    assert!(command_records(&w, r.id, "approved").is_empty());
+}
+
+/// Locked mode is unchanged: an approver's attested app key still cannot
+/// approve a command request that carries no class (it needs no touch, so
+/// it is not remotely approvable), and the request stays pending.
+#[tokio::test]
+async fn locked_command_without_class_is_not_remotely_approvable() {
+    let (w0, link0, ph) = app_world().await;
+    drop(link0);
+    let state = w0.state.clone();
+    let keep = w0._tmp;
+    let (ws, warning) = Workspace::open(dir_in(&state));
+    assert!(warning.is_none(), "{warning:?}");
+    let mut w = build_as(scratch(), state, ws, DaemonMode::Locked, me() + 1).await;
+    w._keep = Some(keep);
+    let cfg: saiife_policy::SystemConfig = toml::from_str(
+        "version = 2\nlocked = true\n[approval]\napprovers = [\"me\"]\nsame_user = \"reauth\"\n",
+    )
+    .unwrap();
+    w.ctx.policy.lock().unwrap().system = Some(Arc::new(cfg));
+    let mut link = Link::open(&w).await;
+    let mut n = new_command(None);
+    n.uid = 4242;
+    n.user = "other".into();
+    let r = w
+        .ctx
+        .approvals
+        .as_ref()
+        .unwrap()
+        .create(
+            n,
+            |_| Ok(None),
+            Duration::from_secs(600),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+    let a = send(
+        &w,
+        &mut link,
+        &ph.d,
+        "workspace.touch.begin",
+        begin_args("approval.approve", json!({"id": r.id})),
+    )
+    .await;
+    assert_eq!(a["error"], "bad_request", "{a}");
+    assert!(
+        a["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("request #{} needs no touch", r.id)),
+        "{a}"
+    );
+    assert_eq!(
+        approval_state(&w, r.id),
+        saiife_daemon::approvals::State::Pending
+    );
+    assert!(command_records(&w, r.id, "approved").is_empty());
 }
 
 /// An attested app key whose authData lacks the UV bit cannot approve a

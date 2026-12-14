@@ -954,8 +954,10 @@ async fn approved_hook(d: &Daemon, body: &str, scope: Scope<'_>, approval: u64) 
         scope.command,
         &raw,
     );
+    // Kept in its slot: the record's folder and `guard_rec`'s session.
+    let slot = saiife_daemon::grants::slot_key(&key, scope.project, Some("c-1"));
     let far = std::time::SystemTime::now() + Duration::from_secs(3600);
-    d.ctx.grants.insert(key, approval, far).unwrap();
+    d.ctx.grants.insert(slot, approval, far).unwrap();
     let mut asked = guard_rec(DecisionKind::Ask, scope.command);
     asked["agent"] = scope.agent.into();
     asked["tool"] = scope.tool.into();

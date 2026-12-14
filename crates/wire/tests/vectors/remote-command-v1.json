@@ -1,0 +1,106 @@
+{
+  "approval_command": {
+    "action": {
+      "class": "ask",
+      "expires_at": 1800000000,
+      "fields": {
+        "agent": "claude",
+        "ask_rule": "core.git/force-push",
+        "host": "laptop",
+        "input": "git push --force origin main",
+        "project": "/home/dev/shop/api",
+        "scope": "/home/dev/shop",
+        "shown": "all",
+        "tool": "Bash",
+        "type": "command"
+      },
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7",
+      "request_id": "11",
+      "summary": "#11 core.git/force-push"
+    },
+    "app_signable": true,
+    "canonical": "{\"class\":\"ask\",\"fields\":{\"agent\":\"claude\",\"ask_rule\":\"core.git/force-push\",\"host\":\"laptop\",\"input\":\"git push --force origin main\",\"project\":\"/home/dev/shop/api\",\"scope\":\"/home/dev/shop\",\"shown\":\"all\",\"tool\":\"Bash\",\"type\":\"command\"},\"summary\":\"#11 core.git/force-push\"}",
+    "challenge_hex": "ed8bef3617ce5c98204af393bdeb037ff720600f8e0ea6b48dea3b333f65638d",
+    "note": "approval.approve of a command request (git push --force origin main, rule core.git/force-push), class ask: every field shown whole (shown = all). The record carries tool, agent and host and never the session; the app refuses a record missing any of them or with any other key.",
+    "preimage_hex": "7361696966652d746f7563682d7631000102030405060708090a0b0c0d0e0f000000000000000bb7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7000000006b49d20039248a6e4c3231a05fbc2fe11ee06bb9ab259e408ed71317338af279ad0d9941",
+    "short_code": "567855",
+    "signed_action": {
+      "canonical": "{\"class\":\"ask\",\"fields\":{\"agent\":\"claude\",\"ask_rule\":\"core.git/force-push\",\"host\":\"laptop\",\"input\":\"git push --force origin main\",\"project\":\"/home/dev/shop/api\",\"scope\":\"/home/dev/shop\",\"shown\":\"all\",\"tool\":\"Bash\",\"type\":\"command\"},\"summary\":\"#11 core.git/force-push\"}",
+      "expires_at": 1800000000,
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7",
+      "request_id": "11"
+    }
+  },
+  "approval_command_unsignable_host": {
+    "action": {
+      "class": "ask",
+      "expires_at": 1800000000,
+      "fields": {
+        "agent": "claude",
+        "ask_rule": "core.git/force-push",
+        "host": "b\u00fcro",
+        "input": "git push --force origin main",
+        "project": "/home/dev/shop/api",
+        "scope": "/home/dev/shop",
+        "shown": "all",
+        "tool": "Bash",
+        "type": "command"
+      },
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7",
+      "request_id": "11",
+      "summary": "#11 core.git/force-push"
+    },
+    "app_signable": false,
+    "canonical": "{\"class\":\"ask\",\"fields\":{\"agent\":\"claude\",\"ask_rule\":\"core.git/force-push\",\"host\":\"b\u00fcro\",\"input\":\"git push --force origin main\",\"project\":\"/home/dev/shop/api\",\"scope\":\"/home/dev/shop\",\"shown\":\"all\",\"tool\":\"Bash\",\"type\":\"command\"},\"summary\":\"#11 core.git/force-push\"}",
+    "challenge_hex": "0f6f7962e9650d999749e77e750bc7bf46b399a17a905ac482800523c564d359",
+    "note": "The same request asked on a machine whose name is not plain showable text (host buero with a u-umlaut): not app-signable, the app sends the approver to the web or the machine.",
+    "preimage_hex": "7361696966652d746f7563682d7631000102030405060708090a0b0c0d0e0f000000000000000bb7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7000000006b49d200dcb34758b7224a2fdfb19a08825d0b7e48ae6a7ba1a6c4bc4e2b50cd627aed05",
+    "short_code": "011577",
+    "signed_action": {
+      "canonical": "{\"class\":\"ask\",\"fields\":{\"agent\":\"claude\",\"ask_rule\":\"core.git/force-push\",\"host\":\"b\u00fcro\",\"input\":\"git push --force origin main\",\"project\":\"/home/dev/shop/api\",\"scope\":\"/home/dev/shop\",\"shown\":\"all\",\"tool\":\"Bash\",\"type\":\"command\"},\"summary\":\"#11 core.git/force-push\"}",
+      "expires_at": 1800000000,
+      "instance_id": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7",
+      "request_id": "11"
+    }
+  },
+  "class": {
+    "name": "ask",
+    "needs_uv": true
+  },
+  "clock": "Every expires_at here is 1800000000 (2027-01-15). A consumer must inject its clock and never read the system time.",
+  "comment": "remote command vectors v1. A command request denied by a [guard] ask rule, approved from the phone app, binds touch class \"ask\" (needs user verification, so an app key needs a uv-bound key attestation). The action record fields are exactly type, project (the cwd), input, scope (when stored), ask_rule (when stored), tool, agent, host and shown; never session. No signature is frozen here: the approval is signed exactly as in app-touch-v1.json.",
+  "refuse_records": [
+    {
+      "canonical": "{\"class\":\"ask\",\"fields\":{\"agent\":\"claude\",\"ask_rule\":\"core.git/force-push\",\"host\":\"laptop\",\"input\":\"git push --force origin main\",\"project\":\"/home/dev/shop/api\",\"scope\":\"/home/dev/shop\",\"shown\":\"all\",\"type\":\"command\"},\"summary\":\"#11 core.git/force-push\"}",
+      "name": "refuse_no_tool"
+    },
+    {
+      "canonical": "{\"class\":\"ask\",\"fields\":{\"agent\":\"claude\",\"ask_rule\":\"core.git/force-push\",\"input\":\"git push --force origin main\",\"project\":\"/home/dev/shop/api\",\"scope\":\"/home/dev/shop\",\"shown\":\"all\",\"tool\":\"Bash\",\"type\":\"command\"},\"summary\":\"#11 core.git/force-push\"}",
+      "name": "refuse_no_host"
+    },
+    {
+      "canonical": "{\"class\":\"ask\",\"fields\":{\"ask_rule\":\"core.git/force-push\",\"host\":\"laptop\",\"input\":\"git push --force origin main\",\"project\":\"/home/dev/shop/api\",\"scope\":\"/home/dev/shop\",\"shown\":\"all\",\"tool\":\"Bash\",\"type\":\"command\"},\"summary\":\"#11 core.git/force-push\"}",
+      "name": "refuse_no_agent"
+    },
+    {
+      "canonical": "{\"class\":\"ask\",\"fields\":{\"agent\":\"claude\",\"ask_rule\":\"core.git/force-push\",\"host\":\"laptop\",\"input\":\"git push --force origin main\",\"project\":\"/home/dev/shop/api\",\"scope\":\"/home/dev/shop\",\"session\":\"s-1\",\"shown\":\"all\",\"tool\":\"Bash\",\"type\":\"command\"},\"summary\":\"#11 core.git/force-push\"}",
+      "name": "refuse_extra_session"
+    },
+    {
+      "canonical": "{\"class\":\"ask\",\"fields\":{\"agent\":\"claude\",\"ask_rule\":\"core.git/force-push\",\"host\":\"laptop\",\"input\":\"git push --force origin main\",\"project\":\"/home/dev/shop/api\",\"scope\":\"/home/dev/shop\",\"tool\":\"Bash\",\"type\":\"command\"},\"summary\":\"#11 core.git/force-push\"}",
+      "name": "refuse_shown_missing"
+    }
+  ],
+  "whoami": {
+    "device_id": "d-7ff891a49bf7e68b",
+    "label": "phone",
+    "owner_user": "alice",
+    "passkeys": [],
+    "touch_instance": "000102030405060708090a0b0c0d0e0f",
+    "touch_key": "hardware_uv"
+  }
+}

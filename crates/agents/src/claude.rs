@@ -29,8 +29,14 @@ pub fn matcher_is_outdated(m: &str) -> bool {
 }
 
 /// Seconds. No `onFailure: "block"`: v1 developer mode fails open (spec §1.2
-/// rule 4).
+/// rule 4). The project entry on Windows and the box guest's entry.
 pub const TIMEOUT_SECS: u64 = 10;
+
+/// Seconds: the project entry's timeout on Linux and macOS, also set in
+/// front of the command as `SAIIFE_HOOK_TIMEOUT`. On Linux the hook waits at
+/// most `min(120, this - 30)` seconds for a phone approval; on macOS it
+/// never waits, but the entry is the same, since teammates share the file.
+pub const CLAUDE_TIMEOUT_SECS: u64 = 150;
 
 pub const NEXT_STEP: &str = "Claude Code holds back project hooks until you accept the workspace trust prompt: start `claude` in this folder and accept it. `/hooks` shows the saiife hook.";
 
@@ -347,12 +353,32 @@ pub fn managed_mcp_pinned_for(windows: bool, text: &str) -> bool {
 const SAIIFE_BINARY: &str = "/opt/saiife/bin/saiife";
 
 fn group() -> Value {
+    group_on(cfg!(windows))
+}
+
+/// saiife's group for a platform. Linux and macOS: the hook's timeout in
+/// front of today's command (`SAIIFE_HOOK_TIMEOUT=150 saiife check ...`)
+/// and `timeout` [`CLAUDE_TIMEOUT_SECS`], so the hook can wait for a phone
+/// approval on Linux (macOS never waits; the shared entry is the same). Shell form (no `args`): Claude Code runs it with `sh -c`,
+/// which reads the prefix as the variable. Windows: unchanged.
+fn group_on(windows: bool) -> Value {
+    let (command, timeout) = if windows {
+        (Agent::Claude.hook_command(), TIMEOUT_SECS)
+    } else {
+        (
+            format!(
+                "SAIIFE_HOOK_TIMEOUT={CLAUDE_TIMEOUT_SECS} {}",
+                Agent::Claude.hook_command()
+            ),
+            CLAUDE_TIMEOUT_SECS,
+        )
+    };
     json!({
         "matcher": MATCHER,
         "hooks": [{
             "type": "command",
-            "command": Agent::Claude.hook_command(),
-            "timeout": TIMEOUT_SECS,
+            "command": command,
+            "timeout": timeout,
         }]
     })
 }
@@ -380,6 +406,27 @@ pub fn entries(project: &Path) -> Result<Vec<String>, AgentError> {
 /// saiife hook. `status` uses it to tell an out-of-date matcher from other
 /// changes.
 pub fn project_matcher(project: &Path) -> Option<String> {
+    saiife_group(project)?
+        .get("matcher")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The command of saiife's hook in the project's settings (the first), or
+/// `None` as for [`project_matcher`]. `status` uses it to tell an entry
+/// written before the phone wait (no `SAIIFE_HOOK_TIMEOUT=` prefix).
+pub fn project_command(project: &Path) -> Option<String> {
+    saiife_group(project)?
+        .get("hooks")?
+        .as_array()?
+        .iter()
+        .filter_map(|h| h.get("command").and_then(Value::as_str))
+        .find(|c| crate::is_saiife_command(c))
+        .map(str::to_string)
+}
+
+/// saiife's group (the first with a saiife hook) in the project's settings.
+fn saiife_group(project: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(project.join(SETTINGS_REL)).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     v.get("hooks")?
@@ -394,10 +441,8 @@ pub fn project_matcher(project: &Path) -> Option<String> {
                         .is_some_and(crate::is_saiife_command)
                 })
             })
-        })?
-        .get("matcher")?
-        .as_str()
-        .map(str::to_string)
+        })
+        .cloned()
 }
 
 pub fn expected_entry() -> String {
@@ -414,7 +459,7 @@ pub fn blockers(project: &Path, home: Option<&Path>) -> Vec<HookBlocker> {
 /// The managed-settings directories. Debug builds (tests) can replace them
 /// with `SAIIFE_TEST_CLAUDE_MANAGED_DIRS` (a PATH-style list); a release
 /// build ignores it, so it cannot be used to hide a managed lock.
-fn managed_dirs() -> Vec<PathBuf> {
+pub(crate) fn managed_dirs() -> Vec<PathBuf> {
     #[cfg(debug_assertions)]
     if let Some(v) = std::env::var_os("SAIIFE_TEST_CLAUDE_MANAGED_DIRS") {
         return std::env::split_paths(&v).collect();
@@ -585,11 +630,19 @@ mod tests {
         assert_eq!(groups.len(), 2, "user group kept, saiife group added");
         assert_eq!(groups[0]["hooks"][0]["command"], "./scripts/lint-hook.sh");
         assert_eq!(groups[1]["matcher"], MATCHER);
-        assert_eq!(
-            groups[1]["hooks"][0]["command"],
-            "saiife check --hook-exit --agent claude"
-        );
-        assert_eq!(groups[1]["hooks"][0]["timeout"], 10);
+        if cfg!(windows) {
+            assert_eq!(
+                groups[1]["hooks"][0]["command"],
+                "saiife check --hook-exit --agent claude"
+            );
+            assert_eq!(groups[1]["hooks"][0]["timeout"], 10);
+        } else {
+            assert_eq!(
+                groups[1]["hooks"][0]["command"],
+                "SAIIFE_HOOK_TIMEOUT=150 saiife check --hook-exit --agent claude"
+            );
+            assert_eq!(groups[1]["hooks"][0]["timeout"], 150);
+        }
         assert!(groups[1]["hooks"][0].get("onFailure").is_none());
         assert_eq!(v["model"], "opus");
         assert_eq!(v["env"]["FOO"], "bar");
@@ -1055,10 +1108,68 @@ mod tests {
     /// a change of the entry is a deliberate act (and an upgrade for users).
     #[test]
     fn expected_entry_fingerprint_is_pinned() {
-        assert_eq!(
-            expected_entry(),
+        // Windows: unchanged. Linux and macOS: the entry that waits for a
+        // phone approval (SAIIFE_HOOK_TIMEOUT=150, timeout 150).
+        let want = if cfg!(windows) {
             "79bee8986b3cf00133dd2f437b9980d6b199d60e1b1b048a1447165145d758f4"
+        } else {
+            "f5c24c368288886f58ae021c722e6e74d9ddd63bc7e8af526876ea14ad3fc5c6"
+        };
+        assert_eq!(expected_entry(), want);
+    }
+
+    /// Linux and macOS: the entry runs through `sh -c` with the hook's
+    /// timeout in front (shell form, no `args`); the wait leaves 30 s.
+    #[test]
+    fn claude_hook_waits_with_timeout_150() {
+        let unix = group_on(false);
+        assert_eq!(unix["matcher"], MATCHER);
+        let h = &unix["hooks"][0];
+        assert_eq!(h["type"], "command");
+        assert_eq!(
+            h["command"],
+            "SAIIFE_HOOK_TIMEOUT=150 saiife check --hook-exit --agent claude"
         );
+        assert_eq!(h["timeout"], 150);
+        assert!(h.get("args").is_none(), "shell form");
+        assert!(h.get("onFailure").is_none());
+        assert_eq!(h.as_object().unwrap().len(), 3);
+        // Windows: unchanged.
+        assert_eq!(
+            group_on(true),
+            json!({
+                "matcher": MATCHER,
+                "hooks": [{
+                    "type": "command",
+                    "command": "saiife check --hook-exit --agent claude",
+                    "timeout": 10,
+                }]
+            })
+        );
+        // Codex and Gemini: unchanged.
+        assert_eq!(
+            crate::Agent::Gemini.hook_command(),
+            "saiife check --hook-exit --agent gemini"
+        );
+        assert_eq!(
+            crate::Agent::Codex.hook_command(),
+            "saiife check --hook-exit --agent codex"
+        );
+        assert_eq!(TIMEOUT_SECS, 10);
+        assert_eq!(crate::codex::TIMEOUT_SECS, 10);
+        assert_eq!(crate::gemini::TIMEOUT_MS, 10_000);
+    }
+
+    /// The words after the prefix are exactly today's hook command: an
+    /// older saiife binary on PATH sees no new flag.
+    #[test]
+    fn old_binary_args_are_unchanged() {
+        let unix = group_on(false);
+        let cmd = unix["hooks"][0]["command"].as_str().unwrap();
+        let rest = cmd.strip_prefix("SAIIFE_HOOK_TIMEOUT=150 ").unwrap();
+        assert_eq!(rest, Agent::Claude.hook_command());
+        assert_eq!(rest, "saiife check --hook-exit --agent claude");
+        assert!(crate::is_saiife_command_on(false, cmd));
     }
 
     /// An install from plan 2 (old matcher) is upgraded in place.
@@ -1068,10 +1179,14 @@ mod tests {
         install(p.path()).unwrap();
         let old = read(p.path()).replace(MATCHER, MATCHER_V1);
         fs::write(p.path().join(SETTINGS_REL), &old).unwrap();
-        assert_eq!(
-            entries(p.path()).unwrap(),
-            vec!["78ff3176c0d50b70275b537d4f8e7c52ebba6e0ce22f68c03d01d52fd86c5d76".to_string()]
-        );
+        // Windows: plan 2's entry. Linux and macOS: plan 2's matcher in
+        // today's waiting entry.
+        let old_fp = if cfg!(windows) {
+            "78ff3176c0d50b70275b537d4f8e7c52ebba6e0ce22f68c03d01d52fd86c5d76"
+        } else {
+            "3d35059f6299fef5f46371fe1e4b277d9a499a5bf9f7d4f62cbd86917c317c77"
+        };
+        assert_eq!(entries(p.path()).unwrap(), vec![old_fp.to_string()]);
         assert_ne!(entries(p.path()).unwrap(), vec![expected_entry()]);
         assert_eq!(install(p.path()).unwrap(), Change::Updated);
         assert_eq!(entries(p.path()).unwrap(), vec![expected_entry()]);

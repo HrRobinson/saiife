@@ -64,6 +64,12 @@ async fn approve_ops(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     begin_approve(ctx, &conn.peer, req).await
 }
 
+/// Whether `c` is a paired phone's app key whose user verification is
+/// credible (attested hardware key that needs user authentication).
+pub(crate) fn is_attested_app_key(c: &Credential) -> bool {
+    c.rp_id == saiife_touch::APP_RP_ID && saiife_touch::app::uv_credible(c)
+}
+
 /// `touch.begin {purpose: "approve", request}`: a challenge bound to the
 /// pending request `request`, for the peer's own devices (D6).
 ///
@@ -110,6 +116,24 @@ async fn begin_approve(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value {
     let creds = tokio::task::spawn_blocking(move || c.touch.credentials_of(uid))
         .await
         .unwrap_or_default();
+    // Personal mode: a command is approved at the machine only with a local
+    // security key; an app key (the paired phone) answers in the app, never
+    // here. Locked mode keeps every enrolled device, as before.
+    let creds = if ctx.mode == crate::ops::Mode::Personal {
+        let (local, rest): (Vec<_>, Vec<_>) = creds
+            .into_iter()
+            .partition(|c| c.kind == "fido2" && c.rp_id == LOCAL_RP_ID);
+        if local.is_empty() && rest.iter().any(is_attested_app_key) {
+            let why = format!(
+                "request #{rid} needs a touch and no security key is enrolled on this machine: \
+                 approve it in the saiife app on your paired phone"
+            );
+            return ops::refuse(ctx, &r, peer, id, "approve_on_phone", &why).await;
+        }
+        local
+    } else {
+        creds
+    };
     if creds.is_empty() {
         let why = Refusal::TouchUnavailable(format!(
             "request #{rid} needs a touch ({}) and no touch device is enrolled for you",
@@ -1387,5 +1411,174 @@ mod tests {
             assert_eq!(v["error"], "forbidden", "{op} {args}: {v}");
         }
         assert_eq!(w.ctx.touch.credentials_of(OWN).len(), 1);
+    }
+
+    // ---- approving with a local key or only a paired phone (personal)
+
+    const ASK_FORCE_PUSH: &str = "version = 2\n[guard]\nask = [\"core.git/force-push\"]\n";
+
+    /// An app credential of `uid`, attested as `security` with `user_auth`.
+    fn app_key(
+        uid: u32,
+        security: saiife_touch::KeySecurity,
+        user_auth: bool,
+    ) -> (SoftAuthenticator, Credential) {
+        let s = SoftAuthenticator::new_es256();
+        let mut c = s.credential(saiife_touch::APP_RP_ID, uid, "phone");
+        c.app_attest = Some(saiife_touch::AppKeyAttestation {
+            security,
+            user_auth,
+        });
+        (s, c)
+    }
+
+    fn attested(uid: u32) -> Credential {
+        app_key(uid, saiife_touch::KeySecurity::Tee, true).1
+    }
+
+    /// A personal command request of `OWN` (needs a touch once a key exists).
+    async fn command(w: &World) -> u64 {
+        use sha2::Digest;
+        let cmd = "git push --force origin main";
+        let raw: [u8; 32] = sha2::Sha256::digest(cmd.as_bytes()).into();
+        let v = h::op(
+            &w.ctx,
+            OWN,
+            saiife_ipc::msg::OP_APPROVAL_CREATE,
+            json!({
+                "rec": {"agent": "claude", "project": "/w/sub", "tool": "Bash",
+                        "input": cmd, "pack": "core.git", "rule_id": "force-push"},
+                "raw_sha256": crate::grants::hex(&raw),
+                "project": "/w",
+            }),
+        )
+        .await;
+        assert_eq!(v["ok"], true, "{v}");
+        v["request"].as_u64().unwrap()
+    }
+
+    async fn show_where(w: &World, uid: u32, rid: u64) -> Value {
+        let s = h::op(
+            &w.ctx,
+            uid,
+            saiife_ipc::msg::OP_APPROVAL_SHOW,
+            json!({"request": rid}),
+        )
+        .await;
+        assert_eq!(s["ok"], true, "{s}");
+        s["item"].clone()
+    }
+
+    #[tokio::test]
+    async fn approve_touch_offers_only_local_keys() {
+        let w = h::world_in(Mode::Personal, OWN, ASK_FORCE_PUSH, true);
+        w.ctx.touch.add(attested(OWN)).unwrap();
+        let rid = command(&w).await;
+        let v = h::begin(&w.ctx, OWN, rid).await;
+        let tr: TouchRequest = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(tr.allow, vec![w.soft.credential_id()], "{v}");
+    }
+
+    #[tokio::test]
+    async fn approve_touch_with_only_a_phone_says_approve_on_phone() {
+        let w = h::world_in(Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        w.ctx.touch.add(attested(OWN)).unwrap();
+        let rid = command(&w).await;
+        let v = h::begin(&w.ctx, OWN, rid).await;
+        assert_eq!(h::refused_rule(&v), "approve_on_phone", "{v}");
+        let m = v["message"].as_str().unwrap();
+        assert!(
+            m.contains(&format!(
+                "request #{rid} needs a touch and no security key is enrolled on this machine: \
+                 approve it in the saiife app on your paired phone"
+            )),
+            "{v}"
+        );
+        assert_eq!(
+            w.ctx.approvals.as_ref().unwrap().get(rid).unwrap().state,
+            crate::approvals::State::Pending
+        );
+        let rec = h::approval_records(&w, rid, "refused");
+        assert_eq!(rec.len(), 1, "{rec:?}");
+        assert_eq!(rec[0]["rule"], "approve_on_phone");
+    }
+
+    #[tokio::test]
+    async fn approve_touch_with_an_unattested_phone_is_unavailable() {
+        let w = h::world_in(Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let (_, c) = app_key(OWN, saiife_touch::KeySecurity::Software, false);
+        w.ctx.touch.add(c).unwrap();
+        let rid = command(&w).await;
+        let v = h::begin(&w.ctx, OWN, rid).await;
+        assert_eq!(h::refused_rule(&v), "touch_unavailable", "{v}");
+    }
+
+    #[tokio::test]
+    async fn show_says_where_to_touch() {
+        // machine: a local key (the phone does not matter).
+        let w = h::world_in(Mode::Personal, OWN, ASK_FORCE_PUSH, true);
+        w.ctx.touch.add(attested(OWN)).unwrap();
+        let rid = command(&w).await;
+        assert_eq!(show_where(&w, OWN, rid).await["touch_where"], "machine");
+        // phone: only an attested app key.
+        let w = h::world_in(Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        w.ctx.touch.add(attested(OWN)).unwrap();
+        let rid = command(&w).await;
+        assert_eq!(show_where(&w, OWN, rid).await["touch_where"], "phone");
+        // none: only an unattested app key.
+        let w = h::world_in(Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let (_, c) = app_key(OWN, saiife_touch::KeySecurity::Software, false);
+        w.ctx.touch.add(c).unwrap();
+        let rid = command(&w).await;
+        assert_eq!(show_where(&w, OWN, rid).await["touch_where"], "none");
+        // none: an unreadable store (fail closed).
+        let mut w = h::world_in(Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let td = tempfile::tempdir().unwrap();
+        let _ = crate::touch::TouchState::open(td.path());
+        std::fs::write(td.path().join("state/touch/credentials.json"), "{").unwrap();
+        let (bad, why) = crate::touch::TouchState::open(td.path());
+        assert!(why.is_some());
+        Arc::get_mut(&mut w.ctx).unwrap().touch = Arc::new(bad);
+        let rid = command(&w).await;
+        assert_eq!(show_where(&w, OWN, rid).await["touch_where"], "none");
+        // An unreadable store keeps today's begin: not routed to the phone.
+        let v = h::begin(&w.ctx, OWN, rid).await;
+        assert_eq!(h::refused_rule(&v), "touch_unavailable", "{v}");
+    }
+
+    #[tokio::test]
+    async fn show_without_a_touch_class_has_no_touch_where() {
+        let w = h::world_in(Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = command(&w).await;
+        let it = show_where(&w, OWN, rid).await;
+        assert!(it.get("touch_class").is_none(), "{it}");
+        assert!(it.get("touch_where").is_none(), "{it}");
+    }
+
+    #[tokio::test]
+    async fn locked_show_has_no_touch_where() {
+        let w = h::world_in(Mode::Locked, 0, LOCKED, false);
+        let ann = SoftAuthenticator::new_es256();
+        w.ctx
+            .touch
+            .add(ann.credential(LOCAL_RP_ID, 4242, "ann"))
+            .unwrap();
+        let rid = h::ask(&w, "a", "objects:write").await;
+        let it = show_where(&w, 4242, rid).await;
+        assert_eq!(it["touch_class"], "deploy", "{it}");
+        assert!(it.get("touch_where").is_none(), "{it}");
+    }
+
+    #[tokio::test]
+    async fn locked_approve_touch_is_unchanged() {
+        let w = h::world_in(Mode::Locked, 0, LOCKED, false);
+        let ann = attested(4242);
+        let id = ann.id.clone();
+        w.ctx.touch.add(ann).unwrap();
+        let rid = h::ask(&w, "a", "objects:write").await;
+        let v = h::begin(&w.ctx, 4242, rid).await;
+        assert_eq!(v["ok"], true, "{v}");
+        let tr: TouchRequest = serde_json::from_value(v).unwrap();
+        assert_eq!(tr.allow, vec![id]);
     }
 }

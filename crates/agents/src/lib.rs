@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod claude;
+pub mod claude_wait;
 pub mod codex;
 pub mod config;
 pub mod detect;
@@ -229,8 +230,14 @@ pub fn is_saiife_command(command: &str) -> bool {
 /// another OS can replace its own entry). On Windows any `saiife.exe`
 /// counts, with `/` or `\` separators; a path with a space is split at the
 /// space, so it never counts.
+///
+/// One leading `SAIIFE_HOOK_TIMEOUT=<1 to 4 digits>` word (the Claude Code
+/// entry's hook timeout) is skipped; any other `VAR=` word is not.
 pub(crate) fn is_saiife_command_on(windows: bool, command: &str) -> bool {
-    let mut words = command.split_whitespace();
+    let mut words = command.split_whitespace().peekable();
+    if words.peek().is_some_and(|w| is_timeout_prefix(w)) {
+        words.next();
+    }
     let (Some(bin), Some(sub)) = (words.next(), words.next()) else {
         return false;
     };
@@ -248,6 +255,12 @@ pub(crate) fn is_saiife_command_on(windows: bool, command: &str) -> bool {
     base == "saiife" || (windows && base.eq_ignore_ascii_case("saiife.exe"))
 }
 
+/// Whether `word` is `SAIIFE_HOOK_TIMEOUT=` and 1 to 4 ASCII digits.
+fn is_timeout_prefix(word: &str) -> bool {
+    word.strip_prefix("SAIIFE_HOOK_TIMEOUT=")
+        .is_some_and(|n| (1..=4).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,7 +275,8 @@ mod tests {
 
     /// Upgrading from plan 2: the Codex and Gemini entries (and so the
     /// fingerprints in existing integrity records) are unchanged; only
-    /// Claude's entry changed (Glob and LS, then PowerShell, added to the matcher).
+    /// Claude's entry changed (Glob and LS, then PowerShell, added to the matcher;
+    /// then, off Windows, the phone wait: the timeout prefix and timeout 150).
     #[test]
     fn entry_fingerprints_across_the_plan_3_upgrade() {
         assert_eq!(
@@ -273,10 +287,23 @@ mod tests {
             Agent::Gemini.expected_entry(),
             "d3f7042e8a85f8e053ae3864fdce1921d8e5620f542fb5ca8a1f5e1183eb53fc"
         );
-        assert_eq!(
-            Agent::Claude.expected_entry(),
-            "79bee8986b3cf00133dd2f437b9980d6b199d60e1b1b048a1447165145d758f4"
-        );
+        // Windows: unchanged. Linux and macOS: the entry that waits for a
+        // phone approval; the entry before it is no longer the expected one.
+        if cfg!(windows) {
+            assert_eq!(
+                Agent::Claude.expected_entry(),
+                "79bee8986b3cf00133dd2f437b9980d6b199d60e1b1b048a1447165145d758f4"
+            );
+        } else {
+            assert_eq!(
+                Agent::Claude.expected_entry(),
+                "f5c24c368288886f58ae021c722e6e74d9ddd63bc7e8af526876ea14ad3fc5c6"
+            );
+            assert_ne!(
+                Agent::Claude.expected_entry(),
+                "79bee8986b3cf00133dd2f437b9980d6b199d60e1b1b048a1447165145d758f4"
+            );
+        }
         // The pre-PowerShell entry (MATCHER_V2) is no longer the expected one.
         assert_ne!(
             Agent::Claude.expected_entry(),
@@ -298,6 +325,34 @@ mod tests {
             Agent::Gemini.hook_command(),
             "saiife check --hook-exit --agent gemini"
         );
+    }
+
+    #[test]
+    fn is_saiife_command_accepts_the_timeout_prefix() {
+        for windows in [false, true] {
+            let ok = |c: &str| is_saiife_command_on(windows, c);
+            assert!(ok(
+                "SAIIFE_HOOK_TIMEOUT=150 saiife check --hook-exit --agent claude"
+            ));
+            assert!(ok("SAIIFE_HOOK_TIMEOUT=1 saiife check"));
+            assert!(ok("SAIIFE_HOOK_TIMEOUT=9999 /usr/local/bin/saiife check"));
+            for bad in [
+                "FOO=1 saiife check",
+                "SAIIFE_HOOK_TIMEOUT=150 rm -rf x",
+                "SAIIFE_HOOK_TIMEOUT=150 saiife status",
+                "SAIIFE_HOOK_TIMEOUT=150",
+                "SAIIFE_HOOK_TIMEOUT= saiife check",
+                "SAIIFE_HOOK_TIMEOUT=10000 saiife check",
+                "SAIIFE_HOOK_TIMEOUT=1x saiife check",
+                "SAIIFE_HOOK_TIMEOUT=-1 saiife check",
+                "SAIIFE_HOOK_TIMEOUT=150 FOO=1 saiife check",
+                "SAIIFE_HOOK_TIMEOUT=150 SAIIFE_HOOK_TIMEOUT=150 saiife check",
+                "FOO=1 SAIIFE_HOOK_TIMEOUT=150 saiife check",
+                "saiife_hook_timeout=150 saiife check",
+            ] {
+                assert!(!ok(bad), "{bad}");
+            }
+        }
     }
 
     #[test]

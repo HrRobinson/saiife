@@ -209,6 +209,8 @@ pub(crate) async fn create(ctx: &Arc<Ctx>, p: &PendingCall, agent: &str) -> Resu
         scope: None,
         ask_rule: None,
         touch_class,
+        tool: None,
+        host: None,
         send: SendDisplay {
             body_display: p.body_display.clone(),
             body_sha256: p.body_sha256.clone(),
@@ -266,6 +268,8 @@ pub(crate) async fn create_mcp(
         scope: None,
         ask_rule: None,
         touch_class: None,
+        tool: None,
+        host: None,
         send: SendDisplay {
             body_display: Some(p.display.clone()),
             body_sha256: Some(p.stored.arguments_sha256.clone()),
@@ -373,7 +377,8 @@ pub async fn handle(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         OP_APPROVAL_SHOW => show(ctx, &conn.peer, req).await,
         OP_APPROVAL_DECIDE => decide(ctx, conn, req).await,
         OP_GRANT_CONSUME => {
-            // The grant's key and scope, as `grant_consume` computes them.
+            // The grant's call key (not its slot) and scope, as
+            // `grant_consume` computes them: the co-signer checks the call.
             let used = call_fields(&req).ok().map(|f| crate::hooks::UsedGrant {
                 key: crate::grants::hex(&f.key(&conn.peer)),
                 project: f.key_project,
@@ -542,10 +547,45 @@ async fn show(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value {
         Ok(None) => unknown(id, rid),
         Ok(Some(r)) => {
             let mut m = Map::new();
-            m.insert("item".into(), with_effective_class(ctx, &r, item(&r)));
+            let mut it = with_effective_class(ctx, &r, item(&r));
+            // Personal mode only: where the caller can give the touch.
+            if ctx.mode == crate::ops::Mode::Personal {
+                if let Some(o) = it.as_object_mut().filter(|o| o.contains_key("touch_class")) {
+                    o.insert(
+                        "touch_where".into(),
+                        touch_where(ctx, peer.uid).await.into(),
+                    );
+                }
+            }
+            m.insert("item".into(), it);
             ok(id, m)
         }
     }
+}
+
+/// Where `uid` can give a touch: `machine` (a local security key), `phone`
+/// (no local key, an attested app key) or `none` (neither; an unreadable
+/// touch store or a failed lookup too: fail closed).
+async fn touch_where(ctx: &Arc<Ctx>, uid: u32) -> &'static str {
+    let c = Arc::clone(ctx);
+    tokio::task::spawn_blocking(move || {
+        if c.touch.is_unreadable() {
+            return "none";
+        }
+        let creds = c.touch.credentials_of(uid);
+        if creds
+            .iter()
+            .any(|c| c.kind == "fido2" && c.rp_id == saiife_touch::LOCAL_RP_ID)
+        {
+            "machine"
+        } else if creds.iter().any(crate::touch_ops::is_attested_app_key) {
+            "phone"
+        } else {
+            "none"
+        }
+    })
+    .await
+    .unwrap_or("none")
 }
 
 /// `v` (the [`item`] or [`brief`] of `r`) with `touch_class` the class a
@@ -583,19 +623,24 @@ pub(crate) fn effective_class(ctx: &Ctx, r: &ApprovalRequest) -> Option<TouchCla
 /// The touch class a REMOTE approval of `r` needs (the phone app or the
 /// browser Workspace). A connector request: its [`effective_class`], else
 /// [`TouchClass::Ask`] for a plain `ask`, so a remote approval always has
-/// a verified touch. A command or MCP request: its `effective_class`
-/// raised to at least `ask`, so a remote approval always needs user
-/// verification (a class that already needs it stays); one with no class
-/// gets none (it is not approved remotely). Local decisions and views keep
-/// `effective_class`: a local `saiife approvals approve` of a plain ask
-/// needs no touch.
+/// a verified touch. An MCP request: its `effective_class` raised to at
+/// least `ask`, so a remote approval always needs user verification (a
+/// class that already needs it stays); one with no class gets none (it is
+/// not approved remotely), in every mode. A command request in personal
+/// mode: the same, but one with no class gets `ask` too, never none, so
+/// the attested phone app can approve it with user verification. In any
+/// other mode a command request with no class gets none, as before. Local
+/// decisions and views keep `effective_class`: a local `saiife approvals
+/// approve` of a plain ask needs no touch.
 pub(crate) fn remote_class(ctx: &Ctx, r: &ApprovalRequest) -> Option<TouchClass> {
     let effective = effective_class(ctx, r);
+    let at_least_ask = |c| TouchClass::stronger(Some(c), Some(TouchClass::Ask)).unwrap_or(c);
     match r.kind {
         ApprovalType::Connector => effective.or(Some(TouchClass::Ask)),
-        ApprovalType::Command | ApprovalType::Mcp => {
-            effective.map(|c| TouchClass::stronger(Some(c), Some(TouchClass::Ask)).unwrap_or(c))
+        ApprovalType::Command if ctx.mode == crate::ops::Mode::Personal => {
+            Some(TouchClass::stronger(effective, Some(TouchClass::Ask)).unwrap_or(TouchClass::Ask))
         }
+        ApprovalType::Command | ApprovalType::Mcp => effective.map(at_least_ask),
     }
 }
 
@@ -1572,7 +1617,8 @@ async fn grant_consume(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> (Value,
             None,
         );
     }
-    let key = f.key(peer);
+    // The grant's slot: this call in this folder and session.
+    let key = crate::grants::slot_key(&f.key(peer), &f.project, f.session.as_deref());
     let c = Arc::clone(ctx);
     let used = tokio::task::spawn_blocking(move || c.grants.consume(&key, now()))
         .await
@@ -1792,6 +1838,8 @@ async fn command_create(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value 
         scope: Some(f.key_project.clone()),
         ask_rule: f.ask(),
         touch_class,
+        tool: Some(f.tool.clone()),
+        host: Some(crate::signals::hostname()),
         send: SendDisplay::default(),
     };
     match store_new(ctx, new, None, sys.approval.timeout).await {
@@ -1845,13 +1893,27 @@ async fn personal_command_class(ctx: &Arc<Ctx>, peer: &PeerCred) -> Option<&'sta
 /// on the approve screen: any program running as the user could approve.
 pub const WORKFLOW_AID: &str = "workflow aid, not a boundary";
 
+/// The grant slot of command request `r`: its call key (`grant_key`)
+/// bound to its folder (`project`, the cwd) and session
+/// (`grants::slot_key`). The only way the daemon finds a request's grant
+/// (keep, revoke). `None` when the request has no valid grant key: no
+/// grant (fail closed).
+fn slot_of(r: &ApprovalRequest) -> Option<[u8; 32]> {
+    let call = r.grant_key.as_deref().and_then(crate::grants::unhex)?;
+    Some(crate::grants::slot_key(
+        &call,
+        &r.project,
+        r.session.as_deref(),
+    ))
+}
+
 /// Keep the grant of approved command request `r` for `[approval]
 /// grant_ttl`, then move it to `sent` (its record says so). A grant that
 /// cannot be kept is `send_failed` (`grants_unavailable`); one kept while
 /// lockdown came on is revoked and `send_failed` (`lockdown`, see
 /// [`revoke_if_locked_down`]). `Err`: the code to answer and why.
 async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), (ErrorCode, String)> {
-    let Some(key) = r.grant_key.as_deref().and_then(crate::grants::unhex) else {
+    let Some(key) = slot_of(r) else {
         let why = "the request has no valid grant key";
         fail(ctx, r, "grant_invalid", why).await;
         return Err((ErrorCode::Internal, why.into()));
@@ -1888,8 +1950,8 @@ async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), (ErrorCode, St
     }
 }
 
-/// After the grant `key` of `r` is kept, lockdown is checked again: one
-/// that came on since [`apply_decision`] checked (and possibly after it
+/// After the grant of `r` is kept in its slot `key` ([`slot_of`]),
+/// lockdown is checked again: one that came on since [`apply_decision`] checked (and possibly after it
 /// dropped every grant) revokes it, and `r` fails with rule `lockdown`.
 /// Lockdown drops grants after its flag is set, and this runs after the
 /// grant is in, so no grant outlives a lockdown either way. A revocation
@@ -2435,7 +2497,7 @@ pub fn reconcile_interrupted(ctx: &Ctx) -> Vec<Record> {
         // A command's grant may or may not have been kept: revoke it, so
         // the command needs a new approval.
         if r.kind == ApprovalType::Command {
-            if let Some(key) = r.grant_key.as_deref().and_then(crate::grants::unhex) {
+            if let Some(key) = slot_of(&r) {
                 if let Err(e) = ctx.grants.revoke(&key) {
                     eprintln!(
                         "saiife: warning: cannot save the revoked grant of #{}: {e}",
@@ -2989,6 +3051,8 @@ mod tests {
             scope: None,
             ask_rule: None,
             touch_class: None,
+            tool: None,
+            host: None,
             send: SendDisplay::default(),
         };
         let rid = ctx
@@ -3131,6 +3195,8 @@ mod tests {
             scope: None,
             ask_rule: None,
             touch_class: None,
+            tool: None,
+            host: None,
             send: SendDisplay::default(),
         };
         let rid = ctx
@@ -3898,9 +3964,10 @@ pub(crate) mod touch_tests {
         let marked = ask(&w, "b", "objects:write").await;
         let m = w.ctx.approvals.as_ref().unwrap().get(marked).unwrap();
         assert_eq!(remote_class(&w.ctx, &m), Some(C::Deploy));
-        // Commands and MCP calls are not connector asks: no fallback.
+        // MCP calls are not connector asks: no fallback. A personal command
+        // with no class is `ask`; never weaker.
         r.kind = ApprovalType::Command;
-        assert_eq!(remote_class(&w.ctx, &r), None);
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
         r.kind = ApprovalType::Mcp;
         assert_eq!(remote_class(&w.ctx, &r), None);
     }
@@ -4032,6 +4099,8 @@ pub(crate) mod touch_tests {
             scope: None,
             ask_rule: None,
             touch_class: Some("deploy".into()),
+            tool: None,
+            host: None,
             send: Default::default(),
         };
         w.ctx
@@ -4283,7 +4352,50 @@ pub(crate) mod touch_tests {
         assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
         r.touch_class = Some("deploy".into());
         assert_eq!(remote_class(&w.ctx, &r), Some(C::Deploy));
+        // Personal mode: no stored class is `ask`, not none, so the attested
+        // phone app can approve it with UV.
         r.touch_class = None;
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
+    }
+
+    /// A personal command request that carries no class is remotely
+    /// approvable, with user verification: class `ask`, never none.
+    #[tokio::test]
+    async fn remote_class_of_a_command_without_class_is_ask() {
+        use saiife_touch::TouchClass as C;
+        let w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let mut r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        r.touch_class = None;
+        assert_eq!(effective_class(&w.ctx, &r), None);
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
+    }
+
+    /// Locked mode is unchanged: a command with no class is not remotely
+    /// approvable; one with a stored class still needs at least `ask`.
+    #[tokio::test]
+    async fn remote_class_of_a_locked_command_without_class_stays_none() {
+        use saiife_touch::TouchClass as C;
+        let mut w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let mut r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        Arc::get_mut(&mut w.ctx).unwrap().mode = crate::ops::Mode::Locked;
+        r.touch_class = None;
+        assert_eq!(remote_class(&w.ctx, &r), None);
+        r.touch_class = Some("egress:external".into());
+        assert_eq!(remote_class(&w.ctx, &r), Some(C::Ask));
+    }
+
+    /// An MCP request with no class stays none, in every mode.
+    #[tokio::test]
+    async fn remote_class_of_mcp_without_class_stays_none() {
+        let mut w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let mut r = w.ctx.approvals.as_ref().unwrap().get(rid).unwrap();
+        r.kind = ApprovalType::Mcp;
+        r.touch_class = None;
+        assert_eq!(remote_class(&w.ctx, &r), None);
+        Arc::get_mut(&mut w.ctx).unwrap().mode = crate::ops::Mode::Locked;
         assert_eq!(remote_class(&w.ctx, &r), None);
     }
 
@@ -4558,5 +4670,155 @@ pub(crate) mod touch_tests {
         assert_eq!(v["ok"], false, "{v}");
         assert_eq!(v["error"], "lockdown", "{v}");
         assert!(approval_records(&w, rid, "grant_used").is_empty());
+    }
+
+    /// [`command_args`] with the record's cwd and session given (the key's
+    /// project root stays `/w`).
+    fn command_args_at(cwd: &str, session: Option<&str>) -> Value {
+        let mut v = command_args();
+        v["rec"]["project"] = cwd.into();
+        if let Some(s) = session {
+            v["rec"]["session"] = s.into();
+        }
+        v
+    }
+
+    async fn create_at(w: &World, cwd: &str, session: Option<&str>) -> u64 {
+        let v = op(
+            &w.ctx,
+            OWN,
+            OP_APPROVAL_CREATE,
+            command_args_at(cwd, session),
+        )
+        .await;
+        assert_eq!(v["ok"], true, "{v}");
+        v["request"].as_u64().unwrap()
+    }
+
+    async fn consume_at(w: &World, cwd: &str, session: Option<&str>) -> Value {
+        let v = op(&w.ctx, OWN, OP_GRANT_CONSUME, command_args_at(cwd, session)).await;
+        assert_eq!(v["ok"], true, "{v}");
+        v
+    }
+
+    /// The call key of [`command_args`] for `OWN`.
+    fn call_key() -> [u8; 32] {
+        use sha2::Digest;
+        let cmd = "git push --force origin main";
+        let raw: [u8; 32] = sha2::Sha256::digest(cmd.as_bytes()).into();
+        crate::grants::grant_key(OWN, "claude", "/w", "Bash", cmd, &raw)
+    }
+
+    /// A grant is good only in the folder it was asked in: the same call
+    /// from the project root (inside the same scope) finds nothing, and
+    /// leaves the grant for its own folder.
+    #[tokio::test]
+    async fn grant_is_bound_to_cwd() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_at(&w, "/w/sub", None).await;
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(v["ok"], true, "{v}");
+        let v = consume_at(&w, "/w", None).await;
+        assert_eq!(v["granted"], false, "{v}");
+        assert_eq!(w.ctx.grants.len(), 1);
+        let v = consume_at(&w, "/w/sub", None).await;
+        assert_eq!(v["granted"], true, "{v}");
+        assert_eq!(v["approval"], rid, "{v}");
+    }
+
+    /// A grant is good only in the Claude session it was asked in: another
+    /// session, or none, finds nothing; its own session uses it once.
+    #[tokio::test]
+    async fn grant_is_bound_to_session() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_at(&w, "/w/sub", Some("s1")).await;
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(v["ok"], true, "{v}");
+        let v = consume_at(&w, "/w/sub", Some("s2")).await;
+        assert_eq!(v["granted"], false, "{v}");
+        let v = consume_at(&w, "/w/sub", None).await;
+        assert_eq!(v["granted"], false, "{v}");
+        assert_eq!(w.ctx.grants.len(), 1);
+        let v = consume_at(&w, "/w/sub", Some("s1")).await;
+        assert_eq!(v["granted"], true, "{v}");
+        assert_eq!(v["approval"], rid, "{v}");
+        let v = consume_at(&w, "/w/sub", Some("s1")).await;
+        assert_eq!(v["granted"], false, "{v}");
+    }
+
+    /// [`grant_kept_during_lockdown_is_revoked`] for a request with a
+    /// session: the slot the grant was kept in is the one revoked.
+    #[tokio::test]
+    async fn lockdown_revokes_the_slot() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_at(&w, "/w/sub", Some("s1")).await;
+        let r = w
+            .ctx
+            .approvals
+            .as_ref()
+            .unwrap()
+            .transition_by(
+                rid,
+                &[State::Pending],
+                State::Approved,
+                Some((OWN, None)),
+                None,
+                SystemTime::now(),
+            )
+            .unwrap();
+        lock_down(&w.ctx, saiife_broker::pipeline::LockScope::Connectors);
+        let (code, why) = grant(&w.ctx, &r).await.unwrap_err();
+        assert_eq!(code, ErrorCode::Lockdown, "{why}");
+        assert!(w.ctx.grants.is_empty());
+        assert_eq!(state(&w, rid), State::SendFailed);
+        w.ctx.lockdown.set(None).unwrap();
+        let v = consume_at(&w, "/w/sub", Some("s1")).await;
+        assert_eq!(v["granted"], false, "{v}");
+    }
+
+    /// At start, the grant of an interrupted command request is revoked in
+    /// its slot (cwd and session): the same call finds nothing.
+    #[tokio::test]
+    async fn interrupted_command_grant_slot_is_revoked() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_at(&w, "/w/sub", Some("s1")).await;
+        w.ctx
+            .approvals
+            .as_ref()
+            .unwrap()
+            .transition_by(
+                rid,
+                &[State::Pending],
+                State::Approved,
+                Some((OWN, None)),
+                None,
+                SystemTime::now(),
+            )
+            .unwrap();
+        let slot = crate::grants::slot_key(&call_key(), "/w/sub", Some("s1"));
+        w.ctx
+            .grants
+            .insert(slot, rid, SystemTime::now() + Duration::from_secs(600))
+            .unwrap();
+        let recs = reconcile_interrupted(&w.ctx);
+        assert_eq!(recs.len(), 1);
+        assert!(w.ctx.grants.is_empty());
+        let v = consume_at(&w, "/w/sub", Some("s1")).await;
+        assert_eq!(v["granted"], false, "{v}");
+    }
+
+    /// A pending command request is reused only for the same call from the
+    /// same folder and session; another session or folder makes a new one.
+    #[tokio::test]
+    async fn dedup_is_per_cwd_and_session() {
+        let w = world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false);
+        let rid = create_at(&w, "/w/sub", Some("s1")).await;
+        let other_session = create_at(&w, "/w/sub", Some("s2")).await;
+        assert_ne!(other_session, rid);
+        let no_session = create_at(&w, "/w/sub", None).await;
+        assert_ne!(no_session, rid);
+        let other_cwd = create_at(&w, "/w", Some("s1")).await;
+        assert_ne!(other_cwd, rid);
+        assert_eq!(create_at(&w, "/w/sub", Some("s1")).await, rid);
     }
 }
