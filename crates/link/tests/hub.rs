@@ -12,6 +12,7 @@ use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair}
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::RootCertStore;
 use saiife_daemon::activity::{to_activity, Answer, Mapped, Pending};
+use saiife_daemon::forwarder::{hub_state_path, Forwarders, Host, Setup, SystemClock};
 use saiife_ipc::msg::{
     LINK_SOCKET_NAME, OP_WORKSPACE_HUB_RELEASE, OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM,
     OP_WORKSPACE_PAIR_FINISH,
@@ -397,7 +398,6 @@ async fn paired_over(
     key: Option<&saiife_touch::soft::SoftAuthenticator>,
     hub_session: Option<&str>,
 ) -> (TestDevice, String) {
-    use saiife_touch::Touch as _;
     let (pair_id, secret) = offer(w).await;
     let d = TestDevice::generate();
     let mut req = pair_request(&pair_id, &secret, &d);
@@ -410,6 +410,18 @@ async fn paired_over(
         .call(OP_WORKSPACE_PAIR_FINISH, args(req))
         .await
         .unwrap();
+    accept_pairing(w, key, &pair_id).await;
+    (d, pair_id)
+}
+
+/// The owner's yes at the machine, touching with `key` when the daemon asks
+/// for a touch.
+async fn accept_pairing(
+    w: &World,
+    key: Option<&saiife_touch::soft::SoftAuthenticator>,
+    pair_id: &str,
+) {
+    use saiife_touch::Touch as _;
     let mut confirm = json!({"pair_id": pair_id, "accept": true});
     if let Some(key) = key {
         let t = control(
@@ -426,7 +438,6 @@ async fn paired_over(
     }
     let c = control(w, OP_WORKSPACE_PAIR_CONFIRM, confirm).await;
     assert_eq!(c["ok"], true, "{c}");
-    (d, pair_id)
 }
 
 /// A world, a fake hub and the link connected to it.
@@ -1707,10 +1718,10 @@ fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<A
     (p, rx)
 }
 
-/// The next link message must be `p`'s `events` text, signed by the
-/// machine over this connection's nonce, with `items` as the very bytes
-/// that were signed.
-async fn expect_events(c: &mut Conn, w: &World, p: &Pending) {
+/// The next link message must be an `events` v2 text with exactly its keys,
+/// signed by the machine over this connection's nonce and the batch's own
+/// items, epoch, number and claim.
+async fn next_events(c: &mut Conn, w: &World) -> (String, Value) {
     let m = tokio::time::timeout(WAIT, c.ws.recv())
         .await
         .expect("link sent nothing")
@@ -1719,18 +1730,23 @@ async fn expect_events(c: &mut Conn, w: &World, p: &Pending) {
         panic!("not text: {m:?}");
     };
     let v: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(v["t"], "events", "{v}");
+    assert_eq!(
+        (v["t"].as_str(), &v["v"]),
+        (Some("events"), &json!(2)),
+        "{v}"
+    );
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(keys, ["claim", "epoch", "items", "n", "sig", "t", "v"]);
-    assert_eq!(
-        (v["epoch"].as_str(), v["n"].as_u64()),
-        (Some(p.epoch.as_str()), Some(p.n))
-    );
-    let canon = std::str::from_utf8(&p.canonical).unwrap();
-    assert!(text.contains(&format!("\"items\":{canon},")), "{text}");
-    let mid = machine_id(w);
-    let msg = events_msg_v2(&c.nonce, &mid, &p.canonical, &p.epoch, p.n, &p.claim).unwrap();
+    let msg = events_msg_v2(
+        &c.nonce,
+        &machine_id(w),
+        &canonical_items(&v["items"]).unwrap(),
+        v["epoch"].as_str().unwrap(),
+        v["n"].as_u64().unwrap(),
+        v["claim"].as_str().unwrap(),
+    )
+    .unwrap();
     let sig = b64::dec_n::<64>(v["sig"].as_str().unwrap()).unwrap();
     assert!(verify_p256_domain(
         &machine_pub(w),
@@ -1738,6 +1754,19 @@ async fn expect_events(c: &mut Conn, w: &World, p: &Pending) {
         &msg,
         &sig
     ));
+    (text, v)
+}
+
+/// [`next_events`], which must be `p`, with `items` as the very bytes that
+/// were signed.
+async fn expect_events(c: &mut Conn, w: &World, p: &Pending) {
+    let (text, v) = next_events(c, w).await;
+    assert_eq!(
+        (v["claim"].as_str(), v["epoch"].as_str(), v["n"].as_u64()),
+        (Some(p.claim.as_str()), Some(p.epoch.as_str()), Some(p.n))
+    );
+    let canon = std::str::from_utf8(&p.canonical).unwrap();
+    assert!(text.contains(&format!("\"items\":{canon},")), "{text}");
 }
 
 /// The outbox's batch goes once per connection, again on a new connection
@@ -1850,6 +1879,143 @@ async fn no_events_without_a_paired_device() {
     assert!(rx.try_recv().is_err());
     quiet_for(&mut c, Duration::from_millis(200)).await;
     assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// Pairs a device over the hub session `session` of `c` (its sealed pairing
+/// channel) and accepts it; the claim that then goes out: (pair id, device
+/// id).
+async fn pair_over(
+    c: &mut Conn,
+    w: &World,
+    key: &saiife_touch::soft::SoftAuthenticator,
+    session: &str,
+) -> (String, String) {
+    let (pair_id, secret) = offer(w).await;
+    let d = TestDevice::generate();
+    let mut bc = c.pair_session(w, session, &pair_id).await;
+    let a = c
+        .ask(session, &mut bc, pair_request(&pair_id, &secret, &d))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    accept_pairing(w, Some(key), &pair_id).await;
+    let device_id = expect_claim(c, w, session, &pair_id).await;
+    assert_eq!(device_id, d.device_id());
+    (pair_id, device_id)
+}
+
+/// Puts an audit record in the daemon's log, through its writer.
+async fn log_record(w: &World, v: Value) {
+    let rec = serde_json::from_slice(&activity_line(v)).unwrap();
+    w.ctx.writer.append(rec).await.unwrap();
+}
+
+/// A parked approval with the id `id`: its batch goes at once.
+async fn log_approval(w: &World, id: u64) {
+    let v = json!({"kind": "approval", "action": "created", "decision": "ask",
+                   "id": id, "approval": id, "type": "command"});
+    log_record(w, v).await;
+}
+
+/// From the pairing to the batches and over a change of the claim, with the
+/// daemon's own hub worker on its real audit log: nothing is served or sent
+/// before the hub's `claim_ok`; then signed batches numbered from 1, the
+/// next number only after `events_ok`; and once the hub confirms another
+/// claim, a new epoch from 1 and nothing of the old claim.
+#[tokio::test]
+async fn activity_from_the_pairing_to_a_new_claim() {
+    let (w, hub, mut c, _) = up_with(claim_opts()).await;
+    let state = w._tmp.path().join("state");
+    let host: Arc<dyn Host> = w.ctx.clone();
+    let fw = Forwarders::default();
+    fw.configure(Setup {
+        audit_dir: w.ctx.audit_dir.clone(),
+        state_dir: state.clone(),
+        appended: w.ctx.writer.appends(),
+        clock: Arc::new(SystemClock::default()),
+        host: Arc::downgrade(&host),
+        make: Arc::new(|_, _| Err("no transport".into())),
+        activity: Arc::clone(&w.ctx.activity),
+        send_timeout: Duration::from_secs(1),
+    });
+    let cfg = saiife_policy::ForwardCfg::Hub {
+        level: Default::default(),
+    };
+    fw.apply(&[("hub".to_string(), cfg)].into_iter().collect())
+        .await;
+    // The worker starts at the log's end for each claim: from its first
+    // state for the claim on, every record is read.
+    let file = hub_state_path(&state, "hub");
+    let reads_for = |claim: &'static str| {
+        let file = file.clone();
+        move || {
+            let s = std::fs::read(&file).unwrap_or_default();
+            serde_json::from_slice::<Value>(&s).is_ok_and(|s| s["claim"] == claim)
+        }
+    };
+    let requests = |v: &Value| -> Vec<u64> {
+        let items = v["items"].as_array().unwrap().iter();
+        items
+            .map(|i| {
+                assert_eq!(i["kind"], "approval_parked", "{v}");
+                i["attrs"]["request"].as_u64().unwrap()
+            })
+            .collect()
+    };
+    let ok = |v: &Value| json!({"t": "events_ok", "v": 2, "epoch": v["epoch"], "n": v["n"]});
+
+    // Paired, accepted, the claim sent, but not answered: no owner, so an
+    // approval goes nowhere.
+    let key = local_key(&w);
+    let (pair_id, device_id) = pair_over(&mut c, &w, &key, "S-1").await;
+    log_approval(&w, 1).await;
+    quiet_for(&mut c, Duration::from_millis(1500)).await;
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    assert_eq!(w.ctx.activity.pending(), None);
+    assert!(!file.exists());
+
+    // Confirmed: the first batch, without what came before.
+    c.send(claim_ok("S-1", &pair_id, &device_id, CLAIM_A)).await;
+    owned_under(&w, CLAIM_A).await;
+    until("the worker reads for the claim", reads_for(CLAIM_A)).await;
+    log_approval(&w, 2).await;
+    let (_, b1) = next_events(&mut c, &w).await;
+    assert_eq!((&b1["claim"], &b1["n"]), (&json!(CLAIM_A), &json!(1)));
+    assert_eq!(requests(&b1), [2]);
+
+    // The next number waits for the answer.
+    log_approval(&w, 3).await;
+    quiet_for(&mut c, Duration::from_millis(500)).await;
+    c.send(ok(&b1)).await;
+    let (_, b2) = next_events(&mut c, &w).await;
+    assert_eq!((&b2["claim"], &b2["n"]), (&json!(CLAIM_A), &json!(2)));
+    assert_eq!(b2["epoch"], b1["epoch"]);
+    assert_eq!(requests(&b2), [3]);
+
+    // Removed in the dashboard with that batch unanswered and more in the
+    // log, then paired again: the hub confirms another claim.
+    log_approval(&w, 4).await;
+    let (pair_id, device_id) = pair_over(&mut c, &w, &key, "S-2").await;
+    assert_eq!(w.ctx.workspace.activity_owner().unwrap().claim, CLAIM_A);
+    c.send(claim_ok("S-2", &pair_id, &device_id, CLAIM_B)).await;
+    owned_under(&w, CLAIM_B).await;
+    until("the worker reads for the new claim", reads_for(CLAIM_B)).await;
+    // A late answer to the old claim's batch counts for nothing.
+    c.send(ok(&b2)).await;
+    log_approval(&w, 5).await;
+    let (_, b3) = next_events(&mut c, &w).await;
+    assert_eq!((&b3["claim"], &b3["n"]), (&json!(CLAIM_B), &json!(1)));
+    assert_ne!(b3["epoch"], b1["epoch"]);
+    assert_eq!(requests(&b3), [5]);
+    c.send(ok(&b3)).await;
+    log_approval(&w, 6).await;
+    let (_, b4) = next_events(&mut c, &w).await;
+    assert_eq!((&b4["claim"], &b4["n"]), (&json!(CLAIM_B), &json!(2)));
+    assert_eq!(b4["epoch"], b3["epoch"]);
+    assert_eq!(requests(&b4), [6]);
+    c.send(ok(&b4)).await;
+    quiet_for(&mut c, Duration::from_millis(500)).await;
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+    fw.stop_all().await;
 }
 
 // ---- account rules ----------------------------------------------------------
