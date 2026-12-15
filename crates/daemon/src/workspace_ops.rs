@@ -2425,6 +2425,7 @@ mod tests {
         until("the places are back", || free() == all).await;
         panics.store(false, SeqCst);
         let named = json!({"state": "on", "user": "root"});
+        // Asks again on purpose: for a slow lookup, not for a cached miss.
         assert_eq!(activity_seen(&f.ctx, ADMIN, &named).await, named);
         until("the places are back", || free() == all).await;
     }
@@ -2496,6 +2497,15 @@ mod tests {
             overtaken() || f.ctx.claim_turns.free_places(ADMIN, None) == 0
         })
         .await;
+        // A report that got past the first may still be at work: time for it
+        // to show. While the first one hangs nothing can happen here, so a
+        // slow machine only makes this longer, it cannot fail it.
+        let quiet = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while std::time::Instant::now() < quiet {
+            assert!(!overtaken(), "overtaken");
+            assert_eq!(ws.activity_owner(), None, "overtaken");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert!(!overtaken(), "overtaken");
         assert_eq!(ws.activity_owner(), None);
         let full = report(1, CLAIM2).await;
@@ -2506,8 +2516,13 @@ mod tests {
         for r in waiting {
             assert_eq!(r.await.unwrap()["ok"], true);
         }
+        // Every place is free again: the first one's work has ended too, and
+        // its older claim did not come last.
+        until("the places are back", || {
+            f.ctx.claim_turns.free_places(ADMIN, None) == crate::workspace_link::CLAIM_REPORTS
+        })
+        .await;
         assert_eq!(ws.activity_owner().unwrap().claim, CLAIM2);
-        // The places are free again.
         assert_eq!(report(1, CLAIM2).await["ok"], true);
     }
 
