@@ -33,5 +33,6 @@ pub mod sql;
 pub mod standin;
 pub mod synth;
 pub mod template;
+mod xlsx_check;
 
 pub use error::ShieldError;

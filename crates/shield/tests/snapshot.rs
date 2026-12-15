@@ -839,15 +839,18 @@ fn xlsx_hidden_error_cell_is_refused() {
         write_xlsx(&p, &[("Ark", vec![vec!["id", "beløb"], vec!["1", cell]])]);
         XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx")
     };
-    for cell in [
-        r#"<c r="B2" t="e"><v>#FOO!</v></c><c r="B2"><v>1</v></c>"#,
-        r#"<c r="B2" t="e"><v>#FOO!</v><f>1</f></c>"#,
-        r#"<c r="B2" t="e"><v>#SPILL!</v><f>1</f></c>"#,
+    for (cell, at) in [
+        (
+            r#"<c r="B2" t="e"><v>#FOO!</v></c><c r="B2"><v>1</v></c>"#,
+            "",
+        ),
+        (r#"<c r="B2" t="e"><v>#FOO!</v><f>1</f></c>"#, ", row 2"),
+        (r#"<c r="B2" t="e"><v>#SPILL!</v><f>1</f></c>"#, ", row 2"),
     ] {
         let err = open(cell).err().unwrap();
         assert_eq!(
             err.to_string(),
-            "book.xlsx, table Ark: the sheet could not be read",
+            format!("book.xlsx, table Ark{at}: {MALFORMED}"),
             "{cell}"
         );
     }
@@ -858,6 +861,228 @@ fn xlsx_hidden_error_cell_is_refused() {
     ))
     .unwrap();
     assert_eq!(build(&mut src, dir.path()).unwrap().tables[0].2, 2);
+}
+
+/// Opens a one-row sheet with `cell` in B2, and gives the value read.
+fn read_cell(dir: &Path, cell: &str) -> Result<Cell, String> {
+    let p = dir.join("book.xlsx");
+    write_xlsx(&p, &[("Ark", vec![vec!["id", "note"], vec!["1", cell]])]);
+    let mut src = XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx")
+        .map_err(|e| e.to_string())?;
+    let rows: Result<Vec<_>, _> = src.rows("Ark").unwrap().collect();
+    Ok(rows.map_err(|e| e.to_string())?[0][1].clone())
+}
+
+const MALFORMED: &str =
+    "a cell is malformed; open the workbook in a spreadsheet program and save it again";
+
+/// A cell that calamine would read only in part, or with another value,
+/// refuses the workbook.
+#[test]
+fn xlsx_malformed_cell_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let is = "<is><t>synthetic</t></is>";
+    for (kind, body) in [
+        // A value and inline text.
+        (r#" t="e""#, "<v>#FOO!</v><is><t>synthetic</t></is>"),
+        (r#" t="e""#, "<v>#N/A</v><is><t>synthetic</t></is>"),
+        (r#" t="str""#, "<v>a</v><is><t>synthetic</t></is>"),
+        ("", "<v>1</v><is><t>synthetic</t></is>"),
+        (r#" t="inlineStr""#, "<is><t>synthetic</t></is><v>a</v>"),
+        // Inline text in a cell of another type, and the reverse.
+        ("", is),
+        (r#" t="e""#, is),
+        (r#" t="s""#, is),
+        (r#" t="inlineStr""#, "<v>a</v>"),
+        // Two values, or a value before its formula.
+        ("", "<v>1</v><v>2</v>"),
+        (r#" t="e""#, "<v>#FOO!</v><v>a</v>"),
+        (r#" t="inlineStr""#, "<is><t>a</t></is><is><t>b</t></is>"),
+        ("", "<v>1</v><f>1</f>"),
+        // Not a type, or two.
+        (r#" t="foo""#, is),
+        (r#" t="&#101;""#, is),
+        (r#" t="foo""#, ""),
+        (r#" t="e" t="str""#, "<v>#FOO!</v>"),
+        // Only a part of the value would be read.
+        ("", "<v>1<!-- -->2</v>"),
+        ("", "<v>1&#50;</v>"),
+        ("", "<v><![CDATA[1]]></v>"),
+        (r#" t="str""#, "<v><![CDATA[a]]></v>"),
+        // Not a shared string number: would be the first string.
+        (r#" t="s""#, "<v>a</v>"),
+        (r#" t="s""#, "<v> 1</v>"),
+        (r#" t="s""#, "<v>99999999999999999999999</v>"),
+    ] {
+        let cell = format!(r#"<c r="B2"{kind}>{body}</c>"#);
+        assert_eq!(
+            read_cell(dir.path(), &cell),
+            Err(format!("book.xlsx, table Ark, row 2: {MALFORMED}")),
+            "{cell}"
+        );
+    }
+    // The same cell twice; a shared string that is not there.
+    for (cell, why) in [
+        (r#"<c r="B2"><v>1</v></c><c r="B2"><v>2</v></c>"#, MALFORMED),
+        (
+            r#"<c r="B2" t="s"><v>99</v></c>"#,
+            "the sheet could not be read",
+        ),
+        (r#"<c r="B2"><v>1</w></c>"#, "the sheet could not be read"),
+    ] {
+        assert_eq!(
+            read_cell(dir.path(), cell),
+            Err(format!("book.xlsx, table Ark: {why}")),
+            "{cell}"
+        );
+    }
+}
+
+/// What spreadsheet programs write is read as before.
+#[test]
+fn xlsx_ordinary_cells_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = |s: &str| Cell::Text(s.into());
+    for (cell, want) in [
+        (r#"<c r="B2" s="0"/>"#, Cell::Null),
+        (r#"<c r="B2" t="s"/>"#, Cell::Null),
+        (r#"<c r="B2"><v></v></c>"#, Cell::Null),
+        (r#"<c r="B2" t="n"><v>1.5</v></c>"#, Cell::Real(1.5)),
+        (r#"<c r="B2" t="b"><v>1</v></c>"#, Cell::Bool(true)),
+        (r#"<c r="B2" t="s"><v>1</v></c>"#, text("note")),
+        (
+            r#"<c r="B2" t="d"><v>2024-01-31</v></c>"#,
+            text("2024-01-31"),
+        ),
+        (r#"<c r="B2"><f>A2+1</f><v>2</v></c>"#, Cell::Int(2)),
+        (
+            r#"<c r="B2" t="str" cm="1"><f t="array" ref="B2">A2&amp;"b"</f><v>1 &amp; b</v></c>"#,
+            text("1 & b"),
+        ),
+        (r#"<c r="B2" t="str"><f>A1</f><v></v></c>"#, Cell::Null),
+        // An error's text in a text cell is text.
+        (r#"<c r="B2" t="str"><v>#N/A</v></c>"#, text("#N/A")),
+        (
+            r#"<c r="B2" t="inlineStr"><is><t>a</t></is></c>"#,
+            text("a"),
+        ),
+        (
+            r#"<c r="B2" t="inlineStr"><is><r><rPr><b/></rPr><t xml:space="preserve">a </t></r><r><t>b</t></r></is></c>"#,
+            text("a b"),
+        ),
+        // Some programs repeat the inline text as the value.
+        (
+            r#"<c r="B2" t="inlineStr"><v>a</v><is><t>a</t></is></c>"#,
+            text("a"),
+        ),
+        ("<c r=\"B2\">\n  <v>7</v>\n </c>\n", Cell::Int(7)),
+    ] {
+        assert_eq!(read_cell(dir.path(), cell), Ok(want), "{cell}");
+    }
+}
+
+/// Every error value Excel writes gives the spreadsheet error, with and
+/// without a formula, not the malformed cell.
+#[test]
+fn xlsx_every_error_value_is_a_spreadsheet_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for value in [
+        "#N/A",
+        "#DIV/0!",
+        "#REF!",
+        "#VALUE!",
+        "#NAME?",
+        "#NULL!",
+        "#NUM!",
+        "#GETTING_DATA",
+        "#SPILL!",
+        "#CALC!",
+        "#FIELD!",
+        "#BLOCKED!",
+        "#UNKNOWN!",
+        "#CONNECT!",
+        "#BUSY!",
+        "#PYTHON!",
+        "#EXTERNAL!",
+        "#FOO!",
+    ] {
+        for cell in [
+            format!(r#"<c r="B2" t="e"><v>{value}</v></c>"#),
+            format!(r#"<c r="B2" t="e" vm="1"><f>A2</f><v>{value}</v></c>"#),
+        ] {
+            assert_eq!(
+                read_cell(dir.path(), &cell),
+                Err(
+                    "book.xlsx, table Ark, column note, row 2: a cell holds a spreadsheet error"
+                        .into()
+                ),
+                "{cell}"
+            );
+        }
+    }
+}
+
+/// The check reads the same sheet part as the import, wherever it is.
+#[test]
+fn xlsx_malformed_cell_is_found_in_any_sheet_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("book.xlsx");
+    let open = |dir: &str, target: &str, part: &str, cell: &str| {
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let rels = |id: &str, kind: &str, target: &str| {
+            format!(
+                r#"<Relationships><Relationship Id="{id}" Type="{rel}/{kind}" Target="{target}"/></Relationships>"#
+            )
+        };
+        let sheet = |cell: &str| {
+            format!(
+                r#"<x:worksheet xmlns:x="{ns}"><x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>note</x:t></x:is></x:c></x:row><x:row r="2">{cell}</x:row></x:sheetData></x:worksheet>"#
+            )
+        };
+        xlsx::write_parts(
+            &p,
+            &[
+                (
+                    "_rels/.rels",
+                    &rels("r1", "officeDocument", &format!("{dir}book.xml")),
+                ),
+                (
+                    &format!("{}book.xml", dir.trim_start_matches('/')),
+                    &format!(
+                        r#"<workbook xmlns="{ns}" xmlns:r="{rel}"><sheets><sheet name="A &amp; B" sheetId="1" r:id="r1"/></sheets></workbook>"#
+                    ),
+                ),
+                (
+                    &format!("{}_rels/book.xml.rels", dir.trim_start_matches('/')),
+                    &rels("r1", "worksheet", target),
+                ),
+                // A decoy where a sheet usually is.
+                ("xl/worksheets/sheet1.xml", &sheet("")),
+                (part, &sheet(cell)),
+            ],
+        );
+        XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx")
+    };
+    for (dir, target, part) in [
+        ("xl/", "worksheets/data.xml", "xl/worksheets/data.xml"),
+        ("/xl/", "/xl/worksheets/data.xml", "xl/worksheets/data.xml"),
+        ("xl/", "worksheets/Data.xml", "XL\\Worksheets\\data.XML"),
+        ("other/", "data.xml", "other/data.xml"),
+        ("", "data.xml", "data.xml"),
+    ] {
+        let good = r#"<x:c r="A2" t="str"><x:v>a</x:v></x:c>"#;
+        let mut src = open(dir, target, part, good).unwrap();
+        let rows: Vec<_> = src.rows("A & B").unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows, [[Cell::Text("a".into())]], "{part}");
+        let bad = r#"<x:c r="A2" t="e"><x:v>#FOO!</x:v><x:is><x:t>a</x:t></x:is></x:c>"#;
+        let err = open(dir, target, part, bad).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!("book.xlsx, table A & B, row 2: {MALFORMED}"),
+            "{part}"
+        );
+    }
 }
 
 const UNREADABLE: &str = "book.xlsx: the file is not a readable xlsx workbook";

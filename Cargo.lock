@@ -2764,6 +2764,7 @@ dependencies = [
  "calamine",
  "csv",
  "getrandom 0.3.4",
+ "quick-xml",
  "ring",
  "rusqlite",
  "rustix",

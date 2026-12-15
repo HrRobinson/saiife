@@ -65,19 +65,24 @@ pub fn write_xlsx(path: &Path, sheets: &[(&str, Vec<Vec<&str>>)]) {
     write_workbook(path, &sheets);
 }
 
-pub fn write_workbook(path: &Path, sheets: &[Sheet]) {
+/// A zip file of these parts.
+pub fn write_parts(path: &Path, parts: &[(&str, &str)]) {
     use zip::write::SimpleFileOptions;
+    let opt = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    for (name, body) in parts {
+        z.start_file(*name, opt).unwrap();
+        z.write_all(body.as_bytes()).unwrap();
+    }
+    z.finish().unwrap();
+}
+
+pub fn write_workbook(path: &Path, sheets: &[Sheet]) {
     let mut strings = Vec::new();
     let sheet_xmls: Vec<String> = sheets
         .iter()
         .map(|s| sheet_xml(&s.rows, &mut strings))
         .collect();
-    let opt = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
-    let mut put = |name: &str, body: &str| {
-        z.start_file(name, opt).unwrap();
-        z.write_all(body.as_bytes()).unwrap();
-    };
     let mut ct = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>"#,
     );
@@ -117,16 +122,21 @@ pub fn write_workbook(path: &Path, sheets: &[Sheet]) {
         ss.push_str(&format!("<si><t>{}</t></si>", xml_esc(s)));
     }
     ss.push_str("</sst>");
-    put("[Content_Types].xml", &ct);
-    put(
-        "_rels/.rels",
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
-    );
-    put("xl/workbook.xml", &wb);
-    put("xl/_rels/workbook.xml.rels", &rels);
-    for (i, x) in sheet_xmls.iter().enumerate() {
-        put(&format!("xl/worksheets/sheet{}.xml", i + 1), x);
+    let names: Vec<String> = (1..=sheets.len())
+        .map(|n| format!("xl/worksheets/sheet{n}.xml"))
+        .collect();
+    let mut parts = vec![
+        ("[Content_Types].xml", ct.as_str()),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        ("xl/workbook.xml", &wb),
+        ("xl/_rels/workbook.xml.rels", &rels),
+        ("xl/sharedStrings.xml", &ss),
+    ];
+    for (name, x) in names.iter().zip(&sheet_xmls) {
+        parts.push((name, x));
     }
-    put("xl/sharedStrings.xml", &ss);
-    z.finish().unwrap();
+    write_parts(path, &parts);
 }

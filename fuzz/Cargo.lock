@@ -1775,6 +1775,7 @@ dependencies = [
  "calamine",
  "csv",
  "getrandom 0.3.4",
+ "quick-xml",
  "ring",
  "rusqlite",
  "rustix",
@@ -1785,6 +1786,7 @@ dependencies = [
  "thiserror 1.0.69",
  "unicode-normalization",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
