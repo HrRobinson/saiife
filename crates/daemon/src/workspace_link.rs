@@ -1653,6 +1653,15 @@ struct ClaimTurn {
 }
 
 impl ClaimTurns {
+    /// How many more reports of `(uid, sid)` may come now.
+    #[cfg(all(test, unix))]
+    pub(crate) fn free_places(&self, uid: u32, sid: Option<&str>) -> usize {
+        let who = sid.map_or_else(|| uid.to_string(), str::to_string);
+        let g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let user = g.get(&who).and_then(|t| t.upgrade());
+        user.map_or(CLAIM_REPORTS, |t| t.places.available_permits())
+    }
+
     /// Waits for the turn of `(uid, sid)`'s next report. `None`: too many
     /// wait already.
     async fn take(&self, uid: u32, sid: Option<&str>) -> Option<ClaimTurn> {

@@ -1766,6 +1766,10 @@ mod tests {
         assert!(switched_late, "every step before the batch is covered");
     }
 
+    /// The real time after which a test's hung read ends by itself, so that
+    /// a failing test ends too. Far longer than any machine needs.
+    const HUNG: Duration = Duration::from_secs(60);
+
     /// One long read of the log: another owner, or a stop, ends the wait
     /// for it.
     #[tokio::test(start_paused = true)]
@@ -1781,7 +1785,7 @@ mod tests {
             }
             let (tx, rx) = std::sync::mpsc::channel::<()>();
             let read = hw.reading(move || {
-                let _ = rx.recv_timeout(Duration::from_secs(20));
+                let _ = rx.recv_timeout(HUNG);
             });
             let (r, ()) = tokio::join!(read, tokio::time::advance(2 * POLL));
             match r {
@@ -1803,6 +1807,7 @@ mod tests {
         let started = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let rx = Arc::new(Mutex::new(rx));
+        let end = std::time::Instant::now() + HUNG;
         for _ in 0..6 {
             hw.begin(Some(owner()));
             w.set_owner(Some(owner2()));
@@ -1811,18 +1816,30 @@ mod tests {
                 started.fetch_add(1, Ordering::SeqCst);
                 // Until the sender is gone.
                 let rx = rx.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = rx.recv_timeout(Duration::from_secs(20));
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                let _ = rx.recv_timeout(left);
             });
             let (r, ()) = tokio::join!(read, tokio::time::advance(2 * POLL));
             assert!(matches!(r, Err(Flow::Go)));
         }
-        // Real time, for the blocking threads to start.
-        std::thread::sleep(Duration::from_millis(200));
-        let n = started.load(Ordering::SeqCst);
+        // Real time: the blocking threads start on their own.
+        let real_until = |what: &str, done: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + HUNG / 2;
+            while !done() {
+                assert!(std::time::Instant::now() < end, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        real_until("the first reads", &|| {
+            started.load(Ordering::SeqCst) >= crate::forwarder::HUB_WORK
+        });
+        assert_eq!(hw.guard.free_places(), 0);
         drop(tx);
-        assert_eq!(n, crate::forwarder::HUB_WORK);
         hw.begin(Some(owner2()));
         assert!(matches!(hw.reading(|| 7).await, Ok(Ok(7))));
+        // Once no read is left, run or not, the count is final.
+        real_until("the last read", &|| Arc::strong_count(&started) == 1);
+        assert_eq!(started.load(Ordering::SeqCst), crate::forwarder::HUB_WORK);
     }
 
     /// The owner changes while the log cannot be read: the new claim starts

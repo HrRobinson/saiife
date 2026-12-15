@@ -1568,14 +1568,26 @@ async fn an_answered_claim_is_not_sent_again() {
         ..claim_opts()
     };
     let (w, hub, mut c, _) = up_with(opts).await;
+    // From before the first send, so a slow machine only makes it longer.
+    let before = Instant::now();
     let (d, pair_id) = paired_over(&w, None, Some("S-hub")).await;
     expect_claim(&mut c, &w, "S-hub", &pair_id).await;
-    quiet_for(&mut c, resend / 2).await;
     expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    assert!(before.elapsed() >= resend, "sent again early");
     c.send(claim_ok("S-hub", &pair_id, &d.device_id(), CLAIM_A))
         .await;
     owned_under(&w, CLAIM_A).await;
-    quiet_for(&mut c, resend * 2).await;
+    // One sent before the answer counted may still arrive; then no more. Were
+    // it still sent again, no two resend times would pass without one.
+    let end = Instant::now() + Duration::from_secs(30);
+    while let Ok(m) = tokio::time::timeout(resend * 2, c.ws.recv()).await {
+        let Message::Text(text) = m.unwrap() else {
+            panic!("not text");
+        };
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["t"], "claim", "{v}");
+        assert!(Instant::now() < end, "an answered claim is sent again");
+    }
     assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
 }
 

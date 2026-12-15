@@ -2278,6 +2278,37 @@ mod tests {
         }
     }
 
+    /// How long a test waits for what must happen: far longer than any
+    /// machine needs, so that only a bug runs into it.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Waits (at most [`PATIENCE`]) until `done`.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + PATIENCE;
+        while !done() {
+            assert!(std::time::Instant::now() < end, "timed out: {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The activity in `uid`'s `status`. On a slow machine a lookup may take
+    /// longer than `status` waits for it, and the name is then left out: only
+    /// where `want` has a name, such an answer is asked for again (at most
+    /// [`PATIENCE`]).
+    async fn activity_seen(ctx: &Arc<Ctx>, uid: u32, want: &Value) -> Value {
+        let end = std::time::Instant::now() + PATIENCE;
+        loop {
+            let r = req(saiife_ipc::msg::OP_STATUS, json!({}));
+            let s = crate::ops::dispatch(ctx, &conn(uid).peer, r).await;
+            let a = s["workspace"]["activity"].clone();
+            let left_out = a == json!({"state": "on"}) && a != *want;
+            if !left_out || std::time::Instant::now() > end {
+                return a;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// Holds blocking threads back until it is opened.
     #[derive(Default)]
     struct Gate(std::sync::Mutex<bool>, std::sync::Condvar);
@@ -2365,7 +2396,7 @@ mod tests {
                 let r = req(saiife_ipc::msg::OP_STATUS, json!({}));
                 let c = conn(ADMIN);
                 let s = crate::ops::dispatch(&ctx, &c.peer, r);
-                let s = tokio::time::timeout(std::time::Duration::from_secs(10), s).await;
+                let s = tokio::time::timeout(PATIENCE, s).await;
                 let s = s.expect("status waits for the lookups");
                 assert_eq!(s["ok"], true, "{s}");
                 s["workspace"]["activity"].clone()
@@ -2378,22 +2409,24 @@ mod tests {
                 assert_eq!(c.await.unwrap(), unnamed);
             }
         }
-        assert_eq!(started.load(SeqCst), crate::ops::OWNER_NAME_LOOKUPS);
-        // They end: every place is back, and the name.
+        let all = crate::ops::OWNER_NAME_LOOKUPS;
+        until("the first lookups", || started.load(SeqCst) >= all).await;
+        let free = || f.ctx.owner_names.available_permits();
+        assert_eq!(free(), 0);
+        // They end: every place is back, and the name. Each decision ended
+        // with its first lookup, so their number is final.
         panics.store(true, SeqCst);
         drop(opens);
-        let free = || f.ctx.owner_names.available_permits();
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while free() < crate::ops::OWNER_NAME_LOOKUPS {
-            assert!(std::time::Instant::now() < end, "places are kept");
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        until("the places are back", || free() == all).await;
+        assert_eq!(started.load(SeqCst), all);
         for _ in 0..2 * crate::ops::OWNER_NAME_LOOKUPS {
             status(&f.ctx).await;
         }
+        until("the places are back", || free() == all).await;
         panics.store(false, SeqCst);
-        assert_eq!(status(&f.ctx).await, json!({"state": "on", "user": "root"}));
-        assert_eq!(free(), crate::ops::OWNER_NAME_LOOKUPS);
+        let named = json!({"state": "on", "user": "root"});
+        assert_eq!(activity_seen(&f.ctx, ADMIN, &named).await, named);
+        until("the places are back", || free() == all).await;
     }
 
     /// Claim reports are taken in the order they came, also when the first
@@ -2431,7 +2464,7 @@ mod tests {
             async move {
                 let c = conn(ADMIN);
                 let r = crate::workspace_link::dispatch_link(&ctx, &c, req(op, args));
-                let r = tokio::time::timeout(std::time::Duration::from_secs(10), r).await;
+                let r = tokio::time::timeout(2 * PATIENCE, r).await;
                 r.expect("no answer in time")
             }
         };
@@ -2446,18 +2479,24 @@ mod tests {
             args["claim"] = claim.into();
             link(saiife_ipc::msg::OP_WORKSPACE_HUB_CLAIM, args)
         };
-        let soon = || tokio::time::sleep(std::time::Duration::from_millis(100));
         armed.store(true, std::sync::atomic::Ordering::SeqCst);
         let first = tokio::spawn(report(0, CLAIM));
-        soon().await;
-        assert!(!armed.load(std::sync::atomic::Ordering::SeqCst));
+        until("the first report hangs", || {
+            !armed.load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
         // Whoever waited for it is gone; its blocking part is not.
         first.abort();
         let waiting: Vec<_> = (1..crate::workspace_link::CLAIM_REPORTS)
             .map(|_| tokio::spawn(report(1, CLAIM2)))
             .collect();
-        soon().await;
-        assert!(waiting.iter().all(|r| !r.is_finished()), "overtaken");
+        // All of them have their place, or one got past the first.
+        let overtaken = || waiting.iter().any(|r| r.is_finished());
+        until("the reports wait", || {
+            overtaken() || f.ctx.claim_turns.free_places(ADMIN, None) == 0
+        })
+        .await;
+        assert!(!overtaken(), "overtaken");
         assert_eq!(ws.activity_owner(), None);
         let full = report(1, CLAIM2).await;
         assert_eq!(full["error"], "busy", "{full}");
@@ -2557,21 +2596,20 @@ mod tests {
             .unwrap();
         hub_confirms(&f, ALICE).await;
         assert_eq!(ws.activity_owner().unwrap().uid, ALICE);
-        let seen = |ctx: Arc<Ctx>, uid: u32| async move {
-            let r = req(saiife_ipc::msg::OP_STATUS, json!({}));
-            let s = crate::ops::dispatch(&ctx, &conn(uid).peer, r).await;
-            s["workspace"]["activity"].clone()
-        };
         let named = json!({"state": "on", "user": "alice"});
         let unnamed = json!({"state": "on"});
-        assert_eq!(seen(Arc::clone(&f.ctx), ALICE).await, named);
-        assert_eq!(seen(Arc::clone(&f.ctx), ADMIN).await, named);
-        assert_eq!(seen(Arc::clone(&f.ctx), BOB).await, unnamed);
-        assert_eq!(seen(Arc::clone(&f.ctx), MALLORY).await, unnamed);
+        for (uid, want) in [
+            (ALICE, &named),
+            (ADMIN, &named),
+            (BOB, &unnamed),
+            (MALLORY, &unnamed),
+        ] {
+            assert_eq!(activity_seen(&f.ctx, uid, want).await, *want, "{uid}");
+        }
         let renamed = PASSWD.replace("alice", "carol");
         Arc::get_mut(&mut f.ctx).unwrap().directory =
             Arc::new(saiife_policy::FixedDirectory::from_text(&renamed, ""));
-        assert_eq!(seen(Arc::clone(&f.ctx), ALICE).await, unnamed);
+        assert_eq!(activity_seen(&f.ctx, ALICE, &unnamed).await, unnamed);
     }
 
     /// While a hub release waits, a hub pairing is paired locally and the

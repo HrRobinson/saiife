@@ -882,6 +882,12 @@ impl CursorGuard {
         .await
     }
 
+    /// The free places of [`Self::blocking`].
+    #[cfg(all(test, unix))]
+    pub(crate) fn free_places(&self) -> usize {
+        self.work.available_permits()
+    }
+
     /// Start a new generation (the previous worker's writes are void).
     pub(crate) fn next_gen(&self) -> u64 {
         let _g = lock(&self.lock);

@@ -5931,7 +5931,17 @@ async fn status_says_waiting_then_confirmed_then_not_confirmed() {
     let shown = |mine: Value, others: Value| {
         let w = &w;
         async move {
-            let s = status_as(w, me()).await;
+            // A slow machine's lookup may take longer than `status` waits
+            // for it, and the name is then left out: only that is repeated.
+            let end = Instant::now() + Duration::from_secs(60);
+            let s = loop {
+                let s = status_as(w, me()).await;
+                let a = &s["workspace"]["activity"];
+                if *a == mine || *a != json!({"state": "on"}) || Instant::now() > end {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
             assert_eq!(s["workspace"]["activity"], mine, "{s}");
             assert!(s["workspace"]["refused_unsigned"].is_u64(), "{s}");
             let s = status_as(w, other).await;
