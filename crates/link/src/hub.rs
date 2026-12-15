@@ -120,8 +120,28 @@
 //!   `nonce` is this connection's challenge. The hub claims the machine for
 //!   the account that opened `S`, once, if it is unclaimed. A rejected or
 //!   expired pairing sends nothing, so it claims nothing. The daemon keeps
-//!   the claim for `HUB_CLAIM_TTL_SECS` (600 s) and link sends it once per
-//!   connection (so a reconnect resends it, signed over the new nonce).
+//!   the claim until it is answered, at most `HUB_CLAIM_TTL_SECS` (600 s).
+//!   While the outbox lists it, link sends it at the start of each
+//!   connection (signed over the new nonce) and again on the same one
+//!   [`CLAIM_RESEND`] after its last send.
+//! - hub → link, the answer (contract 2026-12-09 section 8.1):
+//!   `{"t":"claim_ok","pair_session":S,"pair_id","device_id","claim":C}`
+//!   (`C` = the claim id, 32 lowercase hex) or `{"t":"claim_refused",
+//!   "pair_session":S,"pair_id","device_id"}`, exactly these keys. Any
+//!   other text with that `t`, and an answer whose three ids are not those
+//!   of a claim sent on this connection, is dropped; the link and its
+//!   sessions stay. Link reports it to the daemon (`workspace.hub.claim
+//!   {pair_session, pair_id, device_id, claim}`, `claim` null for
+//!   `claim_refused`), one at a time in the order they came, never blocking
+//!   the connection (at most [`CLAIM_QUEUE`] waiting; more are dropped with
+//!   a warning, and the resent claim is answered again). One at a time also
+//!   across connections: a report still running when its connection ended
+//!   ends before the next connection's first one starts. A report the daemon
+//!   did not take is repeated every [`CLAIM_RETRY`] while the connection
+//!   lasts, until the outbox does not list its claim any more and at most
+//!   [`CLAIM_REPORT_MAX`]; a refused one is not. Only the daemon's outbox
+//!   ends a claim: link does not remember which were answered. The claim id
+//!   is never logged.
 //! - link → hub `{"t":"release","sig":b64u}`: `sig` = the machine key
 //!   (domain `seal::HUB_RELEASE_DOMAIN`) over `seal::hub_release_msg(nonce,
 //!   machine_id)`. Sent while `saiife workspace hub release` waits (it drops
@@ -137,24 +157,25 @@
 //! queue. The hub never learns the pairing secret: it sees `S`, the
 //! `pair_id` and the confirmed `device_id`, nothing else.
 //!
-//! Activity (plan T-R1, contract 2026-12-09 §1.2; additive, still protocol
-//! v1: a hub that does not know the message drops it, as it names no
-//! session):
-//! - link → hub `{"t":"events","v":1,"from":F,"to":T,"items":[…],
-//!   "sig":b64u}`: the daemon's pending activity batch, fixed labels only.
-//!   The same outbox poll hands it over as `events: {id, msg}`; `msg` is the
-//!   whole text, signed by the machine key (domain
-//!   `saiife_wire::events::EVENTS_DOMAIN`) over `events_msg(nonce,
-//!   machine_id, items, F, T)` with this connection's nonce, and link sends
-//!   it as is (never re-serialised: the `items` bytes are what was signed),
-//!   once per batch id per connection (so a reconnect resends it, signed
-//!   over the new nonce). Only the link of a user who owns an active paired
-//!   device is given one.
-//! - hub → link `{"t":"events_ok","to":T}` (exactly these keys, `T` an
-//!   integer): the hub is done with the batch. Link reports it to the
-//!   daemon (`workspace.hub.events {batch, to}`, `batch` = the outbox's
-//!   `events.id`) only when `T` is the `to` of the batch it sent last on
-//!   this connection; any other `T` is ignored.
+//! Activity (contract 2026-12-09 sections 1.2 and 8.3; additive, still
+//! protocol v1: a hub that does not know the message drops it, as it names
+//! no session):
+//! - link → hub `{"t":"events","v":2,"claim":C,"epoch":E,"n":N,
+//!   "items":[…],"sig":b64u}`: the daemon's pending activity batch, fixed
+//!   labels only, number `N` of epoch `E` (16 lowercase hex) for the claim
+//!   `C`. The same outbox poll hands it over as `events: {id, msg}`; `msg`
+//!   is the whole text, signed by the machine key (domain
+//!   `saiife_wire::events::EVENTS_DOMAIN_V2`) over `events_msg_v2(nonce,
+//!   machine_id, items, E, N, C)` with this connection's nonce, and link
+//!   sends it as is (never re-serialised: the `items` bytes are what was
+//!   signed), once per batch id per connection (so a reconnect resends it,
+//!   signed over the new nonce). Only the link of the activity owner, the
+//!   user whose claim the hub confirmed, is given one.
+//! - hub → link `{"t":"events_ok","v":2,"epoch":E,"n":N}` (exactly these
+//!   keys, integers as such): the hub is done with the batch. Link reports
+//!   it to the daemon (`workspace.hub.events {batch, epoch, n}`, `batch` =
+//!   the outbox's `events.id`) only when `E` and `N` are those of the batch
+//!   it sent last on this connection; any other is ignored.
 //! - hub → link `{"t":"events_later","after":N}` (exactly these keys, `N`
 //!   an integer 1..=3600): retry after `N` s; reported as
 //!   `workspace.hub.events {batch, after}` for the batch sent last. Any
@@ -196,11 +217,12 @@ use crate::ws::{Message, WsClient, PING_INTERVAL, PONG_TIMEOUT};
 use crate::{Daemon, HubConfig, HubOpts, LinkError, Rate};
 use rustls::pki_types::ServerName;
 use saiife_ipc::msg::{
-    OP_WORKSPACE_FRAME, OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_EVENTS, OP_WORKSPACE_HUB_OUTBOX,
-    OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_HUB_RULES, OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN,
-    OP_WORKSPACE_WAKE,
+    OP_WORKSPACE_FRAME, OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_CLAIM, OP_WORKSPACE_HUB_EVENTS,
+    OP_WORKSPACE_HUB_OUTBOX, OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_HUB_RULES,
+    OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE,
 };
 use saiife_wire::b64;
+use saiife_wire::events::{is_claim_id, is_epoch};
 use saiife_wire::rules::RULES_TYPES;
 use saiife_wire::seal::{hub_hello_msg, Channel, MachineHandshake};
 use serde_json::{json, Map, Value};
@@ -239,6 +261,25 @@ pub const WAKE_INTERVAL: Duration = Duration::from_secs(30);
 pub const OUTBOX_POLL: Duration = Duration::from_secs(2);
 /// The hub's answer to a `release`, byte for byte.
 pub const RELEASED_MSG: &str = r#"{"t":"released"}"#;
+/// A claim the outbox still lists is sent again on the same connection once
+/// its last send is this old (contract 2026-12-09 section 8.1).
+pub const CLAIM_RESEND: Duration = Duration::from_secs(60);
+/// The hub's claim answers waiting for the daemon.
+pub const CLAIM_QUEUE: usize = 16;
+/// The pause before a claim answer the daemon did not take is reported
+/// again.
+pub const CLAIM_RETRY: Duration = Duration::from_secs(2);
+/// A claim answer the daemon did not take is given up this long after it
+/// came. The daemon keeps no claim longer (`HUB_CLAIM_TTL_SECS`), so a later
+/// report would count for nothing.
+pub const CLAIM_REPORT_MAX: Duration = Duration::from_secs(600);
+/// A claim missing from this many outbox answers in a row is over. One is not
+/// enough: a user lookup that failed leaves a live claim out of an answer.
+const CLAIM_GONE_POLLS: u8 = 2;
+/// The `v` of `events` and `events_ok`.
+const EVENTS_VERSION: u64 = 2;
+/// A batch's number `n` (an exact JSON integer).
+const EVENTS_N: std::ops::RangeInclusive<u64> = 1..=(1 << 53) - 1;
 /// `events_later`'s `after`, in seconds (contract 2026-12-09 §1.2).
 const EVENTS_LATER_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
 /// The longest account-rules text from the hub (contract 2026-12-09
@@ -333,6 +374,9 @@ impl Default for HubOpts {
             wake_poll: WAKE_POLL,
             wake_interval: WAKE_INTERVAL,
             outbox_poll: OUTBOX_POLL,
+            claim_resend: CLAIM_RESEND,
+            claim_retry: CLAIM_RETRY,
+            claim_report_max: CLAIM_REPORT_MAX,
             rules_call_timeout: RULES_CALL_TIMEOUT,
         }
     }
@@ -375,11 +419,16 @@ impl Bucket {
     }
 }
 
-/// The rate limits of one link, kept across reconnects.
+/// The rate limits of one link and its turn to report a claim answer, kept
+/// across reconnects.
 struct Limits {
     opens: Bucket,
     seal_hellos: Arc<Mutex<Bucket>>,
     wakes: Arc<Mutex<Waker>>,
+    /// Held by the daemon call that reports a claim answer until it ended, so
+    /// a report of an ended connection that is still running cannot land
+    /// after one of the next connection.
+    claim_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// When to send a wake: the daemon's event count seen last, whether a wake
@@ -539,6 +588,7 @@ pub async fn run(cfg: HubConfig, daemon: Daemon) -> Result<(), String> {
         opens: Bucket::new(opts.opens, now),
         seal_hellos: Arc::new(Mutex::new(Bucket::new(opts.seal_hellos, now))),
         wakes: Arc::new(Mutex::new(Waker::new(opts.wake_interval))),
+        claim_turn: Arc::default(),
     };
     let mut backoff = Backoff::new();
     loop {
@@ -641,6 +691,29 @@ fn parse_challenge(s: &str) -> Option<Vec<u8>> {
     NONCE_LEN.contains(&n.len()).then_some(n)
 }
 
+/// The hub's answer to the claim `(pair_session, pair_id, device_id)`. No
+/// `Debug`: the claim id is never logged.
+#[derive(Clone, PartialEq, Eq)]
+struct ClaimAnswer {
+    pair_session: String,
+    pair_id: String,
+    device_id: String,
+    /// The claim id of a `claim_ok`; `None` for a `claim_refused`.
+    claim: Option<String>,
+}
+
+impl ClaimAnswer {
+    /// The args of `workspace.hub.claim`.
+    fn args(&self) -> Map<String, Value> {
+        let mut a = Map::new();
+        a.insert("pair_session".into(), self.pair_session.clone().into());
+        a.insert("pair_id".into(), self.pair_id.clone().into());
+        a.insert("device_id".into(), self.device_id.clone().into());
+        a.insert("claim".into(), self.claim.clone().into());
+        a
+    }
+}
+
 /// A hub message, parsed.
 enum HubMsg {
     Open(String),
@@ -648,12 +721,60 @@ enum HubMsg {
     Close(String),
     /// `{"t":"released"}`: the hub took the machine's release.
     Released,
-    /// `{"t":"events_ok","to":T}`: the hub is done with the batch up to `T`.
-    EventsOk(u64),
+    /// `claim_ok` or `claim_refused`: the hub's answer to a claim.
+    Claim(ClaimAnswer),
+    /// `{"t":"events_ok","v":2,"epoch":E,"n":N}`: the hub is done with
+    /// batch `N` of epoch `E`.
+    EventsOk {
+        epoch: String,
+        n: u64,
+    },
     /// `{"t":"events_later","after":N}`: resend the batch after `N` s.
     EventsLater(u64),
     /// An account-rules message (`t` in `RULES_TYPES`), the whole text.
     Rules(String),
+}
+
+/// A hub session or pairing id: 1..=255 b64u characters. Which ids count is
+/// decided by the claims sent ([`ClaimsSent::has`]).
+fn is_id(s: &str) -> bool {
+    (1..=255).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// A device id: `d-` and 16 lowercase hex.
+fn is_device_id(s: &str) -> bool {
+    s.strip_prefix("d-")
+        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// `claim_ok` or `claim_refused`, with exactly its keys.
+fn parse_claim_answer(m: &Map<String, Value>) -> Option<ClaimAnswer> {
+    let text = |k: &str, valid: fn(&str) -> bool| {
+        let s = m.get(k).and_then(Value::as_str).filter(|s| valid(s));
+        s.map(str::to_string)
+    };
+    let (keys, claim) = match m.get("t").and_then(Value::as_str)? {
+        "claim_ok" => (5, Some(text("claim", is_claim_id)?)),
+        "claim_refused" => (4, None),
+        _ => return None,
+    };
+    let a = ClaimAnswer {
+        pair_session: text("pair_session", is_id)?,
+        pair_id: text("pair_id", is_id)?,
+        device_id: text("device_id", is_device_id)?,
+        claim,
+    };
+    (m.len() == keys).then_some(a)
+}
+
+/// `v` = 2, `epoch` and `n` of an `events` or `events_ok` message.
+fn epoch_and_n(m: &Map<String, Value>) -> Option<(String, u64)> {
+    let int = |k: &str| m.get(k).and_then(Value::as_u64);
+    let epoch = m.get("epoch")?.as_str().filter(|e| is_epoch(e))?;
+    let n = int("n").filter(|n| EVENTS_N.contains(n))?;
+    (int("v") == Some(EVENTS_VERSION)).then(|| (epoch.to_string(), n))
 }
 
 /// `Err(Some(S))`: not a valid message, but it names session `S`.
@@ -673,13 +794,17 @@ fn parse_hub(s: &str) -> Result<HubMsg, Option<String>> {
     if m.len() == 1 && t == Some("released") {
         return Ok(HubMsg::Released);
     }
+    // Never names a session: one that does not fit is dropped.
+    if matches!(t, Some("claim_ok" | "claim_refused")) {
+        return parse_claim_answer(&m).map(HubMsg::Claim).ok_or(None);
+    }
     // Exactly two keys, the second an integer (`as_u64` is `None` for a
     // float, a negative number or a string).
     let int = |k: &str| m.get(k).and_then(Value::as_u64).filter(|_| m.len() == 2);
     match t {
         Some("events_ok") => {
-            if let Some(to) = int("to") {
-                return Ok(HubMsg::EventsOk(to));
+            if let Some((epoch, n)) = epoch_and_n(&m).filter(|_| m.len() == 4) {
+                return Ok(HubMsg::EventsOk { epoch, n });
             }
         }
         Some("events_later") => {
@@ -773,9 +898,24 @@ async fn serve(
     )));
     // The id of the release sent on this connection, for the hub's answer.
     let release_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    // The (batch id, `to`) of the activity batch sent last on this
-    // connection, for the hub's `events_ok` / `events_later`.
-    let events_sent: Arc<Mutex<Option<(u64, u64)>>> = Arc::new(Mutex::new(None));
+    // The activity batch sent last on this connection, for the hub's
+    // `events_ok` / `events_later`.
+    let events_sent: Arc<Mutex<Option<BatchSent>>> = Arc::new(Mutex::new(None));
+    // The claims sent on this connection: only an answer to one of them is
+    // reported, in order, without blocking.
+    let claims_sent = Arc::new(Mutex::new(ClaimsSent::new(opts.claim_resend)));
+    let (claims_tx, claims_rx) = mpsc::channel::<QueuedAnswer>(CLAIM_QUEUE);
+    let (d, turn) = (daemon.clone(), Arc::clone(&limits.claim_turn));
+    let listed = Arc::clone(&claims_sent);
+    let _claims = AbortOnDrop(tokio::spawn(pass_claims(
+        claims_rx,
+        (opts.claim_retry, opts.claim_report_max),
+        move |a| listed.lock().is_ok_and(|g| g.gone(a)),
+        move |a| {
+            let (d, turn) = (d.clone(), Arc::clone(&turn));
+            async move { report_claim(&d, turn, a).await }
+        },
+    )));
     // Account-rules texts for the daemon, in order, without blocking.
     let (rules_tx, rules_rx) = mpsc::channel::<String>(RULES_QUEUE);
     let _rules = AbortOnDrop(tokio::spawn(pass_rules(
@@ -791,6 +931,7 @@ async fn serve(
         Sent {
             release_id: Arc::clone(&release_id),
             events: Arc::clone(&events_sent),
+            claims: Arc::clone(&claims_sent),
         },
     )));
     let mut sessions: HashMap<String, Session> = HashMap::new();
@@ -882,11 +1023,17 @@ async fn serve(
                     });
                     Ok(())
                 }
-                Ok(m @ (HubMsg::EventsOk(_) | HubMsg::EventsLater(_))) => {
+                Ok(HubMsg::Claim(a)) => {
+                    if claims_sent.lock().is_ok_and(|g| g.has(&a)) {
+                        queue_claim(&claims_tx, a);
+                    }
+                    Ok(())
+                }
+                Ok(m @ (HubMsg::EventsOk { .. } | HubMsg::EventsLater(_))) => {
                     // Only for the batch sent last on this connection.
-                    let sent = events_sent.lock().ok().and_then(|g| *g);
-                    if let Some((batch, key, n)) = events_report(sent, &m) {
-                        report_events(daemon, batch, key, n);
+                    let sent = events_sent.lock().ok().and_then(|g| g.clone());
+                    if let Some(a) = events_report(sent.as_ref(), &m) {
+                        report_events(daemon, a);
                     }
                     Ok(())
                 }
@@ -977,29 +1124,34 @@ async fn poll_wakes(
     }
 }
 
-/// The daemon report (batch, `to`|`after`, value) for the hub's activity
-/// answer `m`, given the (batch id, `to`) sent last on this connection: an
-/// `events_ok` counts only with that `to`; nothing before a batch was sent.
-fn events_report(sent: Option<(u64, u64)>, m: &HubMsg) -> Option<(u64, &'static str, u64)> {
-    let (batch, sent_to) = sent?;
-    match *m {
-        HubMsg::EventsOk(to) if to == sent_to => Some((batch, "to", to)),
-        HubMsg::EventsLater(after) => Some((batch, "after", after)),
-        _ => None,
+/// The args of `workspace.hub.events` for the hub's activity answer `m`,
+/// given the batch sent last on this connection: an `events_ok` counts only
+/// with that batch's epoch and `n`; nothing before a batch was sent.
+fn events_report(sent: Option<&BatchSent>, m: &HubMsg) -> Option<Map<String, Value>> {
+    let sent = sent?;
+    let mut a = Map::new();
+    a.insert("batch".into(), sent.id.into());
+    match m {
+        HubMsg::EventsOk { epoch, n } if *epoch == sent.epoch && *n == sent.n => {
+            a.insert("epoch".into(), epoch.clone().into());
+            a.insert("n".into(), (*n).into());
+        }
+        HubMsg::EventsLater(after) => {
+            a.insert("after".into(), (*after).into());
+        }
+        _ => return None,
     }
+    Some(a)
 }
 
-/// Reports the hub's answer to activity batch `batch` (`key` = `to` or
-/// `after`) to the daemon, without blocking the connection. A refusal
-/// (`forbidden` for a link that is not the activity owner's) is one
-/// warning, never retried.
-fn report_events(daemon: &Daemon, batch: u64, key: &'static str, n: u64) {
+/// Reports the hub's answer to an activity batch (`args` as
+/// [`events_report`] gives them) to the daemon, without blocking the
+/// connection. A refusal (`forbidden` for a link that is not the activity
+/// owner's) is one warning, never retried.
+fn report_events(daemon: &Daemon, args: Map<String, Value>) {
     let d = daemon.clone();
     tokio::spawn(async move {
-        let mut a = Map::new();
-        a.insert("batch".into(), batch.into());
-        a.insert(key.into(), n.into());
-        if let Err(e) = d.call(OP_WORKSPACE_HUB_EVENTS, a).await {
+        if let Err(e) = d.call(OP_WORKSPACE_HUB_EVENTS, args).await {
             eprintln!(
                 "saiife: warning: workspace hub: the hub's activity answer could not be \
                  noted: {}",
@@ -1007,6 +1159,100 @@ fn report_events(daemon: &Daemon, batch: u64, key: &'static str, n: u64) {
             );
         }
     });
+}
+
+/// An answer waiting for [`pass_claims`], and when it came.
+type QueuedAnswer = (ClaimAnswer, Instant);
+
+/// Queues the hub's answer to a claim for [`pass_claims`] without waiting;
+/// `false` (and a warning) when the queue is full and the answer is
+/// dropped. The daemon then still lists the claim, so it is sent again and
+/// the hub answers again.
+fn queue_claim(tx: &mpsc::Sender<QueuedAnswer>, a: ClaimAnswer) -> bool {
+    if tx.try_send((a, Instant::now())).is_err() {
+        eprintln!(
+            "saiife: warning: workspace hub: an answer to a claim was dropped (the daemon \
+             is behind); the claim is sent again"
+        );
+        return false;
+    }
+    true
+}
+
+/// Whether the daemon refused a report for good: repeating it would not
+/// help. `unknown_op` is an older daemon.
+fn is_final(e: &LinkError) -> bool {
+    matches!(e, LinkError::Refused { error, .. }
+        if matches!(error.as_str(), "bad_request" | "forbidden" | "unknown_op"))
+}
+
+/// One `workspace.hub.claim` call with the args `a`, when it is its `turn`
+/// among all connections of this link. It keeps the turn until the call
+/// ended, also when this connection ends first.
+async fn report_claim(
+    daemon: &Daemon,
+    turn: Arc<tokio::sync::Mutex<()>>,
+    a: Map<String, Value>,
+) -> Result<(), LinkError> {
+    let turn = turn.lock_owned().await;
+    let r = daemon.call_holding(OP_WORKSPACE_HUB_CLAIM, a, turn).await;
+    r.map(|_| ())
+}
+
+/// Reports the hub's claim answers to the daemon with `report`
+/// ([`report_claim`]) one at a time, in the order they came. A report that
+/// failed is repeated after `pause` until the daemon takes it or refuses it
+/// for good ([`is_final`]); the later answers wait. It is given up once its
+/// claim is over (`gone`), and `max` after it came, also while the call still
+/// runs. The connection's end ends this task and what still waits. A warning
+/// never holds the answer.
+async fn pass_claims<G, F, Fut>(
+    mut rx: mpsc::Receiver<QueuedAnswer>,
+    (pause, max): (Duration, Duration),
+    gone: G,
+    mut report: F,
+) where
+    G: Fn(&ClaimAnswer) -> bool,
+    F: FnMut(Map<String, Value>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), LinkError>>,
+{
+    while let Some((a, came)) = rx.recv().await {
+        let end = tokio::time::Instant::from_std(came + max);
+        let mut warned = false;
+        // Ends with the reason why the answer is given up, if it is.
+        let given_up = loop {
+            // Not even tried when its time passed while it waited.
+            if tokio::time::Instant::now() >= end {
+                break Some("the daemon did not take it in time".to_string());
+            }
+            let e = match tokio::time::timeout_at(end, report(a.args())).await {
+                Ok(Ok(())) => break None,
+                Ok(Err(e)) => e,
+                Err(_) => continue,
+            };
+            if is_final(&e) {
+                break Some(daemon_err(e));
+            }
+            if !warned {
+                eprintln!(
+                    "saiife: warning: workspace hub: the hub's answer to a claim could not \
+                     be reported yet: {}",
+                    daemon_err(e)
+                );
+                warned = true;
+            }
+            tokio::time::sleep(pause).await;
+            if gone(&a) {
+                break Some("its claim is over".to_string());
+            }
+        };
+        if let Some(why) = given_up {
+            eprintln!(
+                "saiife: warning: workspace hub: the hub's answer to a claim could not be \
+                 reported: {why}"
+            );
+        }
+    }
 }
 
 /// Queues a hub account-rules text for [`pass_rules`] without waiting;
@@ -1115,10 +1361,20 @@ fn rules_daemon_texts(text: String) -> Vec<String> {
 }
 
 /// What the outbox poller shares with its connection: the id of the
-/// release and the (batch id, `to`) of the activity batch sent last.
+/// release and the activity batch sent last, and the claims sent.
 struct Sent {
     release_id: Arc<Mutex<Option<String>>>,
-    events: Arc<Mutex<Option<(u64, u64)>>>,
+    events: Arc<Mutex<Option<BatchSent>>>,
+    claims: Arc<Mutex<ClaimsSent>>,
+}
+
+/// An activity batch as it was sent: the outbox's id, and its epoch and
+/// number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BatchSent {
+    id: u64,
+    epoch: String,
+    n: u64,
 }
 
 /// Activity batches sent on one connection.
@@ -1126,18 +1382,91 @@ struct Sent {
 struct EventsSent {
     /// Every batch id sent on this connection (each goes once).
     ids: HashSet<u64>,
-    /// The (batch id, `to`) of the one sent last.
-    last: Option<(u64, u64)>,
+    /// The one sent last.
+    last: Option<BatchSent>,
+}
+
+/// The claims sent on one connection, by (pairing session, offer). An offer
+/// is accepted once, so that names one device.
+struct ClaimsSent {
+    resend: Duration,
+    sent: HashMap<(String, String), ClaimSent>,
+}
+
+struct ClaimSent {
+    device_id: String,
+    /// The last send.
+    at: Instant,
+    /// The outbox answers in a row, up to the latest, that did not list it.
+    missed: u8,
+}
+
+impl ClaimsSent {
+    fn new(resend: Duration) -> ClaimsSent {
+        ClaimsSent {
+            resend,
+            sent: HashMap::new(),
+        }
+    }
+
+    /// Whether the claim goes out at `now`: not sent on this connection yet,
+    /// or last sent [`CLAIM_RESEND`] ago. Notes the send.
+    fn take_due(&mut self, session: &str, pair_id: &str, device_id: &str, now: Instant) -> bool {
+        let key = (session.to_string(), pair_id.to_string());
+        let wait = |c: &ClaimSent| now.saturating_duration_since(c.at) < self.resend;
+        if self.sent.get(&key).is_some_and(wait) {
+            return false;
+        }
+        let device_id = device_id.to_string();
+        let c = ClaimSent {
+            device_id,
+            at: now,
+            missed: 0,
+        };
+        self.sent.insert(key, c);
+        true
+    }
+
+    /// Notes which claims one outbox answer lists, and forgets those it does
+    /// not list any more (answered or lapsed), once their last send is
+    /// [`CLAIM_RESEND`] old: one missing from a single poll is not sent again
+    /// early.
+    fn forget(&mut self, listed: &HashSet<(String, String)>, now: Instant) {
+        let resend = self.resend;
+        self.sent.retain(|key, c| {
+            let there = listed.contains(key);
+            c.missed = if there { 0 } else { c.missed.saturating_add(1) };
+            there || now.saturating_duration_since(c.at) < resend
+        });
+    }
+
+    /// Whether `a` answers a claim sent on this connection: all three ids.
+    fn has(&self, a: &ClaimAnswer) -> bool {
+        self.sent
+            .get(&(a.pair_session.clone(), a.pair_id.clone()))
+            .is_some_and(|c| c.device_id == a.device_id)
+    }
+
+    /// Whether the claim that `a` answers is over: the outbox does not list
+    /// it any more ([`CLAIM_GONE_POLLS`]). Never while the outbox gives no
+    /// answer.
+    fn gone(&self, a: &ClaimAnswer) -> bool {
+        self.sent
+            .get(&(a.pair_session.clone(), a.pair_id.clone()))
+            .is_none_or(|c| c.missed >= CLAIM_GONE_POLLS)
+    }
 }
 
 /// Asks the daemon every `every` for claims, a release, account-rules
 /// texts and an activity batch to send on this connection
 /// (`workspace.hub.outbox`, signed over its `nonce`), and queues each once
-/// per connection: a claim per (session, offer), a release per release id,
-/// a rules text per id, a batch per batch id. The
-/// id of the release sent last goes to `shared.release_id`, for the hub's
-/// `released`; the batch sent last to `shared.events`, for `events_ok` and
-/// `events_later`. A daemon that does not answer sends nothing.
+/// per connection: a release per release id, a rules text per id, a batch
+/// per batch id. Only a claim goes again, while the outbox lists it
+/// ([`ClaimsSent`]). The id of the release sent last goes to
+/// `shared.release_id`, for the hub's `released`; the claims sent are in
+/// `shared.claims`, for `claim_ok` and `claim_refused`; the batch sent last
+/// goes to `shared.events`, for `events_ok` and `events_later`. A daemon that
+/// does not answer sends nothing.
 async fn poll_outbox(
     daemon: Daemon,
     nonce: Vec<u8>,
@@ -1147,7 +1476,6 @@ async fn poll_outbox(
 ) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut sent: HashSet<(String, String)> = HashSet::new();
     let mut release_sent: Option<String> = None;
     let mut events_sent = EventsSent::default();
     let mut rules_sent: HashSet<u64> = HashSet::new();
@@ -1158,7 +1486,11 @@ async fn poll_outbox(
         let Ok(ans) = daemon.call(OP_WORKSPACE_HUB_OUTBOX, a).await else {
             continue;
         };
-        let mut msgs = outbox_messages(&ans, &mut sent, &mut release_sent);
+        // Noted before it is queued: an answer cannot outrun it.
+        let mut msgs = match shared.claims.lock() {
+            Ok(mut g) => outbox_messages(&ans, &mut g, &mut release_sent, Instant::now()),
+            Err(_) => return,
+        };
         if let Ok(mut g) = shared.release_id.lock() {
             g.clone_from(&release_sent);
         }
@@ -1166,7 +1498,7 @@ async fn poll_outbox(
         if let Some(msg) = outbox_events(&ans, &mut events_sent) {
             // Noted before it is queued: an answer cannot outrun it.
             if let Ok(mut g) = shared.events.lock() {
-                *g = events_sent.last;
+                g.clone_from(&events_sent.last);
             }
             msgs.push(msg);
         }
@@ -1178,12 +1510,14 @@ async fn poll_outbox(
     }
 }
 
-/// The link messages for one outbox answer not sent on this connection
-/// yet, the release before the claims.
+/// The link messages of one outbox answer due at `now`, the release before
+/// the claims: a release not sent on this connection yet, a claim not sent
+/// yet or sent [`CLAIM_RESEND`] ago ([`ClaimsSent`]).
 fn outbox_messages(
     ans: &Map<String, Value>,
-    sent: &mut HashSet<(String, String)>,
+    sent: &mut ClaimsSent,
     release_sent: &mut Option<String>,
+    now: Instant,
 ) -> Vec<String> {
     let mut v = Vec::new();
     // The release first: a claim the daemon queued after it (a re-pairing
@@ -1200,6 +1534,7 @@ fn outbox_messages(
         }
         _ => *release_sent = None,
     }
+    let mut listed = HashSet::new();
     let claims = ans.get("claims").and_then(Value::as_array);
     for c in claims.into_iter().flatten() {
         let (Some(s), Some(p), Some(d), Some(sig)) = (
@@ -1210,13 +1545,15 @@ fn outbox_messages(
         ) else {
             continue;
         };
-        if sent.insert((s.to_string(), p.to_string())) {
+        listed.insert((s.to_string(), p.to_string()));
+        if sent.take_due(s, p, d, now) {
             v.push(
                 json!({"t": "claim", "pair_session": s, "pair_id": p, "device_id": d, "sig": sig})
                     .to_string(),
             );
         }
     }
+    sent.forget(&listed, now);
     v
 }
 
@@ -1254,9 +1591,9 @@ fn outbox_rules(ans: &Map<String, Value>, sent: &mut HashSet<u64>) -> Vec<String
 }
 
 /// The outbox's activity batch (`events: {id, msg}`), as is, if its id was
-/// not sent on this connection yet. Its `to` is read from `msg` (never
-/// re-serialised: its `items` bytes are what the machine signed); a `msg`
-/// that is not an `events` text with an integer `to` is not sent.
+/// not sent on this connection yet. Its `epoch` and `n` are read from `msg`
+/// (never re-serialised: its `items` bytes are what the machine signed); a
+/// `msg` that is not an `events` v2 text with both is not sent.
 fn outbox_events(ans: &Map<String, Value>, sent: &mut EventsSent) -> Option<String> {
     let ev = ans.get("events")?.as_object()?;
     let id = ev.get("id")?.as_u64()?;
@@ -1270,9 +1607,9 @@ fn outbox_events(ans: &Map<String, Value>, sent: &mut EventsSent) -> Option<Stri
     if m.get("t").and_then(Value::as_str) != Some("events") {
         return None;
     }
-    let to = m.get("to")?.as_u64()?;
+    let (epoch, n) = epoch_and_n(&m)?;
     sent.ids.insert(id);
-    sent.last = Some((id, to));
+    sent.last = Some(BatchSent { id, epoch, n });
     Some(msg.to_string())
 }
 
@@ -1563,32 +1900,12 @@ mod tests {
         assert!(matches!(parse_hub("nope"), Err(None)));
         assert!(matches!(parse_hub(RELEASED_MSG), Ok(HubMsg::Released)));
         assert!(matches!(parse_hub(r#"{"t":"released","x":1}"#), Err(None)));
-        // Activity answers: exact key sets, integers only.
-        assert!(matches!(
-            parse_hub(r#"{"t":"events_ok","to":180}"#),
-            Ok(HubMsg::EventsOk(180))
-        ));
-        assert!(matches!(
-            parse_hub(r#"{"t":"events_ok","to":0}"#),
-            Ok(HubMsg::EventsOk(0))
-        ));
-        assert!(matches!(
-            parse_hub(r#"{"t":"events_later","after":1}"#),
-            Ok(HubMsg::EventsLater(1))
-        ));
-        assert!(matches!(
-            parse_hub(r#"{"t":"events_later","after":3600}"#),
-            Ok(HubMsg::EventsLater(3600))
-        ));
+        // `events_later`: exact key set, an integer in range.
+        for n in [1, 3600] {
+            let text = format!(r#"{{"t":"events_later","after":{n}}}"#);
+            assert!(matches!(parse_hub(&text), Ok(HubMsg::EventsLater(x)) if x == n));
+        }
         for bad in [
-            r#"{"t":"events_ok","to":180.0}"#,
-            r#"{"t":"events_ok","to":1.5}"#,
-            r#"{"t":"events_ok","to":"180"}"#,
-            r#"{"t":"events_ok","to":-1}"#,
-            r#"{"t":"events_ok","to":null}"#,
-            r#"{"t":"events_ok","to":180,"x":1}"#,
-            r#"{"t":"events_ok","after":5}"#,
-            r#"{"t":"events_ok"}"#,
             r#"{"t":"events_later","after":0}"#,
             r#"{"t":"events_later","after":3601}"#,
             r#"{"t":"events_later","after":30.0}"#,
@@ -1600,80 +1917,240 @@ mod tests {
         ] {
             assert!(matches!(parse_hub(bad), Err(None)), "{bad}");
         }
-        // One that names a session keeps today's rule: it closes it.
-        assert!(matches!(
-            parse_hub(r#"{"t":"events_ok","to":1,"session":"a"}"#),
-            Err(Some(s)) if s == "a"
-        ));
+    }
+
+    /// The vector file `name` of the wire crate.
+    fn vector(name: &str) -> Value {
+        let text = match name {
+            "claim" => include_str!("../../wire/tests/vectors/claim-answer-v1.json"),
+            "events" => include_str!("../../wire/tests/vectors/events-v2.json"),
+            _ => unreachable!(),
+        };
+        serde_json::from_str(text).unwrap()
     }
 
     #[test]
-    fn events_answers_count_only_for_the_batch_sent_last() {
+    fn claim_answers_parse_exactly() {
+        // The shared vectors, as they are.
+        let v = vector("claim");
+        let s = |k: &str| v[k].as_str().unwrap().to_string();
+        let want = |claim: Option<String>| ClaimAnswer {
+            pair_session: s("pair_session"),
+            pair_id: s("pair_id"),
+            device_id: s("device_id"),
+            claim,
+        };
+        let (ok, refused) = (s("claim_ok"), s("claim_refused"));
+        assert!(matches!(
+            parse_hub(&ok),
+            Ok(HubMsg::Claim(a)) if a == want(Some(s("claim")))
+        ));
+        assert!(matches!(
+            parse_hub(&refused),
+            Ok(HubMsg::Claim(a)) if a == want(None)
+        ));
+        // What goes to the daemon: exactly the four keys, null for refused.
+        assert_eq!(
+            Value::Object(want(None).args()),
+            json!({"pair_session": s("pair_session"), "pair_id": s("pair_id"),
+                   "device_id": s("device_id"), "claim": null})
+        );
+        assert_eq!(want(Some(s("claim"))).args()["claim"], v["claim"]);
+        // Anything else with one of the two types is dropped: it neither
+        // counts as the other answer nor closes a session it names.
+        let with = |text: &str, k: &str, x: Value| {
+            let mut m: Value = serde_json::from_str(text).unwrap();
+            m[k] = x;
+            m.to_string()
+        };
+        let without = |text: &str, k: &str| {
+            let mut m: Value = serde_json::from_str(text).unwrap();
+            m.as_object_mut().unwrap().remove(k);
+            m.to_string()
+        };
+        let mut bad = vec![
+            with(&refused, "claim", s("claim").into()),
+            with(&refused, "claim", Value::Null),
+            with(&ok, "claim", Value::Null),
+            with(&ok, "claim", "".into()),
+            with(&ok, "claim", s("claim").to_uppercase().into()),
+            with(&ok, "claim", s("claim")[1..].into()),
+            with(&ok, "claim", format!("{}0", s("claim")).into()),
+            with(&ok, "claim", 5.into()),
+            without(&ok, "claim"),
+        ];
+        for text in [&ok, &refused] {
+            bad.push(with(text, "session", "a".into()));
+            bad.push(with(text, "x", 1.into()));
+            for k in ["pair_session", "pair_id", "device_id"] {
+                bad.push(without(text, k));
+                for x in [json!(null), json!(5), json!(""), json!("a b"), json!("é")] {
+                    bad.push(with(text, k, x));
+                }
+                bad.push(with(text, k, "a".repeat(256).into()));
+            }
+            for d in [
+                "d-5302211822A7695D",
+                "5302211822a7695d",
+                "d-5302211822a7695",
+            ] {
+                bad.push(with(text, "device_id", d.into()));
+            }
+        }
+        for b in bad {
+            assert!(matches!(parse_hub(&b), Err(None)), "{b}");
+        }
+        assert!(matches!(
+            parse_hub(&with(&ok, "pair_session", "a".repeat(255).into())),
+            Ok(HubMsg::Claim(_))
+        ));
+    }
+
+    const EPOCH: &str = "00112233aabbccdd";
+
+    fn events_ok(epoch: &str, n: u64) -> HubMsg {
+        let epoch = epoch.to_string();
+        HubMsg::EventsOk { epoch, n }
+    }
+
+    #[test]
+    fn events_ok_needs_the_epoch_and_number_sent_last() {
+        // Exactly the contract's keys, integers as such.
+        let v = vector("events");
+        assert!(matches!(
+            parse_hub(v["events_ok"].as_str().unwrap()),
+            Ok(HubMsg::EventsOk { epoch, n: 42 }) if epoch == EPOCH
+        ));
+        let max = format!(r#"{{"t":"events_ok","v":2,"epoch":"{EPOCH}","n":9007199254740991}}"#);
+        assert!(matches!(parse_hub(&max), Ok(HubMsg::EventsOk { .. })));
+        for rest in [
+            r#""v":2,"epoch":"00112233aabbccdd","n":0"#,
+            r#""v":2,"epoch":"00112233aabbccdd","n":9007199254740992"#,
+            r#""v":2,"epoch":"00112233aabbccdd","n":42.0"#,
+            r#""v":2,"epoch":"00112233aabbccdd","n":"42""#,
+            r#""v":2,"epoch":"00112233aabbccdd","n":-1"#,
+            r#""v":2,"epoch":"00112233aabbccdd","n":null"#,
+            r#""v":2,"epoch":"00112233aabbccdd""#,
+            r#""v":2,"epoch":"00112233AABBCCDD","n":42"#,
+            r#""v":2,"epoch":"00112233aabbccd","n":42"#,
+            r#""v":2,"epoch":7,"n":42"#,
+            r#""v":2,"n":42"#,
+            r#""v":2.0,"epoch":"00112233aabbccdd","n":42"#,
+            r#""v":"2","epoch":"00112233aabbccdd","n":42"#,
+            r#""v":3,"epoch":"00112233aabbccdd","n":42"#,
+            r#""epoch":"00112233aabbccdd","n":42"#,
+            r#""v":2,"epoch":"00112233aabbccdd","n":42,"x":1"#,
+            r#""v":2,"epoch":"00112233aabbccdd","n":42,"to":42"#,
+        ] {
+            let bad = format!(r#"{{"t":"events_ok",{rest}}}"#);
+            assert!(matches!(parse_hub(&bad), Err(None)), "{bad}");
+        }
         // Nothing sent on this connection: nothing reported.
-        assert_eq!(events_report(None, &HubMsg::EventsOk(9)), None);
+        assert_eq!(events_report(None, &events_ok(EPOCH, 9)), None);
         assert_eq!(events_report(None, &HubMsg::EventsLater(30)), None);
-        let sent = Some((4, 9));
+        let last = BatchSent {
+            id: 4,
+            epoch: EPOCH.into(),
+            n: 9,
+        };
+        let report = |m: &HubMsg| events_report(Some(&last), m).map(Value::Object);
         assert_eq!(
-            events_report(sent, &HubMsg::EventsOk(9)),
-            Some((4, "to", 9))
+            report(&events_ok(EPOCH, 9)),
+            Some(json!({"batch": 4, "epoch": EPOCH, "n": 9}))
         );
-        // Another `to` (an older or a forged batch): ignored.
-        assert_eq!(events_report(sent, &HubMsg::EventsOk(8)), None);
-        assert_eq!(events_report(sent, &HubMsg::EventsOk(10)), None);
+        // Another number, or the same one of another epoch: ignored.
+        assert_eq!(report(&events_ok(EPOCH, 8)), None);
+        assert_eq!(report(&events_ok(EPOCH, 10)), None);
+        assert_eq!(report(&events_ok("00112233aabbccde", 9)), None);
         assert_eq!(
-            events_report(sent, &HubMsg::EventsLater(30)),
-            Some((4, "after", 30))
+            report(&HubMsg::EventsLater(30)),
+            Some(json!({"batch": 4, "after": 30}))
         );
-        assert_eq!(events_report(sent, &HubMsg::Released), None);
+        assert_eq!(report(&HubMsg::Released), None);
+    }
+
+    #[test]
+    fn a_v1_events_ok_is_ignored() {
+        for bad in [
+            r#"{"t":"events_ok","to":180}"#,
+            r#"{"t":"events_ok","to":0}"#,
+            r#"{"t":"events_ok","v":1,"to":180}"#,
+            r#"{"t":"events_ok","v":2,"to":180}"#,
+            r#"{"t":"events_ok","v":1,"epoch":"00112233aabbccdd","n":42}"#,
+            r#"{"t":"events_ok","to":180.0}"#,
+            r#"{"t":"events_ok","to":"180"}"#,
+            r#"{"t":"events_ok","to":-1}"#,
+            r#"{"t":"events_ok","to":180,"x":1}"#,
+            r#"{"t":"events_ok","after":5}"#,
+            r#"{"t":"events_ok"}"#,
+        ] {
+            assert!(matches!(parse_hub(bad), Err(None)), "{bad}");
+        }
+        // One that names a session keeps today's rule: it closes it.
+        let v2 = format!(r#"{{"t":"events_ok","v":2,"epoch":"{EPOCH}","n":1,"session":"a"}}"#);
+        for named in [v2.as_str(), r#"{"t":"events_ok","to":1,"session":"a"}"#] {
+            assert!(
+                matches!(parse_hub(named), Err(Some(s)) if s == "a"),
+                "{named}"
+            );
+        }
     }
 
     #[test]
     fn outbox_events_go_once_per_connection() {
-        let msg = |to: u64| {
+        let msg = |n: u64| {
             format!(
-                r#"{{"t":"events","v":1,"from":3,"to":{to},"items":[{{"kind":"lockdown","at":1765280000,"count":1,"attrs":{{"on":true}}}}],"sig":"SIG"}}"#
+                r#"{{"t":"events","v":2,"claim":"0123456789abcdef0123456789abcdef","epoch":"{EPOCH}","n":{n},"items":[{{"kind":"lockdown","at":1765280000,"count":1,"attrs":{{"on":true}}}}],"sig":"SIG"}}"#
             )
         };
         let ans = |events: Value| json!({"claims": [], "release": null, "events": events});
-        let ev = |id: u64, to: u64| json!({"id": id, "msg": msg(to)});
+        let ev = |id: u64, n: u64| json!({"id": id, "msg": msg(n)});
+        let last = |id: u64, n: u64| {
+            let epoch = EPOCH.to_string();
+            Some(BatchSent { id, epoch, n })
+        };
         let go = |a: Value, s: &mut EventsSent| outbox_events(a.as_object().unwrap(), s);
         let mut s = EventsSent::default();
         // Nothing pending: nothing sent, nothing noted.
         assert_eq!(go(ans(Value::Null), &mut s), None);
         assert_eq!(go(json!({"claims": []}), &mut s), None);
         assert_eq!(s.last, None);
-        // Sent byte for byte, its (id, to) noted.
+        // Sent byte for byte, its id, epoch and number noted.
         assert_eq!(go(ans(ev(1, 9)), &mut s).as_deref(), Some(msg(9).as_str()));
-        assert_eq!(s.last, Some((1, 9)));
+        assert_eq!(s.last, last(1, 9));
         // The same id again (a fresh signature from the next poll): not sent.
         assert_eq!(go(ans(ev(1, 9)), &mut s), None);
         // The outbox no longer offers it: nothing, and the last stays noted
         // for a late answer.
         assert_eq!(go(ans(Value::Null), &mut s), None);
-        assert_eq!(s.last, Some((1, 9)));
+        assert_eq!(s.last, last(1, 9));
         // A newer batch goes and becomes the last.
         assert_eq!(
             go(ans(ev(2, 12)), &mut s).as_deref(),
             Some(msg(12).as_str())
         );
-        assert_eq!(s.last, Some((2, 12)));
+        assert_eq!(s.last, last(2, 12));
         // An older id offered again is still not resent on this connection.
         assert_eq!(go(ans(ev(1, 9)), &mut s), None);
-        assert_eq!(s.last, Some((2, 12)));
-        // Malformed: no id, a float id, a msg that is no events text or has
-        // no integer `to`: not sent, and the last is kept.
+        assert_eq!(s.last, last(2, 12));
+        // Not sent, and the last is kept: an entry without an integer id, and
+        // a msg that is no `events` text or has no valid epoch, no integer
+        // `n` or another `v`.
         for bad in [
             json!({"msg": msg(20)}),
             json!({"id": 3.0, "msg": msg(20)}),
             json!({"id": 3, "msg": 5}),
             json!({"id": 3, "msg": "nope"}),
-            json!({"id": 3, "msg": r#"{"t":"claim","to":20}"#}),
-            json!({"id": 3, "msg": r#"{"t":"events","to":20.5}"#}),
+            json!({"id": 3, "msg": msg(20).replace(r#""t":"events""#, r#""t":"claim""#)}),
+            json!({"id": 3, "msg": msg(20).replace(r#""n":20"#, r#""n":20.5"#)}),
+            json!({"id": 3, "msg": msg(20).replace(EPOCH, "x")}),
+            json!({"id": 3, "msg": msg(20).replace(r#""v":2"#, r#""v":1"#)}),
+            json!({"id": 3, "msg": r#"{"t":"events","v":1,"from":3,"to":20}"#}),
             json!("x"),
         ] {
             assert_eq!(go(ans(bad.clone()), &mut s), None, "{bad}");
         }
-        assert_eq!(s.last, Some((2, 12)));
+        assert_eq!(s.last, last(2, 12));
         // A new connection (fresh state) sends id 2 again, once.
         let mut s2 = EventsSent::default();
         assert_eq!(
@@ -1894,7 +2371,7 @@ mod tests {
     }
 
     #[test]
-    fn outbox_messages_go_once_per_connection() {
+    fn outbox_messages_are_not_repeated_by_the_next_poll() {
         let ans = |release: Value| {
             let id = if release.is_null() {
                 Value::Null
@@ -1910,10 +2387,11 @@ mod tests {
             .unwrap()
             .clone()
         };
-        let (mut sent, mut rel) = (HashSet::new(), None);
+        let (mut sent, mut rel) = (ClaimsSent::new(CLAIM_RESEND), None);
+        let t0 = Instant::now();
         // The release goes first: a claim made after it (a re-pairing while
         // the link was down) must not be undone by it.
-        let first = outbox_messages(&ans(json!("RSIG")), &mut sent, &mut rel);
+        let first = outbox_messages(&ans(json!("RSIG")), &mut sent, &mut rel, t0);
         assert_eq!(
             first,
             [
@@ -1922,21 +2400,261 @@ mod tests {
             ]
         );
         assert_eq!(rel.as_deref(), Some(r#"id-"RSIG""#));
-        assert!(outbox_messages(&ans(json!("RSIG")), &mut sent, &mut rel).is_empty());
+        assert!(outbox_messages(&ans(json!("RSIG")), &mut sent, &mut rel, t0).is_empty());
         // A new release (a new id) goes too, on the same connection.
         assert_eq!(
-            outbox_messages(&ans(json!("R2")), &mut sent, &mut rel),
+            outbox_messages(&ans(json!("R2")), &mut sent, &mut rel, t0),
             [r#"{"t":"release","sig":"R2"}"#]
         );
         // The daemon stopped asking for it: nothing waits.
-        assert!(outbox_messages(&ans(Value::Null), &mut sent, &mut rel).is_empty());
+        assert!(outbox_messages(&ans(Value::Null), &mut sent, &mut rel, t0).is_empty());
         assert_eq!(rel, None);
         // A release without its id is not sent (it could never be confirmed).
         let no_id = json!({"claims": [], "release": "R3", "release_id": null});
-        assert!(outbox_messages(no_id.as_object().unwrap(), &mut sent, &mut rel).is_empty());
+        assert!(outbox_messages(no_id.as_object().unwrap(), &mut sent, &mut rel, t0).is_empty());
         // A malformed claim is skipped.
         let bad = json!({"claims": [{"pair_session": "S2"}], "release": null});
-        assert!(outbox_messages(bad.as_object().unwrap(), &mut sent, &mut rel).is_empty());
+        assert!(outbox_messages(bad.as_object().unwrap(), &mut sent, &mut rel, t0).is_empty());
+    }
+
+    /// An outbox answer listing `claims` as (session, offer).
+    fn claims(claims: &[(&str, &str)]) -> Map<String, Value> {
+        let claims: Vec<Value> = claims
+            .iter()
+            .map(|(s, p)| json!({"pair_session": s, "pair_id": p, "device_id": DEV, "sig": "SIG"}))
+            .collect();
+        let ans = json!({"claims": claims, "release": null, "release_id": null});
+        ans.as_object().unwrap().clone()
+    }
+
+    const DEV: &str = "d-0123456789abcdef";
+
+    fn answer(session: &str, pair_id: &str, device_id: &str) -> ClaimAnswer {
+        ClaimAnswer {
+            pair_session: session.into(),
+            pair_id: pair_id.into(),
+            device_id: device_id.into(),
+            claim: Some("0123456789abcdef0123456789abcdef".into()),
+        }
+    }
+
+    #[test]
+    fn an_unanswered_claim_is_sent_again_after_60_s() {
+        assert_eq!(HubOpts::default().claim_resend, Duration::from_secs(60));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut sent = ClaimsSent::new(CLAIM_RESEND);
+        let mut go = |ans: &Map<String, Value>, now: Instant| {
+            outbox_messages(ans, &mut sent, &mut None, now).len()
+        };
+        let one = claims(&[("S", "P")]);
+        let two = claims(&[("S", "P"), ("S2", "P2")]);
+        assert_eq!(go(&one, at(0)), 1);
+        // Polled many times: never again within 60 s. Each claim has its
+        // own clock.
+        for ms in (20..30_000).step_by(20) {
+            assert_eq!(go(&one, at(ms)), 0);
+        }
+        assert_eq!(go(&two, at(30_000)), 1);
+        assert_eq!(go(&two, at(59_999)), 0);
+        assert_eq!(go(&two, at(60_000)), 1);
+        assert_eq!(go(&two, at(60_001)), 0);
+        assert_eq!(go(&two, at(90_000)), 1);
+        // From its last send on, again and again while the outbox lists it.
+        assert_eq!(go(&two, at(119_999)), 0);
+        assert_eq!(go(&two, at(120_000)), 1);
+        // Missing from one poll: not sent again early.
+        assert_eq!(go(&claims(&[]), at(130_000)), 0);
+        assert_eq!(go(&one, at(131_000)), 0);
+        assert_eq!(go(&one, at(180_000)), 1);
+        // A new connection (fresh state) sends it at once.
+        let mut sent = ClaimsSent::new(CLAIM_RESEND);
+        assert_eq!(
+            outbox_messages(&one, &mut sent, &mut None, at(180_001)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_claim_gone_from_the_outbox_is_forgotten() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut sent = ClaimsSent::new(CLAIM_RESEND);
+        let mut go = |ans: &Map<String, Value>, now: Instant| {
+            let sent_now = outbox_messages(ans, &mut sent, &mut None, now).len();
+            (sent_now, sent.has(&answer("S", "P", DEV)), sent.sent.len())
+        };
+        assert_eq!(go(&claims(&[("S", "P")]), t0), (1, true, 1));
+        assert_eq!(go(&claims(&[]), t0 + s(59)), (0, true, 1));
+        assert_eq!(go(&claims(&[]), t0 + s(60)), (0, false, 0));
+    }
+
+    #[test]
+    fn only_an_answer_to_a_claim_sent_counts() {
+        let mut sent = ClaimsSent::new(CLAIM_RESEND);
+        assert!(!sent.has(&answer("S", "P", DEV)));
+        let ans = claims(&[("S", "P"), ("S2", "P2")]);
+        outbox_messages(&ans, &mut sent, &mut None, Instant::now());
+        assert!(sent.has(&answer("S", "P", DEV)));
+        assert!(sent.has(&answer("S2", "P2", DEV)));
+        // Each of the three ids changed alone, also to another claim's.
+        assert!(!sent.has(&answer("S3", "P", DEV)));
+        assert!(!sent.has(&answer("S2", "P", DEV)));
+        assert!(!sent.has(&answer("S", "P3", DEV)));
+        assert!(!sent.has(&answer("S", "P2", DEV)));
+        assert!(!sent.has(&answer("S", "P", "d-0123456789abcdee")));
+    }
+
+    /// Runs [`pass_claims`] on `answers` with the daemon's answers `results`
+    /// (then always good); the sessions of the calls, in order.
+    /// A claim is gone once `gone_after` reports were made, if given.
+    async fn passed_until(
+        answers: &[&str],
+        results: Vec<Result<(), LinkError>>,
+        gone_after: Option<usize>,
+    ) -> Vec<String> {
+        let (tx, rx) = mpsc::channel(CLAIM_QUEUE);
+        for s in answers {
+            assert!(queue_claim(&tx, answer(s, "P", DEV)));
+        }
+        drop(tx);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut results = results.into_iter();
+        let times = (Duration::from_millis(1), CLAIM_REPORT_MAX);
+        let gone = |_: &ClaimAnswer| gone_after.is_some_and(|n| calls.borrow().len() >= n);
+        let run = pass_claims(rx, times, gone, |a| {
+            let s = a["pair_session"].as_str().unwrap().to_string();
+            calls.borrow_mut().push(s);
+            std::future::ready(results.next().unwrap_or(Ok(())))
+        });
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("still reporting");
+        calls.into_inner()
+    }
+
+    async fn passed(answers: &[&str], results: Vec<Result<(), LinkError>>) -> Vec<String> {
+        passed_until(answers, results, None).await
+    }
+
+    fn refusal(error: &str) -> Result<(), LinkError> {
+        Err(LinkError::Refused {
+            error: error.into(),
+            rule: None,
+            message: String::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_failed_claim_report_is_repeated_before_the_next() {
+        let gone = || Err(LinkError::Unreachable("gone".into()));
+        let results = vec![gone(), refusal("busy"), gone(), Ok(()), gone()];
+        assert_eq!(
+            passed(&["a", "b", "c"], results).await,
+            ["a", "a", "a", "a", "b", "b", "c"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_report_refused_for_good_is_not_repeated() {
+        for e in ["bad_request", "forbidden", "unknown_op"] {
+            assert_eq!(
+                passed(&["a", "b"], vec![refusal(e)]).await,
+                ["a", "b"],
+                "{e}"
+            );
+        }
+    }
+
+    /// A report that keeps failing ends with its claim; the next answers are
+    /// reported, at least once each.
+    #[tokio::test]
+    async fn a_failing_claim_report_ends_with_its_claim() {
+        let results = (0..6).map(|_| refusal("internal")).collect();
+        assert_eq!(
+            passed_until(&["a", "b"], results, Some(3)).await,
+            ["a", "a", "a", "b"]
+        );
+    }
+
+    /// Without any word of the claim it ends after the time a claim lives,
+    /// also when the call hangs; a later answer is then reported.
+    #[tokio::test]
+    async fn a_claim_report_is_given_up_after_its_time() {
+        assert_eq!(
+            HubOpts::default().claim_report_max,
+            Duration::from_secs(600)
+        );
+        let (pause, max) = (Duration::from_millis(5), Duration::from_millis(100));
+        for hangs in [false, true] {
+            let (tx, rx) = mpsc::channel(CLAIM_QUEUE);
+            let (seen_tx, mut seen) = mpsc::unbounded_channel();
+            let task = AbortOnDrop(tokio::spawn(pass_claims(
+                rx,
+                (pause, max),
+                |_: &ClaimAnswer| false,
+                move |a| {
+                    let s = a["pair_session"].as_str().unwrap().to_string();
+                    seen_tx.send(s.clone()).unwrap();
+                    async move {
+                        match s.as_str() {
+                            "b" => Ok(()),
+                            _ if hangs => std::future::pending().await,
+                            _ => refusal("internal"),
+                        }
+                    }
+                },
+            )));
+            queue_claim(&tx, answer("a", "P", DEV));
+            tokio::time::sleep(max / 2).await;
+            assert_eq!(seen.recv().await.as_deref(), Some("a"));
+            tokio::time::sleep(max / 2).await;
+            queue_claim(&tx, answer("b", "P", DEV));
+            let next = async { while seen.recv().await.is_some_and(|s| s != "b") {} };
+            tokio::time::timeout(Duration::from_secs(5), next)
+                .await
+                .expect("the failing report blocks the next answer");
+            drop(task);
+        }
+    }
+
+    /// A claim is over once two outbox answers in a row do not list it; one
+    /// may be a failed user lookup.
+    #[test]
+    fn a_claim_is_over_after_two_polls_without_it() {
+        let t0 = Instant::now();
+        let mut sent = ClaimsSent::new(CLAIM_RESEND);
+        let a = answer("S", "P", DEV);
+        let mut poll = |ans: &Map<String, Value>| {
+            outbox_messages(ans, &mut sent, &mut None, t0);
+            sent.gone(&a)
+        };
+        let (with, without) = (claims(&[("S", "P"), ("S2", "P2")]), claims(&[("S2", "P2")]));
+        assert!(!poll(&with));
+        assert!(!poll(&without));
+        assert!(!poll(&with));
+        assert!(!poll(&without));
+        assert!(poll(&without));
+        // Never sent, or forgotten.
+        assert!(sent.gone(&answer("S3", "P", DEV)));
+        assert!(!sent.gone(&answer("S2", "P2", DEV)));
+    }
+
+    #[test]
+    fn a_full_claim_queue_drops_the_newest() {
+        let (tx, mut rx) = mpsc::channel(CLAIM_QUEUE);
+        let name = |i: usize| format!("s{i}");
+        for i in 0..CLAIM_QUEUE {
+            assert!(queue_claim(&tx, answer(&name(i), "P", DEV)));
+        }
+        assert!(!queue_claim(&tx, answer("late", "P", DEV)));
+        for i in 0..CLAIM_QUEUE {
+            assert_eq!(
+                rx.try_recv().ok().map(|(a, _)| a.pair_session),
+                Some(name(i))
+            );
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

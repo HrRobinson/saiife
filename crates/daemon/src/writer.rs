@@ -45,6 +45,10 @@ pub enum Job {
     Checkpoint {
         reply: Reply<Option<u64>>,
     },
+    /// Sync the log now, whatever the fsync mode.
+    Sync {
+        reply: Reply<()>,
+    },
     /// Rotate to a fresh key saved at `key_path`; answers `(seq, fingerprint)`.
     RotateKey {
         key_path: PathBuf,
@@ -108,6 +112,12 @@ impl WriterHandle {
 
     pub async fn checkpoint(&self) -> Result<Option<u64>, String> {
         self.send(|reply| Job::Checkpoint { reply }).await
+    }
+
+    /// Every record in the log by now is durable after this, also with
+    /// `fsync = "checkpoint"`.
+    pub async fn sync(&self) -> Result<(), String> {
+        self.send(|reply| Job::Sync { reply }).await
     }
 
     pub async fn rotate_key(&self, key_path: PathBuf) -> Result<(u64, String), String> {
@@ -253,6 +263,12 @@ impl Writer {
             }
             Job::Checkpoint { reply } => {
                 let _ = reply.send(self.checkpoint());
+            }
+            Job::Sync { reply } => {
+                // Always, not only with `unsynced`: an earlier process may
+                // have left writes the disk does not have yet.
+                let r = self.sync();
+                let _ = reply.send(r.map_err(|e| format!("audit sync failed: {e}")));
             }
             Job::RotateKey { key_path, reply } => {
                 let _ = reply.send(self.rotate_key(&key_path));
@@ -551,6 +567,31 @@ mod tests {
             "syncs {} should be per checkpoint (and tick), not per append",
             snap.syncs
         );
+    }
+
+    /// A caller can have the log synced in between, also when nothing was
+    /// written since the start.
+    #[test]
+    fn sync_syncs_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = WriterConfig {
+            checkpoint_every: 1000,
+            checkpoint_interval: Duration::from_secs(3600),
+            fsync: Fsync::Checkpoint,
+        };
+        let (h, join) = spawn(open(d.path()), cfg, None).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for i in 0..3 {
+            let before = h.snapshot().syncs;
+            rt.block_on(h.sync()).unwrap();
+            assert!(h.snapshot().syncs > before);
+            rt.block_on(h.append(rec(i))).unwrap();
+        }
+        rt.block_on(h.stop(None)).unwrap();
+        join.join().unwrap();
+        assert!(rt.block_on(h.sync()).is_err());
     }
 
     /// `exited` stays pending while the thread runs and resolves once it

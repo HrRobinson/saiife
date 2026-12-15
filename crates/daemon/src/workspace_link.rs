@@ -14,11 +14,11 @@
 //! Successful reads are not recorded, nor a box source's error on a read.
 
 use crate::ops::{Conn, Ctx};
-use crate::workspace::{ActivityOwner, SignPurpose};
+use crate::workspace::{ActivityOwner, ClaimAnswer, ClaimNoted, SignPurpose};
 use saiife_audit::{DecisionKind, Record};
 use saiife_ipc::msg::{
     err, err_with, ok, ErrorCode, Request, LINK_OPS, OP_HELLO, OP_WORKSPACE_FRAME,
-    OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_EVENTS, OP_WORKSPACE_HUB_OUTBOX,
+    OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_CLAIM, OP_WORKSPACE_HUB_EVENTS, OP_WORKSPACE_HUB_OUTBOX,
     OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_HUB_RULES, OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_SIGN,
     OP_WORKSPACE_WAKE,
 };
@@ -132,8 +132,9 @@ const HUB_NONCE: std::ops::RangeInclusive<usize> = 16..=64;
 
 /// `link.sock`: `hello`, `workspace.hello`, `workspace.pair.finish`,
 /// `workspace.frame`, `workspace.sign`, `workspace.wake`, `workspace.hub.outbox`,
-/// `workspace.hub.released`, `workspace.hub.events` and `workspace.hub.rules`. Any other op is
-/// `unknown_op`, with nothing read and nothing recorded.
+/// `workspace.hub.released`, `workspace.hub.claim`, `workspace.hub.events` and
+/// `workspace.hub.rules`. Any other op is `unknown_op`, with nothing read and
+/// nothing recorded.
 pub async fn dispatch_link(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     if !LINK_OPS.contains(&req.op.as_str()) {
         return unknown(&req);
@@ -147,6 +148,7 @@ pub async fn dispatch_link(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         OP_WORKSPACE_WAKE => wake(ctx, conn, req).await,
         OP_WORKSPACE_HUB_OUTBOX => hub_outbox(ctx, conn, req).await,
         OP_WORKSPACE_HUB_RELEASED => hub_released(ctx, conn, req).await,
+        OP_WORKSPACE_HUB_CLAIM => hub_claim(ctx, conn, req).await,
         OP_WORKSPACE_HUB_EVENTS => hub_events(ctx, conn, req).await,
         OP_WORKSPACE_HUB_RULES => hub_rules(ctx, conn, req).await,
         _ => unknown(&req),
@@ -1315,13 +1317,10 @@ async fn may_hold_hub_link(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// Whether the peer's link gets and answers the machine's activity batches
 /// (`events` in the outbox, `workspace.hub.events`): only the activity
 /// owner ([`crate::workspace::ActivityOwner`]), the uid (and, on Windows,
-/// the SID) that accepted the hub pairing it began, recorded when the
-/// pairing was accepted and kept until a confirmed hub release. The peer
-/// is matched as [`crate::ops::same_principal`] (by SID on Windows). The
-/// marker's user must still be its principal's name: on Windows its SID
-/// must resolve to that name, elsewhere the name must resolve to its uid
-/// (a reused uid or SID under another name inherits nothing). That user
-/// must still own an active device.
+/// the SID) that accepted the hub pairing it began, recorded when the hub
+/// confirmed its claim and kept until a confirmed hub release. The peer
+/// must be that user ([`is_activity_owner`]), who must still own an active
+/// device.
 /// No marker, no activity (fail closed). Being allowed to pair, or owning
 /// a device paired on the machine, is not enough: another local admin or
 /// approver can neither read a batch nor ack it away (security review of
@@ -1329,15 +1328,28 @@ async fn may_hold_hub_link(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// owner it checked, so the batch is matched against that very owner.
 async fn may_send_activity(ctx: &Arc<Ctx>, conn: &Conn) -> Option<ActivityOwner> {
     let o = ctx.workspace.activity_owner()?;
-    if !o.is(conn.peer.uid, conn.peer.sid.as_deref()) {
-        return None;
+    (is_activity_owner(ctx, &conn.peer, &o).await && owns_active_device(ctx, conn.peer.uid).await)
+        .then_some(o)
+}
+
+/// Whether `peer` is the activity owner `o`. The peer is matched as
+/// [`crate::ops::same_principal`] (by SID on Windows). The marker's user
+/// must still be its principal's name: on Windows its SID must resolve to
+/// that name, elsewhere the name must resolve to its uid (a reused uid or
+/// SID under another name inherits nothing).
+pub(crate) async fn is_activity_owner(
+    ctx: &Arc<Ctx>,
+    peer: &saiife_ipc::peer::PeerCred,
+    o: &ActivityOwner,
+) -> bool {
+    if !o.is(peer.uid, peer.sid.as_deref()) {
+        return false;
     }
-    let named = match o.sid.as_deref() {
+    match o.sid.as_deref() {
         // The uid is only a label there: the name comes from the SID.
         Some(sid) => ctx.principal_name(o.uid, Some(sid)).await.as_deref() == Some(&o.user),
         None => uid_of(ctx, &o.user).await == Some(o.uid),
-    };
-    (named && owns_active_device(ctx, conn.peer.uid).await).then_some(o)
+    }
 }
 
 /// Whether the peer's link passes the account rules (the outbox's `rules`,
@@ -1354,15 +1366,17 @@ async fn may_pass_rules(ctx: &Arc<Ctx>, conn: &Conn) -> bool {
 /// events}`: what the hub link sends on its current connection (whose
 /// challenge was `nonce`). A claim exists only for a hub pairing whose
 /// device proved the offer's secret and that the owner then accepted; the
-/// peer gets the claims of offers its own user began. `events` is the
+/// peer gets the claims of offers its own user began, and only its report of
+/// the hub's answer to them counts
+/// ([`crate::workspace::Workspace::hand_out_claim`]). `events` is the
 /// pending activity batch (`{id, msg}`, `msg` the whole signed `events`
 /// text), only for a peer that [`may_send_activity`] and only when the
-/// batch was built for the current owner (one built for another owner is
-/// built again); null otherwise or with no batch. `rules` is the account rules' `[{id, msg}]`, for a peer
-/// that [`may_pass_rules`] only, empty otherwise (a
-/// `rules_want`, a `rules_ack` signed under `RULES_ACK_DOMAIN` over `nonce`,
-/// and the CLI's requests only for an admin's link). Never recorded (the
-/// accept and the release request are).
+/// batch was built for the current owner and claim (any other is never
+/// served); null otherwise or with no batch. `rules` is the account
+/// rules' `[{id, msg}]`, for a peer that [`may_pass_rules`] only, empty
+/// otherwise (a `rules_want`, a `rules_ack` signed under `RULES_ACK_DOMAIN`
+/// over `nonce`, and the CLI's requests only for an admin's link). Never
+/// recorded (the accept and the release request are).
 async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let id = req.id;
     if ctx.workspace.locked() {
@@ -1389,7 +1403,7 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     }
     let now = ctx.workspace.now();
     let mid = ctx.workspace.machine_id();
-    let mut claims = Vec::new();
+    let mut signed = Vec::new();
     for c in ctx.workspace.hub_claims(now) {
         if uid_of(ctx, &c.owner_user).await != Some(conn.peer.uid) {
             continue;
@@ -1400,12 +1414,7 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         let Ok(sig) = ctx.workspace.sign(SignPurpose::HubClaim, &msg) else {
             return locked().answer(id);
         };
-        claims.push(json!({
-            "pair_session": c.pair_session,
-            "pair_id": c.pair_id,
-            "device_id": c.device_id,
-            "sig": b64::enc(&sig),
-        }));
+        signed.push((c, b64::enc(&sig)));
     }
     // Only the link of the admin who asked for the release gets it.
     let (release, release_id) = match ctx.workspace.hub_release_for(conn.peer.uid, now) {
@@ -1418,7 +1427,7 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         },
         None => (Value::Null, Value::Null),
     };
-    // Only a batch built for the current owner (another is built again).
+    // Only a batch built for the current owner and claim.
     let pending = match may_send_activity(ctx, conn).await {
         Some(o) => ctx.activity.pending_for(&o),
         None => None,
@@ -1448,6 +1457,22 @@ async fn hub_outbox(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     } else {
         Vec::new()
     };
+    // Last: nothing below fails, so what is marked as handed out is sent. A
+    // claim that ended meanwhile (a release request) is left out.
+    let now = ctx.workspace.now();
+    let (uid, sid) = (conn.peer.uid, conn.peer.sid.as_deref());
+    let claims = signed
+        .into_iter()
+        .filter(|(c, _)| ctx.workspace.hand_out_claim(c, uid, sid, now))
+        .map(|(c, sig)| {
+            json!({
+                "pair_session": c.pair_session,
+                "pair_id": c.pair_id,
+                "device_id": c.device_id,
+                "sig": sig,
+            })
+        })
+        .collect();
     let mut m = Map::new();
     m.insert("claims".into(), Value::Array(claims));
     m.insert("release".into(), release);
@@ -1466,18 +1491,20 @@ fn hub_events_msg(
     mid: &str,
     p: &crate::activity::Pending,
 ) -> Result<Value, ()> {
-    let msg = match saiife_wire::events::events_msg(nonce, mid, &p.canonical, p.from, p.to) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("saiifed: warning: activity batch {} not sent: {e}", p.id);
-            return Ok(Value::Null);
-        }
-    };
+    let msg =
+        match saiife_wire::events::events_msg_v2(nonce, mid, &p.canonical, &p.epoch, p.n, &p.claim)
+        {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("saiifed: warning: activity batch {} not sent: {e}", p.id);
+                return Ok(Value::Null);
+            }
+        };
     let sig = ctx
         .workspace
         .sign(SignPurpose::HubEvents, &msg)
         .map_err(|_| ())?;
-    match crate::activity::events_text(p.from, p.to, &p.canonical, &sig) {
+    match crate::activity::events_text(&p.epoch, p.n, &p.claim, &p.canonical, &sig) {
         Some(t) if t.len() <= saiife_wire::events::MAX_MSG_BYTES => {
             Ok(json!({"id": p.id, "msg": t}))
         }
@@ -1492,28 +1519,43 @@ fn hub_events_msg(
     }
 }
 
-/// `workspace.hub.events {batch, to}` or `{batch, after}` -> `{}`: the hub
-/// answered the outbox's activity batch (`batch` = the outbox's
-/// `events.id`; `id` is the request's own) with `events_ok` (`to`) or
-/// `events_later` (`after` seconds). Exactly one of `to` and `after`, all
-/// integers. Only a peer that [`may_send_activity`] (else `forbidden`,
-/// rule `not_activity_owner`); an answer for another batch than the
-/// pending one (or an `events_ok` with another `to`) is ignored, still
-/// `{}`, and so is one for a batch built for another owner (that batch is
-/// built again). Never recorded.
+/// `workspace.hub.events {batch, epoch, n}` or `{batch, after}` -> `{}`:
+/// the hub answered the outbox's activity batch (`batch` = the outbox's
+/// `events.id`; `id` is the request's own) with `events_ok` (its `epoch`
+/// and `n`) or `events_later` (`after` seconds). Exactly one of the two key
+/// sets. Only a peer that [`may_send_activity`] (else `forbidden`, rule
+/// `not_activity_owner`); an answer for another batch than the pending one
+/// (or an `events_ok` with another `epoch` or `n`) is ignored, still `{}`,
+/// and so is one for a batch built for another owner or claim (that batch
+/// is dropped). Never recorded.
 async fn hub_events(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
-    const KEYS: [&str; 3] = ["batch", "to", "after"];
+    const KEYS: [&str; 4] = ["batch", "epoch", "n", "after"];
     if let Some(k) = req.args.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return bad(format!("workspace.hub.events does not take {k:?}")).answer(req.id);
     }
-    let int = |k: &str| req.args.get(k).map(Value::as_u64);
-    let Some(Some(batch)) = int("batch") else {
+    let int = |k: &str| req.args.get(k).and_then(Value::as_u64);
+    let Some(batch) = int("batch") else {
         return bad("batch is the id of the outbox's events").answer(req.id);
     };
-    let answer = match (int("to"), int("after")) {
-        (Some(Some(to)), None) => crate::activity::Answer::Ok(to),
-        (None, Some(Some(after))) => crate::activity::Answer::Later(after),
-        _ => return bad("exactly one of to and after, an integer").answer(req.id),
+    let answer = if req.args.contains_key("after") {
+        match int("after") {
+            Some(after) if req.args.len() == 2 => crate::activity::Answer::Later(after),
+            _ => return bad("after is an integer, without epoch and n").answer(req.id),
+        }
+    } else {
+        let epoch = req.args.get("epoch").and_then(Value::as_str);
+        match (epoch, int("n")) {
+            (Some(e), Some(n))
+                if saiife_wire::events::is_epoch(e)
+                    && (1..=crate::activity::MAX_N).contains(&n) =>
+            {
+                crate::activity::Answer::Ok {
+                    epoch: e.to_string(),
+                    n,
+                }
+            }
+            _ => return bad("epoch and n are those of the events_ok, or after").answer(req.id),
+        }
     };
     let Some(owner) = may_send_activity(ctx, conn).await else {
         return forbidden(
@@ -1579,6 +1621,194 @@ async fn hub_released(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     }
     ctx.workspace.note_hub_released(conn.peer.uid, rid);
     ok(req.id, Map::new())
+}
+
+/// A device id as `saiife_wire::sig::device_id_of` makes them.
+fn valid_device_id(s: &str) -> bool {
+    s.strip_prefix("d-")
+        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// The claim reports of one user at once: the one under way and those that
+/// wait for it. A further one is `busy`, and the link repeats it.
+pub(crate) const CLAIM_REPORTS: usize = 4;
+
+/// The turns of the claim reports, one after the other for each user in the
+/// order they came. A report that the daemon is slow to finish, and its link
+/// no longer waits for, can so not put an older claim in place after a newer
+/// one. By user, so that nobody waits for another user's reports.
+#[derive(Default)]
+pub struct ClaimTurns(std::sync::Mutex<HashMap<String, std::sync::Weak<UserTurns>>>);
+
+struct UserTurns {
+    places: Arc<tokio::sync::Semaphore>,
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// One report's turn, until it is dropped.
+struct ClaimTurn {
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+    _place: tokio::sync::OwnedSemaphorePermit,
+    _user: Arc<UserTurns>,
+}
+
+impl ClaimTurns {
+    /// How many more reports of `(uid, sid)` may come now.
+    #[cfg(all(test, unix))]
+    pub(crate) fn free_places(&self, uid: u32, sid: Option<&str>) -> usize {
+        let who = sid.map_or_else(|| uid.to_string(), str::to_string);
+        let g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let user = g.get(&who).and_then(|t| t.upgrade());
+        user.map_or(CLAIM_REPORTS, |t| t.places.available_permits())
+    }
+
+    /// Waits for the turn of `(uid, sid)`'s next report. `None`: too many
+    /// wait already.
+    async fn take(&self, uid: u32, sid: Option<&str>) -> Option<ClaimTurn> {
+        // As `same_principal`: the SID where there is one.
+        let who = sid.map_or_else(|| uid.to_string(), str::to_string);
+        let user = {
+            let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            g.retain(|_, t| t.strong_count() > 0);
+            g.get(&who).and_then(|t| t.upgrade()).unwrap_or_else(|| {
+                let t = Arc::new(UserTurns {
+                    places: Arc::new(tokio::sync::Semaphore::new(CLAIM_REPORTS)),
+                    turn: Arc::default(),
+                });
+                g.insert(who, Arc::downgrade(&t));
+                t
+            })
+        };
+        let place = Arc::clone(&user.places).try_acquire_owned().ok()?;
+        let turn = Arc::clone(&user.turn).lock_owned().await;
+        Some(ClaimTurn {
+            _turn: turn,
+            _place: place,
+            _user: user,
+        })
+    }
+}
+
+/// `workspace.hub.claim {pair_session, pair_id, device_id, claim}` -> `{}`:
+/// the hub answered a claim the outbox gave this link, with the claim id
+/// (`claim_ok`) or null (`claim_refused`). Counts once and only from the
+/// peer that got the claim
+/// ([`crate::workspace::Workspace::note_hub_claim`]); only this makes an
+/// activity owner. The answer is `{}` whatever it did, so the link learns
+/// nothing. Recorded, never with the claim id: `activity_owner_confirmed`
+/// (a new owner, or the owner under a new claim), `hub_claim_refused` and
+/// `activity_owner_not_saved` (once for each attempt); not an answer that
+/// changed no owner. One user's reports are taken one at a time in the order
+/// they came ([`ClaimTurns`]); `busy` when too many wait.
+async fn hub_claim(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
+    const KEYS: [&str; 4] = ["pair_session", "pair_id", "device_id", "claim"];
+    let id = req.id;
+    let args = &req.args;
+    // The messages repeat nothing of the args: they may hold the claim id.
+    if args.len() != KEYS.len() || KEYS.iter().any(|k| !args.contains_key(*k)) {
+        return bad("workspace.hub.claim takes {pair_session, pair_id, device_id, claim}")
+            .answer(id);
+    }
+    let text = |k: &str, valid: fn(&str) -> bool| {
+        let s = args.get(k).and_then(Value::as_str).filter(|s| valid(s));
+        s.map(str::to_string)
+    };
+    let Some(session) = text("pair_session", valid_hub_session) else {
+        return bad("pair_session is the outbox's pair_session").answer(id);
+    };
+    let Some(pair_id) = text("pair_id", |s| b64::dec_n::<8>(s).is_ok()) else {
+        return bad("pair_id is the outbox's pair_id").answer(id);
+    };
+    let Some(device_id) = text("device_id", valid_device_id) else {
+        return bad("device_id is the outbox's device_id").answer(id);
+    };
+    let claim = text("claim", saiife_wire::events::is_claim_id);
+    if claim.is_none() && !args["claim"].is_null() {
+        return bad("claim is 32 lowercase hex or null").answer(id);
+    }
+    // Before the first lookup: the order is the one the reports came in.
+    let (uid, sid) = (conn.peer.uid, conn.peer.sid.clone());
+    let Some(turn) = ctx.claim_turns.take(uid, sid.as_deref()).await else {
+        return err(
+            id,
+            ErrorCode::Busy,
+            "too many reports of claim answers wait",
+        );
+    };
+    if !may_hold_hub_link(ctx, conn).await {
+        return forbidden(
+            "no_active_device",
+            "only the hub link reports the answer to a claim",
+        )
+        .answer(id);
+    }
+    // Blocking: it writes the owner's file under the workspace lock.
+    let noted = {
+        let (ctx, device_id) = (Arc::clone(ctx), device_id.clone());
+        tokio::task::spawn_blocking(move || {
+            // Until this work ended, whoever still waits for it.
+            let _turn = turn;
+            let answer = claim
+                .as_deref()
+                .map_or(ClaimAnswer::Refused, ClaimAnswer::Ok);
+            let now = ctx.workspace.now();
+            ctx.workspace.note_hub_claim(
+                uid,
+                sid.as_deref(),
+                &session,
+                &pair_id,
+                &device_id,
+                answer,
+                now,
+            )
+        })
+        .await
+    };
+    let (noted, warning) = noted_or_unknown(noted);
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
+    let (action, reason) = match noted {
+        ClaimNoted::Confirmed | ClaimNoted::Replaced => ("activity_owner_confirmed", None),
+        ClaimNoted::Refused => ("hub_claim_refused", None),
+        ClaimNoted::NotSaved => (
+            "activity_owner_not_saved",
+            Some(crate::workspace_ops::OWNER_NOT_SAVED),
+        ),
+        ClaimNoted::Unknown
+        | ClaimNoted::Unchanged
+        | ClaimNoted::ClaimedOnly
+        | ClaimNoted::StillNotSaved => return ok(id, Map::new()),
+    };
+    let mut rec = base_record(ctx, Some(conn), action).await;
+    let device = ctx.workspace.device(&device_id);
+    rec.extra.insert("device".into(), device_id.into());
+    if let Some(d) = device {
+        rec.extra.insert("label".into(), d.label.into());
+        rec.extra.insert("owner".into(), d.owner_user.into());
+    }
+    rec.reason = reason.map(str::to_string);
+    // A record that cannot be written is a warning: the change stands.
+    let _ = append(ctx, rec).await;
+    ok(id, Map::new())
+}
+
+/// What the blocking part of [`hub_claim`] did. One that panicked counts as
+/// [`ClaimNoted::Unknown`], with a warning to log: a fixed text, as the panic
+/// may name the args.
+fn noted_or_unknown(
+    r: Result<ClaimNoted, tokio::task::JoinError>,
+) -> (ClaimNoted, Option<&'static str>) {
+    match r {
+        Ok(n) => (n, None),
+        Err(_) => (
+            ClaimNoted::Unknown,
+            Some(
+                "saiifed: warning: the hub's answer to a claim was not taken (an internal \
+                 error); the hub link sends the claim again while it waits",
+            ),
+        ),
+    }
 }
 
 async fn sign_inner(
@@ -1724,4 +1954,28 @@ async fn sign_inner(
     let sig = ctx.workspace.sign(purpose, &msg).map_err(|_| locked())?;
     m.insert("sig".into(), b64::enc(&sig).into());
     Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A claim answer whose task panicked changed nothing that is known, and
+    /// the log says so without the panic's text.
+    #[tokio::test]
+    async fn a_panicked_claim_report_is_unknown_with_a_fixed_warning() {
+        let claim = "0123456789abcdef0123456789abcdef";
+        let r = tokio::task::spawn_blocking(move || -> ClaimNoted { panic!("{claim}") }).await;
+        let (noted, warning) = noted_or_unknown(r);
+        assert_eq!(noted, ClaimNoted::Unknown);
+        let w = warning.expect("a warning");
+        assert!(
+            w.starts_with("saiifed: warning: ") && !w.contains(claim),
+            "{w}"
+        );
+        assert_eq!(
+            noted_or_unknown(Ok(ClaimNoted::Confirmed)),
+            (ClaimNoted::Confirmed, None)
+        );
+    }
 }

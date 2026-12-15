@@ -7,23 +7,23 @@
 #![cfg(unix)]
 
 use saiife_audit::{ChainWriter, WriterOptions};
-use saiife_daemon::activity::{build_batch, Answer, HubTransport, Pending};
-use saiife_daemon::forwarder::{Host, SystemClock, Transport};
+use saiife_daemon::activity::{to_activity, Answer, Mapped, Pending};
+use saiife_daemon::forwarder::{hub_state_path, Forwarders, Host, Setup, SystemClock};
 use saiife_daemon::ops::{self, Ctx, CtxInit, Mode as DaemonMode};
 use saiife_daemon::workspace::{dir_in, now_secs, Workspace};
 use saiife_daemon::workspace_ops::{HANDLED, LATER};
 use saiife_daemon::writer::{self, WriterConfig};
 use saiife_ipc::frame::{body_len_max, encode_max, MAX_ANSWER_FRAME, MAX_FRAME};
 use saiife_ipc::msg::{
-    Request, LINK_OPS, LINK_SOCKET_NAME, OP_HELLO, OP_STATUS, OP_WORKSPACE_FRAME,
-    OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_EVENTS, OP_WORKSPACE_HUB_OUTBOX,
-    OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_HUB_RULES, OP_WORKSPACE_PAIR_BEGIN,
-    OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_FINISH, OP_WORKSPACE_REVOKE, OP_WORKSPACE_SIGN,
-    OP_WORKSPACE_WAKE, PROTO,
+    Request, LINK_OPS, LINK_SOCKET_NAME, OP_HELLO, OP_STATUS, OP_WORKSPACE_DEVICES,
+    OP_WORKSPACE_FRAME, OP_WORKSPACE_HELLO, OP_WORKSPACE_HUB_CLAIM, OP_WORKSPACE_HUB_EVENTS,
+    OP_WORKSPACE_HUB_OUTBOX, OP_WORKSPACE_HUB_RELEASED, OP_WORKSPACE_HUB_RULES,
+    OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM, OP_WORKSPACE_PAIR_FINISH,
+    OP_WORKSPACE_REVOKE, OP_WORKSPACE_SIGN, OP_WORKSPACE_WAKE, PROTO,
 };
 use saiife_ipc::peer::PeerCred;
 use saiife_policy::{Directory, Fsync, GroupEntry, UserEntry};
-use saiife_wire::events::{canonical_items, events_msg, EVENTS_DOMAIN};
+use saiife_wire::events::{canonical_items, events_msg_v2, EVENTS_DOMAIN_V2};
 use saiife_wire::fake::{FakeBoxSource, FakeCall};
 use saiife_wire::frame::{Frame, SignedFrame};
 use saiife_wire::level::{Level, REMOTE};
@@ -290,7 +290,7 @@ async fn pair_device(w: &World, link: &mut Link) -> TestDevice {
 
 /// [`pair_device`] over the hub pairing session `S-hub`, as link reports a
 /// request that came over the hub: accepted through the op by the user who
-/// began it, so this test's uid becomes the activity owner.
+/// began it, so this test's uid waits for the hub to confirm the claim.
 async fn pair_device_via_hub(w: &World, link: &mut Link) -> TestDevice {
     pair_device_over(w, link, Some("S-hub")).await
 }
@@ -391,11 +391,54 @@ async fn paired() -> (World, Link, TestDevice) {
     (w, link, d)
 }
 
-/// [`paired`] over the hub: this test's uid is the activity owner.
+/// The claim ids the hub gives in these tests.
+const CLAIM: &str = "0123456789abcdef0123456789abcdef";
+const CLAIM2: &str = "fedcba9876543210fedcba9876543210";
+
+/// The claims the outbox hands this link.
+async fn outbox_claims(link: &mut Link) -> Vec<Value> {
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_OUTBOX,
+            json!({"nonce": b64::enc(&[2u8; 32])}),
+        )
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    a["claims"].as_array().unwrap().clone()
+}
+
+/// The args that report the hub's answer to the outbox's claim `c`: its
+/// claim id, or null for a refusal.
+fn claim_args(c: &Value, claim: Option<&str>) -> Value {
+    json!({"pair_session": c["pair_session"], "pair_id": c["pair_id"],
+           "device_id": c["device_id"], "claim": claim})
+}
+
+/// [`claim_args`] over the link. The answer says nothing.
+async fn answer_claim(link: &mut Link, c: &Value, claim: Option<&str>) {
+    let a = link
+        .call(OP_WORKSPACE_HUB_CLAIM, claim_args(c, claim))
+        .await;
+    assert!(exact_keys(&a, &["id", "ok"]), "{a}");
+    assert_eq!(a["ok"], true, "{a}");
+}
+
+/// How many `workspace` records of `action` there are.
+fn count_records(w: &World, action: &str) -> usize {
+    let r = records(w);
+    r.iter().filter(|r| field(r, "action") == action).count()
+}
+
+/// [`paired`] over the hub, which confirmed the claim: this test's uid is
+/// the activity owner.
 async fn paired_via_hub() -> (World, Link, TestDevice) {
     let w = world().await;
     let mut link = Link::open(&w).await;
     let d = pair_device_via_hub(&w, &mut link).await;
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    let claims = outbox_claims(&mut link).await;
+    assert_eq!(claims.len(), 1, "{claims:?}");
+    answer_claim(&mut link, &claims[0], Some(CLAIM)).await;
     let o = w.ctx.workspace.activity_owner().expect("an activity owner");
     assert_eq!((o.user.as_str(), o.uid), (ME, me()));
     (w, link, d)
@@ -5592,6 +5635,355 @@ async fn hub_outbox_is_strict_and_sign_makes_no_claims() {
     assert_eq!(records(&w).len(), before);
 }
 
+/// The answer to a claim counts only once the outbox gave that claim to the
+/// link: the outbox marks what it hands out.
+#[tokio::test]
+async fn a_claim_answer_counts_only_after_the_outbox_handed_it_out() {
+    use saiife_daemon::workspace::{ClaimAnswer, ClaimNoted};
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    pair_device_via_hub(&w, &mut link).await;
+    let ws = &w.ctx.workspace;
+    let c = ws.hub_claims(ws.now()).remove(0);
+    let claim = "0123456789abcdef0123456789abcdef";
+    let note = || {
+        ws.note_hub_claim(
+            me(),
+            None,
+            &c.pair_session,
+            &c.pair_id,
+            &c.device_id,
+            ClaimAnswer::Ok(claim),
+            ws.now(),
+        )
+    };
+    assert_eq!(note(), ClaimNoted::Unknown);
+    let nonce = json!({"nonce": b64::enc(&[1u8; 32])});
+    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
+    assert_eq!(a["claims"].as_array().unwrap().len(), 1, "{a}");
+    assert_eq!(a["claims"][0]["pair_session"], "S-hub", "{a}");
+    assert_eq!(ws.activity_owner(), None);
+    assert_eq!(note(), ClaimNoted::Confirmed);
+    assert_eq!(ws.activity_owner().map(|o| o.uid), Some(me()));
+    // Answered: not handed out again.
+    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
+    assert_eq!(a["claims"], json!([]), "{a}");
+}
+
+/// A user who accepted a hub pairing but has no answer from the hub yet owns
+/// nothing: no batch in the outbox and none acked, before and after the
+/// claim was handed out, and after a refusal.
+#[tokio::test]
+async fn nothing_is_served_before_the_claim_answer() {
+    let w = world().await;
+    enrol_local_key(&w);
+    let mut link = Link::open(&w).await;
+    pair_device_via_hub(&w, &mut link).await;
+    no_batch_for(&w, &mut link).await;
+    let claims = outbox_claims(&mut link).await;
+    assert_eq!(claims.len(), 1, "{claims:?}");
+    no_batch_for(&w, &mut link).await;
+    answer_claim(&mut link, &claims[0], None).await;
+    no_batch_for(&w, &mut link).await;
+    // Confirmed: from now on the batches are this user's.
+    pair_device_via_hub(&w, &mut link).await;
+    let claims = outbox_claims(&mut link).await;
+    answer_claim(&mut link, &claims[0], Some(CLAIM)).await;
+    let (p, _rx) = put_batch(
+        &w,
+        &[activity_line(
+            json!({"seq": 2, "kind": "lockdown", "action": "on"}),
+        )],
+    );
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_OUTBOX,
+            json!({"nonce": b64::enc(&[10u8; 32])}),
+        )
+        .await;
+    assert_eq!(a["events"]["id"], p.id, "{a}");
+}
+
+/// `workspace.hub.claim` with a claim id makes the activity owner, with
+/// another one replaces it, and with null ends that claim only. Each answer
+/// that counted is recorded; one that fits no claim is not, and the link is
+/// told nothing in any case.
+#[tokio::test]
+async fn claim_answer_op_confirms_the_owner() {
+    let w = world().await;
+    enrol_local_key(&w);
+    let mut link = Link::open(&w).await;
+    let ws = &w.ctx.workspace;
+    let d = pair_device_via_hub(&w, &mut link).await;
+    // The answer to a claim the outbox did not hand out yet.
+    let queued = ws.hub_claims(ws.now()).remove(0);
+    let early = json!({"pair_session": queued.pair_session, "pair_id": queued.pair_id,
+                       "device_id": queued.device_id});
+    let before = records(&w).len();
+    answer_claim(&mut link, &early, Some(CLAIM)).await;
+    assert_eq!(ws.activity_owner(), None);
+    assert_eq!(records(&w).len(), before);
+    let claims = outbox_claims(&mut link).await;
+    assert_eq!(claims.len(), 1, "{claims:?}");
+    answer_claim(&mut link, &claims[0], Some(CLAIM)).await;
+    let o = ws.activity_owner().expect("an activity owner");
+    assert_eq!((o.user.as_str(), o.uid, &*o.claim), (ME, me(), CLAIM));
+    let all = records(&w);
+    assert_eq!(all.len(), before + 1);
+    let r = all.last().unwrap();
+    assert_eq!(field(r, "action"), "activity_owner_confirmed", "{r}");
+    assert_eq!(field(r, "device"), d.device_id().as_str(), "{r}");
+    assert_eq!(field(r, "owner"), ME, "{r}");
+    assert_eq!(r["uid"], me(), "{r}");
+    // Answered once: the claim is gone, and the same answers again (also
+    // another one) change and record nothing.
+    assert!(outbox_claims(&mut link).await.is_empty());
+    for again in [Some(CLAIM), Some(CLAIM2), None] {
+        answer_claim(&mut link, &claims[0], again).await;
+    }
+    assert_eq!(ws.activity_owner(), Some(o.clone()));
+    assert_eq!(records(&w).len(), before + 1);
+    // Another claim id for a further pairing: the owner is replaced.
+    pair_device_over(&w, &mut link, Some("S-2")).await;
+    let claims = outbox_claims(&mut link).await;
+    answer_claim(&mut link, &claims[0], Some(CLAIM2)).await;
+    assert_eq!(ws.activity_owner().unwrap().claim, CLAIM2);
+    assert_eq!(count_records(&w, "activity_owner_confirmed"), 2);
+    // Refused: recorded, and the owner stays.
+    pair_device_over(&w, &mut link, Some("S-3")).await;
+    let claims = outbox_claims(&mut link).await;
+    answer_claim(&mut link, &claims[0], None).await;
+    assert_eq!(ws.activity_owner().unwrap().claim, CLAIM2);
+    assert!(outbox_claims(&mut link).await.is_empty());
+    assert_eq!(count_records(&w, "hub_claim_refused"), 1);
+    assert_eq!(count_records(&w, "activity_owner_confirmed"), 2);
+}
+
+/// Another local user's link, even one who may hold the hub link, can
+/// neither confirm nor refuse a user's claim, and is not told.
+#[tokio::test]
+async fn claim_answer_from_another_uid_changes_nothing() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    pair_device_via_hub(&w, &mut link).await;
+    let claims = outbox_claims(&mut link).await;
+    let other = me().wrapping_add(1);
+    // No right to the hub link at all: refused.
+    let a = link_as(
+        &w,
+        other,
+        OP_WORKSPACE_HUB_CLAIM,
+        claim_args(&claims[0], Some(CLAIM)),
+    )
+    .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    w.users.set(ALICE, other);
+    pair_on_machine(&w, ALICE);
+    let before = records(&w).len();
+    for claim in [Some(CLAIM), None] {
+        let args = claim_args(&claims[0], claim);
+        let a = link_as(&w, other, OP_WORKSPACE_HUB_CLAIM, args).await;
+        assert!(exact_keys(&a, &["id", "ok"]) && a["ok"] == true, "{a}");
+        assert_eq!(w.ctx.workspace.activity_owner(), None);
+    }
+    assert_eq!(records(&w).len(), before);
+    // The claim still waits for the answer its own link reports.
+    assert_eq!(outbox_claims(&mut link).await.len(), 1);
+    answer_claim(&mut link, &claims[0], Some(CLAIM)).await;
+    assert_eq!(w.ctx.workspace.activity_owner().unwrap().uid, me());
+}
+
+/// Exactly the four keys, with ids of the right form; a refusal of the
+/// request changes nothing and does not repeat what it got.
+#[tokio::test]
+async fn claim_answer_has_exact_args() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    pair_device_via_hub(&w, &mut link).await;
+    let claims = outbox_claims(&mut link).await;
+    let good = claim_args(&claims[0], Some(CLAIM));
+    let before = records(&w).len();
+    let with = |k: &str, v: Value| {
+        let mut a = good.clone();
+        a[k] = v;
+        a
+    };
+    let mut bad = vec![
+        json!({}),
+        with("x", 1.into()),
+        with("release", "x".into()),
+        with(CLAIM2, 1.into()),
+    ];
+    for k in ["pair_session", "pair_id", "device_id", "claim"] {
+        let mut a = good.clone();
+        a.as_object_mut().unwrap().remove(k);
+        bad.push(a);
+        for v in [json!(""), json!(1), json!([CLAIM]), json!(true)] {
+            bad.push(with(k, v));
+        }
+    }
+    for k in ["pair_session", "pair_id", "device_id"] {
+        bad.push(with(k, Value::Null));
+        bad.push(with(k, "a b".into()));
+        bad.push(with(k, "x".repeat(256).into()));
+    }
+    for id in [
+        CLAIM.to_uppercase(),
+        CLAIM[1..].to_string(),
+        format!("{CLAIM}0"),
+        format!("{}g", &CLAIM[1..]),
+    ] {
+        bad.push(with("claim", id.into()));
+    }
+    for args in bad {
+        let a = link.call(OP_WORKSPACE_HUB_CLAIM, args.clone()).await;
+        assert_eq!(a["error"], "bad_request", "{args} {a}");
+        let text = a.to_string().to_lowercase();
+        assert!(!text.contains(&CLAIM[1..]) && !text.contains(CLAIM2), "{a}");
+    }
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    assert_eq!(records(&w).len(), before);
+    let a = link.call(OP_WORKSPACE_HUB_CLAIM, good).await;
+    assert!(exact_keys(&a, &["id", "ok"]), "{a}");
+    assert_eq!(w.ctx.workspace.activity_owner().unwrap().uid, me());
+}
+
+/// Every file of the audit chain, as text.
+fn audit_text(w: &World) -> String {
+    fn walk(p: &Path, out: &mut String) {
+        for e in std::fs::read_dir(p).unwrap().flatten() {
+            if e.path().is_dir() {
+                walk(&e.path(), out);
+            } else {
+                out.push_str(&String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()));
+            }
+        }
+    }
+    let mut s = String::new();
+    walk(&w.audit, &mut s);
+    s
+}
+
+/// The claim id stays in the daemon: no record and no answer to the owner,
+/// to the link or to another user has it.
+#[tokio::test]
+async fn claim_id_is_in_no_record_and_no_answer() {
+    let w = world().await;
+    enrol_local_key(&w);
+    let mut link = Link::open(&w).await;
+    let nonce = json!({"nonce": b64::enc(&[1u8; 32])});
+    let mut said = Vec::new();
+    for (session, claim) in [
+        ("S-1", Some(CLAIM)),
+        ("S-2", Some(CLAIM)),
+        ("S-3", Some(CLAIM2)),
+        ("S-4", None),
+    ] {
+        pair_device_over(&w, &mut link, Some(session)).await;
+        let claims = outbox_claims(&mut link).await;
+        for _ in 0..2 {
+            let args = claim_args(&claims[0], claim);
+            said.push(link.call(OP_WORKSPACE_HUB_CLAIM, args).await);
+        }
+        said.push(link.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await);
+        said.push(control(&w, OP_STATUS, json!({})).await);
+        said.push(status_as(&w, me().wrapping_add(1)).await);
+        said.push(control(&w, OP_WORKSPACE_DEVICES, json!({})).await);
+    }
+    assert_eq!(w.ctx.workspace.activity_owner().unwrap().claim, CLAIM2);
+    let text = format!("{}{}", Value::Array(said), audit_text(&w));
+    assert!(text.contains("activity_owner_confirmed"), "{text}");
+    assert!(!text.contains(CLAIM) && !text.contains(CLAIM2), "{text}");
+}
+
+/// The control socket's `status` as `uid` gets it.
+async fn status_as(w: &World, uid: u32) -> Value {
+    let peer = PeerCred {
+        uid,
+        gid: uid,
+        ..peer()
+    };
+    let req = Request {
+        id: 1,
+        op: OP_STATUS.into(),
+        args: Map::new(),
+    };
+    let a = ops::dispatch(&w.ctx, &peer, req).await;
+    assert_eq!(a["ok"], true, "{a}");
+    a
+}
+
+/// `status` shows where the activity owner stands: the name only to that
+/// user (and to admins), the rest to everybody.
+#[tokio::test]
+async fn status_says_waiting_then_confirmed_then_not_confirmed() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let tmp = scratch();
+    let state = tmp.path().join("state");
+    let skew = Arc::new(AtomicU64::new(0));
+    let s2 = Arc::clone(&skew);
+    let (ws, _) = Workspace::open(dir_in(&state));
+    let ws = ws.with_clock(Arc::new(move || now_secs() + s2.load(Ordering::SeqCst)));
+    let w = build(tmp, state, ws).await;
+    enrol_local_key(&w);
+    let mut link = Link::open(&w).await;
+    let other = me().wrapping_add(1);
+    let shown = |mine: Value, others: Value| {
+        let w = &w;
+        async move {
+            // A slow machine's lookup may take longer than `status` waits
+            // for it, and the name is then left out: only that is repeated.
+            let end = Instant::now() + Duration::from_secs(60);
+            let s = loop {
+                let s = status_as(w, me()).await;
+                let a = &s["workspace"]["activity"];
+                if *a == mine || *a != json!({"state": "on"}) || Instant::now() > end {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert_eq!(s["workspace"]["activity"], mine, "{s}");
+            assert!(s["workspace"]["refused_unsigned"].is_u64(), "{s}");
+            let s = status_as(w, other).await;
+            assert_eq!(s["workspace"]["activity"], others, "{s}");
+        }
+    };
+    let same = |state: &str| (json!({"state": state}), json!({"state": state}));
+    let (a, b) = same("none");
+    shown(a, b).await;
+    pair_device_via_hub(&w, &mut link).await;
+    let (a, b) = same("waiting");
+    shown(a, b).await;
+    let claims = outbox_claims(&mut link).await;
+    answer_claim(&mut link, &claims[0], Some(CLAIM)).await;
+    shown(json!({"state": "on", "user": ME}), json!({"state": "on"})).await;
+    // Released, paired again and refused.
+    let ws = &w.ctx.workspace;
+    ws.request_hub_release(ws.now(), me());
+    let id = ws.hub_release_for(me(), ws.now()).unwrap();
+    let a = link
+        .call(OP_WORKSPACE_HUB_RELEASED, json!({"release": id}))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    let (a, b) = same("none");
+    shown(a, b).await;
+    pair_device_over(&w, &mut link, Some("S-2")).await;
+    let claims = outbox_claims(&mut link).await;
+    answer_claim(&mut link, &claims[0], None).await;
+    let (a, b) = same("not_confirmed");
+    shown(a, b).await;
+    // Paired again, and the hub never answers.
+    pair_device_over(&w, &mut link, Some("S-3")).await;
+    let (a, b) = same("waiting");
+    shown(a, b).await;
+    skew.store(
+        saiife_daemon::workspace::HUB_CLAIM_TTL_SECS,
+        Ordering::SeqCst,
+    );
+    let (a, b) = same("not_confirmed");
+    shown(a, b).await;
+}
+
 /// Only a user who may hold the hub link reads the outbox.
 #[tokio::test]
 async fn hub_outbox_needs_a_device_or_pairing_right() {
@@ -5612,6 +6004,14 @@ async fn hub_outbox_needs_a_device_or_pairing_right() {
     assert_eq!(a["error"], "forbidden", "{a}");
     let a = link
         .call(OP_WORKSPACE_HUB_RELEASED, json!({"release": "x"}))
+        .await;
+    assert_eq!(a["error"], "forbidden", "{a}");
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_CLAIM,
+            json!({"pair_session": "S", "pair_id": b64::enc(&[1u8; 8]),
+                   "device_id": "d-0123456789abcdef", "claim": null}),
+        )
         .await;
     assert_eq!(a["error"], "forbidden", "{a}");
     let a = link
@@ -5643,15 +6043,57 @@ fn activity_line(v: Value) -> bytes::Bytes {
     bytes::Bytes::from(serde_json::to_vec(&base).unwrap())
 }
 
+/// The epoch of the batches the tests make.
+const EPOCH: &str = "00112233aabbccdd";
+
+/// The args of `workspace.hub.events` for an `events_ok` for `p`.
+fn ok_for(p: &Pending) -> Value {
+    json!({"batch": p.id, "epoch": p.epoch, "n": p.n})
+}
+
+fn done(p: &Pending) -> Answer {
+    Answer::Ok {
+        epoch: p.epoch.clone(),
+        n: p.n,
+    }
+}
+
+/// The items of `lines` for `owner`, one for each event record.
+fn items_of(lines: &[bytes::Bytes], owner: &saiife_daemon::workspace::ActivityOwner) -> Value {
+    let item = |l: &bytes::Bytes| {
+        let rec: saiife_audit::Record = serde_json::from_slice(l).unwrap();
+        match to_activity(&rec, "hub", Some(owner)) {
+            Mapped::Item(i) => Some(i.to_json()),
+            Mapped::NotEvent => None,
+            Mapped::Dropped => panic!("a dropped record: {l:?}"),
+        }
+    };
+    let items = Value::Array(lines.iter().filter_map(item).collect());
+    let now = saiife_daemon::workspace::now_secs();
+    assert_eq!(saiife_wire::events::validate_items(&items, now), Ok(()));
+    items
+}
+
+/// Makes a batch of `lines` for the current owner the pending one; with no
+/// owner, one that another owner's worker left there.
 fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<Answer>) {
     let owner = w.ctx.workspace.activity_owner();
-    let b = build_batch(lines, "hub", now_secs(), owner.as_ref()).unwrap();
+    let any = saiife_daemon::workspace::ActivityOwner {
+        v: 2,
+        user: ME.into(),
+        uid: me(),
+        sid: None,
+        since: 0,
+        claim: CLAIM.into(),
+    };
+    let items = items_of(lines, owner.as_ref().unwrap_or(&any));
     let p = Pending {
         id: w.ctx.activity.next_id(),
-        from: b.from,
-        to: b.to,
-        canonical: canonical_items(&b.items).unwrap(),
-        items: b.items,
+        epoch: EPOCH.into(),
+        n: 42,
+        claim: owner.as_ref().unwrap_or(&any).claim.clone(),
+        canonical: canonical_items(&items).unwrap(),
+        items,
         owner,
     };
     let rx = w.ctx.activity.put(p.clone());
@@ -5664,7 +6106,7 @@ fn exact_keys(v: &Value, keys: &[&str]) -> bool {
 }
 
 /// The outbox hands the link the pending batch as the contract's `events`
-/// text, signed by the machine key under `EVENTS_DOMAIN` over this
+/// text, signed by the machine key under `EVENTS_DOMAIN_V2` over this
 /// connection's nonce; `workspace.sign` cannot sign one. Never recorded.
 #[tokio::test]
 async fn hub_outbox_signs_events_over_nonce() {
@@ -5694,12 +6136,13 @@ async fn hub_outbox_signs_events_over_nonce() {
     let text = a["events"]["msg"].as_str().unwrap();
     let m: Value = serde_json::from_str(text).unwrap();
     assert!(
-        exact_keys(&m, &["t", "v", "from", "to", "items", "sig"]),
+        exact_keys(&m, &["t", "v", "claim", "epoch", "n", "items", "sig"]),
         "{m}"
     );
     assert_eq!(m["t"], "events");
-    assert!(m["v"].is_u64() && m["v"] == 1, "{m}");
-    assert_eq!((m["from"].as_u64(), m["to"].as_u64()), (Some(7), Some(9)));
+    assert!(m["v"].is_u64() && m["v"] == 2, "{m}");
+    assert_eq!((&m["claim"], &m["epoch"]), (&json!(CLAIM), &json!(EPOCH)));
+    assert_eq!(m["n"].as_u64(), Some(42));
     assert_eq!(m["items"], p.items);
     assert_eq!(m["items"].as_array().unwrap().len(), 2);
     let guard = m["items"]
@@ -5716,18 +6159,18 @@ async fn hub_outbox_signs_events_over_nonce() {
     assert_eq!(canonical, p.canonical);
     let sig = b64::dec_n::<64>(m["sig"].as_str().unwrap()).unwrap();
     let mid = w.ctx.workspace.machine_id();
-    let msg = events_msg(&raw, &mid, &canonical, 7, 9).unwrap();
+    let msg = events_msg_v2(&raw, &mid, &canonical, EPOCH, 42, CLAIM).unwrap();
     let key = machine_pub(&w);
     assert!(saiife_wire::sig::verify_p256_domain(
         &key,
-        EVENTS_DOMAIN,
+        EVENTS_DOMAIN_V2,
         &msg,
         &sig
     ));
-    let other = events_msg(&[4u8; 32], &mid, &canonical, 7, 9).unwrap();
+    let other = events_msg_v2(&[4u8; 32], &mid, &canonical, EPOCH, 42, CLAIM).unwrap();
     assert!(!saiife_wire::sig::verify_p256_domain(
         &key,
-        EVENTS_DOMAIN,
+        EVENTS_DOMAIN_V2,
         &other,
         &sig
     ));
@@ -5749,9 +6192,9 @@ async fn hub_outbox_signs_events_over_nonce() {
     assert_eq!(records(&w).len(), before);
 }
 
-/// End to end: records full of free text go through the hub transport,
-/// the outbox and the answer op; the message the link sends holds only
-/// vocabulary, and the hub's `events_ok` ends the send.
+/// End to end: records full of free text go through the hub target's
+/// worker, the outbox and the answer op; the message the link sends holds
+/// only vocabulary, and no `seq`; the hub's `events_ok` moves the cursor.
 #[tokio::test]
 async fn events_message_carries_no_free_text() {
     let (w, mut link, _d) = paired_via_hub().await;
@@ -5776,7 +6219,7 @@ async fn events_message_carries_no_free_text() {
         "AKIAZZZZZZZZZZZZZZZZ",
     ];
     let mut lines = Vec::new();
-    let mut seq = 0;
+    let mut seq = 77_700_000_000u64;
     let mut add = |v: Value| {
         seq += 1;
         let mut v = v;
@@ -5821,36 +6264,81 @@ async fn events_message_carries_no_free_text() {
     add(
         json!({"decision": "deny", "ts": "zqts", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
     );
+    // A hub target of its own, on a log of its own.
+    let tmp = scratch();
+    let (audit, state) = (tmp.path().join("log"), tmp.path().join("root"));
+    std::fs::create_dir_all(&audit).unwrap();
     let ctx_host: Arc<dyn Host> = w.ctx.clone();
-    let t = HubTransport::new(
-        Arc::clone(&w.ctx.activity),
-        Arc::downgrade(&ctx_host),
-        "hub".into(),
-        Arc::new(SystemClock::default()),
-    );
-    let hub = async {
-        let p = loop {
-            if let Some(p) = w.ctx.activity.pending() {
-                break p;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        };
-        let a = link
-            .call(
-                OP_WORKSPACE_HUB_OUTBOX,
-                json!({"nonce": b64::enc(&[5u8; 32])}),
-            )
-            .await;
-        assert_eq!(a["events"]["id"], p.id, "{a}");
-        let text = a["events"]["msg"].as_str().unwrap().to_string();
-        let a = link
-            .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
-            .await;
-        assert_eq!(a["ok"], true, "{a}");
-        text
+    let (appended, rx) = tokio::sync::watch::channel(0u64);
+    let fw = Forwarders::default();
+    fw.configure(Setup {
+        audit_dir: audit.clone(),
+        state_dir: state.clone(),
+        appended: rx,
+        clock: Arc::new(SystemClock::default()),
+        host: Arc::downgrade(&ctx_host),
+        make: Arc::new(|_, _| Err("no transport".into())),
+        activity: Arc::clone(&w.ctx.activity),
+        send_timeout: Duration::from_secs(1),
+    });
+    let cfg = saiife_policy::ForwardCfg::Hub {
+        level: Default::default(),
     };
-    let (r, text) = tokio::join!(t.send(&lines), hub);
-    assert_eq!(r, Ok(()));
+    fw.apply(&[("hub".to_string(), cfg)].into_iter().collect())
+        .await;
+    let end = Instant::now() + Duration::from_secs(20);
+    let wait = |what: &'static str| {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(5))
+    };
+    // Its first state: from here on every line is read.
+    let file = hub_state_path(&state, "hub");
+    while !file.exists() {
+        wait("the state file").await;
+    }
+    let mut log = Vec::new();
+    for l in &lines {
+        log.extend_from_slice(l);
+        log.push(b'\n');
+    }
+    std::fs::write(audit.join("2000-01.jsonl"), log).unwrap();
+    appended.send_modify(|n| *n += 1);
+    let p = loop {
+        match w.ctx.activity.pending() {
+            Some(p) => break p,
+            None => wait("a batch").await,
+        }
+    };
+    let a = link
+        .call(
+            OP_WORKSPACE_HUB_OUTBOX,
+            json!({"nonce": b64::enc(&[5u8; 32])}),
+        )
+        .await;
+    assert_eq!(a["events"]["id"], p.id, "{a}");
+    let text = a["events"]["msg"].as_str().unwrap().to_string();
+    // The signature is random and may hold a short marker by chance: the
+    // checks run over the message without exactly its value.
+    let text = {
+        let m: Value = serde_json::from_str(&text).unwrap();
+        let sig = m["sig"].as_str().unwrap();
+        let b64u = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_');
+        assert!(sig.len() == 86 && sig.bytes().all(b64u), "{text}");
+        let quoted = format!("\"sig\":\"{sig}\"");
+        assert_eq!(text.matches(&quoted).count(), 1, "{text}");
+        text.replace(&quoted, "\"sig\":\"\"")
+    };
+    assert!(!text.contains("77700000"), "a seq in {text}");
+    let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
+    assert_eq!(a["ok"], true, "{a}");
+    loop {
+        let s: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        if s["in_flight"].is_null() && s["cursor"]["seq"] == seq {
+            break;
+        }
+        wait("the cursor").await;
+    }
+    fw.stop_all().await;
     assert_eq!(w.ctx.activity.pending(), None);
     for m in markers {
         assert!(!text.contains(m), "{m} in {text}");
@@ -5906,9 +6394,9 @@ async fn events_message_carries_no_free_text() {
     assert_eq!(rules, ["acct", "core.git/force-push", "user"], "{text}");
 }
 
-/// `workspace.hub.events`: exact keys, integers, exactly one of `to` and
-/// `after`; only for the pending batch (and its `to`); only from a peer
-/// that may hold the hub link.
+/// `workspace.hub.events`: exactly `{batch, epoch, n}` or `{batch, after}`;
+/// only for the pending batch (and its `epoch` and `n`); only from the
+/// activity owner's link.
 #[tokio::test]
 async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
     let (w, mut link, _d) = paired_via_hub().await;
@@ -5923,25 +6411,38 @@ async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
     for bad in [
         json!({}),
         json!({"batch": id}),
-        json!({"to": 5}),
+        json!({"epoch": EPOCH, "n": 42}),
         json!({"after": 5}),
-        json!({"batch": id, "to": 5, "after": 3}),
-        json!({"batch": id, "to": 5, "x": 1}),
-        json!({"batch": id, "to": 5, "release": "x"}),
-        json!({"batch": id.to_string(), "to": 5}),
-        json!({"batch": id, "to": -1}),
-        json!({"batch": id, "to": 5.0}),
-        json!({"batch": id, "to": Value::Null}),
+        json!({"batch": id, "epoch": EPOCH}),
+        json!({"batch": id, "n": 42}),
+        json!({"batch": id, "to": 5}),
+        json!({"batch": id, "epoch": EPOCH, "n": 42, "after": 3}),
+        json!({"batch": id, "n": 42, "after": 3}),
+        json!({"batch": id, "epoch": EPOCH, "n": 42, "to": 5}),
+        json!({"batch": id, "epoch": EPOCH, "n": 42, "release": "x"}),
+        json!({"batch": id, "epoch": EPOCH, "n": 42, "claim": CLAIM}),
+        json!({"batch": id.to_string(), "epoch": EPOCH, "n": 42}),
+        json!({"batch": id, "epoch": EPOCH, "n": -1}),
+        json!({"batch": id, "epoch": EPOCH, "n": 0}),
+        json!({"batch": id, "epoch": EPOCH, "n": 1u64 << 53}),
+        json!({"batch": id, "epoch": EPOCH, "n": 42.0}),
+        json!({"batch": id, "epoch": EPOCH, "n": Value::Null}),
+        json!({"batch": id, "epoch": EPOCH.to_uppercase(), "n": 42}),
+        json!({"batch": id, "epoch": "0011", "n": 42}),
+        json!({"batch": id, "epoch": 11, "n": 42}),
         json!({"batch": id, "after": "3"}),
+        json!({"batch": id, "after": Value::Null}),
     ] {
         let a = link.call(OP_WORKSPACE_HUB_EVENTS, bad.clone()).await;
         assert_eq!(a["error"], "bad_request", "{bad} {a}");
+        assert!(!a.to_string().contains(CLAIM), "{a}");
     }
     assert_eq!(w.ctx.activity.pending(), Some(p.clone()));
-    // Another batch, or another `to`: ignored, still `{}`.
+    // Another batch, epoch or number: ignored, still `{}`.
     for other in [
-        json!({"batch": id + 1, "to": 5}),
-        json!({"batch": id, "to": 4}),
+        json!({"batch": id + 1, "epoch": EPOCH, "n": 42}),
+        json!({"batch": id, "epoch": EPOCH, "n": 41}),
+        json!({"batch": id, "epoch": "00112233aabbccde", "n": 42}),
     ] {
         let a = link.call(OP_WORKSPACE_HUB_EVENTS, other.clone()).await;
         assert!(exact_keys(&a, &["id", "ok"]), "{other} {a}");
@@ -5970,9 +6471,7 @@ async fn hub_events_op_refuses_extra_keys_and_non_link_peer() {
             json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
         )],
     );
-    let a = link
-        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": 5}))
-        .await;
+    let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
     assert_eq!(a["error"], "forbidden", "{a}");
     assert_eq!(a["rule"], "not_activity_owner", "{a}");
     assert_eq!(w.ctx.activity.pending(), Some(p));
@@ -5998,10 +6497,7 @@ async fn activity_batch_only_for_the_device_owner() {
     let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["events"], Value::Null, "{a}");
-    for ack in [
-        json!({"batch": p.id, "to": p.to}),
-        json!({"batch": p.id, "after": 1}),
-    ] {
+    for ack in [ok_for(&p), json!({"batch": p.id, "after": 1})] {
         let a = link.call(OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
         assert_eq!(a["error"], "forbidden", "{ack} {a}");
         assert_eq!(a["rule"], "not_activity_owner", "{ack} {a}");
@@ -6020,12 +6516,7 @@ async fn activity_batch_only_for_the_device_owner() {
     let a = l2.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["events"], Value::Null, "{a}");
-    let a = l2
-        .call(
-            OP_WORKSPACE_HUB_EVENTS,
-            json!({"batch": p2.id, "to": p2.to}),
-        )
-        .await;
+    let a = l2.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p2)).await;
     assert_eq!(a["error"], "forbidden", "{a}");
     assert_eq!(a["rule"], "not_activity_owner", "{a}");
     assert_eq!(w2.ctx.activity.pending(), Some(p2));
@@ -6033,11 +6524,9 @@ async fn activity_batch_only_for_the_device_owner() {
     w.users.set(ME, me());
     let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
     assert_eq!(a["events"]["id"], p.id, "{a}");
-    let a = link
-        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
-        .await;
+    let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
     assert_eq!(a["ok"], true, "{a}");
-    assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
+    assert_eq!(rx.try_recv(), Ok(done(&p)));
     assert_eq!(w.ctx.activity.pending(), None);
 }
 
@@ -6126,18 +6615,16 @@ async fn audit_append_from_other_uid_never_reaches_a_batch() {
     let host: &dyn Host = w.ctx.as_ref();
     let owner = host.activity_owner().expect("an activity owner");
     assert_eq!(owner.uid, me());
-    let b = build_batch(&lines, "hub", now_secs(), Some(&owner)).unwrap();
-    let denied: Vec<&Value> = b
-        .items
+    let items = items_of(&lines, &owner);
+    let denied: Vec<&Value> = items
         .as_array()
         .unwrap()
         .iter()
         .filter(|i| i["kind"] == "guard_denied")
         .collect();
-    assert_eq!(denied.len(), 1, "{}", b.items);
-    assert_eq!(denied[0]["count"], 1, "{}", b.items);
+    assert_eq!(denied.len(), 1, "{items}");
+    assert_eq!(denied[0]["count"], 1, "{items}");
     assert_eq!(denied[0]["attrs"]["rule"], "core.git/force-push");
-    assert_eq!(b.dropped, 0);
 }
 
 /// The link of this test's uid is given no batch and cannot ack it; the
@@ -6157,10 +6644,7 @@ async fn no_batch_for(w: &World, link: &mut Link) {
         .await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["events"], Value::Null, "{a}");
-    for ack in [
-        json!({"batch": p.id, "to": p.to}),
-        json!({"batch": p.id, "after": 1}),
-    ] {
+    for ack in [ok_for(&p), json!({"batch": p.id, "after": 1})] {
         let a = link.call(OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
         assert_eq!(a["error"], "forbidden", "{ack} {a}");
         assert_eq!(a["rule"], "not_activity_owner", "{ack} {a}");
@@ -6216,10 +6700,7 @@ async fn approver_who_pairs_a_device_gets_no_activity() {
     let a = link_as(&w, other, OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["events"], Value::Null, "{a}");
-    for ack in [
-        json!({"batch": p.id, "to": p.to}),
-        json!({"batch": p.id, "after": 1}),
-    ] {
+    for ack in [ok_for(&p), json!({"batch": p.id, "after": 1})] {
         let a = link_as(&w, other, OP_WORKSPACE_HUB_EVENTS, ack.clone()).await;
         assert_eq!(a["error"], "forbidden", "{ack} {a}");
         assert_eq!(a["rule"], "not_activity_owner", "{ack} {a}");
@@ -6229,11 +6710,9 @@ async fn approver_who_pairs_a_device_gets_no_activity() {
     // The owner's link gets the batch and acks it.
     let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
     assert_eq!(a["events"]["id"], p.id, "{a}");
-    let a = link
-        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
-        .await;
+    let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
     assert_eq!(a["ok"], true, "{a}");
-    assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
+    assert_eq!(rx.try_recv(), Ok(done(&p)));
     assert_eq!(w.ctx.activity.pending(), None);
 }
 
@@ -6257,9 +6736,7 @@ async fn no_marker_no_activity() {
         .await;
     assert_eq!(a["ok"], true, "{a}");
     assert_eq!(a["events"], Value::Null, "{a}");
-    let a = link
-        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
-        .await;
+    let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
     assert_eq!(a["error"], "forbidden", "{a}");
     assert_eq!(a["rule"], "not_activity_owner", "{a}");
     assert_eq!(w.ctx.activity.pending(), Some(p));
@@ -6268,49 +6745,54 @@ async fn no_marker_no_activity() {
 
 /// A batch built for another activity owner than the current one (here:
 /// the same user, but owner since another time) is never served or acked
-/// by the current owner's link: it is dropped and its transport told to
-/// build it again.
+/// by the current owner's link: it is dropped and its worker told so. The
+/// same for another claim confirmed in the same second.
 #[tokio::test]
 async fn a_batch_of_another_owner_is_neither_served_nor_acked() {
     let (w, mut link, _d) = paired_via_hub().await;
     let lines = [activity_line(
         json!({"seq": 5, "decision": "deny", "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"}),
     )];
+    let by_claim = std::cell::Cell::new(false);
     let stale = |w: &World| {
         let (mut p, _) = put_batch(w, &lines);
-        let o = w.ctx.workspace.activity_owner().unwrap();
-        p.owner = Some(saiife_daemon::workspace::ActivityOwner {
-            since: o.since.saturating_sub(1),
-            ..o
-        });
+        let mut o = w.ctx.workspace.activity_owner().unwrap();
+        if by_claim.get() {
+            o.claim = CLAIM2.into();
+            p.claim = CLAIM2.into();
+        } else {
+            o.since = o.since.saturating_sub(1);
+        }
+        p.owner = Some(o);
         let rx = w.ctx.activity.put(p.clone());
         (p, rx)
     };
     let nonce = json!({"nonce": b64::enc(&[11u8; 32])});
-    let (_p, mut rx) = stale(&w);
-    let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
-    assert_eq!(a["ok"], true, "{a}");
-    assert_eq!(a["events"], Value::Null, "{a}");
-    assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
-    assert_eq!(w.ctx.activity.pending(), None);
-    for ack in [json!({"to": 5}), json!({"after": 1})] {
-        let (p, mut rx) = stale(&w);
-        let mut args = ack.clone();
-        args["batch"] = p.id.into();
-        let a = link.call(OP_WORKSPACE_HUB_EVENTS, args).await;
-        assert_eq!(a["ok"], true, "{ack} {a}");
-        assert_eq!(rx.try_recv(), Ok(Answer::Rebuild), "{ack}");
-        assert_eq!(w.ctx.activity.pending(), None, "{ack}");
+    for claim in [false, true] {
+        by_claim.set(claim);
+        let (_p, mut rx) = stale(&w);
+        let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce.clone()).await;
+        assert_eq!(a["ok"], true, "{a}");
+        assert_eq!(a["events"], Value::Null, "{a}");
+        assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
+        assert_eq!(w.ctx.activity.pending(), None);
+        for ack in [json!({"epoch": EPOCH, "n": 42}), json!({"after": 1})] {
+            let (p, mut rx) = stale(&w);
+            let mut args = ack.clone();
+            args["batch"] = p.id.into();
+            let a = link.call(OP_WORKSPACE_HUB_EVENTS, args).await;
+            assert_eq!(a["ok"], true, "{ack} {a}");
+            assert_eq!(rx.try_recv(), Ok(Answer::Rebuild), "{ack}");
+            assert_eq!(w.ctx.activity.pending(), None, "{ack}");
+        }
     }
     // Built for the current owner: served and acked.
     let (p, mut rx) = put_batch(&w, &lines);
     let a = link.call(OP_WORKSPACE_HUB_OUTBOX, nonce).await;
     assert_eq!(a["events"]["id"], p.id, "{a}");
-    let a = link
-        .call(OP_WORKSPACE_HUB_EVENTS, json!({"batch": p.id, "to": p.to}))
-        .await;
+    let a = link.call(OP_WORKSPACE_HUB_EVENTS, ok_for(&p)).await;
     assert_eq!(a["ok"], true, "{a}");
-    assert_eq!(rx.try_recv(), Ok(Answer::Ok(p.to)));
+    assert_eq!(rx.try_recv(), Ok(done(&p)));
 }
 
 // ---- account rules over the hub link ----

@@ -358,6 +358,11 @@ pub struct Ctx {
     /// The audit forwarding workers (`[audit.forward.*]`); configured and
     /// started by the daemon's start, matched to the policy at reload.
     pub forwarders: crate::forwarder::Forwarders,
+    /// A place for each decision whether a `status` caller sees the activity
+    /// owner's name ([`OWNER_NAME_LOOKUPS`]).
+    pub owner_names: Arc<tokio::sync::Semaphore>,
+    /// The turns of the hub link's claim reports.
+    pub claim_turns: crate::workspace_link::ClaimTurns,
     /// The activity batch the hub link sends next (plan T-R1).
     pub activity: Arc<crate::activity::Outbox>,
     /// Account rules: the hub link's `rules` outbox and the engine.
@@ -790,6 +795,8 @@ impl Ctx {
             calls: InFlight::default(),
             notifier: crate::notifier::Notifier::new(),
             forwarders: crate::forwarder::Forwarders::default(),
+            owner_names: Arc::new(tokio::sync::Semaphore::new(OWNER_NAME_LOOKUPS)),
+            claim_turns: Default::default(),
             activity: Arc::default(),
             account_rules: Arc::default(),
             approvals: i.approvals,
@@ -1410,7 +1417,7 @@ pub async fn dispatch_conn(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         OP_AUDIT_APPEND => Box::pin(append(ctx, conn, req)).await,
         OP_HOOK_BEGIN => hook_begin(ctx, conn, req),
         OP_HOOK_BIND => hook_bind(ctx, conn, req),
-        OP_STATUS => status(ctx, req.id),
+        OP_STATUS => Box::pin(status(ctx, peer, req.id)).await,
         OP_AUDIT_ROTATE_KEY => Box::pin(rotate_key(ctx, peer, req.id)).await,
         saiife_ipc::msg::OP_AUDIT_QUERY => {
             Box::pin(crate::audit_query::handle(ctx, peer, req)).await
@@ -1708,7 +1715,50 @@ async fn append(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     }
 }
 
-fn status(ctx: &Ctx, id: u64) -> Value {
+/// How long `status` waits for the user and group lookups that decide
+/// whether the peer sees the activity owner's name.
+const OWNER_NAME_WAIT: Duration = Duration::from_secs(1);
+/// How many of these decisions run at once. One that `status` no longer
+/// waits for counts until its lookups ended, so hung ones cannot pile up.
+pub(crate) const OWNER_NAME_LOOKUPS: usize = 4;
+
+/// Where the activity ownership stands, as `status` shows it to `peer`:
+/// `{state, user?}`, `state` one of `none`, `waiting` (for the hub's answer),
+/// `on`, `not_confirmed` and `not_saved` (confirmed, but the owner could not
+/// be saved). `user`, the owner's name, only for that user and for admins,
+/// and not when the lookups take longer than [`OWNER_NAME_WAIT`] or
+/// [`OWNER_NAME_LOOKUPS`] of them run already. Never the claim id.
+async fn activity_json(ctx: &Arc<Ctx>, peer: &PeerCred) -> Value {
+    use crate::workspace::ActivityStatus;
+    let owner = match ctx.workspace.activity_status(ctx.workspace.now()) {
+        ActivityStatus::None => return json!({"state": "none"}),
+        ActivityStatus::Waiting => return json!({"state": "waiting"}),
+        ActivityStatus::NotConfirmed => return json!({"state": "not_confirmed"}),
+        ActivityStatus::NotSaved => return json!({"state": "not_saved"}),
+        ActivityStatus::On(o) => o,
+    };
+    let unnamed = json!({"state": "on"});
+    // Before the first lookup. A lookup cannot be stopped, so the decision is
+    // a task of its own that keeps its place until its lookups ended, also
+    // when nobody waits for it any more.
+    let Ok(place) = Arc::clone(&ctx.owner_names).try_acquire_owned() else {
+        return unnamed;
+    };
+    let user = owner.user.clone();
+    let (ctx, peer) = (Arc::clone(ctx), peer.clone());
+    let named = tokio::spawn(async move {
+        let _place = place;
+        crate::workspace_link::is_activity_owner(&ctx, &peer, &owner).await
+            || ctx.peer_is_admin(&peer).await
+    });
+    match tokio::time::timeout(OWNER_NAME_WAIT, named).await {
+        Ok(Ok(true)) => json!({"state": "on", "user": user}),
+        _ => unnamed,
+    }
+}
+
+async fn status(ctx: &Arc<Ctx>, peer: &PeerCred, id: u64) -> Value {
+    let activity = activity_json(ctx, peer).await;
     let snap = ctx.writer.snapshot();
     let p = ctx.policy();
     let mut m = Map::new();
@@ -1757,10 +1807,13 @@ fn status(ctx: &Ctx, id: u64) -> Value {
         m.insert("hooks_rejudge_denied".into(), c.rejudge_denied_status());
     }
     // Workspace (plan 29): frames refused before their signature verified
-    // (never recorded).
+    // (never recorded), and the activity owner.
     m.insert(
         "workspace".into(),
-        json!({"refused_unsigned": ctx.workspace.refused_unsigned()}),
+        json!({
+            "refused_unsigned": ctx.workspace.refused_unsigned(),
+            "activity": activity,
+        }),
     );
     ok(id, m)
 }

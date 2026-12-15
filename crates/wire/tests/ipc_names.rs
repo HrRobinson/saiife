@@ -47,6 +47,7 @@ fn machine_side_workspace_ops_are_machine_only() {
         OP_WORKSPACE_WAKE,
         OP_WORKSPACE_HUB_OUTBOX,
         OP_WORKSPACE_HUB_RELEASED,
+        OP_WORKSPACE_HUB_CLAIM,
         OP_WORKSPACE_HUB_RELEASE,
         OP_WORKSPACE_HUB_EVENTS,
         OP_WORKSPACE_HUB_RULES,

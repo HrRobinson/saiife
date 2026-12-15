@@ -1,0 +1,9 @@
+{
+  "claim": "0123456789abcdef0123456789abcdef",
+  "claim_ok": "{\"t\":\"claim_ok\",\"pair_session\":\"AAECAwQFBgcICQoLDA0ODw\",\"pair_id\":\"pVecTor-claim_01\",\"device_id\":\"d-5302211822a7695d\",\"claim\":\"0123456789abcdef0123456789abcdef\"}",
+  "claim_refused": "{\"t\":\"claim_refused\",\"pair_session\":\"AAECAwQFBgcICQoLDA0ODw\",\"pair_id\":\"pVecTor-claim_01\",\"device_id\":\"d-5302211822a7695d\"}",
+  "comment": "The hub's two answers to a claim (hub -> link, contract section 8.1) for the claim statement of hub-claim-v1.json, exact text. claim = the claim id: 32 lowercase hex. Same file in saiife-hub backend/tests/relay/vectors and saiife-cli crates/wire/tests/vectors.",
+  "device_id": "d-5302211822a7695d",
+  "pair_id": "pVecTor-claim_01",
+  "pair_session": "AAECAwQFBgcICQoLDA0ODw"
+}

@@ -94,6 +94,18 @@ impl Daemon {
         op: &'static str,
         args: Map<String, Value>,
     ) -> Result<Map<String, Value>, LinkError> {
+        self.call_holding(op, args, ()).await
+    }
+
+    /// [`Daemon::call`] that drops `held` only once the blocking call ended,
+    /// also when the caller was dropped meanwhile. The call ends by itself:
+    /// connecting and the answer have a deadline each.
+    pub(crate) async fn call_holding<G: Send + 'static>(
+        &self,
+        op: &'static str,
+        args: Map<String, Value>,
+        held: G,
+    ) -> Result<Map<String, Value>, LinkError> {
         let permit = Arc::clone(&self.calls.permits)
             .acquire_owned()
             .await
@@ -102,7 +114,7 @@ impl Daemon {
         tokio::task::spawn_blocking(move || {
             // Held until the blocking call ends, even if the caller's task
             // was aborted meanwhile.
-            let _permit = permit;
+            let _held = (permit, held);
             let c = &me.calls;
             let now = c.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             c.peak.fetch_max(now, Ordering::SeqCst);

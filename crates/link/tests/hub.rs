@@ -11,7 +11,8 @@ use common::{args, control, me, world, World};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::RootCertStore;
-use saiife_daemon::activity::{build_batch, Answer, Pending};
+use saiife_daemon::activity::{to_activity, Answer, Mapped, Pending};
+use saiife_daemon::forwarder::{hub_state_path, Forwarders, Host, Setup, SystemClock};
 use saiife_ipc::msg::{
     LINK_SOCKET_NAME, OP_WORKSPACE_HUB_RELEASE, OP_WORKSPACE_PAIR_BEGIN, OP_WORKSPACE_PAIR_CONFIRM,
     OP_WORKSPACE_PAIR_FINISH,
@@ -20,7 +21,7 @@ use saiife_link::hub::{self, Backoff, HUB_PATH, MAX_SESSIONS};
 use saiife_link::ws::server_side::{accept, AcceptOpts, ServerWs};
 use saiife_link::ws::Message;
 use saiife_link::{Daemon, HubConfig, HubOpts, Rate, MAX_DAEMON_CALLS};
-use saiife_wire::events::{canonical_items, events_msg, EVENTS_DOMAIN};
+use saiife_wire::events::{canonical_items, events_msg_v2, EVENTS_DOMAIN_V2};
 use saiife_wire::frame::{Frame, SignedFrame};
 use saiife_wire::seal::{
     hub_claim_msg, hub_release_msg, BrowserChannel, SealBinding, TestBrowserEnd, HUB_CLAIM_DOMAIN,
@@ -30,7 +31,7 @@ use saiife_wire::sig::{verify_p256_domain, TestDevice};
 use saiife_wire::{b64, pair};
 use serde_json::{json, Value};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -344,17 +345,52 @@ async fn paired_with(w: &World, key: Option<&saiife_touch::soft::SoftAuthenticat
 }
 
 /// [`paired`] as link reports a request that came over the hub pairing
-/// session `S-hub`, accepted through the op by the user who began it: this
-/// test's uid becomes the activity owner, and the claim for `S-hub` is
-/// queued. Returns the device and its pair id.
-async fn paired_via_hub(w: &World) -> (TestDevice, String) {
+/// session `S-hub`, accepted through the op by the user who began it. The
+/// claim for `S-hub` goes out on `c`, the hub answers `claim_ok`, and only
+/// that makes this test's uid the activity owner.
+async fn paired_via_hub(w: &World, c: &mut Conn) {
     let (d, pair_id) = paired_over(w, None, Some("S-hub")).await;
+    let device_id = expect_claim(c, w, "S-hub", &pair_id).await;
+    assert_eq!(device_id, d.device_id());
     assert_eq!(
-        w.ctx.workspace.activity_owner().map(|o| o.uid),
-        Some(me()),
-        "the accepter owns the activity"
+        w.ctx.workspace.activity_owner(),
+        None,
+        "no owner before the hub's answer"
     );
-    (d, pair_id)
+    c.send(claim_ok("S-hub", &pair_id, &device_id, CLAIM_A))
+        .await;
+    owned_under(w, CLAIM_A).await;
+}
+
+const CLAIM_A: &str = "0123456789abcdef0123456789abcdef";
+const CLAIM_B: &str = "fedcba9876543210fedcba9876543210";
+
+fn claim_ok(session: &str, pair_id: &str, device_id: &str, claim: &str) -> Value {
+    json!({"t": "claim_ok", "pair_session": session, "pair_id": pair_id,
+           "device_id": device_id, "claim": claim})
+}
+
+fn claim_refused(session: &str, pair_id: &str, device_id: &str) -> Value {
+    json!({"t": "claim_refused", "pair_session": session, "pair_id": pair_id,
+           "device_id": device_id})
+}
+
+/// Waits (at most [`WAIT`]) until `done`.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Waits until this test's uid owns the activity under `claim`.
+async fn owned_under(w: &World, claim: &str) {
+    until("the activity owner is confirmed", || {
+        let o = w.ctx.workspace.activity_owner();
+        o.is_some_and(|o| o.uid == me() && o.claim == claim)
+    })
+    .await;
 }
 
 async fn paired_over(
@@ -362,7 +398,6 @@ async fn paired_over(
     key: Option<&saiife_touch::soft::SoftAuthenticator>,
     hub_session: Option<&str>,
 ) -> (TestDevice, String) {
-    use saiife_touch::Touch as _;
     let (pair_id, secret) = offer(w).await;
     let d = TestDevice::generate();
     let mut req = pair_request(&pair_id, &secret, &d);
@@ -375,6 +410,18 @@ async fn paired_over(
         .call(OP_WORKSPACE_PAIR_FINISH, args(req))
         .await
         .unwrap();
+    accept_pairing(w, key, &pair_id).await;
+    (d, pair_id)
+}
+
+/// The owner's yes at the machine, touching with `key` when the daemon asks
+/// for a touch.
+async fn accept_pairing(
+    w: &World,
+    key: Option<&saiife_touch::soft::SoftAuthenticator>,
+    pair_id: &str,
+) {
+    use saiife_touch::Touch as _;
     let mut confirm = json!({"pair_id": pair_id, "accept": true});
     if let Some(key) = key {
         let t = control(
@@ -391,7 +438,6 @@ async fn paired_over(
     }
     let c = control(w, OP_WORKSPACE_PAIR_CONFIRM, confirm).await;
     assert_eq!(c["ok"], true, "{c}");
-    (d, pair_id)
 }
 
 /// A world, a fake hub and the link connected to it.
@@ -1175,10 +1221,11 @@ async fn no_wake_for_events_from_before_the_link() {
 
 // ---- hub claims and releases (security review 2026-12-01, M1) ---------------------------
 
-/// The outbox polled every 20 ms.
+/// The outbox polled and a failed claim report repeated every 20 ms.
 fn claim_opts() -> HubOpts {
     HubOpts {
         outbox_poll: Duration::from_millis(20),
+        claim_retry: Duration::from_millis(20),
         ..HubOpts::default()
     }
 }
@@ -1249,7 +1296,7 @@ async fn a_hub_pairing_claims_only_after_the_proof_and_the_owners_yes() {
     // The claim names the session the proof came over, never the attacker's.
     let device_id = expect_claim(&mut c, &w, "po", &pair_id).await;
     assert_eq!(device_id, d.device_id());
-    // Once per connection.
+    // Not again soon, however often the outbox is polled.
     quiet_for(&mut c, Duration::from_millis(300)).await;
 }
 
@@ -1339,6 +1386,334 @@ async fn release_is_machine_signed_and_confirmed_by_the_hub() {
     quiet_for(&mut c, Duration::from_millis(300)).await;
 }
 
+// ---- the hub's claim answers ----------------------------------------------------------------
+
+/// A `link.sock` in front of the daemon's that breaks every
+/// `workspace.hub.claim` call while it is closed, holds each one back while
+/// it is slow, and keeps the args of those it let through.
+struct ClaimGate {
+    dir: tempfile::TempDir,
+    state: Arc<GateState>,
+}
+
+#[derive(Default)]
+struct GateState {
+    closed: AtomicBool,
+    slow: AtomicBool,
+    broken: AtomicUsize,
+    held: AtomicUsize,
+    passed: Mutex<Vec<Value>>,
+}
+
+impl ClaimGate {
+    fn start(w: &World, closed: bool) -> ClaimGate {
+        let dir = common::scratch();
+        let l = tokio::net::UnixListener::bind(dir.path().join(LINK_SOCKET_NAME)).unwrap();
+        let gate = ClaimGate {
+            dir,
+            state: Arc::default(),
+        };
+        gate.state.closed.store(closed, Ordering::SeqCst);
+        let real = w.run.join(LINK_SOCKET_NAME);
+        let state = Arc::clone(&gate.state);
+        tokio::spawn(async move {
+            while let Ok((a, _)) = l.accept().await {
+                let (real, state) = (real.clone(), Arc::clone(&state));
+                tokio::spawn(async move {
+                    let Ok(b) = tokio::net::UnixStream::connect(&real).await else {
+                        return;
+                    };
+                    gated(a, b, &state).await;
+                });
+            }
+        });
+        gate
+    }
+
+    fn open(&self) {
+        self.state.closed.store(false, Ordering::SeqCst);
+    }
+
+    fn slow(&self, slow: bool) {
+        self.state.slow.store(slow, Ordering::SeqCst);
+    }
+
+    fn broken(&self) -> usize {
+        self.state.broken.load(Ordering::SeqCst)
+    }
+
+    /// The calls held back so far.
+    fn held(&self) -> usize {
+        self.state.held.load(Ordering::SeqCst)
+    }
+
+    /// (session, claim) of the reports let through, in order.
+    fn passed(&self) -> Vec<(String, Option<String>)> {
+        let text = |v: &Value| v.as_str().map(str::to_string);
+        let g = self.state.passed.lock().unwrap();
+        g.iter()
+            .map(|v| (text(&v["pair_session"]).unwrap(), text(&v["claim"])))
+            .collect()
+    }
+}
+
+/// Relays one connection of a [`ClaimGate`]; dropping both ends breaks it.
+async fn gated(a: tokio::net::UnixStream, b: tokio::net::UnixStream, state: &GateState) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut ar, mut aw) = a.into_split();
+    let (mut br, mut bw) = b.into_split();
+    let up = async {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n) = ar.read(&mut buf).await {
+            if n == 0 {
+                return;
+            }
+            if find(&buf[..n], "\"workspace.hub.claim\"").is_some() {
+                if state.closed.load(Ordering::SeqCst) {
+                    state.broken.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                if state.slow.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
+                    while state.slow.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                let at = find(&buf[..n], "{").unwrap();
+                let v = serde_json::from_slice(&buf[at..n]).expect("one whole request");
+                state.passed.lock().unwrap().push(v);
+            }
+            if bw.write_all(&buf[..n]).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = up => {}
+        _ = tokio::io::copy(&mut br, &mut aw) => {}
+    }
+}
+
+/// [`up_with`] through a [`ClaimGate`].
+async fn up_gated(opts: HubOpts, closed: bool) -> (World, FakeHub, Conn, ClaimGate) {
+    let w = world().await;
+    let gate = ClaimGate::start(&w, closed);
+    let ca = ca();
+    let mut hub = FakeHub::start(&ca).await;
+    let daemon = Daemon::new(gate.dir.path().to_path_buf(), me());
+    tokio::spawn(hub::run(hub.config(&ca.roots, opts), daemon));
+    let conn = hub.next().await;
+    (w, hub, conn, gate)
+}
+
+/// Two pairings of this test's user over the hub sessions `S-a` and `S-b`:
+/// their (pair id, device id).
+async fn two_hub_pairings(w: &World) -> [(String, String); 2] {
+    let key = local_key(w);
+    let (da, pa) = paired_over(w, Some(&key), Some("S-a")).await;
+    let (db, pb) = paired_over(w, Some(&key), Some("S-b")).await;
+    [(pa, da.device_id()), (pb, db.device_id())]
+}
+
+/// Reads until a claim for `session` came (at most [`WAIT`] in all); claims
+/// only.
+async fn claim_for(c: &mut Conn, session: &str) {
+    let read = async {
+        loop {
+            let v = c.recv().await;
+            assert_eq!(v["t"], "claim", "{v}");
+            if v["pair_session"] == session {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, read)
+        .await
+        .unwrap_or_else(|_| panic!("no claim for {session}"));
+}
+
+/// The answers reach the daemon one after the other in the order they came,
+/// also when the first one fails at first.
+#[tokio::test]
+async fn claim_answers_are_reported_in_order() {
+    let (w, hub, mut c, gate) = up_gated(claim_opts(), true).await;
+    let [(pa, da), (pb, db)] = two_hub_pairings(&w).await;
+    claim_for(&mut c, "S-a").await;
+    claim_for(&mut c, "S-b").await;
+    c.send(claim_ok("S-a", &pa, &da, CLAIM_A)).await;
+    c.send(claim_ok("S-b", &pb, &db, CLAIM_B)).await;
+    until("the first report is repeated", || gate.broken() >= 3).await;
+    assert_eq!(gate.passed(), []);
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    gate.open();
+    // The later answer is the one that stays.
+    owned_under(&w, CLAIM_B).await;
+    let want = [("S-a", CLAIM_A), ("S-b", CLAIM_B)];
+    assert_eq!(
+        gate.passed(),
+        want.map(|(s, c)| (s.to_string(), Some(c.to_string())))
+    );
+    // The connection stayed.
+    quiet_for(&mut c, Duration::from_millis(200)).await;
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// While the outbox lists a claim it goes again on the same connection, once
+/// answered it does not.
+#[tokio::test]
+async fn an_answered_claim_is_not_sent_again() {
+    let resend = Duration::from_secs(1);
+    let opts = HubOpts {
+        claim_resend: resend,
+        ..claim_opts()
+    };
+    let (w, hub, mut c, _) = up_with(opts).await;
+    // From before the first send, so a slow machine only makes it longer.
+    let before = Instant::now();
+    let (d, pair_id) = paired_over(&w, None, Some("S-hub")).await;
+    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    assert!(before.elapsed() >= resend, "sent again early");
+    c.send(claim_ok("S-hub", &pair_id, &d.device_id(), CLAIM_A))
+        .await;
+    owned_under(&w, CLAIM_A).await;
+    // One sent before the answer counted may still arrive; then no more. Were
+    // it still sent again, no two resend times would pass without one.
+    let end = Instant::now() + Duration::from_secs(30);
+    while let Ok(m) = tokio::time::timeout(resend * 2, c.ws.recv()).await {
+        let Message::Text(text) = m.unwrap() else {
+            panic!("not text");
+        };
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["t"], "claim", "{v}");
+        assert!(Instant::now() < end, "an answered claim is sent again");
+    }
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// Only an answer whose three ids are those of a claim sent on this
+/// connection reaches the daemon.
+#[tokio::test]
+async fn an_answer_to_a_claim_never_sent_is_not_reported() {
+    let (w, hub, mut c, gate) = up_gated(claim_opts(), false).await;
+    let (d, p) = (TestDevice::generate().device_id(), b64::enc(&[7; 8]));
+    // Nothing was sent yet.
+    c.send(claim_ok("S-hub", &p, &d, CLAIM_B)).await;
+    let (dev, pair_id) = paired_over(&w, None, Some("S-hub")).await;
+    let dev = dev.device_id();
+    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    for (s, p, d) in [
+        ("S-other", pair_id.as_str(), dev.as_str()),
+        ("S-hub", p.as_str(), dev.as_str()),
+        ("S-hub", pair_id.as_str(), d.as_str()),
+    ] {
+        c.send(claim_ok(s, p, d, CLAIM_B)).await;
+        c.send(claim_refused(s, p, d)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(gate.passed(), []);
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    // The connection stays, and the right one counts.
+    c.send(claim_ok("S-hub", &pair_id, &dev, CLAIM_A)).await;
+    owned_under(&w, CLAIM_A).await;
+    assert_eq!(gate.passed().len(), 1);
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// With the queue full an answer is dropped; its claim is still in the
+/// outbox, so it is sent again and the next answer counts.
+#[tokio::test]
+async fn a_dropped_claim_answer_is_repaired_by_the_resend() {
+    let opts = HubOpts {
+        claim_resend: Duration::from_millis(500),
+        ..claim_opts()
+    };
+    let (w, hub, mut c, gate) = up_gated(opts, true).await;
+    let [(pa, da), (pb, db)] = two_hub_pairings(&w).await;
+    claim_for(&mut c, "S-b").await;
+    // The report under way holds one answer; then the queue is filled, and
+    // the next one is dropped.
+    c.send(claim_refused("S-a", &pa, &da)).await;
+    until("the first answer is being reported", || gate.broken() >= 1).await;
+    for _ in 0..hub::CLAIM_QUEUE {
+        c.send(claim_refused("S-a", &pa, &da)).await;
+    }
+    c.send(claim_ok("S-b", &pb, &db, CLAIM_A)).await;
+    // The connection is not held up meanwhile: the claim comes again.
+    claim_for(&mut c, "S-b").await;
+    gate.open();
+    until("the queue is empty", || {
+        gate.passed().len() > hub::CLAIM_QUEUE
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(gate.passed().iter().all(|(s, c)| s == "S-a" && c.is_none()));
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    claim_for(&mut c, "S-b").await;
+    c.send(claim_ok("S-b", &pb, &db, CLAIM_B)).await;
+    owned_under(&w, CLAIM_B).await;
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// An answer not reported when its connection ended is gone: the next
+/// connection sends the claim again and reports only its own answer.
+#[tokio::test]
+async fn a_claim_answer_of_an_old_connection_is_not_reported_on_a_new_one() {
+    let (w, mut hub, mut c, gate) = up_gated(claim_opts(), true).await;
+    let (d, pair_id) = paired_over(&w, None, Some("S-hub")).await;
+    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    c.send(claim_ok("S-hub", &pair_id, &d.device_id(), CLAIM_A))
+        .await;
+    until("the report failed", || gate.broken() >= 1).await;
+    c.ws.send(Message::Close(Some(1000))).await.unwrap();
+    drop(c);
+    let mut c2 = hub.next().await;
+    gate.open();
+    expect_claim(&mut c2, &w, "S-hub", &pair_id).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(gate.passed(), []);
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    c2.send(claim_ok("S-hub", &pair_id, &d.device_id(), CLAIM_B))
+        .await;
+    owned_under(&w, CLAIM_B).await;
+    assert_eq!(gate.passed().len(), 1);
+}
+
+/// A report still running when its connection ended lands before any report
+/// of the next connection, so it cannot put its older claim back. The next
+/// connection works meanwhile.
+#[tokio::test]
+async fn a_slow_claim_report_of_an_old_connection_lands_first() {
+    let opts = HubOpts {
+        claim_resend: Duration::from_millis(500),
+        ..claim_opts()
+    };
+    let (w, mut hub, mut c, gate) = up_gated(opts, false).await;
+    let [(pa, da), (pb, db)] = two_hub_pairings(&w).await;
+    claim_for(&mut c, "S-b").await;
+    gate.slow(true);
+    c.send(claim_ok("S-a", &pa, &da, CLAIM_A)).await;
+    until("the first report runs", || gate.held() == 1).await;
+    c.ws.send(Message::Close(Some(1000))).await.unwrap();
+    drop(c);
+    let mut c2 = hub.next().await;
+    claim_for(&mut c2, "S-b").await;
+    c2.send(claim_ok("S-b", &pb, &db, CLAIM_B)).await;
+    // The connection goes on: the claims are sent again.
+    claim_for(&mut c2, "S-b").await;
+    claim_for(&mut c2, "S-b").await;
+    assert_eq!(gate.held(), 1, "the second report did not wait");
+    gate.slow(false);
+    owned_under(&w, CLAIM_B).await;
+    let want = [("S-a", CLAIM_A), ("S-b", CLAIM_B)];
+    assert_eq!(
+        gate.passed(),
+        want.map(|(s, c)| (s.to_string(), Some(c.to_string())))
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(w.ctx.workspace.activity_owner().unwrap().claim, CLAIM_B);
+}
+
 // ---- activity batches (plan T-R1 Task 6) ---------------------------------------------------
 
 /// An audit line of the daemon's activity vocabulary, with `v` merged in,
@@ -1355,32 +1730,58 @@ fn activity_line(v: Value) -> bytes::Bytes {
     bytes::Bytes::from(serde_json::to_vec(&base).unwrap())
 }
 
-/// Makes a batch the daemon's pending one, as its hub transport does.
+/// The hub's `events_ok` for `p`.
+fn events_ok(p: &Pending) -> Value {
+    json!({"t": "events_ok", "v": 2, "epoch": p.epoch, "n": p.n})
+}
+
+/// The items of `lines` for `owner`, one for each event record.
+fn items_of(lines: &[bytes::Bytes], owner: &saiife_daemon::workspace::ActivityOwner) -> Value {
+    let item = |l: &bytes::Bytes| {
+        let rec: saiife_audit::Record = serde_json::from_slice(l).unwrap();
+        match to_activity(&rec, "hub", Some(owner)) {
+            Mapped::Item(i) => Some(i.to_json()),
+            Mapped::NotEvent => None,
+            Mapped::Dropped => panic!("a dropped record: {l:?}"),
+        }
+    };
+    let items = Value::Array(lines.iter().filter_map(item).collect());
+    let now = saiife_daemon::workspace::now_secs();
+    assert_eq!(saiife_wire::events::validate_items(&items, now), Ok(()));
+    items
+}
+
+/// Makes a batch the daemon's pending one, as its hub target's worker does;
+/// with no owner, one that another owner's worker left there.
 fn put_batch(w: &World, lines: &[bytes::Bytes]) -> (Pending, oneshot::Receiver<Answer>) {
     let owner = w.ctx.workspace.activity_owner();
-    let b = build_batch(
-        lines,
-        "hub",
-        saiife_daemon::workspace::now_secs(),
-        owner.as_ref(),
-    )
-    .unwrap();
+    let any = saiife_daemon::workspace::ActivityOwner {
+        v: 2,
+        user: "nobody".into(),
+        uid: me(),
+        sid: None,
+        since: 0,
+        claim: "0123456789abcdef0123456789abcdef".into(),
+    };
+    let built_for = owner.as_ref().unwrap_or(&any);
+    let items = items_of(lines, built_for);
     let p = Pending {
         id: w.ctx.activity.next_id(),
-        from: b.from,
-        to: b.to,
-        canonical: canonical_items(&b.items).unwrap(),
-        items: b.items,
+        epoch: "00112233aabbccdd".into(),
+        n: 42,
+        claim: built_for.claim.clone(),
+        canonical: canonical_items(&items).unwrap(),
+        items,
         owner,
     };
     let rx = w.ctx.activity.put(p.clone());
     (p, rx)
 }
 
-/// The next link message must be `p`'s `events` text, signed by the
-/// machine over this connection's nonce, with `items` as the very bytes
-/// that were signed.
-async fn expect_events(c: &mut Conn, w: &World, p: &Pending) {
+/// The next link message must be an `events` v2 text with exactly its keys,
+/// signed by the machine over this connection's nonce and the batch's own
+/// items, epoch, number and claim.
+async fn next_events(c: &mut Conn, w: &World) -> (String, Value) {
     let m = tokio::time::timeout(WAIT, c.ws.recv())
         .await
         .expect("link sent nothing")
@@ -1389,30 +1790,49 @@ async fn expect_events(c: &mut Conn, w: &World, p: &Pending) {
         panic!("not text: {m:?}");
     };
     let v: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(v["t"], "events", "{v}");
+    assert_eq!(
+        (v["t"].as_str(), &v["v"]),
+        (Some("events"), &json!(2)),
+        "{v}"
+    );
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["from", "items", "sig", "t", "to", "v"]);
-    assert_eq!(
-        (v["from"].as_u64(), v["to"].as_u64()),
-        (Some(p.from), Some(p.to))
-    );
-    let canon = std::str::from_utf8(&p.canonical).unwrap();
-    assert!(text.contains(&format!("\"items\":{canon},")), "{text}");
-    let msg = events_msg(&c.nonce, &machine_id(w), &p.canonical, p.from, p.to).unwrap();
+    assert_eq!(keys, ["claim", "epoch", "items", "n", "sig", "t", "v"]);
+    let msg = events_msg_v2(
+        &c.nonce,
+        &machine_id(w),
+        &canonical_items(&v["items"]).unwrap(),
+        v["epoch"].as_str().unwrap(),
+        v["n"].as_u64().unwrap(),
+        v["claim"].as_str().unwrap(),
+    )
+    .unwrap();
     let sig = b64::dec_n::<64>(v["sig"].as_str().unwrap()).unwrap();
     assert!(verify_p256_domain(
         &machine_pub(w),
-        EVENTS_DOMAIN,
+        EVENTS_DOMAIN_V2,
         &msg,
         &sig
     ));
+    (text, v)
+}
+
+/// [`next_events`], which must be `p`, with `items` as the very bytes that
+/// were signed.
+async fn expect_events(c: &mut Conn, w: &World, p: &Pending) {
+    let (text, v) = next_events(c, w).await;
+    assert_eq!(
+        (v["claim"].as_str(), v["epoch"].as_str(), v["n"].as_u64()),
+        (Some(p.claim.as_str()), Some(p.epoch.as_str()), Some(p.n))
+    );
+    let canon = std::str::from_utf8(&p.canonical).unwrap();
+    assert!(text.contains(&format!("\"items\":{canon},")), "{text}");
 }
 
 /// The outbox's batch goes once per connection, again on a new connection
-/// signed over its nonce, and the hub's `events_ok` with the batch's `to`
-/// reaches the daemon as `workspace.hub.events {batch, to}`; another `to`
-/// or a malformed answer does not.
+/// signed over its nonce, and the hub's `events_ok` with the batch's epoch
+/// and `n` reaches the daemon as `workspace.hub.events {batch, epoch, n}`;
+/// another number or a malformed answer does not.
 #[tokio::test]
 async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     let w = world().await;
@@ -1421,10 +1841,9 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     let daemon = Daemon::new(w.run.clone(), me());
     tokio::spawn(hub::run(hub.config(&ca.roots, claim_opts()), daemon));
     let mut c = hub.next().await;
-    // Only the activity owner (who accepted the hub pairing) is given the
-    // batch; its claim goes first.
-    let (_, pair_id) = paired_via_hub(&w).await;
-    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    // Only the activity owner (whose claim the hub confirmed) is given the
+    // batch.
+    paired_via_hub(&w, &mut c).await;
     let (p, mut rx) = put_batch(
         &w,
         &[
@@ -1434,7 +1853,6 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
             activity_line(json!({"seq": 9, "kind": "lockdown", "action": "on"})),
         ],
     );
-    assert_eq!((p.from, p.to), (7, 9));
     assert_eq!(p.items[0]["kind"], "guard_denied", "{}", p.items);
     assert_eq!(
         p.items[0]["attrs"]["rule"], "core.git/force-push",
@@ -1449,14 +1867,22 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     c.ws.send(Message::Close(Some(1000))).await.unwrap();
     drop(c);
     let mut c2 = hub.next().await;
-    expect_claim(&mut c2, &w, "S-hub", &pair_id).await;
+    // The first message: the answered claim is not sent again.
     expect_events(&mut c2, &w, &p).await;
     quiet_for(&mut c2, Duration::from_millis(300)).await;
-    // Answers that do not fit are not reported: another `to`, a float, an
-    // extra key, an `after` out of range.
-    c2.send(json!({"t": "events_ok", "to": p.to + 1})).await;
-    c2.send(json!({"t": "events_ok", "to": p.to as f64})).await;
-    c2.send(json!({"t": "events_ok", "to": p.to, "x": 1})).await;
+    // Answers that do not fit are not reported: another `n` or epoch, a
+    // float, an extra key, a v1 answer, an `after` out of range.
+    let wrong = |k: &str, x: Value| {
+        let mut v = events_ok(&p);
+        v[k] = x;
+        v
+    };
+    c2.send(wrong("n", json!(p.n + 1))).await;
+    c2.send(wrong("n", json!(p.n as f64))).await;
+    c2.send(wrong("epoch", json!("00112233aabbccde"))).await;
+    c2.send(wrong("x", json!(1))).await;
+    c2.send(wrong("v", json!(1))).await;
+    c2.send(json!({"t": "events_ok", "to": p.n})).await;
     c2.send(json!({"t": "events_later", "after": 0})).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
@@ -1465,9 +1891,13 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
     );
     assert_eq!(w.ctx.activity.pending().map(|x| x.id), Some(p.id));
     // The hub's `events_ok` for the batch: the daemon gets it.
-    c2.send(json!({"t": "events_ok", "to": p.to})).await;
+    c2.send(events_ok(&p)).await;
     let a = tokio::time::timeout(WAIT, &mut rx).await.unwrap().unwrap();
-    assert_eq!(a, Answer::Ok(p.to));
+    let done = Answer::Ok {
+        epoch: p.epoch.clone(),
+        n: p.n,
+    };
+    assert_eq!(a, done);
     assert_eq!(w.ctx.activity.pending(), None);
     // Nothing more goes out, and the link stays.
     quiet_for(&mut c2, Duration::from_millis(300)).await;
@@ -1479,8 +1909,7 @@ async fn events_go_once_per_connection_and_events_ok_reaches_the_daemon() {
 #[tokio::test]
 async fn events_later_reaches_the_daemon() {
     let (w, _hub, mut c, _) = up_with(claim_opts()).await;
-    let (_, pair_id) = paired_via_hub(&w).await;
-    expect_claim(&mut c, &w, "S-hub", &pair_id).await;
+    paired_via_hub(&w, &mut c).await;
     let (p, rx) = put_batch(
         &w,
         &[activity_line(
@@ -1493,8 +1922,9 @@ async fn events_later_reaches_the_daemon() {
     assert_eq!(a, Answer::Later(30));
 }
 
-/// A link whose user owns no paired device is given no batch and sends
-/// nothing; a stray `events_ok` from the hub is ignored and the link stays.
+/// A link whose user is not the activity owner (and has no paired device) is
+/// given no batch and sends nothing; a stray `events_ok` from the hub is
+/// ignored and the link stays.
 #[tokio::test]
 async fn no_events_without_a_paired_device() {
     let (w, hub, mut c, _) = up_with(claim_opts()).await;
@@ -1505,11 +1935,148 @@ async fn no_events_without_a_paired_device() {
         )],
     );
     quiet_for(&mut c, Duration::from_millis(300)).await;
-    c.send(json!({"t": "events_ok", "to": p.to})).await;
+    c.send(events_ok(&p)).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(rx.try_recv().is_err());
     quiet_for(&mut c, Duration::from_millis(200)).await;
     assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// Pairs a device over the hub session `session` of `c` (its sealed pairing
+/// channel) and accepts it; the claim that then goes out: (pair id, device
+/// id).
+async fn pair_over(
+    c: &mut Conn,
+    w: &World,
+    key: &saiife_touch::soft::SoftAuthenticator,
+    session: &str,
+) -> (String, String) {
+    let (pair_id, secret) = offer(w).await;
+    let d = TestDevice::generate();
+    let mut bc = c.pair_session(w, session, &pair_id).await;
+    let a = c
+        .ask(session, &mut bc, pair_request(&pair_id, &secret, &d))
+        .await;
+    assert_eq!(a["ok"], true, "{a}");
+    accept_pairing(w, Some(key), &pair_id).await;
+    let device_id = expect_claim(c, w, session, &pair_id).await;
+    assert_eq!(device_id, d.device_id());
+    (pair_id, device_id)
+}
+
+/// Puts an audit record in the daemon's log, through its writer.
+async fn log_record(w: &World, v: Value) {
+    let rec = serde_json::from_slice(&activity_line(v)).unwrap();
+    w.ctx.writer.append(rec).await.unwrap();
+}
+
+/// A parked approval with the id `id`: its batch goes at once.
+async fn log_approval(w: &World, id: u64) {
+    let v = json!({"kind": "approval", "action": "created", "decision": "ask",
+                   "id": id, "approval": id, "type": "command"});
+    log_record(w, v).await;
+}
+
+/// From the pairing to the batches and over a change of the claim, with the
+/// daemon's own hub worker on its real audit log: nothing is served or sent
+/// before the hub's `claim_ok`; then signed batches numbered from 1, the
+/// next number only after `events_ok`; and once the hub confirms another
+/// claim, a new epoch from 1 and nothing of the old claim.
+#[tokio::test]
+async fn activity_from_the_pairing_to_a_new_claim() {
+    let (w, hub, mut c, _) = up_with(claim_opts()).await;
+    let state = w._tmp.path().join("state");
+    let host: Arc<dyn Host> = w.ctx.clone();
+    let fw = Forwarders::default();
+    fw.configure(Setup {
+        audit_dir: w.ctx.audit_dir.clone(),
+        state_dir: state.clone(),
+        appended: w.ctx.writer.appends(),
+        clock: Arc::new(SystemClock::default()),
+        host: Arc::downgrade(&host),
+        make: Arc::new(|_, _| Err("no transport".into())),
+        activity: Arc::clone(&w.ctx.activity),
+        send_timeout: Duration::from_secs(1),
+    });
+    let cfg = saiife_policy::ForwardCfg::Hub {
+        level: Default::default(),
+    };
+    fw.apply(&[("hub".to_string(), cfg)].into_iter().collect())
+        .await;
+    // The worker starts at the log's end for each claim: from its first
+    // state for the claim on, every record is read.
+    let file = hub_state_path(&state, "hub");
+    let reads_for = |claim: &'static str| {
+        let file = file.clone();
+        move || {
+            let s = std::fs::read(&file).unwrap_or_default();
+            serde_json::from_slice::<Value>(&s).is_ok_and(|s| s["claim"] == claim)
+        }
+    };
+    let requests = |v: &Value| -> Vec<u64> {
+        let items = v["items"].as_array().unwrap().iter();
+        items
+            .map(|i| {
+                assert_eq!(i["kind"], "approval_parked", "{v}");
+                i["attrs"]["request"].as_u64().unwrap()
+            })
+            .collect()
+    };
+    let ok = |v: &Value| json!({"t": "events_ok", "v": 2, "epoch": v["epoch"], "n": v["n"]});
+
+    // Paired, accepted, the claim sent, but not answered: no owner, so an
+    // approval goes nowhere.
+    let key = local_key(&w);
+    let (pair_id, device_id) = pair_over(&mut c, &w, &key, "S-1").await;
+    log_approval(&w, 1).await;
+    quiet_for(&mut c, Duration::from_millis(1500)).await;
+    assert_eq!(w.ctx.workspace.activity_owner(), None);
+    assert_eq!(w.ctx.activity.pending(), None);
+    assert!(!file.exists());
+
+    // Confirmed: the first batch, without what came before.
+    c.send(claim_ok("S-1", &pair_id, &device_id, CLAIM_A)).await;
+    owned_under(&w, CLAIM_A).await;
+    until("the worker reads for the claim", reads_for(CLAIM_A)).await;
+    log_approval(&w, 2).await;
+    let (_, b1) = next_events(&mut c, &w).await;
+    assert_eq!((&b1["claim"], &b1["n"]), (&json!(CLAIM_A), &json!(1)));
+    assert_eq!(requests(&b1), [2]);
+
+    // The next number waits for the answer.
+    log_approval(&w, 3).await;
+    quiet_for(&mut c, Duration::from_millis(500)).await;
+    c.send(ok(&b1)).await;
+    let (_, b2) = next_events(&mut c, &w).await;
+    assert_eq!((&b2["claim"], &b2["n"]), (&json!(CLAIM_A), &json!(2)));
+    assert_eq!(b2["epoch"], b1["epoch"]);
+    assert_eq!(requests(&b2), [3]);
+
+    // Removed in the dashboard with that batch unanswered and more in the
+    // log, then paired again: the hub confirms another claim.
+    log_approval(&w, 4).await;
+    let (pair_id, device_id) = pair_over(&mut c, &w, &key, "S-2").await;
+    assert_eq!(w.ctx.workspace.activity_owner().unwrap().claim, CLAIM_A);
+    c.send(claim_ok("S-2", &pair_id, &device_id, CLAIM_B)).await;
+    owned_under(&w, CLAIM_B).await;
+    until("the worker reads for the new claim", reads_for(CLAIM_B)).await;
+    // A late answer to the old claim's batch counts for nothing.
+    c.send(ok(&b2)).await;
+    log_approval(&w, 5).await;
+    let (_, b3) = next_events(&mut c, &w).await;
+    assert_eq!((&b3["claim"], &b3["n"]), (&json!(CLAIM_B), &json!(1)));
+    assert_ne!(b3["epoch"], b1["epoch"]);
+    assert_eq!(requests(&b3), [5]);
+    c.send(ok(&b3)).await;
+    log_approval(&w, 6).await;
+    let (_, b4) = next_events(&mut c, &w).await;
+    assert_eq!((&b4["claim"], &b4["n"]), (&json!(CLAIM_B), &json!(2)));
+    assert_eq!(b4["epoch"], b3["epoch"]);
+    assert_eq!(requests(&b4), [6]);
+    c.send(ok(&b4)).await;
+    quiet_for(&mut c, Duration::from_millis(500)).await;
+    assert_eq!(hub.attempts.load(Ordering::SeqCst), 1);
+    fw.stop_all().await;
 }
 
 // ---- account rules ----------------------------------------------------------

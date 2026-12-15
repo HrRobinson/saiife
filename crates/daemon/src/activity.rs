@@ -13,36 +13,42 @@
 //! record of an event kind that cannot be expressed in the vocabulary is
 //! dropped and counted, never approximated with free text.
 //!
-//! Guard denies count only for the activity owner (the local user who
-//! accepted the hub pairing, [`crate::workspace::ActivityOwner`]): any
+//! Guard denies count only for the activity owner (the local user whose
+//! hub claim the hub confirmed, [`crate::workspace::ActivityOwner`]): any
 //! local user can append a guard record, so a deny is matched on the uid
 //! (and Windows SID) the daemon stamped from the appending peer. Another
 //! user's denies are not sent and not counted as dropped.
 //!
 //! The timeline is the current owner's only: with no owner no record of any
-//! kind is an event, and neither is a record from before the owner accepted
-//! the hub pairing (`ts` below [`ActivityOwner::since`]), so an earlier
+//! kind is an event, and neither is a record from before the hub confirmed
+//! the owner's claim (`ts` below [`ActivityOwner::since`]), so an earlier
 //! owner's records never reach a later owner's hub account. A batch is
-//! bound to the owner it was built for ([`Pending::owner`]): it is served
-//! and acked only while that is still the owner, else built again.
+//! bound to the owner and the claim it was built for ([`Pending::owner`],
+//! [`Pending::claim`]): it is served and acked only while that is still the
+//! owner.
 //!
-//! [`HubTransport`] is the `type = "hub"` forward target: it hands each
-//! batch to the [`Outbox`], where the hub link fetches it (signed by the
-//! machine key, `workspace.hub.outbox`) and reports the hub's answer
-//! (`workspace.hub.events`).
+//! Batches are cut by [`crate::activity_worker::HubWorker`], the worker of a
+//! `type = "hub"` forward target. It hands each one to the [`Outbox`], where
+//! the hub link fetches it (signed by the machine key,
+//! `workspace.hub.outbox`) and reports the hub's answer
+//! (`workspace.hub.events`). A message names its batch by a random epoch
+//! and a counter, never by an audit `seq`, so it does not show how many
+//! records the machine wrote.
 
-use crate::forwarder::{Clock, Host, SendError, SendFuture, Transport};
 use crate::workspace::ActivityOwner;
-use bytes::Bytes;
 use saiife_audit::{DecisionKind, Record};
-use saiife_wire::events::{validate_item, BUILTIN_PACKS, MAX_ITEMS, RULES_REASONS};
+use saiife_wire::events::{
+    canonical_items, validate_item, BUILTIN_PACKS, MAX_ITEMS, RULES_REASONS,
+};
 use serde_json::{Map, Value};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
 /// Largest approval request id the hub takes (2^53 - 1).
 const MAX_REQUEST: u64 = (1 << 53) - 1;
+/// Largest batch counter (2^53 - 1).
+pub(crate) const MAX_N: u64 = (1 << 53) - 1;
 /// Largest rolled-up count.
 const MAX_COUNT: u64 = 1_000_000;
 
@@ -192,8 +198,9 @@ fn is_rule_id(s: &str) -> bool {
 
 /// The `rule` label of a guard deny: `acct` for an account pack, the
 /// built-in `<pack>/<rule_id>` when `rule_id` (the record's `rule_id`,
-/// never its `rule` pattern) is a `[[deny]]` id of that built-in pack,
-/// else `user` (R-A3, R-A4).
+/// never its `rule` pattern) is a `[[deny]]` id of that built-in pack, the
+/// bare `<pack>` for any other deny of a built-in pack, else `user` (R-A3,
+/// R-A4).
 fn rule_label(pack: Option<&str>, rule_id: Option<&str>) -> String {
     match pack {
         Some(p) if p.starts_with("acct.") => "acct".to_string(),
@@ -201,7 +208,7 @@ fn rule_label(pack: Option<&str>, rule_id: Option<&str>) -> String {
             Some(r) if is_rule_id(r) && saiifeguard::builtins::is_builtin_rule_id(p, r) => {
                 format!("{p}/{r}")
             }
-            _ => "user".to_string(),
+            _ => p.to_string(),
         },
         _ => "user".to_string(),
     }
@@ -399,9 +406,9 @@ fn event_kind(kind: Option<&str>, decision: Option<&str>) -> bool {
 /// on Windows SID) on it: any local user can append guard records, so
 /// another user's are not this timeline's. No owner means no record of any
 /// kind is an event, and neither is one from before `owner.since` (its
-/// `ts`, in unix seconds, below it): the timeline starts when the current
-/// owner accepted the hub pairing, so an earlier owner's (or no owner's)
-/// records never reach the current owner's hub account.
+/// `ts`, in unix seconds, below it): the timeline starts when the hub
+/// confirmed the current owner's claim, so an earlier owner's (or no
+/// owner's) records never reach the current owner's hub account.
 pub fn to_activity(rec: &Record, own_target: &str, owner: Option<&ActivityOwner>) -> Mapped {
     let kind = rec.kind();
     // First what is an event at all, then its time (a bad `ts` drops only
@@ -471,125 +478,166 @@ pub fn to_activity(rec: &Record, own_target: &str, owner: Option<&ActivityOwner>
     }
 }
 
-/// One batch's activity: the cursor range, the items, the drop count and
-/// whether it carries an approval (sent at once).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Built {
-    pub from: u64,
-    pub to: u64,
-    pub items: Value,
-    pub dropped: usize,
-    pub urgent: bool,
-}
-
-/// Adds `it` to `items`, summing it into an equal roll-up item (TR1-2).
-fn push_rolled(items: &mut Vec<Item>, it: Item) {
-    if it.rolls_up() {
-        if let Some(same) = items
-            .iter_mut()
-            .find(|x| x.kind == it.kind && x.at == it.at && x.attrs == it.attrs)
-        {
-            same.count = same.count.saturating_add(it.count).min(MAX_COUNT);
-            return;
-        }
-    }
-    items.push(it);
-}
-
-/// The activity of a batch of audit lines (TR1-2, TR1-5). `None` when no
-/// line has a `seq` (nothing to move a cursor to). `from`/`to` are the
-/// lowest and highest `seq`. An unparsable line is skipped, counted as
-/// dropped only when it is of an event kind. Every item is validated as
-/// the hub validates it at `now`; a failing one is dropped and counted.
-pub fn build_batch(
-    lines: &[Bytes],
+/// What one audit line is to the timeline (TR1-5), with its `seq`. An item
+/// is validated as the hub validates it at `now`; a failing one is
+/// [`Mapped::Dropped`], and so is an unparsable line of an event kind. A
+/// line without a `seq` is not the daemon's and never an event: no cursor
+/// can name it, so it could be sent twice.
+pub(crate) fn map_line(
+    line: &[u8],
     own_target: &str,
     now: u64,
     owner: Option<&ActivityOwner>,
-) -> Option<Built> {
-    let mut range: Option<(u64, u64)> = None;
-    let mut seen = |s: u64| {
-        range = Some(range.map_or((s, s), |(a, b)| (a.min(s), b.max(s))));
+) -> (Option<u64>, Mapped) {
+    let (seq, mapped) = match serde_json::from_slice::<Record>(line) {
+        Ok(rec) => (rec.seq, to_activity(&rec, own_target, owner)),
+        Err(_) => {
+            let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                return (None, Mapped::NotEvent);
+            };
+            let kind = v.get("kind").and_then(Value::as_str);
+            let decision = v.get("decision").and_then(Value::as_str);
+            let mapped = if event_kind(kind, decision) {
+                Mapped::Dropped
+            } else {
+                Mapped::NotEvent
+            };
+            (v.get("seq").and_then(Value::as_u64), mapped)
+        }
     };
-    let mut items: Vec<Item> = Vec::new();
-    let mut dropped = 0usize;
-    for line in lines {
-        match serde_json::from_slice::<Record>(line) {
-            Ok(rec) => {
-                if let Some(s) = rec.seq {
-                    seen(s);
-                }
-                match to_activity(&rec, own_target, owner) {
-                    Mapped::Item(it) => push_rolled(&mut items, it),
-                    Mapped::NotEvent => {}
-                    Mapped::Dropped => dropped += 1,
-                }
-            }
-            Err(_) => {
-                let Ok(v) = serde_json::from_slice::<Value>(line) else {
-                    continue;
-                };
-                if let Some(s) = v.get("seq").and_then(Value::as_u64) {
-                    seen(s);
-                }
-                let kind = v.get("kind").and_then(Value::as_str);
-                let decision = v.get("decision").and_then(Value::as_str);
-                if event_kind(kind, decision) {
-                    dropped += 1;
-                }
-            }
-        }
+    match mapped {
+        _ if seq.is_none() => (None, Mapped::NotEvent),
+        Mapped::Item(it) if validate_item(&it.to_json(), now).is_err() => (seq, Mapped::Dropped),
+        m => (seq, m),
     }
-    let (from, to) = range?;
-    let mut out = Vec::new();
-    let mut urgent = false;
-    for it in items {
-        let v = it.to_json();
-        if out.len() >= MAX_ITEMS || validate_item(&v, now).is_err() {
-            dropped += usize::try_from(it.count).unwrap_or(usize::MAX);
-            continue;
-        }
-        urgent |= it.urgent();
-        out.push(v);
-    }
-    Some(Built {
-        from,
-        to,
-        items: Value::Array(out),
-        dropped,
-        urgent,
-    })
 }
 
-// ---- the hub transport (plan T-R1 Task 5) ----
+/// The batch that is still filling: its items, rolled up (TR1-2), and how
+/// many event records were dropped. It never holds more than one message.
+#[derive(Debug)]
+pub(crate) struct OpenBatch {
+    items: Vec<Item>,
+    /// The canonical length of each item.
+    sizes: Vec<usize>,
+    /// The most bytes of `sizes` with a comma each.
+    room: usize,
+    used: usize,
+    dropped: usize,
+}
 
-/// How long a batch handed to the link waits for the hub's answer. Below
-/// the forwarder's [`crate::forwarder::BATCH_TIMEOUT`], so the worker never
-/// cuts a wait short.
+impl OpenBatch {
+    /// An empty batch whose whole message is at most `limit` bytes.
+    pub(crate) fn new(limit: usize) -> OpenBatch {
+        // The longest text around the items; the last item has no comma.
+        let around = events_text(&"0".repeat(16), MAX_N, &"0".repeat(32), b"[]", &[0; 64])
+            .map_or(usize::MAX, |t| t.len() - 1);
+        OpenBatch {
+            items: Vec::new(),
+            sizes: Vec::new(),
+            room: limit.saturating_sub(around),
+            used: 0,
+            dropped: 0,
+        }
+    }
+
+    /// Adds one mapped line. `false`, and nothing changed, when its item
+    /// does not fit any more: it opens the next batch. An item that does
+    /// not fit an empty batch is dropped and counted.
+    pub(crate) fn add(&mut self, m: &Mapped) -> bool {
+        let it = match m {
+            Mapped::NotEvent => return true,
+            Mapped::Dropped => {
+                self.dropped += 1;
+                return true;
+            }
+            Mapped::Item(it) => it,
+        };
+        let same = self.items.iter().position(|x| {
+            it.rolls_up() && x.kind == it.kind && x.at == it.at && x.attrs == it.attrs
+        });
+        let mut new = it.clone();
+        if let Some(i) = same {
+            new.count = new.count.saturating_add(self.items[i].count).min(MAX_COUNT);
+        }
+        let before = same.map_or(0, |i| self.sizes[i]);
+        // With its comma (two brackets less, one comma more).
+        let size =
+            canonical_items(&Value::Array(vec![new.to_json()])).map_or(usize::MAX, |c| c.len() - 1);
+        let fits = (same.is_some() || self.items.len() < MAX_ITEMS)
+            && (self.used - before).saturating_add(size) <= self.room;
+        if !fits {
+            if self.items.is_empty() {
+                self.dropped += 1;
+                return true;
+            }
+            return false;
+        }
+        self.used = self.used - before + size;
+        match same {
+            Some(i) => {
+                self.items[i] = new;
+                self.sizes[i] = size;
+            }
+            None => {
+                self.items.push(new);
+                self.sizes.push(size);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Whether it has the most items a batch may have.
+    pub(crate) fn is_full(&self) -> bool {
+        self.items.len() >= MAX_ITEMS
+    }
+
+    /// Whether it carries an approval (sent at once).
+    pub(crate) fn urgent(&self) -> bool {
+        self.items.iter().any(Item::urgent)
+    }
+
+    pub(crate) fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    pub(crate) fn items(&self) -> Value {
+        Value::Array(self.items.iter().map(Item::to_json).collect())
+    }
+}
+
+// ---- the outbox ----
+
+/// How long a batch handed to the link waits for the hub's answer.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(30);
-/// The flush interval: a batch without an approval waits until this long
-/// after the last sent batch (TR1-4).
+/// The flush interval: a batch that is not full and has no approval waits
+/// until this long after the last sent batch, or after the worker's start
+/// (TR1-4).
 pub const HOLD: Duration = Duration::from_secs(5 * 60);
 /// The first wait after a batch the hub did not answer (TR1-3).
 pub const NO_ANSWER_FIRST: Duration = Duration::from_secs(5 * 60);
 /// The longest wait after unanswered batches (TR1-3).
 pub const NO_ANSWER_MAX: Duration = Duration::from_secs(60 * 60);
 /// `events_later`'s `after`, in seconds (contract 1.2).
-const LATER_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
-/// The batch size at which a batch is sent without waiting for the flush
-/// interval (TR1-2: the forwarder's record limit for this target).
-const FULL_BATCH: usize = MAX_ITEMS;
+pub(crate) const LATER_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
 /// The reason text of an `activity_dropped` record (TR1-5). Fixed: nothing
 /// about the dropped records goes in it.
 pub const DROPPED_REASON: &str =
     "audit records of an activity kind did not fit the activity vocabulary and were not sent";
 
 /// A batch waiting for the hub link (`workspace.hub.outbox`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Pending {
+    /// The outbox's id, only between the daemon and the link.
     pub id: u64,
-    pub from: u64,
-    pub to: u64,
+    /// The random epoch and the counter that name the batch to the hub.
+    pub epoch: String,
+    pub n: u64,
+    /// The claim the batch was built for. Never shown, logged or recorded.
+    pub claim: String,
     /// [`saiife_wire::events::canonical_items`] of `items`: the bytes that
     /// are hashed into the signed message and sent as `items`.
     pub canonical: Vec<u8>,
@@ -600,31 +648,49 @@ pub struct Pending {
     pub owner: Option<ActivityOwner>,
 }
 
+/// Without the claim id.
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pending")
+            .field("id", &self.id)
+            .field("epoch", &self.epoch)
+            .field("n", &self.n)
+            .field("items", &self.items)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Pending {
     /// Whether the batch was built for `owner`: the same principal
     /// ([`ActivityOwner::is`]) under the same name, owner since the same
-    /// time. A batch built with no owner is for nobody.
+    /// time and under the same claim (two claims can be confirmed in the
+    /// same second). A batch built with no owner is for nobody.
     pub fn is_for(&self, owner: &ActivityOwner) -> bool {
-        self.owner.as_ref().is_some_and(|b| {
-            b.is(owner.uid, owner.sid.as_deref()) && b.user == owner.user && b.since == owner.since
-        })
+        self.claim == owner.claim
+            && self.owner.as_ref().is_some_and(|b| {
+                b.is(owner.uid, owner.sid.as_deref())
+                    && b.user == owner.user
+                    && b.since == owner.since
+                    && b.claim == owner.claim
+            })
     }
 }
 
 /// The hub's answer to a batch, as the link reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// `events_ok`: the hub is done with the batch up to `to`.
-    Ok(u64),
+    /// `events_ok`: the hub is done with batch `n` of `epoch`.
+    Ok { epoch: String, n: u64 },
     /// `events_later`: retry the same batch after this many seconds.
     Later(u64),
     /// Not the hub's: the batch was built for another activity owner than
-    /// the current one, so it is never sent or acked; the transport builds
-    /// it again for the current owner at once.
+    /// the current one, so it is never sent or acked; the worker looks at
+    /// the owner again at once.
     Rebuild,
 }
 
-/// The one batch the hub link sends next, and its waiting transport.
+/// The one batch the hub link sends next, and its waiting worker.
 pub struct Outbox {
     next: std::sync::atomic::AtomicU64,
     pending: Mutex<Option<(Pending, oneshot::Sender<Answer>)>>,
@@ -693,8 +759,7 @@ impl Outbox {
 
     /// The batch the link of `owner` (the current activity owner) sends
     /// next, if any. A pending batch built for another owner is never
-    /// served: it is dropped and its transport told to build it again for
-    /// the current owner ([`Answer::Rebuild`]).
+    /// served: it is dropped and its worker told so ([`Answer::Rebuild`]).
     pub fn pending_for(&self, owner: &ActivityOwner) -> Option<Pending> {
         let mut g = self.lock();
         let (p, _) = g.as_ref()?;
@@ -709,18 +774,17 @@ impl Outbox {
 
     /// The hub answered batch `id`, reported by the link of `owner` (the
     /// current activity owner). Counts only for the pending batch, and an
-    /// `Ok` only with that batch's `to`, and only when the batch was built
-    /// for `owner`; `true` when it counted (the batch is then no longer
-    /// pending). A matching answer for a batch built for another owner
-    /// acks nothing: the batch is dropped and its transport told to build
-    /// it again ([`Answer::Rebuild`]). [`Answer::Rebuild`] itself never
-    /// counts.
+    /// `Ok` only with that batch's epoch and `n`, and only when the batch
+    /// was built for `owner`; `true` when it counted (the batch is then no
+    /// longer pending). A matching answer for a batch built for another
+    /// owner acks nothing: the batch is dropped and its worker told so
+    /// ([`Answer::Rebuild`]). [`Answer::Rebuild`] itself never counts.
     pub fn answer(&self, id: u64, a: Answer, owner: &ActivityOwner) -> bool {
         let mut g = self.lock();
         let fits = g.as_ref().is_some_and(|(p, _)| {
             p.id == id
-                && match a {
-                    Answer::Ok(to) => to == p.to,
+                && match &a {
+                    Answer::Ok { epoch, n } => *epoch == p.epoch && *n == p.n,
                     Answer::Later(_) => true,
                     Answer::Rebuild => false,
                 }
@@ -735,7 +799,7 @@ impl Outbox {
         ours
     }
 
-    /// Drops batch `id` if it is still pending (its transport stopped
+    /// Drops batch `id` if it is still pending (its worker stopped
     /// waiting), so the link never sends a batch nobody waits for.
     pub fn clear(&self, id: u64) {
         let mut g = self.lock();
@@ -747,7 +811,7 @@ impl Outbox {
 
 /// Clears its batch from the outbox when the wait ends in any way (an
 /// answer, a timeout, or the worker dropping the send).
-struct ClearOnDrop<'a>(&'a Outbox, u64);
+pub(crate) struct ClearOnDrop<'a>(pub(crate) &'a Outbox, pub(crate) u64);
 
 impl Drop for ClearOnDrop<'_> {
     fn drop(&mut self) {
@@ -755,218 +819,28 @@ impl Drop for ClearOnDrop<'_> {
     }
 }
 
-/// The `events` message text (contract 1.1), with `canonical` verbatim as
+/// The `events` message text (contract 8.3), with `canonical` verbatim as
 /// `items`: the hub hashes exactly the bytes that were signed. `None` when
 /// `canonical` is not text (it always is: vocabulary ASCII).
-pub fn events_text(from: u64, to: u64, canonical: &[u8], sig: &[u8]) -> Option<String> {
+pub fn events_text(
+    epoch: &str,
+    n: u64,
+    claim: &str,
+    canonical: &[u8],
+    sig: &[u8],
+) -> Option<String> {
     let items = std::str::from_utf8(canonical).ok()?;
     Some(format!(
-        "{{\"t\":\"events\",\"v\":1,\"from\":{from},\"to\":{to},\"items\":{items},\"sig\":\"{}\"}}",
+        "{{\"t\":\"events\",\"v\":2,\"claim\":\"{claim}\",\"epoch\":\"{epoch}\",\"n\":{n},\"items\":{items},\"sig\":\"{}\"}}",
         saiife_wire::b64::enc(sig)
     ))
-}
-
-/// `Fatal` when the `events` text of the batch, with its 64-byte
-/// signature, is over `limit` bytes (the hub's [`MAX_MSG_BYTES`]).
-///
-/// [`MAX_MSG_BYTES`]: saiife_wire::events::MAX_MSG_BYTES
-fn fits_message(from: u64, to: u64, canonical: &[u8], limit: usize) -> Result<(), SendError> {
-    match events_text(from, to, canonical, &[0; 64]) {
-        Some(t) if t.len() <= limit => Ok(()),
-        Some(t) => Err(SendError::Fatal(format!(
-            "activity batch is {} bytes, over the {limit} bytes of one message",
-            t.len()
-        ))),
-        None => Err(SendError::Fatal("activity items are not text".into())),
-    }
-}
-
-#[derive(Debug)]
-struct TState {
-    /// When the last batch went to the outbox ([`Clock`] time).
-    last_sent: Option<Duration>,
-    /// The next wait after an unanswered batch.
-    backoff: Duration,
-    /// The last batch was not answered `events_ok`: its resend is not held.
-    retry: bool,
-    /// The `to` of the last batch whose drops were recorded.
-    noted_to: Option<u64>,
-}
-
-type UnixNow = Box<dyn Fn() -> u64 + Send + Sync>;
-
-/// The `type = "hub"` target: each batch becomes one `events` message that
-/// the hub link signs and sends from the [`Outbox`].
-pub struct HubTransport {
-    outbox: Arc<Outbox>,
-    host: Weak<dyn Host>,
-    target: String,
-    clock: Arc<dyn Clock>,
-    unix_now: UnixNow,
-    state: Mutex<TState>,
-}
-
-impl HubTransport {
-    pub fn new(
-        outbox: Arc<Outbox>,
-        host: Weak<dyn Host>,
-        target: String,
-        clock: Arc<dyn Clock>,
-    ) -> HubTransport {
-        HubTransport {
-            outbox,
-            host,
-            target,
-            clock,
-            unix_now: Box::new(crate::workspace::now_secs),
-            state: Mutex::new(TState {
-                last_sent: None,
-                backoff: NO_ANSWER_FIRST,
-                retry: false,
-                noted_to: None,
-            }),
-        }
-    }
-
-    /// The unix time items are validated at (tests fix it).
-    pub fn with_unix_now(mut self, f: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
-        self.unix_now = Box::new(f);
-        self
-    }
-
-    fn state(&self) -> std::sync::MutexGuard<'_, TState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// One local `forward` record counting the batch's dropped records.
-    fn note_dropped(&self, count: usize) {
-        let Some(h) = self.host.upgrade() else {
-            return;
-        };
-        let mut r = h.new_forward_record(&format!("forward {} activity_dropped", self.target));
-        r.extra.insert("event".into(), "activity_dropped".into());
-        r.extra.insert("target".into(), self.target.clone().into());
-        r.extra.insert("count".into(), count.into());
-        r.reason = Some(DROPPED_REASON.into());
-        h.append_forward_record(r);
-    }
-
-    async fn send_batch(&self, lines: &[Bytes]) -> Result<(), SendError> {
-        // Read once per batch; a gone host has no owner (nothing counted).
-        let owner = self.host.upgrade().and_then(|h| h.activity_owner());
-        let Some(b) = build_batch(lines, &self.target, (self.unix_now)(), owner.as_ref()) else {
-            return Ok(());
-        };
-        let now = self.clock.now();
-        {
-            let st = self.state();
-            if let Some(last) = st.last_sent {
-                let until = last.saturating_add(HOLD);
-                if !st.retry && !b.urgent && lines.len() < FULL_BATCH && now < until {
-                    return Err(SendError::Wait {
-                        after: until - now,
-                        wake_on_append: true,
-                    });
-                }
-            }
-        }
-        // Validated items always serialise; anything else is a bug, and
-        // nothing is sent for it.
-        let canonical = saiife_wire::events::canonical_items(&b.items)
-            .map_err(|e| SendError::Fatal(format!("activity items: {e}")))?;
-        // Never sendable, so never retried (the link would refuse it on
-        // every poll and the cursor would never move).
-        fits_message(b.from, b.to, &canonical, saiife_wire::events::MAX_MSG_BYTES)?;
-        let note = {
-            let mut st = self.state();
-            st.last_sent = Some(now);
-            let note = b.dropped > 0 && st.noted_to != Some(b.to);
-            if note {
-                st.noted_to = Some(b.to);
-            }
-            note
-        };
-        if note {
-            self.note_dropped(b.dropped);
-        }
-        let id = self.outbox.next_id();
-        let rx = self.outbox.put(Pending {
-            id,
-            from: b.from,
-            to: b.to,
-            canonical,
-            items: b.items,
-            owner,
-        });
-        let _clear = ClearOnDrop(&self.outbox, id);
-        let answer = tokio::select! {
-            a = rx => a.ok(),
-            _ = self.clock.sleep(ANSWER_WAIT) => None,
-        };
-        let mut st = self.state();
-        match answer {
-            Some(a) => {
-                // Only the hub's answers reset the backoff.
-                if a != Answer::Rebuild {
-                    st.backoff = NO_ANSWER_FIRST;
-                }
-                match a {
-                    Answer::Ok(_) => {
-                        st.retry = false;
-                        Ok(())
-                    }
-                    Answer::Later(n) => {
-                        st.retry = true;
-                        Err(SendError::Wait {
-                            after: Duration::from_secs(
-                                n.clamp(*LATER_SECS.start(), *LATER_SECS.end()),
-                            ),
-                            wake_on_append: false,
-                        })
-                    }
-                    // Built for an owner that is no longer the owner: read
-                    // the same lines again and build them for the current
-                    // one, not held (the worker waits its poll interval).
-                    Answer::Rebuild => {
-                        st.retry = true;
-                        Err(SendError::Wait {
-                            after: Duration::ZERO,
-                            wake_on_append: false,
-                        })
-                    }
-                }
-            }
-            None => {
-                st.retry = true;
-                let wait = st.backoff;
-                st.backoff = st.backoff.saturating_mul(2).min(NO_ANSWER_MAX);
-                Err(SendError::Wait {
-                    after: wait,
-                    wake_on_append: false,
-                })
-            }
-        }
-    }
-}
-
-impl Transport for HubTransport {
-    fn send<'a>(&'a self, lines: &'a [Bytes]) -> SendFuture<'a> {
-        Box::pin(self.send_batch(lines))
-    }
-
-    fn max_batch(&self) -> (usize, usize) {
-        (FULL_BATCH, 1 << 20)
-    }
-
-    fn start_at_end(&self) -> bool {
-        true
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use saiife_wire::events::{validate_items, TOUCH_CLASSES};
+    use bytes::Bytes;
+    use saiife_wire::events::{validate_items, MAX_MSG_BYTES, TOUCH_CLASSES};
     use serde_json::json;
 
     const NOW: u64 = 1_765_280_100;
@@ -999,11 +873,12 @@ mod tests {
 
     fn owner() -> ActivityOwner {
         ActivityOwner {
-            v: 1,
+            v: 2,
             user: "alice".into(),
             uid: OWNER_UID,
             sid: None,
             since: 0,
+            claim: "0123456789abcdef0123456789abcdef".into(),
         }
     }
 
@@ -1015,8 +890,29 @@ mod tests {
         map_with(v, Some(&owner()))
     }
 
-    fn batch(lines: &[Bytes], own_target: &str) -> Option<Built> {
-        build_batch(lines, own_target, NOW, Some(&owner()))
+    /// What a batch came out as.
+    #[derive(Debug, PartialEq)]
+    struct Built {
+        items: Value,
+        dropped: usize,
+        urgent: bool,
+    }
+
+    /// The open batch `lines` make (all of them must fit), empty or not.
+    fn fold(lines: &[Bytes], own_target: &str, owner: Option<&ActivityOwner>) -> Built {
+        let mut b = OpenBatch::new(MAX_MSG_BYTES);
+        for l in lines {
+            assert!(b.add(&map_line(l, own_target, NOW, owner).1));
+        }
+        Built {
+            items: b.items(),
+            dropped: b.dropped(),
+            urgent: b.urgent(),
+        }
+    }
+
+    fn batch(lines: &[Bytes], own_target: &str) -> Built {
+        fold(lines, own_target, Some(&owner()))
     }
 
     fn item(v: Value) -> Value {
@@ -1085,10 +981,8 @@ mod tests {
             (json!("my-team.rules"), json!("no-prod")),
             (json!("guard.mcp"), json!("mcp_brokered")),
             (Value::Null, json!("lockdown")),
-            // A built-in pack with a rule id that is not one.
-            (json!("core.git"), json!("^git push --force")),
-            (json!("core.git"), Value::Null),
-            (json!("core.git"), json!("Force-Push")),
+            (json!("core.git2"), json!("force-push")),
+            (json!("Core.git"), json!("force-push")),
         ] {
             let v = item(json!({"decision": "deny", "pack": pack, "rule": rule}));
             assert_eq!(v["attrs"]["rule"], "user", "{pack} {rule}");
@@ -1182,7 +1076,7 @@ mod tests {
             json!({"kind": "guard", "decision": "deny", "pack": "core.git",
             "rule": "force-push"}),
         );
-        assert_eq!(v["attrs"]["rule"], "user");
+        assert_eq!(v["attrs"]["rule"], "core.git");
     }
 
     #[test]
@@ -1195,23 +1089,39 @@ mod tests {
         ] {
             let v = item(json!({"kind": "guard", "decision": "deny", "pack": pack,
                 "rule": "x", "rule_id": id}));
-            assert_eq!(v["attrs"]["rule"], "user", "{pack}/{id}");
+            assert_eq!(v["attrs"]["rule"], pack, "{pack}/{id}");
         }
         // Not a string: no id.
         let v = item(
             json!({"kind": "guard", "decision": "deny", "pack": "core.git",
             "rule": "x", "rule_id": ["force-push"]}),
         );
-        assert_eq!(v["attrs"]["rule"], "user");
+        assert_eq!(v["attrs"]["rule"], "core.git");
     }
 
+    /// A deny of a built-in pack whose rule has no id of the catalogue says
+    /// which pack it was, and nothing of the rule.
     #[test]
-    fn rule_label_builtin_without_id_is_user() {
+    fn builtin_without_id_is_the_bare_pack() {
         let v = item(
             json!({"kind": "guard", "decision": "deny", "pack": "core.secrets",
             "rule": "**/.ssh/id_*"}),
         );
-        assert_eq!(v["attrs"]["rule"], "user");
+        assert_eq!(v["attrs"]["rule"], "core.secrets");
+        for id in [
+            Value::Null,
+            json!("^git push --force"),
+            json!("Force-Push"),
+            json!("zqsecret"),
+            json!(7),
+        ] {
+            for p in BUILTIN_PACKS {
+                let v = item(
+                    json!({"decision": "deny", "pack": p, "rule": "zqpattern", "rule_id": id}),
+                );
+                assert_eq!(v["attrs"]["rule"], *p, "{p} {id}");
+            }
+        }
     }
 
     #[test]
@@ -1222,13 +1132,13 @@ mod tests {
             "would_have": {"decision": "deny", "pack": "core.git", "rule": "zzz"}}),
         );
         assert_eq!(v["attrs"]["rule"], "core.git/force-push");
-        // Without a rule id: `user`, whatever `would_have` says.
+        // Without a rule id: the pack, whatever `would_have` says.
         let v = item(
             json!({"kind": "guard", "decision": "deny", "pack": "core.git",
             "rule": "lockdown",
             "would_have": {"decision": "deny", "pack": "core.git", "rule": "force-push"}}),
         );
-        assert_eq!(v["attrs"]["rule"], "user");
+        assert_eq!(v["attrs"]["rule"], "core.git");
     }
 
     #[test]
@@ -1330,16 +1240,16 @@ mod tests {
         let mut mine = deny(Some(1000));
         mine["seq"] = json!(51);
         lines.push(line(mine));
-        let b = batch(&lines, "hub").unwrap();
+        let b = batch(&lines, "hub");
         assert_eq!(
             b.items,
             json!([{"kind": "guard_denied", "at": HOUR, "count": 1,
                 "attrs": {"rule": "core.git/force-push", "agent": "claude"}}])
         );
-        assert_eq!((b.from, b.to, b.dropped), (1, 51, 0));
+        assert_eq!(b.dropped, 0);
         // No owner: nothing.
-        let b = build_batch(&lines, "hub", NOW, None).unwrap();
-        assert_eq!((b.items, b.dropped), (json!([]), 0));
+        let b = fold(&lines, "hub", None);
+        assert_eq!((b.items, b.dropped, b.urgent), (json!([]), 0, false));
     }
 
     #[test]
@@ -1617,7 +1527,7 @@ mod tests {
             deny_at(2, "2025-12-09T11:34:56.789Z"),
             deny_at(3, "2025-12-09T11:59:59.999Z"),
         ];
-        let b = batch(&lines, "hub").unwrap();
+        let b = batch(&lines, "hub");
         assert_eq!(
             b.items,
             json!([{"kind": "guard_denied", "at": HOUR, "count": 3,
@@ -1628,7 +1538,7 @@ mod tests {
         lines.push(deny_at(4, "2025-12-09T10:59:59.000Z"));
         lines.push(line(json!({"seq": 5, "decision": "deny", "agent": "codex",
             "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push"})));
-        let b = batch(&lines, "hub").unwrap();
+        let b = batch(&lines, "hub");
         let a = b.items.as_array().unwrap();
         assert_eq!(a.len(), 3, "{}", b.items);
         assert_eq!(a[0]["count"], 3);
@@ -1647,50 +1557,75 @@ mod tests {
                 ("touch", AttrVal::Bool(touch)),
             ],
         };
-        let mut items = Vec::new();
-        push_rolled(&mut items, s("shield_reveal", MIN, "local", true));
-        push_rolled(&mut items, s("shield_reveal", MIN, "local", true));
-        push_rolled(&mut items, s("shield_reveal", MIN, "app", true));
-        push_rolled(&mut items, s("shield_loosen", MIN, "local", true));
-        push_rolled(&mut items, s("shield_reveal", MIN + 60, "local", true));
-        let counts: Vec<u64> = items.iter().map(|i| i.count).collect();
+        let mut b = OpenBatch::new(MAX_MSG_BYTES);
+        for it in [
+            s("shield_reveal", MIN, "local", true),
+            s("shield_reveal", MIN, "local", true),
+            s("shield_reveal", MIN, "app", true),
+            s("shield_loosen", MIN, "local", true),
+            s("shield_reveal", MIN + 60, "local", true),
+        ] {
+            assert!(b.add(&Mapped::Item(it)));
+        }
+        let counts: Vec<u64> = b.items.iter().map(|i| i.count).collect();
         assert_eq!(counts, [2, 1, 1, 1]);
         // Count-1 kinds never roll up.
-        let mut items = Vec::new();
+        let mut b = OpenBatch::new(MAX_MSG_BYTES);
         for _ in 0..2 {
-            push_rolled(
-                &mut items,
-                Item::new("lockdown", MIN, vec![("on", AttrVal::Bool(true))]),
-            );
+            let on = vec![("on", AttrVal::Bool(true))];
+            assert!(b.add(&Mapped::Item(Item::new("lockdown", MIN, on))));
         }
-        assert_eq!(items.len(), 2);
+        assert_eq!(b.items.len(), 2);
     }
 
+    /// Every line gives its `seq` (for the local cursor only), an event or
+    /// not; an unparsable approval line counts as dropped.
     #[test]
-    fn from_to_are_first_and_last_seq() {
-        let lines = vec![
+    fn every_line_gives_its_seq_to_the_cursor() {
+        let lines = [
             line(json!({"seq": 10, "decision": "allow"})),
             line(json!({"decision": "allow"})),
             line(json!({"seq": 11, "kind": "checkpoint"})),
             Bytes::from_static(b"{\"seq\": 12, \"kind\": \"approval\", \"ts\": 5}"),
             line(json!({"seq": 13, "decision": "allow"})),
         ];
-        let b = batch(&lines, "hub").unwrap();
-        assert_eq!((b.from, b.to), (10, 13));
-        assert_eq!(b.items, json!([]));
-        // The unparsable approval line counts as dropped.
-        assert_eq!(b.dropped, 1);
+        let got: Vec<_> = lines
+            .iter()
+            .map(|l| map_line(l, "hub", NOW, Some(&owner())))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some(10), Mapped::NotEvent),
+                (None, Mapped::NotEvent),
+                (Some(11), Mapped::NotEvent),
+                (Some(12), Mapped::Dropped),
+                (Some(13), Mapped::NotEvent),
+            ]
+        );
+        let b = batch(&lines, "hub");
+        assert_eq!((b.items, b.dropped), (json!([]), 1));
     }
 
+    /// A line without a `seq` is no event: no cursor can name it.
     #[test]
     fn no_seq_lines_give_none() {
-        assert_eq!(batch(&[], "hub"), None);
+        let none = Built {
+            items: json!([]),
+            dropped: 0,
+            urgent: false,
+        };
+        assert_eq!(batch(&[], "hub"), none);
         let lines = vec![
             line(json!({"decision": "deny"})),
             Bytes::from_static(b"not json"),
             Bytes::from_static(b"{\"kind\": \"approval\"}"),
         ];
-        assert_eq!(batch(&lines, "hub"), None);
+        assert_eq!(batch(&lines, "hub"), none);
+        let mut lines = lines;
+        lines.push(deny_at(1, TS));
+        let b = batch(&lines, "hub");
+        assert_eq!((&b.items[0]["count"], b.dropped), (&json!(1), 0));
     }
 
     #[test]
@@ -1702,15 +1637,15 @@ mod tests {
             Bytes::from_static(b"{\"seq\": 4, \"kind\": \"lockdown\"}"),
             Bytes::from_static(b"garbage"),
         ];
-        let b = batch(&lines, "hub").unwrap();
-        assert_eq!((b.from, b.to, b.dropped), (1, 4, 2));
+        let b = batch(&lines, "hub");
+        assert_eq!((b.items, b.dropped), (json!([]), 2));
     }
 
     #[test]
     fn approvals_make_a_batch_urgent_and_invalid_items_are_dropped() {
         let mut created = approval(json!({"action": "created"}));
         created["seq"] = json!(1);
-        let b = batch(&[line(created)], "hub").unwrap();
+        let b = batch(&[line(created)], "hub");
         assert!(b.urgent);
         assert_eq!(b.items.as_array().unwrap().len(), 1);
         // From the future (beyond now + 300) or before 1600000000: dropped.
@@ -1719,7 +1654,7 @@ mod tests {
             deny_at(2, "2001-01-01T00:00:00.000Z"),
             deny_at(3, "2001-01-01T00:10:00.000Z"),
         ];
-        let b = batch(&lines, "hub").unwrap();
+        let b = batch(&lines, "hub");
         assert_eq!(b.items, json!([]));
         assert_eq!(b.dropped, 3);
         assert!(!b.urgent);
@@ -1953,7 +1888,8 @@ mod tests {
     fn no_free_text_leaves() {
         let mut r = Rng(0x9e37_79b9_7f4a_7c15);
         let mut kinds = std::collections::BTreeSet::new();
-        let mut seq = 0u64;
+        // Numbers that nothing else in a message looks like.
+        let mut seq = 777_000_000_000_000u64;
         for case in 0..3000 {
             let mut all = Vec::new();
             let n = 1 + r.below(8);
@@ -1964,7 +1900,7 @@ mod tests {
                     Bytes::from(serde_json::to_vec(&v).unwrap())
                 })
                 .collect();
-            let b = batch(&lines, "hub-own").expect("lines have a seq");
+            let b = batch(&lines, "hub-own");
             let text = serde_json::to_string(&b.items).unwrap();
             for m in &all {
                 assert!(
@@ -1981,10 +1917,24 @@ mod tests {
                     "case {case}: {s:?} in {text}"
                 );
             }
-            assert_eq!(validate_items(&b.items, NOW), Ok(()), "case {case}: {text}");
-            assert!(saiife_wire::events::canonical_items(&b.items).is_ok());
+            let want = if b.items.as_array().unwrap().is_empty() {
+                Err("items")
+            } else {
+                Ok(())
+            };
+            assert_eq!(validate_items(&b.items, NOW), want, "case {case}: {text}");
+            assert!(canonical_items(&b.items).is_ok());
             for it in b.items.as_array().unwrap() {
                 kinds.insert(it["kind"].as_str().unwrap().to_string());
+            }
+            // The whole message: no `seq` and no cursor of any line.
+            let canonical = canonical_items(&b.items).unwrap();
+            let sent = events_text(EPOCH, 1, &owner().claim, &canonical, &[0; 64]).unwrap();
+            for l in &lines {
+                let s = map_line(l, "hub-own", NOW, None).0.unwrap();
+                assert!(!sent.contains(&s.to_string()), "case {case}: {sent}");
+                let hash = crate::forwarder::line_hash(l);
+                assert!(!sent.contains(&hash), "case {case}: {sent}");
             }
         }
         // Every producible kind was exercised.
@@ -1999,16 +1949,27 @@ mod tests {
         assert_eq!(kinds.iter().map(String::as_str).collect::<Vec<_>>(), want);
     }
 
-    // ---- the outbox and the hub transport (Task 5) ----
+    // ---- the outbox ----
 
-    fn pending(id: u64, to: u64) -> Pending {
+    const EPOCH: &str = "00112233aabbccdd";
+
+    fn pending(id: u64, n: u64) -> Pending {
+        let items = json!([{"kind": "lockdown", "at": MIN, "count": 1, "attrs": {"on": true}}]);
         Pending {
             id,
-            from: 1,
-            to,
-            canonical: b"[]".to_vec(),
-            items: json!([]),
+            epoch: EPOCH.into(),
+            n,
+            claim: owner().claim,
+            canonical: canonical_items(&items).unwrap(),
+            items,
             owner: Some(owner()),
+        }
+    }
+
+    fn done(n: u64) -> Answer {
+        Answer::Ok {
+            epoch: EPOCH.into(),
+            n,
         }
     }
 
@@ -2032,40 +1993,91 @@ mod tests {
         assert!(b.next_id() > first_a + 100);
     }
 
+    /// The item that would take the message over the limit does not fit, to
+    /// the byte, also when it only makes a rolled-up count longer.
     #[test]
-    fn an_oversize_batch_is_fatal_not_retried() {
-        let canonical = br#"[{"at":1,"k":"x"}]"#;
-        let sig = [7u8; 64];
-        let len = events_text(1, 2, canonical, &sig).unwrap().len();
-        assert!(fits_message(1, 2, canonical, len).is_ok());
-        assert!(matches!(
-            fits_message(1, 2, canonical, len - 1),
-            Err(SendError::Fatal(_))
-        ));
-        let big = format!("[\"{}\"]", "a".repeat(saiife_wire::events::MAX_MSG_BYTES));
-        assert!(matches!(
-            fits_message(1, 2, big.as_bytes(), saiife_wire::events::MAX_MSG_BYTES),
-            Err(SendError::Fatal(_))
-        ));
+    fn an_item_over_the_message_limit_does_not_fit() {
+        let deny = |agent: &str| {
+            map_line(
+                &line(json!({"seq": 1, "decision": "deny", "agent": agent})),
+                "hub",
+                NOW,
+                Some(&owner()),
+            )
+            .1
+        };
+        let text_len = |b: &OpenBatch| {
+            let c = canonical_items(&b.items()).unwrap();
+            events_text(EPOCH, MAX_N, &owner().claim, &c, &[7; 64])
+                .unwrap()
+                .len()
+        };
+        let mut b = OpenBatch::new(MAX_MSG_BYTES);
+        assert!(b.add(&deny("claude")) && b.add(&deny("codex")));
+        let two = text_len(&b);
+        let mut b = OpenBatch::new(two);
+        assert!(b.add(&deny("claude")) && b.add(&deny("codex")));
+        for _ in 0..8 {
+            assert!(b.add(&deny("claude")));
+        }
+        // The count's second digit is one byte too many, and so is an item.
+        assert!(!b.add(&deny("claude")));
+        assert!(!b.add(&deny("gemini")));
+        assert_eq!(b.items()[0]["count"], 9);
+        assert_eq!((text_len(&b), b.dropped()), (two, 0));
+        let mut b = OpenBatch::new(two - 1);
+        assert!(b.add(&deny("claude")) && !b.add(&deny("codex")));
+        // One that fits no message at all is dropped, so nothing waits for
+        // it for ever.
+        let mut b = OpenBatch::new(100);
+        assert!(b.add(&deny("claude")));
+        assert_eq!((b.is_empty(), b.dropped()), (true, 1));
+    }
+
+    /// The message text is that of the shared vector: the same bytes around
+    /// the items, and the same items.
+    #[test]
+    fn events_text_is_the_vectors() {
+        let v: Value =
+            serde_json::from_str(include_str!("../../wire/tests/vectors/events-v2.json")).unwrap();
+        let s = |k: &str| v[k].as_str().unwrap();
+        let sig = saiife_wire::b64::dec(s("sig_b64u")).unwrap();
+        let canonical = s("canonical_items");
+        let n = v["n"].as_u64().unwrap();
+        let got = events_text(s("epoch"), n, s("claim"), canonical.as_bytes(), &sig).unwrap();
+        let (head, tail) = got.split_once(canonical).unwrap();
+        assert!(head.ends_with("\"items\":") && tail.starts_with(",\"sig\":"));
+        // The vector's text has one item's keys in another order.
+        let items = s("text")
+            .strip_prefix(head)
+            .and_then(|t| t.strip_suffix(tail))
+            .expect("the same head and tail");
+        let items: Value = serde_json::from_str(items).unwrap();
+        assert_eq!(items, serde_json::from_str::<Value>(canonical).unwrap());
     }
 
     #[test]
-    fn outbox_answer_needs_current_id_and_to() {
+    fn outbox_answer_needs_current_id_epoch_and_n() {
         let o = Outbox::default();
         let (a, b) = (o.next_id(), o.next_id());
         assert!(b > a);
-        assert!(!o.answer(a, Answer::Ok(5), &owner()), "nothing pending");
+        assert!(!o.answer(a, done(5), &owner()), "nothing pending");
         let mut rx = o.put(pending(a, 5));
         assert_eq!(o.pending(), Some(pending(a, 5)));
-        assert!(!o.answer(b, Answer::Ok(5), &owner()), "another id");
+        assert!(!o.answer(b, done(5), &owner()), "another id");
         assert!(!o.answer(b, Answer::Later(5), &owner()), "another id");
-        assert!(!o.answer(a, Answer::Ok(4), &owner()), "another to");
-        assert!(!o.answer(a, Answer::Ok(6), &owner()), "another to");
+        assert!(!o.answer(a, done(4), &owner()), "another n");
+        assert!(!o.answer(a, done(6), &owner()), "another n");
+        let other = Answer::Ok {
+            epoch: "00112233aabbccde".into(),
+            n: 5,
+        };
+        assert!(!o.answer(a, other, &owner()), "another epoch");
         assert!(rx.try_recv().is_err());
-        assert!(o.answer(a, Answer::Ok(5), &owner()));
-        assert_eq!(rx.try_recv(), Ok(Answer::Ok(5)));
+        assert!(o.answer(a, done(5), &owner()));
+        assert_eq!(rx.try_recv(), Ok(done(5)));
         assert_eq!(o.pending(), None);
-        assert!(!o.answer(a, Answer::Ok(5), &owner()), "answered once only");
+        assert!(!o.answer(a, done(5), &owner()), "answered once only");
         // A newer batch replaces the pending one: the older waiter hears
         // nothing and its id no longer counts.
         let mut old = o.put(pending(a, 5));
@@ -2085,169 +2097,35 @@ mod tests {
         assert_eq!(o.pending(), None);
     }
 
-    /// Tokio's (paused) time as the transport's clock.
-    struct PausedClock(tokio::time::Instant);
-
-    impl Clock for PausedClock {
-        fn now(&self) -> Duration {
-            self.0.elapsed()
-        }
-        fn sleep(
-            &self,
-            d: Duration,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
-            Box::pin(tokio::time::sleep(d))
-        }
+    /// Two claims confirmed in the same second are two owners.
+    #[test]
+    fn a_batch_is_for_one_claim() {
+        let again = ActivityOwner {
+            claim: "fedcba9876543210fedcba9876543210".into(),
+            ..owner()
+        };
+        let p = pending(1, 5);
+        assert!(p.is_for(&owner()) && !p.is_for(&again));
+        let mixed = Pending {
+            claim: again.claim.clone(),
+            ..pending(1, 5)
+        };
+        assert!(!mixed.is_for(&owner()) && !mixed.is_for(&again));
+        let o = Outbox::default();
+        let mut rx = o.put(pending(1, 5));
+        assert!(!o.answer(1, done(5), &again));
+        assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
+        let mut rx = o.put(pending(2, 5));
+        assert_eq!(o.pending_for(&again), None);
+        assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
+        assert_eq!(o.pending(), None);
     }
 
-    #[derive(Default)]
-    struct NoteHost(Mutex<Vec<Record>>);
-
-    impl Host for NoteHost {
-        fn new_forward_record(&self, input: &str) -> Record {
-            rec(json!({"kind": "forward", "tool": "forward", "input": input,
-                "project": "", "decision": "allow"}))
-        }
-        fn append_forward_record(&self, rec: Record) {
-            self.0.lock().unwrap().push(rec);
-        }
-        fn notify_forward_failing(&self, _target: &str, _summary: &str) {}
-        fn activity_owner(&self) -> Option<ActivityOwner> {
-            Some(owner())
-        }
-    }
-
-    struct Hub {
-        t: HubTransport,
-        o: Arc<Outbox>,
-        host: Arc<NoteHost>,
-    }
-
-    fn hub() -> Hub {
-        let o = Arc::new(Outbox::default());
-        let host = Arc::new(NoteHost::default());
-        let dyn_host: Arc<dyn Host> = host.clone();
-        let t = HubTransport::new(
-            Arc::clone(&o),
-            Arc::downgrade(&dyn_host),
-            "hub".into(),
-            Arc::new(PausedClock(tokio::time::Instant::now())),
-        )
-        .with_unix_now(|| NOW);
-        Hub { t, o, host }
-    }
-
-    impl Hub {
-        /// Sends `lines`, the hub answering the batch with `f`.
-        async fn send_answered(
-            &self,
-            lines: &[Bytes],
-            f: impl FnOnce(&Pending) -> Answer,
-        ) -> (Result<(), SendError>, Pending) {
-            let send = self.t.send(lines);
-            tokio::pin!(send);
-            loop {
-                if let Some(p) = self.o.pending() {
-                    assert!(self.o.answer(p.id, f(&p), &owner()));
-                    return (send.await, p);
-                }
-                // A send that ends without handing over a batch fails the
-                // test instead of leaving this loop spinning.
-                tokio::select! {
-                    biased;
-                    r = &mut send => panic!("the send ended without a batch: {r:?}"),
-                    _ = tokio::task::yield_now() => {}
-                }
-            }
-        }
-
-        async fn send_ok(&self, lines: &[Bytes]) -> Pending {
-            let (r, p) = self.send_answered(lines, |p| Answer::Ok(p.to)).await;
-            assert_eq!(r, Ok(()));
-            assert_eq!(self.o.pending(), None);
-            p
-        }
-    }
-
-    fn denies(from: u64, n: u64) -> Vec<Bytes> {
-        (from..from + n).map(|s| deny_at(s, TS)).collect()
-    }
-
-    fn parked(seq: u64) -> Bytes {
-        line(approval(
-            json!({"seq": seq, "action": "created", "decision": "ask"}),
-        ))
-    }
-
-    fn wait(after: Duration, wake_on_append: bool) -> Result<(), SendError> {
-        Err(SendError::Wait {
-            after,
-            wake_on_append,
-        })
-    }
-
-    const MINUTE: Duration = Duration::from_secs(60);
-
-    #[tokio::test(start_paused = true)]
-    async fn hub_transport_holds_then_sends_urgent_at_once() {
-        let h = hub();
-        assert_eq!(h.t.max_batch(), (256, 1 << 20));
-        assert!(h.t.start_at_end());
-        // The first batch goes at once.
-        let p = h.send_ok(&denies(1, 2)).await;
-        assert_eq!((p.from, p.to), (1, 2));
-        assert_eq!(
-            p.canonical,
-            saiife_wire::events::canonical_items(&p.items).unwrap()
-        );
-        // A small batch without an approval waits out the flush interval,
-        // woken early by appends; nothing goes to the outbox meanwhile.
-        tokio::time::advance(MINUTE).await;
-        assert_eq!(h.t.send(&denies(3, 1)).await, wait(4 * MINUTE, true));
-        assert_eq!(h.o.pending(), None);
-        // An approval goes at once.
-        let p = h.send_ok(&[deny_at(3, TS), parked(4)]).await;
-        assert_eq!(p.to, 4);
-        assert_eq!(p.items.as_array().unwrap().len(), 2);
-        // So does a full batch (256 lines).
-        tokio::time::advance(MINUTE).await;
-        let p = h.send_ok(&denies(5, 256)).await;
-        assert_eq!(p.to, 260);
-        // An empty batch is held like any other, then sent (no seq gaps).
-        let allow = line(json!({"seq": 261, "decision": "allow"}));
-        tokio::time::advance(MINUTE).await;
-        assert_eq!(
-            h.t.send(std::slice::from_ref(&allow)).await,
-            wait(4 * MINUTE, true)
-        );
-        tokio::time::advance(4 * MINUTE).await;
-        let p = h.send_ok(&[allow]).await;
-        assert_eq!((p.from, p.to, p.items.clone()), (261, 261, json!([])));
-        // Lines without a seq: nothing to send, done.
-        assert_eq!(h.t.send(&[Bytes::from_static(b"junk")]).await, Ok(()));
-        assert_eq!(h.o.pending(), None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn hub_transport_no_answer_backs_off_5_10_20_40_60_min() {
-        let h = hub();
-        let lines = denies(1, 1);
-        for mins in [5, 10, 20, 40, 60, 60, 60] {
-            let start = tokio::time::Instant::now();
-            assert_eq!(h.t.send(&lines).await, wait(mins * MINUTE, false));
-            assert_eq!(start.elapsed(), ANSWER_WAIT);
-            // The link no longer sends a batch nobody waits for.
-            assert_eq!(h.o.pending(), None);
-        }
-        // Any answer resets the backoff; the resend is not held.
-        let (r, _) = h.send_answered(&lines, |_| Answer::Later(7)).await;
-        assert_eq!(r, wait(Duration::from_secs(7), false));
-        assert_eq!(h.t.send(&lines).await, wait(5 * MINUTE, false));
-        assert_eq!(h.t.send(&lines).await, wait(10 * MINUTE, false));
-        h.send_ok(&lines).await;
-        assert_eq!(h.t.send(&denies(2, 1)).await, wait(5 * MINUTE, true));
-        tokio::time::advance(5 * MINUTE).await;
-        assert_eq!(h.t.send(&denies(2, 1)).await, wait(5 * MINUTE, false));
+    #[test]
+    fn debug_of_a_batch_has_no_claim_id() {
+        let text = format!("{:?}", pending(1, 5));
+        assert!(text.contains(EPOCH), "{text}");
+        assert!(!text.contains(&owner().claim), "{text}");
     }
 
     #[test]
@@ -2279,16 +2157,16 @@ mod tests {
         }
         .is_for(&owner()));
         // Another owner's link is not served the batch: it is dropped and
-        // its transport rebuilds it.
+        // its worker is told.
         let mut rx = o.put(pending(a, 5));
         assert_eq!(o.pending_for(&owner()), Some(pending(a, 5)));
         assert_eq!(o.pending_for(&resealed), None);
         assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
         assert_eq!(o.pending(), None);
         // Another owner's ack acks nothing: the batch is dropped and its
-        // transport rebuilds it.
+        // worker is told.
         let mut rx = o.put(pending(a, 5));
-        assert!(!o.answer(a, Answer::Ok(5), &bob));
+        assert!(!o.answer(a, done(5), &bob));
         assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
         assert_eq!(o.pending(), None);
         let mut rx = o.put(pending(a, 5));
@@ -2296,49 +2174,14 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(Answer::Rebuild));
         // An answer that does not fit the batch changes nothing.
         let mut rx = o.put(pending(a, 5));
-        assert!(!o.answer(a, Answer::Ok(4), &bob));
+        assert!(!o.answer(a, done(4), &bob));
         assert!(rx.try_recv().is_err());
         // Rebuild is never an answer.
         assert!(!o.answer(a, Answer::Rebuild, &owner()));
         assert!(rx.try_recv().is_err());
         assert_eq!(o.pending(), Some(pending(a, 5)));
-        assert!(o.answer(a, Answer::Ok(5), &owner()));
-        assert_eq!(rx.try_recv(), Ok(Answer::Ok(5)));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn hub_transport_rebuilds_a_batch_of_another_owner_at_once() {
-        let h = hub();
-        let lines = denies(1, 1);
-        let bob = ActivityOwner {
-            user: "bob".into(),
-            uid: 1001,
-            ..owner()
-        };
-        // The first send's batch is built for the host's owner.
-        let send = h.t.send(&lines);
-        tokio::pin!(send);
-        let p = loop {
-            if let Some(p) = h.o.pending() {
-                break p;
-            }
-            tokio::select! {
-                biased;
-                r = &mut send => panic!("the send ended without a batch: {r:?}"),
-                _ = tokio::task::yield_now() => {}
-            }
-        };
-        assert_eq!(p.owner, Some(owner()));
-        // Another owner's link: not served, and the send ends at once
-        // (no answer wait) to be read again.
-        let start = tokio::time::Instant::now();
-        assert_eq!(h.o.pending_for(&bob), None);
-        assert_eq!(send.await, wait(Duration::ZERO, false));
-        assert_eq!(start.elapsed(), Duration::ZERO);
-        // The resend is built again (a new id) and not held.
-        let q = h.send_ok(&lines).await;
-        assert!(q.id > p.id);
-        assert_eq!((q.from, q.to, q.owner), (1, 1, Some(owner())));
+        assert!(o.answer(a, done(5), &owner()));
+        assert_eq!(rx.try_recv(), Ok(done(5)));
     }
 
     #[test]
@@ -2384,65 +2227,11 @@ mod tests {
                 line(r)
             })
             .collect();
-        let b = build_batch(&lines, "hub", NOW, Some(&since(ts + 1))).unwrap();
-        assert_eq!((b.from, b.to, b.items, b.dropped), (1, 4, json!([]), 0));
+        let b = fold(&lines, "hub", Some(&since(ts + 1)));
+        assert_eq!((b.items, b.dropped), (json!([]), 0));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn hub_transport_later_waits_after() {
-        let h = hub();
-        let lines = denies(1, 1);
-        for (after, secs) in [(90, 90), (0, 1), (1, 1), (3600, 3600), (u64::MAX, 3600)] {
-            let (r, p) = h.send_answered(&lines, |_| Answer::Later(after)).await;
-            assert_eq!(r, wait(Duration::from_secs(secs), false), "{after}");
-            assert_eq!(p.to, 1);
-            assert_eq!(h.o.pending(), None);
-        }
-        // The same batch again, not held by the flush interval.
-        let p = h.send_ok(&lines).await;
-        assert_eq!(p.to, 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn dropped_items_write_one_local_note() {
-        let h = hub();
-        let secret = "zqSECRET-/home/u/.env";
-        let bad = |seq: u64| {
-            line(json!({"seq": seq, "decision": "deny", "ts": secret,
-                "pack": "core.git", "rule": FORCE_PUSH, "rule_id": "force-push", "reason": secret}))
-        };
-        let lines = vec![deny_at(1, TS), bad(2), bad(3)];
-        // Unanswered, then resent: still one note for the batch.
-        assert_eq!(h.t.send(&lines).await, wait(5 * MINUTE, false));
-        let p = h.send_ok(&lines).await;
-        assert_eq!(p.items.as_array().unwrap().len(), 1);
-        let notes = h.host.0.lock().unwrap().clone();
-        assert_eq!(notes.len(), 1);
-        let n = &notes[0];
-        assert_eq!(n.kind.as_deref(), Some("forward"));
-        assert_eq!(n.extra["event"], "activity_dropped");
-        assert_eq!(n.extra["target"], "hub");
-        assert_eq!(n.extra["count"], 2);
-        assert_eq!(n.reason.as_deref(), Some(DROPPED_REASON));
-        let text = serde_json::to_string(n).unwrap();
-        assert!(!text.contains("zqSECRET"), "{text}");
-        // Nothing dropped: no note. The next batch with drops: its own note.
-        tokio::time::advance(HOLD).await;
-        h.send_ok(&denies(4, 1)).await;
-        assert_eq!(h.host.0.lock().unwrap().len(), 1);
-        tokio::time::advance(HOLD).await;
-        h.send_ok(&[bad(5)]).await;
-        let notes = h.host.0.lock().unwrap().clone();
-        assert_eq!(notes.len(), 2);
-        assert_eq!(notes[1].extra["count"], 1);
-        // The note is not an event of its own target.
-        assert_eq!(
-            to_activity(&notes[1], "hub", Some(&owner())),
-            Mapped::NotEvent
-        );
-    }
-
-    /// TR1-2: a batch is at most 256 lines, so its message stays under the
+    /// TR1-2: a batch is at most 256 items, so its message stays under the
     /// hub's limit even when every item is the longest valid one.
     #[test]
     fn full_batch_of_longest_items_fits_the_message_limit() {
@@ -2469,25 +2258,17 @@ mod tests {
         let longest = candidates
             .iter()
             .inspect(|c| assert_eq!(validate_item(c, NOW), Ok(()), "{c}"))
-            .max_by_key(|c| {
-                saiife_wire::events::canonical_items(&json!([c]))
-                    .unwrap()
-                    .len()
-            })
+            .max_by_key(|c| canonical_items(&json!([c])).unwrap().len())
             .unwrap();
         let items = Value::Array(vec![longest.clone(); MAX_ITEMS]);
-        let canonical = saiife_wire::events::canonical_items(&items).unwrap();
-        let text = events_text(max, max, &canonical, &[0xff; 64]).unwrap();
-        assert!(
-            text.len() <= saiife_wire::events::MAX_MSG_BYTES,
-            "{} bytes",
-            text.len()
-        );
+        let canonical = canonical_items(&items).unwrap();
+        let text = events_text(EPOCH, max, &owner().claim, &canonical, &[0xff; 64]).unwrap();
+        assert!(text.len() <= MAX_MSG_BYTES, "{} bytes", text.len());
         // The text is the contract's message, `items` byte for byte.
         let v: Value = serde_json::from_str(&text).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys.len(), 6);
-        for k in ["t", "v", "from", "to", "items", "sig"] {
+        assert_eq!(keys.len(), 7);
+        for k in ["t", "v", "claim", "epoch", "n", "items", "sig"] {
             assert!(keys.contains(&k), "{k}");
         }
         assert_eq!(v["items"], items);
