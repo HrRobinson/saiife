@@ -139,6 +139,9 @@ CLI are restricted by the hook only". See [MCP](../mcp.md).
   `/Library/Application Support/GeminiCli/settings.json` on macOS)
   may take priority over the project file. Gemini CLI's docs and code disagree
   on this. `status` does not read them.
+- Gemini CLI started in a subfolder may not load the project's hook. Its calls are
+  then not checked, and nothing warns. See
+  [threat coverage](../threats.md#not-covered-by-the-developer-setup).
 - A determined agent running as your user can get around the guard, for
   example with a script it writes and runs. See [threat coverage](../threats.md).
 - Limits of each pack are listed on its page, for example

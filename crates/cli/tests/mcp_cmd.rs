@@ -603,6 +603,48 @@ fn ask_returns_pending_text_and_structured() {
     }
 }
 
+/// A send the daemon did not finish is an error result that says it may have
+/// been sent, never `denied`: an agent that reads `denied` repeats the call.
+#[test]
+fn a_cut_off_send_is_not_denied() {
+    let says = |r: &Value| {
+        assert_eq!(r["isError"], true, "{r}");
+        let t = texts(r);
+        assert!(
+            t.contains("may have been sent") && t.contains("check the service"),
+            "{t}"
+        );
+        assert!(!t.contains("denied"), "{t}");
+    };
+    let mut w = world();
+    let mut c = w.mcp(&[]);
+    let r = c.call("erp_invoices_create", json!({"body": {"amount": 5}}));
+    let rid = r["structuredContent"]["pending"].as_u64().unwrap();
+    let id = c.send_request(
+        "tools/call",
+        json!({"name": "erp_invoices_block", "arguments": {}}),
+    );
+    assert!(wait_for(Duration::from_secs(20), || !w.m.hits().is_empty()));
+    w.d.signal("KILL");
+    assert!(w.d.wait_exit(Duration::from_secs(10)).is_some());
+    let a = c
+        .answer_within(&id, Duration::from_secs(30))
+        .expect("answered");
+    says(&a["result"]);
+
+    // The other request as a crash right after its approval leaves it.
+    let file = w.d.state_dir().join(format!("approvals/{rid}.json"));
+    let mut v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    v["state"] = json!("approved");
+    v["decided_by"] = json!(4242);
+    fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+    spawn(&mut w.d);
+    let mut c = w.mcp(&[]);
+    says(&c.call("saiife_result", json!({"request": rid})));
+    w.m.release();
+    assert_eq!(w.m.hits().len(), 1, "never sent again by itself");
+}
+
 #[test]
 fn wait_flag_polls_and_sends_progress() {
     let w = world();
@@ -1511,6 +1553,39 @@ fn gateway_allow_call_roundtrip() {
     assert_eq!(recs[0]["via"], "mcp");
     assert_eq!(recs[0]["operation"], "echo");
     assert_eq!(recs[0]["decision"], "allow");
+}
+
+/// An orderly stop ends the server of a call in flight: the answer says that
+/// the call may have been sent.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_gateway_call_cut_off_by_a_stop_may_have_been_sent() {
+    if !gateway_runnable() {
+        return;
+    }
+    let mut w = gw_world(&fake_server(&["--hang-tool", "slow"], "allow = [\"slow\"]"));
+    let mut c = w.mcp(&[]);
+    wait_tool(&mut c, "fake__slow");
+    let id = c.send_request("tools/call", json!({"name": "fake__slow", "arguments": {}}));
+    // In flight: the tool never answers.
+    assert!(
+        wait_for(Duration::from_secs(20), || {
+            w.d.stderr_text().contains("fake-mcp: got tools/call")
+        }),
+        "never sent: {}",
+        w.d.stderr_text()
+    );
+    w.d.signal("TERM");
+    let a = c
+        .answer_within(&id, Duration::from_secs(60))
+        .expect("answered");
+    assert_eq!(a["result"]["isError"], true, "{a}");
+    let t = texts(&a["result"]);
+    assert!(
+        t.contains("may have been sent") && !t.contains("denied"),
+        "{t}"
+    );
+    assert!(w.d.wait_exit(Duration::from_secs(60)).is_some());
 }
 
 #[cfg(target_os = "linux")]

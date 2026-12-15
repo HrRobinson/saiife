@@ -1032,7 +1032,7 @@ mod linux {
         {
             Ok(a) => a,
             Err(e) => {
-                let m = broker::unreachable(&d.target, &e);
+                let m = api::no_answer(d, &e);
                 *conn = None;
                 return unavailable_result(&m);
             }
@@ -1113,7 +1113,7 @@ mod linux {
             {
                 Ok(a) => a,
                 Err(e) => {
-                    let m = broker::unreachable(&d.target, &e);
+                    let m = api::poll_lost(&d.target, &e);
                     *conn = None;
                     return unavailable_result(&m);
                 }
@@ -1156,7 +1156,7 @@ mod linux {
                         None if state == "sent" => error_result(&format!(
                             "request #{id} was sent; its result is kept 24 h and is gone"
                         )),
-                        None => error_result(&format!("request #{id}: send failed")),
+                        None => error_result(&api::reason_gone(id)),
                     };
                 }
                 other => {

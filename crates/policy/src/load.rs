@@ -157,6 +157,7 @@ pub fn load_system_full(
     let text = read_policy_file(config_file, &mut files)?;
     let table = parse_table(config_file, &text)?;
     check_reserved(config_file, &table)?;
+    Fail::read(&table).map_err(|why| invalid(config_file, why))?;
     let mut cfg: SystemConfig = toml::from_str(&text).map_err(|e| PolicyError::Parse {
         path: config_file.to_path_buf(),
         detail: e.to_string(),

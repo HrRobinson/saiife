@@ -2047,6 +2047,14 @@ fn interrupted_command_approval_revokes_its_grant() {
     let recs = saiife_daemon::approval_ops::reconcile_interrupted(&w.ctx);
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].rule.as_deref(), Some("interrupted"));
+    // saiife sends nothing for a command: no talk of a service.
+    let why = recs[0].reason.as_deref().unwrap();
+    assert!(why.contains("needs a new approval"), "{why}");
+    assert!(!why.contains("sent"), "{why}");
+    let a = w.op(own_uid(), "api.result", json!({"request": id}));
+    assert_eq!(a["result"]["rule"], "interrupted", "{a}");
+    assert_eq!(a["result"]["sent"], false, "{a}");
+    assert!(!a.to_string().contains("may have been sent"), "{a}");
     assert!(w.ctx.grants.is_empty());
     assert_eq!(w.state(id), Some(State::SendFailed));
 }

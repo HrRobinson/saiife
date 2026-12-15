@@ -1101,7 +1101,11 @@ fn respond(outcome: Outcome, route: Route) -> Resp {
         ),
         Outcome::UpstreamFailed { reason } => json_resp(
             StatusCode::BAD_GATEWAY,
-            json!({"error": "upstream_failed", "reason": reason}),
+            json!({
+                "error": "upstream_failed",
+                "reason": reason,
+                "message": crate::api_ops::upstream_failed(&reason),
+            }),
         ),
         Outcome::Pending { id } => json_resp(StatusCode::ACCEPTED, json!({"pending": id})),
     }
@@ -1176,6 +1180,17 @@ async fn request_result(ctx: &Arc<Ctx>, caller: &Caller, id: u64) -> Resp {
         } => json_resp(
             StatusCode::GONE,
             json!({"state": "sent", "message": "the result is kept for 24 h and is gone"}),
+        ),
+        // Its result, which said why, is gone.
+        ResultView::Done {
+            state: State::SendFailed,
+            result: None,
+        } => json_resp(
+            StatusCode::GONE,
+            json!({
+                "state": "send_failed",
+                "message": format!("the reason is gone; {}", saiife_broker::pipeline::MAY_HAVE_BEEN_SENT),
+            }),
         ),
         ResultView::Done { state, result } => json_resp(
             StatusCode::GONE,

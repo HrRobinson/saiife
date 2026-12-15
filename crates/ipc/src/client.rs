@@ -69,6 +69,8 @@ pub struct Client {
     /// The first error that left the stream out of step, as text: every
     /// later call reports it.
     poisoned: Option<String>,
+    /// [`Client::may_have_arrived`].
+    arrived: bool,
 }
 
 fn owner_err(path: &Path, detail: impl Into<String>) -> ClientError {
@@ -464,6 +466,7 @@ impl Client {
             next_id: 1,
             hello: Map::new(),
             poisoned: None,
+            arrived: false,
         };
         let mut args = Map::new();
         args.insert("proto".into(), Value::from(PROTO));
@@ -499,6 +502,14 @@ impl Client {
         self.poisoned.is_some()
     }
 
+    /// Whether the daemon may have read the last call's request. False only
+    /// when the whole frame certainly never went out: the connection was
+    /// unusable, the request too large, or the write failed (the daemon had
+    /// already closed). A write that timed out may still finish.
+    pub fn may_have_arrived(&self) -> bool {
+        self.arrived
+    }
+
     /// `Err` naming the first error once the connection is unusable.
     fn usable(&self) -> Result<(), ClientError> {
         match &self.poisoned {
@@ -525,6 +536,7 @@ impl Client {
         args: Map<String, Value>,
         deadline: Instant,
     ) -> Result<Map<String, Value>, ClientError> {
+        self.arrived = false;
         self.usable()?;
         let r = self.exchange(op, args, deadline, true);
         if let Err(e) = &r {
@@ -670,7 +682,9 @@ impl Client {
             s: &mut self.stream,
             deadline,
         };
-        write_frame(&mut io, &req.to_value())?;
+        let wrote = write_frame(&mut io, &req.to_value()).map_err(ClientError::from);
+        self.arrived = matches!(wrote, Ok(()) | Err(ClientError::Timeout));
+        wrote?;
         after_write(io.s)?;
         let ans = read_frame_max(&mut io, MAX_ANSWER_FRAME)?;
         let id_ok = ans.get("id").and_then(Value::as_u64) == Some(id);
@@ -1307,6 +1321,45 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::time::Duration;
+
+    fn over(s: UnixStream) -> Client {
+        Client {
+            stream: Transport::Unix(s),
+            next_id: 1,
+            hello: Map::new(),
+            poisoned: None,
+            arrived: false,
+        }
+    }
+
+    /// Only a frame that certainly never went out counts as not arrived.
+    #[test]
+    fn may_have_arrived_tells_a_lost_answer_from_a_failed_write() {
+        let by = || Instant::now() + Duration::from_secs(10);
+        // The peer closed before the call, as an idle connection's does.
+        let (a, b) = UnixStream::pair().unwrap();
+        drop(b);
+        let mut c = over(a);
+        assert!(c.call_answer("api.call", Map::new(), by()).is_err());
+        assert!(!c.may_have_arrived());
+        // The peer read the request and went away without an answer.
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || read_frame(&mut b).map(|_| ()));
+        let mut c = over(a);
+        assert!(c.call_answer("api.call", Map::new(), by()).is_err());
+        t.join().unwrap().unwrap();
+        assert!(c.may_have_arrived());
+        // The next call on it is refused here: nothing went out.
+        assert!(c.call_answer("api.call", Map::new(), by()).is_err());
+        assert!(!c.may_have_arrived());
+        // Too large to be a request.
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut c = over(a);
+        let mut args = Map::new();
+        args.insert("x".into(), "x".repeat(2 * 1_048_576).into());
+        assert!(c.call_answer("api.call", args, by()).is_err());
+        assert!(!c.may_have_arrived());
+    }
 
     fn me() -> u32 {
         rustix::process::getuid().as_raw()

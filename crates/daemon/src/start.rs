@@ -1340,7 +1340,7 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
         Err(_) => Vec::new(),
     };
     let mut more = start_notes(&ctx, notes, &expired_at_start);
-    // Requests approved but not sent when the daemon stopped become
+    // Requests approved, and not known to be sent, when the daemon stopped become
     // `send_failed` (`interrupted`); none is sent again by itself.
     more.extend(crate::approval_ops::reconcile_interrupted(&ctx));
     more.extend(crate::box_ops::change_records(&ctx, &box_recovered));

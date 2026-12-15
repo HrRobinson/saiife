@@ -370,6 +370,22 @@ pub fn parse_since(s: &str) -> Result<Duration, String> {
         .ok_or_else(err)
 }
 
+/// The record of an approved send that did not finish and may have gone out
+/// all the same: cut off by a stop, or failed at the upstream. It was not
+/// blocked. A command's approval sends nothing.
+pub(crate) fn unconfirmed_send(r: &Record) -> bool {
+    let extra = |k: &str| r.extra.get(k).and_then(serde_json::Value::as_str);
+    let failed = r
+        .reason
+        .as_deref()
+        .and_then(|w| w.strip_prefix("upstream failed: "));
+    r.kind() == "approval"
+        && extra("action") == Some("send_failed")
+        && extra("type") != Some("command")
+        && (r.rule.as_deref() == Some("interrupted")
+            || failed.is_some_and(saiife_broker::pipeline::failed_send_may_have_arrived))
+}
+
 pub fn render_table(records: &[&Record]) -> String {
     let row = |time: &str, agent: &str, decision: &str, pack: &str, input: &str| {
         format!("{time:<19}  {agent:<7}  {decision:<15}  {pack:<16}  {input}\n")
@@ -377,7 +393,9 @@ pub fn render_table(records: &[&Record]) -> String {
     let mut out = row("TIME", "AGENT", "DECISION", "PACK", "INPUT");
     let (mut blocked, mut fail_open) = (0, 0);
     for r in records {
+        let unconfirmed = unconfirmed_send(r);
         let label = match r.decision {
+            _ if unconfirmed => "UNCONFIRMED",
             DecisionKind::Allow => "allowed",
             DecisionKind::Deny => {
                 blocked += 1;
@@ -399,7 +417,9 @@ pub fn render_table(records: &[&Record]) -> String {
             DecisionKind::Unknown => "OTHER",
         };
         let time = sanitize(r.ts.get(..19).unwrap_or(&r.ts)).replace('T', " ");
-        let input = if r.input.is_empty() {
+        let input = if unconfirmed {
+            one_line(&format!("(may have been sent) {}", r.input))
+        } else if r.input.is_empty() {
             one_line(&format!("({})", r.reason.as_deref().unwrap_or("no input")))
         } else {
             one_line(&r.input)
@@ -814,6 +834,42 @@ mod tests {
             "0.1.0",
             datetime!(2026-10-13 08:14:02.381 UTC),
         )
+    }
+
+    /// A send cut off by a stop was not blocked: it may have gone out.
+    #[test]
+    fn a_cut_off_send_is_not_listed_as_blocked() {
+        let failed = |rule: &str, ty: &str| {
+            let mut r = rec("erp invoices.create", DecisionKind::Deny, None);
+            r.kind = Some("approval".into());
+            r.rule = Some(rule.into());
+            r.extra.insert("action".into(), "send_failed".into());
+            r.extra.insert("type".into(), ty.into());
+            r
+        };
+        let upstream = |why: &str| {
+            let mut r = failed("x", "connector");
+            r.rule = None;
+            r.reason = Some(format!("upstream failed: {why}"));
+            r
+        };
+        for r in [
+            failed("interrupted", "connector"),
+            upstream("upstream timeout"),
+            upstream("mcp server exited"),
+        ] {
+            let t = render_table(&[&r]);
+            assert!(t.contains("UNCONFIRMED") && t.contains("0 blocked"), "{t}");
+            assert!(t.contains("may have been sent"), "{t}");
+        }
+        for r in [
+            upstream("upstream: connect erp.test:443: refused"),
+            failed("interrupted", "command"),
+            failed("policy_changed", "connector"),
+        ] {
+            let t = render_table(&[&r]);
+            assert!(t.contains("BLOCKED") && t.contains("1 blocked"), "{t}");
+        }
     }
 
     #[test]

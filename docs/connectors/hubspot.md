@@ -90,7 +90,7 @@ allow = ["contacts:read", "companies:read", "deals:read"]
 ask   = ["contacts:write", "deals:write"]
 ```
 
-Until plan 11 lands, `ask` answers deny with `rule = "approval_not_available"`.
+An `ask` waits for an [approval](../approvals.md) before it is sent.
 Both policies are exercised by `crates/broker/tests/hubspot.rs`.
 
 To keep personal data away from the agent, redact fields in the response:

@@ -584,12 +584,76 @@ fn expired_after_timeout() {
     assert!(w.m.hits().is_empty());
 }
 
-/// A request left `approved` by a stop between the approval and the send
-/// is not sent at the next start: `send_failed`, `rule = interrupted`.
+/// What every answer about a send that was cut off says, and what it never
+/// says.
+fn assert_may_have_been_sent(text: &str) {
+    assert!(
+        text.contains("may have been sent") && text.contains("check the service"),
+        "{text}"
+    );
+    assert!(!text.contains("denied"), "{text}");
+}
+
+/// The daemon is killed while the upstream holds the request: the caller
+/// hears that it may have been sent, not only that saiife is gone.
+#[test]
+fn a_call_cut_off_by_a_crash_may_have_been_sent() {
+    let mut w = world();
+    let child = api_cmd(&w, &["erp", "invoices.block", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(Duration::from_secs(10), || !w.m.hits().is_empty()));
+    signal(&w.d, rustix::process::Signal::KILL);
+    assert!(w.d.wait_exit(Duration::from_secs(10)).is_some());
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(5), "{}", stderr(&o));
+    assert_may_have_been_sent(&stderr(&o));
+    assert!(o.stdout.is_empty(), "{}", stdout(&o));
+    assert_eq!(w.m.hits().len(), 1, "never sent again by itself");
+
+    // With no daemon to ask, nothing left the machine: no such claim.
+    let o = api(&w, &["erp", "invoices.list"]);
+    assert_eq!(o.status.code(), Some(5), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("may have been sent"), "{}", stderr(&o));
+    w.m.release();
+}
+
+/// The daemon goes away while `--wait` polls: the request may have been
+/// approved, and its send begun, since the last answer.
+#[test]
+fn a_wait_cut_off_by_a_crash_may_have_been_sent() {
+    let mut w = world();
+    let body = w.d.path().join("body.json");
+    fs::write(&body, br#"{"amount": 5}"#).unwrap();
+    let at = format!("@{}", body.display());
+    let args = ["erp", "invoices.create", "--body", &at, "--wait", "60s"];
+    let child = api_cmd(&w, &args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let file = w.d.state_dir().join("approvals/1.json");
+    assert!(wait_for(Duration::from_secs(10), || file.exists()));
+    // Let the first polls be answered: the client then holds the connection.
+    std::thread::sleep(Duration::from_secs(1));
+    signal(&w.d, rustix::process::Signal::KILL);
+    assert!(w.d.wait_exit(Duration::from_secs(10)).is_some());
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(5), "{}", stderr(&o));
+    assert_may_have_been_sent(&stderr(&o));
+}
+
+/// A request left `approved` by a stop between the approval and the end of
+/// the send is not sent at the next start: `send_failed`, `rule =
+/// interrupted`. Nothing tells whether it went out, so no answer says
+/// `denied`.
 #[test]
 fn approved_but_unsent_at_start_is_interrupted() {
     let mut w = world();
     let id = ask(&w);
+    let id_text = id.to_string();
     signal(&w.d, rustix::process::Signal::TERM);
     assert!(w.d.wait_exit(Duration::from_secs(10)).is_some());
     // What a crash right after the approval leaves behind.
@@ -611,9 +675,39 @@ fn approved_but_unsent_at_start_is_interrupted() {
     assert_eq!(failed.len(), 1, "{}", w.d.stderr_text());
     assert_eq!(failed[0]["rule"], "interrupted");
     assert_eq!(failed[0]["by_uid"], 4242);
-    let o = api(&w, &["result", &id.to_string()]);
-    assert_eq!(denied_rule(&o), "interrupted");
+    assert_may_have_been_sent(failed[0]["reason"].as_str().unwrap());
+    for args in [
+        vec!["result", id_text.as_str()],
+        vec!["result", id_text.as_str(), "--json"],
+        vec!["result", id_text.as_str(), "--wait", "5s"],
+    ] {
+        let o = api(&w, &args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {}", stderr(&o));
+        assert_may_have_been_sent(&stderr(&o));
+        assert!(o.stdout.is_empty(), "{}", stdout(&o));
+    }
+    let get =
+        format!("GET /v1/requests/{id} HTTP/1.1\r\nHost: saiife\r\nConnection: close\r\n\r\n");
+    let out = gateway(&w.d, &get);
+    assert!(out.starts_with("HTTP/1.1 410"), "{out}");
+    assert!(out.contains(r#""rule":"interrupted""#), "{out}");
+    assert_may_have_been_sent(&out);
     assert!(w.m.hits().is_empty());
+
+    // Once the kept result is gone, nothing says why it failed: still no
+    // `denied`, and still a warning before a repeat.
+    signal(&w.d, rustix::process::Signal::TERM);
+    assert!(w.d.wait_exit(Duration::from_secs(10)).is_some());
+    let mut v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    v["result_ref"] = Value::Null;
+    fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+    spawn(&mut w.d);
+    let o = api(&w, &["result", &id_text]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert_may_have_been_sent(&stderr(&o));
+    let out = gateway(&w.d, &get);
+    assert!(out.starts_with("HTTP/1.1 410"), "{out}");
+    assert_may_have_been_sent(&out);
 }
 
 #[test]
@@ -1153,6 +1247,8 @@ fn ca_dir_not_owned_by_root_refused() {
     let o = api(&w, &["erp", "invoices.list"]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert!(stderr(&o).contains("upstream failed"), "{}", stderr(&o));
+    // The TLS handshake failed: provably not sent.
+    assert!(!stderr(&o).contains("may have been sent"), "{}", stderr(&o));
 }
 
 #[test]

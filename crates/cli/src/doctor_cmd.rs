@@ -60,7 +60,7 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
     // Read once: on Linux it may start the key helper (seconds when it is slow).
     let support = crate::touch_cmd::support();
     let key_usable = crate::next_step::key_usable(&support);
-    let report = doctor::run(
+    let mut report = doctor::run(
         &layout,
         host.as_ref(),
         &dir,
@@ -75,6 +75,19 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
         saiife_policy::installed::read_installed(&layout.at(saiife_system::layout::INSTALLED)),
         Ok(None)
     );
+    // In locked mode `config.valid` fails on it. In developer mode the project
+    // hook still reads the key, and no other check looks at the file.
+    if !locked {
+        let config = layout.at(saiife_system::layout::CONFIG);
+        if let Some(why) = crate::system_view::bad_fail(&config) {
+            report.checks.push(doctor::Check::new(
+                "config.guard-fail",
+                doctor::Status::Warn,
+                "system config",
+                why,
+            ));
+        }
+    }
     let guarded = std::env::current_dir()
         .map(|d| crate::next_step::guarded(&d))
         .unwrap_or(false);

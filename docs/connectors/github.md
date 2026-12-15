@@ -79,9 +79,7 @@ allow = ["repos:read", "issues:read", "pulls:read"]
 ask   = ["issues:write", "pulls:write"]
 ```
 
-Until plan 11 (approvals) an `ask` is answered as a deny with
-`rule = "approval_not_available"`, so this policy behaves like the read-only
-one today and starts asking when approvals ship.
+An `ask` waits for an [approval](../approvals.md) before it is sent.
 
 To open writes on one organization only:
 
