@@ -540,6 +540,48 @@ fn developer_fail_closed_opt_in() {
     assert_eq!(common::code(&o), 2, "{}", common::stderr(&o));
 }
 
+/// A typo in `[guard] fail` must not fail open: it counts as closed, and
+/// stderr says so. The warning never reaches stdout, where the agent reads
+/// the JSON answer.
+#[test]
+fn developer_unknown_fail_value_is_closed_with_a_warning() {
+    let bad = fixture("malformed/not-json.txt");
+    for value in ["\"Closed\"", "\"close\"", "true"] {
+        let etc = Etc::new();
+        etc.write_config(&format!("version = 2\n[guard]\nfail = {value}\n"));
+        let audit = tempfile::tempdir().unwrap();
+        let o = dev_check(&etc, audit.path(), "claude", true, &bad);
+        let err = common::stderr(&o);
+        assert_eq!(common::code(&o), 2, "{value}: {err}");
+        assert!(err.contains("BLOCKED (fail closed)"), "{value}: {err}");
+        assert_eq!(err.matches("[guard] fail").count(), 1, "{value}: {err}");
+        assert!(
+            err.contains("\"open\"") && err.contains("\"closed\""),
+            "{value}: {err}"
+        );
+        assert!(o.stdout.is_empty(), "{value}");
+
+        // Without --hook-exit stdout is the JSON deny and nothing else.
+        let o = dev_check(&etc, audit.path(), "claude", false, &bad);
+        assert_eq!(common::code(&o), 0, "{value}: {}", common::stderr(&o));
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(common::stderr(&o).contains("[guard] fail"), "{value}");
+        assert!(guard_records(audit.path())
+            .iter()
+            .all(|r| r.decision == DecisionKind::ErrorDenied));
+
+        // A judged call is unchanged: allowed, with nothing on stdout.
+        let home = common::FixtureHome::new();
+        let ok = home.real(&fixture("claude/bash-allow.json"));
+        for hook_exit in [true, false] {
+            let o = dev_check(&etc, audit.path(), "claude", hook_exit, &ok);
+            assert_eq!(common::code(&o), 0, "{value}: {}", common::stderr(&o));
+            assert!(o.stdout.is_empty(), "{value}: {}", common::stdout(&o));
+        }
+    }
+}
+
 #[test]
 fn developer_bad_args_fail_closed_when_opted_in() {
     let etc = Etc::new();

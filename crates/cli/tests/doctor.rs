@@ -78,6 +78,67 @@ fn doctor_not_installed_exits_0() {
     ));
 }
 
+/// The layout's `config.toml` on this OS.
+fn write_system_config(root: &Path, text: &str) {
+    let p = saiife_system::Layout::under(root).at(saiife_system::layout::CONFIG);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+/// Developer mode reads `[guard] fail` too, so `doctor` and `status` name a
+/// value that is neither `"open"` nor `"closed"`.
+#[test]
+fn unknown_fail_value_is_named_by_doctor_and_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_system_config(tmp.path(), "version = 2\n[guard]\nfail = \"Closed\"\n");
+    let out = doctor(tmp.path(), &["--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["exit"], 1, "{v:#}");
+    let c = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "config.guard-fail")
+        .unwrap_or_else(|| panic!("{v:#}"));
+    assert_eq!(c["status"], "warn");
+    let status = || {
+        let out = common::Env::new(&["claude"]).saiife(&[
+            "status",
+            "--root",
+            tmp.path().to_str().unwrap(),
+        ]);
+        common::stdout(&out)
+    };
+    for text in [c["detail"].as_str().unwrap().to_string(), status()] {
+        assert!(
+            text.contains("[guard] fail = \"Closed\"")
+                && text.contains("\"open\"")
+                && text.contains("\"closed\""),
+            "{text}"
+        );
+    }
+
+    // A project with nothing else wrong does not pass with it either.
+    let env = common::Env::new(&["claude"]);
+    assert_eq!(common::code(&env.saiife(&["init"])), 0);
+    let guarded = || env.saiife(&["status", "--root", tmp.path().to_str().unwrap()]);
+    let out = guarded();
+    assert_eq!(common::code(&out), 1, "{}", common::stdout(&out));
+    assert!(!common::stdout(&out).contains("All checks passed"));
+
+    // The exact values say nothing.
+    for value in ["open", "closed"] {
+        write_system_config(
+            tmp.path(),
+            &format!("version = 2\n[guard]\nfail = \"{value}\"\n"),
+        );
+        assert_eq!(doctor(tmp.path(), &[]).status.code(), Some(0), "{value}");
+        assert!(!status().contains("[guard] fail"), "{value}");
+        assert_eq!(common::code(&guarded()), 0, "{value}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn doctor_sees_running_daemon() {

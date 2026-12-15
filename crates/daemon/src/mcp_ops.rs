@@ -993,11 +993,20 @@ pub(crate) async fn execute(
     }
     rec.extra.insert("peer".into(), caller.record());
     if let Err(e) = ctx.writer.append(rec).await {
-        return Err(Refused::Unrecorded(format!(
-            "the connector record could not be written: {e}"
+        return Err(Refused::Unrecorded(api_ops::unrecorded(
+            &e,
+            may_have_arrived(&outcome),
         )));
     }
     Ok(outcome)
+}
+
+/// Whether the call of `outcome` may have reached the server.
+pub(crate) fn may_have_arrived(outcome: &McpOutcome) -> bool {
+    matches!(
+        outcome,
+        McpOutcome::Done { .. } | McpOutcome::UpstreamFailed { .. }
+    )
 }
 
 /// The answer of an outcome, in `api.call`'s shapes: `{status: null,

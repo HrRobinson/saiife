@@ -1,7 +1,10 @@
 //! `saiife api`: connector calls through the locked-mode daemon or the
 //! personal broker (spec §6.7.2), on Linux, macOS and Windows. The upstream data goes to stdout, a one-line summary to stderr.
 //! Exit codes: 0 done, 1 upstream status >= 400 or an upstream failure, 2
-//! denied, 3 pending approval, 4 limit reached, 5 saiife unavailable.
+//! denied, 3 pending approval, 4 limit reached, 5 saiife unavailable. A send
+//! that was cut off is never `denied`: 1 when the daemon or broker says so
+//! (`interrupted`), 5 when it went away during the call; both lines say
+//! [`linux::MAY_HAVE_BEEN_SENT`]. Nothing is sent again by itself.
 //! `--wait` polls `api.result` every 2 s (at most 1 h, decision 3);
 //! `saiife api result <id>` fetches a result later.
 //!
@@ -61,7 +64,7 @@ pub(crate) mod linux {
     use crate::collection;
     use base64::Engine as _;
     use saiife_agents::config::{find_project_root, read_config_bytes};
-    use saiife_ipc::client::Client;
+    use saiife_ipc::client::{Client, ClientError};
     use saiife_policy::{
         load_system, merge_project, parse_duration, parse_project, Mode, SystemConfig,
     };
@@ -77,6 +80,31 @@ pub(crate) mod linux {
     }
     /// A request frame is at most 1 MiB; base64 grows by 4/3.
     pub(crate) const MAX_BODY: usize = 700 * 1024;
+
+    /// What every answer says when saiife cannot tell whether a request left
+    /// the machine.
+    pub(crate) use saiife_broker::pipeline::MAY_HAVE_BEEN_SENT;
+
+    /// An `api.call` or `mcp.call` that got no answer: the daemon or broker
+    /// may have sent the request before it went away, unless it never read it.
+    pub(crate) fn no_answer(d: &Daemon, e: &ClientError) -> String {
+        if d.client.may_have_arrived() {
+            poll_lost(&d.target, e)
+        } else {
+            broker::unreachable(&d.target, e)
+        }
+    }
+
+    /// An `api.result` that got no answer: the request it asks for may have
+    /// been approved, and its send begun, since the last one.
+    pub(crate) fn poll_lost(t: &Target, e: &ClientError) -> String {
+        format!("{}; {MAY_HAVE_BEEN_SENT}", broker::unreachable(t, e))
+    }
+
+    /// Request `id` failed to send and its result, which said why, is gone.
+    pub(crate) fn reason_gone(id: u64) -> String {
+        format!("request #{id}: the send failed and the reason is gone; {MAY_HAVE_BEEN_SENT}")
+    }
 
     /// Why the command stops, with its exit code.
     pub(crate) struct Stop(pub(crate) u8, pub(crate) String);
@@ -305,7 +333,7 @@ pub(crate) mod linux {
         let mut ans = d
             .client
             .call_answer("api.call", args, Instant::now() + timeout)
-            .map_err(|e| unavailable(broker::unreachable(&d.target, &e)))?;
+            .map_err(|e| unavailable(no_answer(d, &e)))?;
         let ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         if ans.get("ok") != Some(&Value::Bool(true)) {
             return Err(refusal(&ans));
@@ -516,7 +544,7 @@ pub(crate) mod linux {
             let ans = d
                 .client
                 .call_answer("api.result", args, Instant::now() + Duration::from_secs(10))
-                .map_err(|e| unavailable(broker::unreachable(&d.target, &e)))?;
+                .map_err(|e| unavailable(poll_lost(&d.target, &e)))?;
             if ans.get("ok") != Some(&Value::Bool(true)) {
                 return Err(refusal(&ans));
             }
@@ -542,7 +570,7 @@ pub(crate) mod linux {
                             1,
                             format!("request #{id} was sent; its result is kept 24 h and is gone"),
                         )),
-                        None => Err(refused(format!("request #{id}: send failed"))),
+                        None => Err(Stop(1, reason_gone(id))),
                     };
                 }
                 other => {
@@ -633,6 +661,16 @@ pub(crate) mod linux {
     /// An `ok: false` answer as its exit code and message.
     pub(crate) fn refusal(ans: &Map<String, Value>) -> Stop {
         let s = |k: &str| ans.get(k).and_then(Value::as_str).unwrap_or_default();
+        // A stop cut the send off. `sent: false` (a command's approval) is
+        // the only proof that nothing went out.
+        if s("rule") == "interrupted" && ans.get("sent") != Some(&Value::Bool(false)) {
+            return Stop(
+                1,
+                format!(
+                    "interrupted: saiife stopped before the send finished; {MAY_HAVE_BEEN_SENT}"
+                ),
+            );
+        }
         match s("error") {
             "denied" if !s("reason").is_empty() => Stop(
                 2,
@@ -651,7 +689,16 @@ pub(crate) mod linux {
                     s("rule")
                 };
                 let why = if why.is_empty() { s("message") } else { why };
-                Stop(1, format!("upstream failed ({why})"))
+                let sent = s("rule").is_empty()
+                    && saiife_broker::pipeline::failed_send_may_have_arrived(why);
+                Stop(
+                    1,
+                    if sent {
+                        format!("upstream failed ({why}); {MAY_HAVE_BEEN_SENT}")
+                    } else {
+                        format!("upstream failed ({why})")
+                    },
+                )
             }
             "bad_request" | "forbidden" => Stop(2, s("message").to_string()),
             // Sent, but the result was too large to keep for later.

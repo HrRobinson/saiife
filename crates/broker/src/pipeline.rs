@@ -596,6 +596,22 @@ fn stopped_after_wait(env: &dyn Env, snap: &PolicySnapshot) -> Option<&'static s
     }
 }
 
+/// What an answer or record says when nothing tells whether a request reached
+/// the service.
+pub const MAY_HAVE_BEEN_SENT: &str =
+    "the request may have been sent: check the service before you repeat it";
+
+/// Whether an [`Outcome::UpstreamFailed`] with this reason may have reached
+/// the service: any failure but one from before the first byte of the request
+/// (the name, the connection or its TLS handshake).
+pub fn failed_send_may_have_arrived(reason: &str) -> bool {
+    !crate::upstream::UNSENT.iter().any(|p| {
+        reason
+            .strip_prefix("upstream: ")
+            .is_some_and(|r| r.starts_with(p))
+    })
+}
+
 /// The fixed explanation a deny rule carries, if any.
 pub fn deny_reason(rule: &str) -> Option<&'static str> {
     match rule {
@@ -1813,5 +1829,33 @@ mod tests {
         let d = format!("{c:?}");
         assert!(!d.contains("secret-"), "{d}");
         assert!(d.contains("body_len"), "{d}");
+    }
+}
+
+#[cfg(test)]
+mod failed_send_tests {
+    use super::failed_send_may_have_arrived as may;
+
+    #[test]
+    fn only_a_failure_before_the_request_is_unsent() {
+        for r in [
+            "upstream: resolve erp.test: not found",
+            "upstream: connect erp.test:443: refused",
+            "upstream: TLS erp.test: UnknownIssuer",
+            "upstream: request: only https is sent",
+            "upstream: no request was built",
+        ] {
+            assert!(!may(r), "{r}");
+        }
+        for r in [
+            "upstream timeout",
+            "upstream: HTTP: connection closed before message completed",
+            "compressed response refused",
+            "mcp server exited",
+            "mcp server did not answer in time",
+            "anything new",
+        ] {
+            assert!(may(r), "{r}");
+        }
     }
 }

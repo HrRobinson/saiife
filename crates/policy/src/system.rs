@@ -914,6 +914,44 @@ pub enum Fail {
     Closed,
 }
 
+impl Fail {
+    /// `[guard] fail` of a parsed `config.toml`, for every reader of the key:
+    /// `Ok(None)` when absent, `Err` for anything but exactly `"open"` or
+    /// `"closed"`, naming the key and both values. A reader never takes an
+    /// `Err` for open: the loader refuses the config (locked mode then denies
+    /// every call), and the developer hook fails closed.
+    pub fn read(config: &toml::Table) -> Result<Option<Fail>, String> {
+        const USE: &str = "use \"closed\" or \"open\"";
+        let value = match config.get("guard") {
+            None => return Ok(None),
+            Some(toml::Value::Table(g)) => match g.get("fail") {
+                None => return Ok(None),
+                Some(v) => v,
+            },
+            Some(other) => {
+                return Err(format!(
+                    "[guard] fail cannot be read: guard is {}, not one [guard] table; {USE}",
+                    other.type_str()
+                ))
+            }
+        };
+        match value.as_str() {
+            Some("open") => Ok(Some(Fail::Open)),
+            Some("closed") => Ok(Some(Fail::Closed)),
+            Some(s) => {
+                let shown: String = s.chars().take(40).collect();
+                Err(format!(
+                    "[guard] fail = {shown:?} is not a known value: {USE}"
+                ))
+            }
+            None => Err(format!(
+                "[guard] fail is of type {}, not a known value: {USE}",
+                value.type_str()
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Fsync {

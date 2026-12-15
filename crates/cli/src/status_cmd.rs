@@ -93,8 +93,17 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
         .map(Layout::under)
         .unwrap_or_else(Layout::system);
     let locked = locked_block(&layout, builtin);
+    let mut bad_fail = false;
     if locked.is_none() {
         personal_broker_line();
+        // Locked mode refuses such a config above; the project hook reads it
+        // in developer mode too.
+        // Locked mode refuses such a config above; the project hook reads it
+        // in developer mode too.
+        if let Some(why) = crate::system_view::bad_fail(&layout.at(CONFIG)) {
+            bad_fail = true;
+            outln!("  WARNING: {}", sanitize(&why));
+        }
     }
     let locked_failed = locked.as_ref().is_some_and(|l| l.failed);
     // Agents with a managed hook need no project hook (spec §7 `init`).
@@ -361,6 +370,12 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
             "\nsaiife v1 catches mistakes and makes a switched-off guard visible; it cannot stop a \
              determined agent running as your user."
         );
+    }
+    if bad_fail {
+        problems.push(Problem {
+            what: "the system config warning above.".into(),
+            fix: String::new(),
+        });
     }
     if locked_failed {
         problems.push(Problem {

@@ -357,6 +357,30 @@ answers allow, so Claude Code's own permission prompts still apply.
 - saiife runs as your own user. Anything you can do, the agent can do, so a
   determined agent can get around it.
 
+### Blocking when saiife cannot judge
+
+An administrator can make developer mode fail closed, for every user of the
+machine, in `/etc/saiife/config.toml` (on Windows
+`C:\ProgramData\saiife\etc\config.toml`):
+
+```toml
+version = 2
+
+[guard]
+fail = "closed"     # or "open", the default
+```
+
+A call that saiife cannot judge is then blocked. Any other value, for example
+`"Closed"`, counts as `"closed"`, and the hook, `saiife status` and `saiife
+doctor` warn about it. Locked mode always fails closed, and refuses a config
+with such a value: every call is then denied until it is fixed.
+
+This does not help when saiife does not run at all: it is missing, or the
+agent's hook timeout ends it. A `config.toml` that is not valid TOML is ignored,
+so the default applies. On Linux and macOS so is one that the hook cannot read:
+your user may not read it, it is a symlink, or it is over 1 MiB. In developer
+mode only the hook warns about these, on stderr.
+
 ## Not covered by the developer setup
 
 - **A determined agent running as your user.** It can write and run a script
@@ -370,6 +394,15 @@ answers allow, so Claude Code's own permission prompts still apply.
   agent page lists which tools are judged:
   [Claude Code](agents/claude-code.md), [Codex](agents/codex.md),
   [Gemini CLI](agents/gemini.md).
+- **Tool names saiife does not know.** Most never reach saiife: the hook that
+  `saiife init` writes asks only about the tools on the agent page. When one
+  does, the call is allowed without a message, also with `fail = "closed"` and
+  in locked mode; only the audit log shows it.
+- **A program started in a subfolder.** `saiife init` writes the hook in the
+  project folder. An agent, or a program built on one, that starts in a
+  subfolder may not load that hook. Its calls are then not checked, and nothing
+  warns. Seen with the Claude Agent SDK for Python. Start it in the project
+  folder, or run `saiife init` in the folder where it starts.
 - **Other agents.** Only Claude Code, Codex and Gemini CLI are supported.
   Codex and Gemini CLI support is not yet verified on a live install; see the
   "Not yet verified live" section on each agent page.
@@ -405,6 +438,12 @@ expansion. A long generated script or brace line can reach those limits too.
 ## Limits of the guard as a whole
 
 These apply to every pack:
+
+- Where locked mode's managed hook replaces an agent's project hook (today Claude
+  Code on Linux), a plain `saiife check --agent claude` judges nothing: it allows
+  at once, without a message or a record, because the managed hook judges the
+  agent's calls. Do not use its answer as a verdict in a script or a program of
+  your own on such a machine.
 
 - When a command line names `IFS` (the shell setting for how text is split
   into words), saiife cannot be sure how values from `$(...)` split. It allows

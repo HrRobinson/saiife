@@ -15,6 +15,7 @@ use saiife_broker::pipeline::{
     self, ApprovalFuture, Call, CredFuture, Env, OpRef, Outcome, PendingCall, PolicySnapshot,
     Trace, Via,
 };
+use saiife_broker::pipeline::{failed_send_may_have_arrived, MAY_HAVE_BEEN_SENT};
 use saiife_broker::request::AuthMaterial;
 use saiife_ipc::frame::MAX_ANSWER_FRAME;
 use saiife_ipc::msg::{err, err_with, ok, ErrorCode, Request, OP_API_LIST, OP_API_RESULT};
@@ -760,11 +761,42 @@ pub(crate) async fn execute_in(
         // A request that was sent is already counted by the limiter, but a
         // rebuild at the next start will not see it (it has no record). The
         // answer is withheld; the limits are briefly looser after a restart.
-        return Err(Refused::Unrecorded(format!(
-            "the connector record could not be written: {e}"
+        return Err(Refused::Unrecorded(unrecorded(
+            &e,
+            may_have_arrived(&outcome),
         )));
     }
     Ok((outcome, warning))
+}
+
+/// Whether the request of `outcome` may have reached the service.
+pub(crate) fn may_have_arrived(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::Done { .. } => true,
+        Outcome::UpstreamFailed { reason } => failed_send_may_have_arrived(reason),
+        o => o.is_post_send_deny(),
+    }
+}
+
+/// The message of an answer withheld because its record could not be written.
+pub(crate) fn unrecorded(e: &impl std::fmt::Display, arrived: bool) -> String {
+    let m = format!("the connector record could not be written: {e}");
+    if arrived {
+        format!("{m}; {MAY_HAVE_BEEN_SENT}")
+    } else {
+        m
+    }
+}
+
+/// An upstream failure as a line, with the warning when the request may have
+/// reached the service all the same.
+pub(crate) fn upstream_failed(reason: &str) -> String {
+    let m = format!("upstream failed: {reason}");
+    if failed_send_may_have_arrived(reason) {
+        format!("{m}; {MAY_HAVE_BEEN_SENT}")
+    } else {
+        m
+    }
 }
 
 pub(crate) fn answer(id: u64, outcome: Outcome) -> Value {
@@ -846,7 +878,7 @@ pub(crate) fn answer(id: u64, outcome: Outcome) -> Value {
         Outcome::UpstreamFailed { reason } => err_with(
             id,
             ErrorCode::UpstreamFailed,
-            &format!("upstream failed: {reason}"),
+            &upstream_failed(&reason),
             one("reason", reason.into()),
         ),
         // Exit 3: the request waits for approval.

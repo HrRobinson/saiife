@@ -124,6 +124,9 @@ restricted by the hook only". See [MCP](../mcp.md).
 - `status` does not check company-managed Codex settings
   (`allow_managed_hooks_only` in `requirements.toml`), which can switch
   project hooks off.
+- Codex started in a subfolder may not load the project's hook. Its calls are
+  then not checked, and nothing warns. See
+  [threat coverage](../threats.md#not-covered-by-the-developer-setup).
 - A determined agent running as your user can get around the guard, for
   example with a script it writes and runs. See [threat coverage](../threats.md).
 - Limits of each pack are listed on its page, for example

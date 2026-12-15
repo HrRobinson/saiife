@@ -89,6 +89,18 @@ pub struct Upstream {
     allow_http: bool,
 }
 
+/// How an [`up`] message starts when it failed before a byte of the request
+/// went out. After the TLS handshake every failure is `HTTP`. (A redirect's
+/// later hop can fail this way too, but only a GET or HEAD follows one.)
+pub(crate) const UNSENT: &[&str] = &[
+    "no request was built",
+    "request: ",
+    "resolve ",
+    "resolve: ",
+    "connect ",
+    "TLS ",
+];
+
 fn up(what: &str, e: impl std::fmt::Display) -> BrokerError {
     BrokerError::Upstream(format!("{what}: {e}"))
 }

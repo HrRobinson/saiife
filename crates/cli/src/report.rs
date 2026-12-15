@@ -100,8 +100,9 @@ pub struct ApprovalRow {
     pub decider: String,
     pub decision: String,
     pub time_to_decision: String,
-    /// What happened after the decision: `sent`, `send_failed`,
-    /// `grant_used`; empty when nothing followed.
+    /// What happened after the decision: `sent`, `send_failed` (which says
+    /// when it may have gone out), `grant_used`; empty when nothing
+    /// followed.
     pub outcome: String,
     pub kind: String,
     pub summary: String,
@@ -476,7 +477,11 @@ fn approval_rows(sorted_asc: &[&Record]) -> Vec<ApprovalRow> {
                 };
             }
         } else if matches!(action, "sent" | "send_failed" | "grant_used") {
-            acc.row.outcome = action.to_string();
+            acc.row.outcome = if crate::audit_cmd::unconfirmed_send(r) {
+                format!("{action} (may have been sent)")
+            } else {
+                action.to_string()
+            };
         }
     }
     let mut out: Vec<ApprovalRow> = order
@@ -1462,6 +1467,25 @@ mod tests {
             r.extra.insert("by_uid".into(), b.into());
         }
         r
+    }
+
+    /// The outcome of a send cut off by a stop says what is not known.
+    #[test]
+    fn a_cut_off_send_is_told_apart() {
+        let at = datetime!(2026-10-20 10:00:00 UTC);
+        let outcome = |rule: &str, ty: &str| {
+            let mut r = appr(1, "send_failed", at, None);
+            r.rule = Some(rule.into());
+            r.extra.insert("type".into(), ty.into());
+            let rows = build(&[&r], &[], vec![], None, at).approvals;
+            rows[0].outcome.clone()
+        };
+        assert_eq!(
+            outcome("interrupted", "connector"),
+            "send_failed (may have been sent)"
+        );
+        assert_eq!(outcome("interrupted", "command"), "send_failed");
+        assert_eq!(outcome("policy_changed", "connector"), "send_failed");
     }
 
     #[test]

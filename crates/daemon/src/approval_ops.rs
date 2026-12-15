@@ -13,6 +13,7 @@
 //! first and never inside the vault's lock. `may_decide` (directory
 //! lookups, up to 120 s of re-authentication) runs there too.
 
+use crate::api_ops::unrecorded;
 use crate::api_ops::{answer, DaemonEnv, Groups};
 use crate::approvals::{
     aad, result_aad, state_name, Amount, ApprovalType, Filter, NewRequest, PendingFull,
@@ -25,6 +26,7 @@ use crate::touch::{unix_now, IssueKey};
 use crate::vault::VaultError;
 use crate::workspace_link::Refused;
 use saiife_audit::{DecisionKind, Record};
+use saiife_broker::pipeline::MAY_HAVE_BEEN_SENT;
 use saiife_broker::pipeline::{self, Outcome, PendingCall, StoredCall};
 use saiife_ipc::msg::{
     err, err_with, ok, ErrorCode, Request, MAX_RECORD_BYTES, OP_APPROVAL_CREATE,
@@ -38,8 +40,8 @@ use std::time::{Duration, SystemTime};
 use zeroize::Zeroizing;
 
 /// The rule of a request still `approved` at start: the daemon stopped
-/// between the approval and the send. It is never sent again by itself
-/// (that could send a write twice).
+/// between the approval and the end of the send, so it may have been sent. It
+/// is never sent again by itself (that could send a write twice).
 pub const INTERRUPTED: &str = "interrupted";
 /// The rule of an approved connector request whose environment changed
 /// between the ask and the send (rebound scope, or an environment no
@@ -2001,6 +2003,14 @@ fn failure_result(rule: &str, message: &str) -> Value {
     json!({"ok": false, "error": "denied", "rule": rule, "message": message})
 }
 
+/// [`failure_result`] for a command: saiife sent nothing (`sent: false`).
+fn command_failed(rule: &str, message: &str) -> Value {
+    let mut v = failure_result(rule, message);
+    v["sent"] = false.into();
+    v["reason"] = message.into();
+    v
+}
+
 /// What the `send_failed` / `sent` record carries besides the action.
 struct Detail {
     rule: Option<String>,
@@ -2076,10 +2086,15 @@ fn result_unavailable(s: &Store, rid: u64) {
     }
 }
 
-/// What the requester gets for a result that could not be kept.
-pub(crate) fn unavailable_result() -> Value {
+/// What the requester gets for a result that could not be kept. The state is
+/// all that is left to say whether a connector request went out.
+fn unavailable_result(state: State) -> Value {
+    let then = match state {
+        State::Sent => "the request was sent",
+        _ => MAY_HAVE_BEEN_SENT,
+    };
     json!({"ok": false, "error": "result_unavailable",
-        "message": "the result could not be kept (it could not be sealed or written)"})
+        "message": format!("the result could not be kept (it could not be sealed or written); {then}")})
 }
 
 /// Store the sealed result (if any), move to `to`, and write the record
@@ -2311,6 +2326,7 @@ pub(crate) async fn send(ctx: Arc<Ctx>, r: ApprovalRequest, by: u32) {
     };
     let sent = matches!(outcome, Outcome::Done { .. }) || outcome.is_post_send_deny();
     let to = if sent { State::Sent } else { State::SendFailed };
+    let arrived = crate::api_ops::may_have_arrived(&outcome);
     let mut result = answer(0, outcome);
     if let Some(o) = result.as_object_mut() {
         o.remove("id");
@@ -2318,7 +2334,7 @@ pub(crate) async fn send(ctx: Arc<Ctx>, r: ApprovalRequest, by: u32) {
     if let Err(e) = recorded {
         // As for a direct call: an unrecorded result is withheld.
         result = json!({"ok": false, "error": "unrecorded",
-            "message": format!("the connector record could not be written: {e}")});
+            "message": unrecorded(&e, arrived)});
     }
     finish(&ctx, &r, to, Some(result), detail).await;
 }
@@ -2467,6 +2483,7 @@ async fn send_mcp(ctx: Arc<Ctx>, r: ApprovalRequest, by: u32, exact: Zeroizing<V
     } else {
         State::SendFailed
     };
+    let arrived = mcp_ops::may_have_arrived(&outcome);
     let mut result = mcp_ops::answer(0, outcome);
     if let Some(o) = result.as_object_mut() {
         o.remove("id");
@@ -2474,20 +2491,22 @@ async fn send_mcp(ctx: Arc<Ctx>, r: ApprovalRequest, by: u32, exact: Zeroizing<V
     if let Err(e) = recorded {
         // As for a direct call: an unrecorded result is withheld.
         result = json!({"ok": false, "error": "unrecorded",
-            "message": format!("the connector record could not be written: {e}")});
+            "message": unrecorded(&e, arrived)});
     }
     finish(&ctx, &r, to, Some(result), detail).await;
 }
 
 /// At start: every request still `approved` was interrupted between its
 /// approval and its send. Each becomes `send_failed` (`rule =
-/// interrupted`) with a result saying so; it is never sent by itself.
+/// interrupted`) with a result saying so; it is never sent by itself. Nothing
+/// on disk tells whether a request went out before the stop, so its result and
+/// record say that it may have. saiife sends nothing for a command: that result
+/// carries `sent: false`.
 /// Returns the `approval`/`send_failed` records, for the start records.
 pub fn reconcile_interrupted(ctx: &Ctx) -> Vec<Record> {
     let Ok(store) = &ctx.approvals else {
         return Vec::new();
     };
-    let message = "the daemon stopped between the approval and the end of the send: it may have been sent; check the service before asking again";
     let mut out = Vec::new();
     for r in store.list(Filter {
         uid: None,
@@ -2506,7 +2525,19 @@ pub fn reconcile_interrupted(ctx: &Ctx) -> Vec<Record> {
                 }
             }
         }
-        let result = failure_result(INTERRUPTED, message);
+        let command = r.kind == ApprovalType::Command;
+        let message = if command {
+            "saiife stopped before it finished keeping this approval: the approval is revoked, and the command needs a new approval".to_string()
+        } else {
+            format!(
+                "saiife stopped between the approval and the end of the send; {MAY_HAVE_BEEN_SENT}"
+            )
+        };
+        let result = if command {
+            command_failed(INTERRUPTED, &message)
+        } else {
+            failure_result(INTERRUPTED, &message)
+        };
         let bytes = Zeroizing::new(serde_json::to_vec(&result).unwrap_or_default());
         let kept = ctx
             .vault
@@ -2526,13 +2557,13 @@ pub fn reconcile_interrupted(ctx: &Ctx) -> Vec<Record> {
         ) {
             Ok(r) => {
                 eprintln!(
-                    "saiife: warning: approval #{} was interrupted before its send",
+                    "saiife: warning: approval #{} was interrupted: {message}",
                     r.id
                 );
                 let mut rec = ctx.approval_record(&r, "send_failed");
                 rec.decision = DecisionKind::Deny;
                 rec.rule = Some(INTERRUPTED.into());
-                rec.reason = Some(message.into());
+                rec.reason = Some(message);
                 out.push(rec);
             }
             Err(e) => eprintln!(
@@ -2579,8 +2610,21 @@ pub(crate) async fn result_for(
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .or_else(|| {
                 (done && r.result_ref.as_deref() == Some(crate::approvals::RESULT_UNAVAILABLE))
-                    .then(unavailable_result)
+                    .then(|| unavailable_result(r.state))
             });
+        // saiife sends nothing for a command, whatever became of the reason.
+        let failed = r.state == State::SendFailed;
+        let reason_lost = |v: &Value| v["error"] == "result_unavailable";
+        let result =
+            if r.kind == ApprovalType::Command && failed && result.as_ref().is_none_or(reason_lost)
+            {
+                Some(command_failed(
+                    "send_failed",
+                    "the approval could not be used: the command needs a new approval",
+                ))
+            } else {
+                result
+            };
         Some((r, result))
     })
     .await

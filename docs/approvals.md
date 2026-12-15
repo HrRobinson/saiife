@@ -53,11 +53,35 @@ or failed:
 | `expired` | nobody decided in time |
 | `sent` | a connector request was sent; for a command, the one-use grant was kept (the command may run once) |
 | `grant_used` | the approved command ran: its grant was used up |
-| `send_failed` | an approved request was not sent; `rule` says why: `policy_changed`, a `limit`, `lockdown`, `body_changed` (the body about to be sent no longer hashes to the one shown), `env_changed` (the request was asked under an environment it would no longer be sent under: a locked scope rebound to another one, or a developer-mode environment no longer defined; a request with no environment is not checked), `vault_unavailable`, `grants_unavailable`, or `interrupted` (the daemon stopped between the approval and the send; it is never sent by itself, and a command's grant is revoked) |
+| `send_failed` | the send of an approved request did not finish. With most rules nothing was sent; with `interrupted`, and mostly when `reason` starts with `upstream failed`, the request **may have been sent** (see [below](#when-a-send-is-cut-off)). `rule` says why: `policy_changed`, a `limit`, `lockdown`, `body_changed` (the body about to be sent no longer hashes to the one shown), `env_changed` (the request was asked under an environment it would no longer be sent under: a locked scope rebound to another one, or a developer-mode environment no longer defined; a request with no environment is not checked), `vault_unavailable`, `grants_unavailable`, or `interrupted` (the daemon or broker stopped between the approval and the end of the send; it is never sent again by itself, and a command's grant is revoked) |
 
 A result that could not be kept (it could not be sealed or written) is
 `result_unavailable`: `saiife api result` says so, and `GET
-/v1/requests/{id}` answers 410 with `"error": "result_unavailable"`.
+/v1/requests/{id}` answers 410 with `"error": "result_unavailable"`. Both say
+whether the request was sent, or that it may have been.
+
+### When a send is cut off
+
+If the daemon or the personal broker stops while it sends a request, saiife
+cannot know whether the service got it. It then says that the request may have
+been sent. **Check the service before you repeat it**: a second refund or
+message may be the result. saiife never sends it again by itself.
+
+| Where | What you see |
+|---|---|
+| `saiife api result <id>` (also with `--json` or `--wait`) | exit 1 and `interrupted: ... the request may have been sent ...` on stderr; nothing on stdout |
+| `saiife api ...`, when saiife stops during the call or during `--wait` | exit 5 and `... the request may have been sent ...` on stderr |
+| `saiife mcp` | an error result with the same text |
+| `GET /v1/requests/{id}` | 410 with `"state": "send_failed"`, `"rule": "interrupted"` and a `message` that says so |
+| `POST /v1/api/...` or the proxy, when saiife stops during the call | the connection closes without an answer: treat the request as possibly sent |
+| the audit log, for a request that was approved | an `approval` record with action `send_failed`, rule `interrupted` and a `reason` that says so. Its `decision` is `deny`, as for every `send_failed`; `saiife audit` shows it as `UNCONFIRMED` |
+| the audit log, for a call that needed no approval | nothing, if saiife was killed or crashed: the record is written after the answer comes |
+
+An upstream failure (`upstream failed (...)`, exit 1), such as a timeout, is the
+same: the service may have handled the request, and the line says so. It does
+not when saiife never got through: no address, no connection or no trusted TLS.
+Once a result is gone (after 24 hours), saiife can only say that the send failed
+and that the request may have been sent; the audit log still has the reason.
 
 A caller may have at most 20 pending requests. The 21st is denied at once with
 `approvals_full` (a command says: "Too many pending approval requests (20); ask
@@ -233,11 +257,11 @@ SIEM queries.
 | Code | Meaning |
 |------|---------|
 | 0 | done |
-| 1 | the upstream answered 400 or more, or failed |
+| 1 | the upstream answered 400 or more, or failed; or the send was [cut off](#when-a-send-is-cut-off) and may have gone out |
 | 2 | denied (including a rejected or expired request) |
 | 3 | pending approval: the id is printed, and how to get the result |
 | 4 | a limit was reached |
-| 5 | saiife is unavailable |
+| 5 | saiife is unavailable; if it went away during the call, the line says that the request may have been sent |
 
 - `saiife api ... --wait 10m` polls every 2 seconds for the decision and the
   result, up to the given time (at most `1h`), and exits as a direct call

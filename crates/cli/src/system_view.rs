@@ -10,6 +10,7 @@ use std::path::Path;
 
 use saiife_agents::lock::replaces_project_hook;
 use saiife_policy::installed::read_installed;
+use saiife_policy::Fail;
 use saiife_system::wintrust::Trust;
 
 use crate::warn;
@@ -23,11 +24,15 @@ pub struct SystemView {
     /// `installed.toml` with a fingerprint, and lockable
     /// ([`saiife_agents::lock::replaces_project_hook`]).
     pub managed_agents: Vec<String>,
-    /// `locked = true`, or `[guard] fail = "closed"` set explicitly.
+    /// `locked = true`, or `[guard] fail` set to anything but `"open"`.
     pub fail_closed: bool,
-    /// One `warning: <path> ignored: <error>` per invalid file, for the
-    /// caller to print once it knows the hook is not quiet.
+    /// One `warning: <path> ignored: <error>` per invalid file, and one for
+    /// an unknown `[guard] fail`, for the caller to print once it knows the
+    /// hook is not quiet.
     pub warnings: Vec<String>,
+    /// What is wrong with a `[guard] fail` that is neither `"open"` nor
+    /// `"closed"`, and what it counts as.
+    pub bad_fail: Option<String>,
 }
 
 impl SystemView {
@@ -42,6 +47,11 @@ impl SystemView {
             warn(w);
         }
     }
+}
+
+/// [`SystemView::bad_fail`] of `config`, for `saiife status` and `doctor`.
+pub fn bad_fail(config: &Path) -> Option<String> {
+    read(config).bad_fail
 }
 
 /// Reads `config` and the `installed.toml` next to it. A missing file reads
@@ -83,7 +93,17 @@ fn read_on(trust: &dyn Fn(&Path) -> Trust, config: &Path, windows: bool) -> Syst
                 view.warnings.push(ignored(config, &unprotected(&why)));
             }
             Trust::Absent | Trust::Trusted => match parse_config(bytes) {
-                Ok(closed) => view.fail_closed = closed,
+                Ok((closed, bad_fail)) => {
+                    view.fail_closed = closed;
+                    view.bad_fail = bad_fail.map(|why| {
+                        format!(
+                            "{}: {why}. It counts as \"closed\": a call that cannot be judged is blocked",
+                            config.display()
+                        )
+                    });
+                    view.warnings
+                        .extend(view.bad_fail.iter().map(|w| format!("warning: {w}")));
+                }
                 Err(e) => view.warnings.push(ignored(config, &e)),
             },
         },
@@ -132,20 +152,19 @@ fn ignored(path: &Path, error: &str) -> String {
     format!("warning: {} ignored: {error}", path.display())
 }
 
-/// `fail_closed` from the config's bytes.
-fn parse_config(bytes: Vec<u8>) -> Result<bool, String> {
+/// `fail_closed` from the config's bytes, and what is wrong with an unknown
+/// `[guard] fail`, which counts as closed.
+fn parse_config(bytes: Vec<u8>) -> Result<(bool, Option<String>), String> {
     let text = String::from_utf8(bytes).map_err(|_| "not valid UTF-8".to_string())?;
     let table: toml::Table = text
         .parse()
         .map_err(|e: toml::de::Error| e.message().to_string())?;
     let locked = table.get("locked").and_then(toml::Value::as_bool) == Some(true);
-    let closed = table
-        .get("guard")
-        .and_then(toml::Value::as_table)
-        .and_then(|g| g.get("fail"))
-        .and_then(toml::Value::as_str)
-        == Some("closed");
-    Ok(locked || closed)
+    let (closed, bad_fail) = match Fail::read(&table) {
+        Ok(fail) => (fail == Some(Fail::Closed), None),
+        Err(why) => (true, Some(why)),
+    };
+    Ok((locked || closed, bad_fail))
 }
 
 /// The bytes of `path`, `Ok(None)` when it does not exist. The open never
@@ -231,6 +250,49 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// A value that is not exactly `"open"` or `"closed"` was meant to say
+    /// something: it counts as closed, with one warning that names the key
+    /// and both accepted values.
+    #[test]
+    fn an_unknown_fail_value_is_closed_with_a_warning() {
+        for value in [
+            "\"Closed\"",
+            "\"close\"",
+            "\"OPEN\"",
+            "\" open\"",
+            "\"\"",
+            "true",
+            "false",
+            "1",
+            "[\"open\"]",
+            "{ mode = \"open\" }",
+        ] {
+            let (_d, v) = view(Some(&format!("version = 2\n[guard]\nfail = {value}\n")));
+            assert!(v.fail_closed, "{value}");
+            assert_eq!(v.warnings.len(), 1, "{value}: {:?}", v.warnings);
+            let w = &v.warnings[0];
+            for part in [
+                "config.toml",
+                "[guard] fail",
+                "\"open\"",
+                "\"closed\"",
+                "counts as",
+            ] {
+                assert!(w.contains(part), "{value}: {part}: {w}");
+            }
+            assert!(!w.contains("ignored"), "{w}");
+            assert_eq!(w.lines().count(), 1, "{w}");
+        }
+        // `fail` under a [guard] that is no table cannot be read either.
+        let (_d, v) = view(Some("version = 2\n[[guard]]\nfail = \"closed\"\n"));
+        assert!(v.fail_closed);
+        assert_eq!(v.warnings.len(), 1, "{:?}", v.warnings);
+        // Absent stays as it was.
+        let (_d, v) = view(Some("version = 2\n[guard]\npacks = []\n"));
+        assert!(!v.fail_closed);
+        assert!(v.warnings.is_empty(), "{:?}", v.warnings);
     }
 
     #[cfg(unix)]

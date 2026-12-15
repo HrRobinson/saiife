@@ -115,9 +115,8 @@ The agent cannot change the URL. It can only choose the body.
 
 ## Suggested policy
 
-Start read-only. Put every write under `ask`. Until approvals arrive
-(plan 11), `ask` means deny with `approval_not_available`, so writes stay
-off until you decide otherwise.
+Start read-only. Put every write under `ask`: each one then waits for an
+[approval](../approvals.md) before it is sent.
 
 ```toml
 [services.erp]

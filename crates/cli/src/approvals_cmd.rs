@@ -691,6 +691,12 @@ mod linux {
                 "sent" => return Ok(()),
                 // Approved on the phone, not yet sent: keep waiting.
                 "approved" | "pending" => {}
+                // A send that failed, or that a stop cut off.
+                "send_failed" => {
+                    return Err(Stop::Refused(vec![format!(
+                        "request #{id} is send_failed: its approval record says why; after an interruption or an upstream failure it may have been sent"
+                    )]))
+                }
                 other => {
                     return Err(Stop::Refused(vec![format!(
                         "request #{id} is {}",

@@ -156,6 +156,24 @@ fn profile_is_reserved() {
     assert!(e.to_string().contains("reserved for v3"), "{e}");
 }
 
+/// The loader refuses an unknown `[guard] fail` (locked mode then denies
+/// every call), and the error names the key and the accepted values.
+#[test]
+fn unknown_guard_fail_is_refused_by_name() {
+    for value in ["\"Closed\"", "\"\"", "true", "1", "[\"open\"]"] {
+        for locked in ["", "locked = true\n"] {
+            let (_d, cfg) = etc(
+                &format!("version = 2\n{locked}[guard]\nfail = {value}\n"),
+                &[],
+            );
+            let e = load_system(&cfg).unwrap_err().to_string();
+            for part in ["[guard] fail", "\"open\"", "\"closed\""] {
+                assert!(e.contains(part), "{value}: {part}: {e}");
+            }
+        }
+    }
+}
+
 #[test]
 fn locked_forces_fail_closed() {
     let (_d, cfg) = etc(
