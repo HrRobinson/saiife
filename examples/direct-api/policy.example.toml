@@ -1,0 +1,39 @@
+# One made-up shop API, for the personal broker: copy the [services.shop] parts
+# into $XDG_CONFIG_HOME/saiife/broker/config.toml (default ~/.config) and change
+# them. Real services have ready connectors: see docs/connectors/README.md.
+version = 2
+
+[services.shop]
+connector = "http"
+base_url = "https://shop.example/api"
+secret = "shop-key"
+auth = { kind = "header", name = "X-Api-Key" }
+allow = ["orders:read"]
+ask = ["refunds:write"]
+# Everything else is denied, for example customers:delete below.
+
+[services.shop.limits]
+requests_per_minute = 60
+writes_per_hour = 20
+
+[[services.shop.operation]]
+id = "orders.get"
+capability = "orders:read"
+kind = "read"
+method = "GET"
+path = "/orders/{order}"
+
+[[services.shop.operation]]
+id = "refunds.create"
+capability = "refunds:write"
+kind = "write"
+method = "POST"
+path = "/refunds"
+body = "json"
+
+[[services.shop.operation]]
+id = "customers.delete"
+capability = "customers:delete"
+kind = "delete"
+method = "DELETE"
+path = "/customers/{customer}"
