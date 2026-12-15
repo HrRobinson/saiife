@@ -580,7 +580,7 @@ impl XlsxSource {
         if is_compound_file(&r).map_err(|_| unreadable())? {
             return Err(unreadable());
         }
-        crate::xlsx_check::check_cells(&r, &file)?;
+        let checked = crate::xlsx_check::check_workbook(&r, &file)?;
         let mut wb = calamine::Xlsx::new(BufReader::new(r)).map_err(|_| unreadable())?;
         // Only the sheet types listed here: a workbook with an Excel 4.0
         // macro sheet, hidden or not, is refused as a whole.
@@ -593,6 +593,10 @@ impl XlsxSource {
             return Err(unreadable());
         }
         let names = wb.sheet_names();
+        // The check and the import must be about the same sheets.
+        if names != checked {
+            return Err(unreadable());
+        }
         if names.len() > MAX_TABLES {
             return Err(ShieldError::Limit("more than 64 tables"));
         }
