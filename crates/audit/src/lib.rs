@@ -14,7 +14,7 @@ pub mod text;
 pub mod verify;
 
 pub use chain::{ChainWriter, StartupCheck, WriterOptions};
-pub use record::{DecisionKind, NewRecord, Record};
+pub use record::{one_per_call, DecisionKind, NewRecord, Record};
 pub use verify::{
     verify, verify_external, Break, BreakKind, ExternalReport, HeadMismatch, VerifyReport,
 };

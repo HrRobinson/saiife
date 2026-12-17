@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::Agent;
+use crate::{claude_blocking, Agent};
 
 /// One settings file as read: its path and its text, `Ok(None)` when it
 /// does not exist, or why it could not be read.
@@ -379,7 +379,8 @@ pub fn managed_present(dirs: &[PathBuf]) -> bool {
 ///   shape;
 /// - every `PreToolUse` handler that mentions saiife anywhere (case
 ///   ignored) is exactly the entry `saiife init` writes for `n`
-///   ([`is_canonical`]). Handlers that do not mention saiife are ignored.
+///   ([`is_canonical`]), or exactly the personal blocking entry, whose own
+///   timeout is long enough. Handlers that do not mention saiife are ignored.
 pub fn entries_cover_timeout(n: u64, files: &[SettingsRead]) -> bool {
     let mut found = false;
     for (_, read) in files {
@@ -425,7 +426,8 @@ pub fn entries_cover_timeout(n: u64, files: &[SettingsRead]) -> bool {
                 if !h.to_string().to_ascii_lowercase().contains("saiife") {
                     continue;
                 }
-                if !is_canonical(h, n) {
+                let blocking = *h == claude_blocking::handler();
+                if !(is_canonical(h, n) || blocking && claude_blocking::TIMEOUT_SECS >= n) {
                     return false;
                 }
                 found = true;
@@ -1428,5 +1430,38 @@ mod tests {
         assert_eq!(at.len() as u64, MAX_SETTINGS_BYTES);
         fs::write(s.home().join(SETTINGS_REL), at).unwrap();
         assert!(s.waits());
+    }
+
+    /// The personal blocking entry beside the shared one is no doubt, but
+    /// only exactly as it is written.
+    #[test]
+    fn only_the_exact_handler_covers() {
+        let covers = |n, h: Value| {
+            let files = [
+                file("a", Some(with_entry(NEW, 150))),
+                file("b", Some(with_handler(h))),
+            ];
+            entries_cover_timeout(n, &files)
+        };
+        let good = claude_blocking::handler();
+        assert!(covers(150, good.clone()));
+        assert!(!covers(151, good.clone()));
+        let changed = |k: &str, v: Value| {
+            let mut h = good.clone();
+            h[k] = v;
+            h
+        };
+        let command = good["command"].as_str().unwrap().replace("150", "151");
+        for h in [
+            changed("timeout", 149.into()),
+            changed("onFailure", "allow".into()),
+            changed("async", true.into()),
+            changed("command", command.into()),
+        ] {
+            assert!(!covers(150, h.clone()), "{h}");
+        }
+        let mut h = good.clone();
+        h.as_object_mut().unwrap().remove("onFailure");
+        assert!(!covers(150, h));
     }
 }

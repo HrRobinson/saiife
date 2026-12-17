@@ -686,10 +686,10 @@ pub fn run(a: RunArgs<'_>, packs: &[Pack]) -> ExitCode {
     };
     let keep =
         |r: &&Record| filter.matches(r) && audit_locked::kind_service_match(r, a.kind, a.service);
-    let shown: Vec<&Record> = main.records.iter().filter(keep).collect();
+    let shown = saiife_audit::one_per_call(main.records.iter().filter(keep).collect());
     let home_shown: Vec<&Record> = home
         .as_ref()
-        .map(|h| h.records.iter().filter(keep).collect())
+        .map(|h| saiife_audit::one_per_call(h.records.iter().filter(keep).collect()))
         .unwrap_or_default();
     if let Some(target) = report_path {
         let now = OffsetDateTime::now_utc();
@@ -722,11 +722,8 @@ pub fn run(a: RunArgs<'_>, packs: &[Pack]) -> ExitCode {
             agent: None,
             blocked_only: false,
         };
-        let host: Vec<&Record> = main
-            .records
-            .iter()
-            .filter(|r| host_filter.matches(r))
-            .collect();
+        let host = main.records.iter().filter(|r| host_filter.matches(r));
+        let host = saiife_audit::one_per_call(host.collect());
         model.set_host_events(&host, now, project.is_some() || agent.is_some() || blocked);
         // Through the daemon (no dir to verify) the answer holds only the
         // caller's own records: no daemon or forward records to list.

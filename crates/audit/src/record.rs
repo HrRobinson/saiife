@@ -17,7 +17,7 @@ pub const MAX_INPUT_CHARS: usize = 4096;
 
 const TRUNCATED_MARK: &str = "…[truncated]";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionKind {
     Allow,
@@ -163,6 +163,22 @@ impl Record {
         matches!(self.kind(), "genesis" | "checkpoint" | "key_rotate")
     }
 
+    /// Says which tool call this decision is for. `blocking`: written by the
+    /// run of Claude Code's personal blocking entry, the second of the two
+    /// hook runs such a call has.
+    pub fn set_call(&mut self, call: &str, blocking: bool) {
+        self.extra.insert("call".into(), call.into());
+        if blocking {
+            self.extra.insert("hook".into(), "blocking".into());
+        }
+    }
+
+    /// The tool call, and whether the blocking entry's run wrote this.
+    fn call(&self) -> Option<(&str, bool)> {
+        let text = |k: &str| self.extra.get(k).and_then(serde_json::Value::as_str);
+        Some((text("call")?, text("hook") == Some("blocking")))
+    }
+
     /// `YYYY-MM` of `ts`, used to pick the monthly file.
     pub fn month(&self) -> &str {
         self.ts.get(..7).unwrap_or("unknown")
@@ -177,6 +193,26 @@ impl Record {
     }
 }
 
+/// `records` for a list or a count: a tool call that two hook runs judged
+/// alike is one decision, so the blocking run's record is left out when the
+/// other run's record of the same call, input and decision is there.
+pub fn one_per_call(records: Vec<&Record>) -> Vec<&Record> {
+    let same = |r: &Record, call: &str| (call.to_string(), r.input.clone(), r.decision);
+    let base: Vec<_> = records
+        .iter()
+        .filter_map(|r| match r.call() {
+            Some((c, false)) => Some(same(r, c)),
+            _ => None,
+        })
+        .collect();
+    if base.is_empty() {
+        return records;
+    }
+    let base: std::collections::HashSet<_> = base.into_iter().collect();
+    let twin = |r: &Record| matches!(r.call(), Some((c, true)) if base.contains(&same(r, c)));
+    records.into_iter().filter(|r| !twin(r)).collect()
+}
+
 fn truncate(s: &str) -> String {
     match s.char_indices().nth(MAX_INPUT_CHARS) {
         None => s.to_string(),
@@ -187,6 +223,46 @@ fn truncate(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_runs_of_a_call_count_once() {
+        let rec = |call: Option<(&str, bool)>, input: &str, decision| {
+            let mut r = Record::new(
+                NewRecord {
+                    agent: "claude",
+                    project: "/p",
+                    session: None,
+                    tool: "Bash",
+                    input,
+                    decision,
+                    pack: None,
+                    rule: None,
+                    reason: None,
+                    mode: "developer",
+                    policy: None,
+                    permission_mode: None,
+                },
+                "0",
+            );
+            if let Some((c, blocking)) = call {
+                r.set_call(c, blocking);
+            }
+            r
+        };
+        use DecisionKind::{Allow, Deny};
+        let all = [
+            rec(Some(("1", true)), "a", Allow), // left out, also when it came first
+            rec(Some(("1", false)), "a", Allow),
+            rec(Some(("2", true)), "b", Allow), // the only run
+            rec(Some(("3", false)), "c", Allow),
+            rec(Some(("3", true)), "c", Deny),  // another decision
+            rec(Some(("3", true)), "d", Allow), // another input
+            rec(None, "a", Allow),
+            rec(None, "a", Allow),
+        ];
+        let kept = one_per_call(all.iter().collect());
+        assert!(kept.iter().copied().eq(&all[1..]));
+    }
 
     #[test]
     fn record_sid_serialized_only_when_set() {

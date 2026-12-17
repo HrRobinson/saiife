@@ -11,7 +11,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use saiife_audit::chain::{append_chained, sha256_hex, written_unchained};
@@ -31,6 +31,16 @@ use crate::paths::path_vars;
 use crate::project::project_packs_known;
 use crate::system_view::{self, SystemView};
 use crate::warn;
+
+/// Which hook entry started this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    /// The shared one (every agent, and the only one for most users).
+    Base,
+    /// Claude Code's personal entry that blocks the call when saiife fails,
+    /// with its timeout in seconds when its flag holds a usable one.
+    Blocking(Option<u64>),
+}
 
 /// How a call the guard could not judge is answered.
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +107,7 @@ pub fn run(
     agent: &str,
     system_config: Option<&Path>,
     profile: Profile,
+    entry: Entry,
 ) -> ExitCode {
     // The hook's own clock: a waiting hook's watchdog counts from here.
     let started = Instant::now();
@@ -141,6 +152,8 @@ pub fn run(
         context_from_hook_json_bounded(&buf, PARSE_MAX_BYTES),
         cli_packs,
     );
+    let two = TwoRuns::of(entry, agent, profile, &audit.ctx);
+    audit.run = two.run;
     let plan = eval::plan(&buf, Some(agent));
     let fail = Fail {
         closed: fail.closed || eval::must_fail_closed(&plan, &buf),
@@ -162,26 +175,43 @@ pub fn run(
             let park_config =
                 system_config.map_or_else(crate::broker::system_config, Path::to_path_buf);
             // The hook's timeout, when this call may wait for a decision
-            // ([`hook_timeout_for`]). The value can be inherited, so the
-            // hook waits only when every saiife entry Claude Code can run
-            // carries it, and only with a watchdog that answers before
-            // Claude Code's timeout.
-            let timeout = hook_timeout_for(
+            // ([`TwoRuns::timeout`]). The value can be inherited, so the
+            // hook waits only on one of the [`Basis`] reasons, and only
+            // with a watchdog that answers before Claude Code's timeout.
+            let timeout = two.timeout(
                 agent,
                 profile,
-                PLATFORM_MAY_WAIT,
                 std::env::var_os("SAIIFE_HOOK_TIMEOUT").as_deref(),
             );
+            let session = audit.ctx.session.clone();
             let park = |c: &crate::dev_park::Call, late: &Late| {
-                let cwd = c.cwd.to_path_buf();
-                let wait = plan_wait(
+                let (cwd, session) = (c.cwd.to_path_buf(), session.clone());
+                let found = Arc::new(OnceLock::new());
+                let tell = Arc::clone(&found);
+                let n = plan_wait(
                     timeout,
                     late,
                     |n| (watchdog_at(started, n), hard_stop_at(started, n)),
-                    move |n| saiife_agents::claude_wait::hook_covers_timeout(n, &cwd),
-                )
-                .map(crate::dev_park::wait_for);
-                crate::dev_park::park(c, &park_config, wait, &|n| late.created(n))
+                    move |n| {
+                        let covered = || {
+                            PLATFORM_MAY_WAIT
+                                && saiife_agents::claude_wait::hook_covers_timeout(n, &cwd)
+                        };
+                        let b = two.basis(covered, || blocks_on_failure(n, session.as_deref()));
+                        let _ = tell.set(b);
+                        b != Basis::None
+                    },
+                );
+                let basis = n.and(found.get().copied()).unwrap_or(Basis::None);
+                let wait = two.wait(basis, n.unwrap_or(0));
+                let c = crate::dev_park::Call {
+                    run: two.run.map(|r| crate::dev_park::HookRun {
+                        live: r.blocking && basis == Basis::Live,
+                        ..r
+                    }),
+                    ..*c
+                };
+                crate::dev_park::park(&c, &park_config, wait, &|n| late.created(n))
             };
             // Built inside `decide`'s unwind guard: a panic while reading
             // the project config, building the engine or hashing the policy
@@ -775,6 +805,7 @@ fn asked(
         pack: d.pack,
         rule_id: &rule_id,
         cwd: &cwd,
+        run: None,
     };
     let owned = OwnedDeny {
         pack: d.pack.clone(),
@@ -813,7 +844,10 @@ fn asked(
             audit.write(command, DecisionKind::Approved, rule, Some(&reason));
             allow()
         }
-        Ok(Parked::Pending(n)) => pending_deny(audit, command, rule, hook_exit, n),
+        Ok(Parked::Pending(n)) => pending_deny(audit, command, rule, hook_exit, n, ""),
+        Ok(Parked::PendingOldBroker(n)) => {
+            pending_deny(audit, command, rule, hook_exit, n, RESTART_BROKER)
+        }
         Ok(Parked::TooMany) => {
             audit.write(command, DecisionKind::Deny, rule, Some(TOO_MANY_PENDING));
             deny_out(hook_exit, TOO_MANY_PENDING)
@@ -848,20 +882,27 @@ fn plain_deny(audit: &Audit, command: &str, hook_exit: bool, d: &AskDeny, note: 
     )
 }
 
-/// The deny naming pending request `n` (record `ask`).
+/// Added to the pending deny when the broker is from before the blocking
+/// entry.
+const RESTART_BROKER: &str = " Restart the saiife personal broker to wait for the phone.";
+
+/// The deny naming pending request `n` (record `ask`); `more` ends the text.
 fn pending_deny(
     audit: &Audit,
     command: &str,
     rule: Option<(&String, &String)>,
     hook_exit: bool,
     n: u64,
+    more: &str,
 ) -> ExitCode {
     let reason = format!("needs approval: request #{n}");
     audit.write(command, DecisionKind::Ask, rule, Some(&reason));
     // Said to the agent: it must not be told how to approve.
     deny_out(
         hook_exit,
-        &format!("Needs approval: request #{n}. Run the same command again after it is approved."),
+        &format!(
+            "Needs approval: request #{n}. Run the same command again after it is approved.{more}"
+        ),
     )
 }
 
@@ -905,6 +946,183 @@ fn hook_timeout_for(
         return None;
     }
     crate::dev_park::hook_timeout(v)
+}
+
+/// How long the base run looks for the blocking run of the same call: both
+/// start together, so it is there soon or not at all.
+const TWIN_GRACE: Duration = Duration::from_secs(2);
+
+/// How long the look for a blocking entry on disk may take.
+const LOOK_LIMIT: Duration = Duration::from_millis(500);
+
+/// Why a hook may wait for a decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Basis {
+    None,
+    /// Every saiife entry that can run carries a timeout that covers it
+    /// ([`saiife_agents::claude_wait`]).
+    Covered,
+    /// Claude Code blocks the call when the blocking entry's run fails, and
+    /// that run is live: no other hook's timeout can let the call through.
+    /// The blocking run knows it about itself; the base run has to hear it
+    /// from the broker.
+    Live,
+}
+
+/// The one or two hook runs of this tool call (Claude Code's shared entry and
+/// its personal blocking entry), as this run sees them.
+#[derive(Debug, Clone, Copy)]
+struct TwoRuns {
+    entry: Entry,
+    /// There is a blocking entry: this run is its, or one is on disk.
+    expected: bool,
+    /// This run, when there can be two and the call has an id. Its `live` is
+    /// false here.
+    run: Option<crate::dev_park::HookRun>,
+}
+
+impl TwoRuns {
+    /// Without a blocking entry on disk nothing at all is different for the
+    /// base run.
+    fn of(entry: Entry, agent: &str, profile: Profile, ctx: &HookContext) -> Self {
+        let blocking = matches!(entry, Entry::Blocking(_));
+        let possible = agent == "claude"
+            && profile == Profile::Host
+            && saiife_agents::claude_wait::blocking_platform();
+        let expected = possible && (blocking || within(LOOK_LIMIT, blocking_entry_on_disk));
+        let call = crate::dev_park::call_id(ctx.session.as_deref(), ctx.tool_use_id.as_deref());
+        TwoRuns {
+            entry,
+            expected,
+            run: call
+                .filter(|_| expected)
+                .map(|call| crate::dev_park::HookRun {
+                    call,
+                    blocking,
+                    live: false,
+                }),
+        }
+    }
+
+    /// The timeout (seconds) of this run's entry, when it may wait at all.
+    /// `inherited`: the value of `SAIIFE_HOOK_TIMEOUT`, which says nothing
+    /// about the blocking entry's run. Two runs that the broker cannot tell
+    /// to be of one call would need two approvals: no wait.
+    fn timeout(
+        &self,
+        agent: &str,
+        profile: Profile,
+        inherited: Option<&std::ffi::OsStr>,
+    ) -> Option<u64> {
+        if self.expected && self.run.is_none() {
+            return None;
+        }
+        match self.entry {
+            Entry::Base => hook_timeout_for(
+                agent,
+                profile,
+                PLATFORM_MAY_WAIT || self.expected,
+                inherited,
+            ),
+            Entry::Blocking(n) => n.filter(|_| self.expected),
+        }
+    }
+
+    /// `covered` and `blocks` are the two checks; the second is for the
+    /// blocking run only.
+    fn basis(&self, covered: impl FnOnce() -> bool, blocks: impl FnOnce() -> bool) -> Basis {
+        match self.entry {
+            Entry::Blocking(_) if self.run.is_some() && blocks() => Basis::Live,
+            _ if covered() => Basis::Covered,
+            Entry::Base if self.run.is_some() => Basis::Live,
+            _ => Basis::None,
+        }
+    }
+
+    /// The wait under an entry with timeout `n`.
+    fn wait(&self, basis: Basis, n: u64) -> crate::dev_park::Wait {
+        use crate::dev_park::{wait_for, Wait};
+        match (basis, self.entry) {
+            (Basis::None, _) => Wait::No,
+            (Basis::Covered, _) => Wait::For(wait_for(n)),
+            (Basis::Live, Entry::Base) => Wait::IfTwin {
+                grace: crate::deadline_scale::scaled(TWIN_GRACE),
+                then: wait_for(n),
+            },
+            // It has announced itself: the broker knows at once or never.
+            (Basis::Live, Entry::Blocking(_)) => Wait::IfTwin {
+                grace: Duration::ZERO,
+                then: wait_for(n),
+            },
+        }
+    }
+}
+
+/// The folder Claude Code was started in.
+fn claude_project_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_PROJECT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+}
+
+/// Whether Claude Code may have a blocking entry for this session. One in a
+/// place that is not certain counts too: it only makes this run name its call.
+fn blocking_entry_on_disk() -> bool {
+    use saiife_agents::claude_blocking::{loaded_from, maybe_there};
+    claude_project_dir().is_some_and(|d| maybe_there(&loaded_from(&d).unwrap_or(d)))
+}
+
+/// What must hold for the blocking run to say that Claude Code blocks the
+/// call when it fails.
+#[derive(Debug, Clone)]
+struct BlockingChecks {
+    platform: bool,
+    /// Managed settings, or not certain that there are none.
+    managed: bool,
+    /// The Claude Code that started this hook.
+    version: Option<saiife_agents::claude_blocking::Version>,
+    /// The flag's value.
+    timeout: u64,
+    /// The entry in the settings file that Claude Code loads.
+    entry: Option<saiife_agents::claude_blocking::EntryState>,
+}
+
+/// Any doubt is no.
+fn blocking_may_wait(c: &BlockingChecks) -> bool {
+    use saiife_agents::claude_blocking::{EntryState, MIN_VERSION, TIMEOUT_SECS};
+    c.platform
+        && !c.managed
+        && c.version.is_some_and(|v| v >= MIN_VERSION)
+        && c.timeout == TIMEOUT_SECS
+        && c.entry == Some(EntryState::Exact)
+}
+
+/// [`blocking_may_wait`] on this machine, in the blocking entry's run.
+fn blocks_on_failure(timeout: u64, session: Option<&str>) -> bool {
+    use saiife_agents::{claude_blocking, claude_wait};
+    let env = |k| std::env::var_os(k);
+    blocking_may_wait(&BlockingChecks {
+        platform: claude_wait::blocking_platform(),
+        managed: claude_wait::managed_machine(own_name().as_deref()),
+        version: claude_blocking::running_version(
+            env("AI_AGENT").as_deref(),
+            env("CLAUDE_CODE_SESSION_ID").as_deref(),
+            session,
+        ),
+        timeout,
+        entry: claude_project_dir()
+            .and_then(|d| claude_blocking::loaded_from(&d))
+            .and_then(|d| claude_blocking::state(&d).ok()),
+    })
+}
+
+/// The user's login name, for the folder of their macOS profiles.
+pub(crate) fn own_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return saiife_ipc::client::system_entry(rustix::process::getuid().as_raw()).map(|e| e.name);
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 /// The `timeout` when the hook may wait under it: the watchdog and the hard
@@ -964,7 +1182,10 @@ fn late_deny(
     request: Option<u64>,
 ) -> ExitCode {
     match request {
-        Some(n) => pending_deny(audit, command, Some((&d.pack, &d.pattern)), hook_exit, n),
+        Some(n) => {
+            let rule = Some((&d.pack, &d.pattern));
+            pending_deny(audit, command, rule, hook_exit, n, "")
+        }
         None => {
             let d = AskDeny {
                 pack: &d.pack,
@@ -1148,6 +1369,8 @@ struct Audit {
     policy: OnceCell<String>,
     /// Why the user packs are off for this call (they did not load).
     pack_error: Option<String>,
+    /// Set when this call can have two hook runs, which both write a record.
+    run: Option<crate::dev_park::HookRun>,
 }
 
 impl Audit {
@@ -1169,6 +1392,7 @@ impl Audit {
             cli_packs: cli_packs.to_vec(),
             policy: OnceCell::new(),
             pack_error: None,
+            run: None,
         }
     }
 
@@ -1203,7 +1427,7 @@ impl Audit {
             (Some(e), DecisionKind::Allow) => (DecisionKind::ErrorAllowed, Some(e.as_str())),
             _ => (decision, reason),
         };
-        let rec = Record::new(
+        let mut rec = Record::new(
             NewRecord {
                 agent: &self.agent,
                 project: &self.project,
@@ -1220,6 +1444,9 @@ impl Audit {
             },
             env!("CARGO_PKG_VERSION"),
         );
+        if let Some(run) = &self.run {
+            rec.set_call(&crate::dev_park::call_hex(&run.call), run.blocking);
+        }
         if let Err(e) = append_chained(dir, rec) {
             match written_unchained(&e) {
                 Some(u) => warn(&format!("{u}; decision unaffected")),
@@ -1418,6 +1645,7 @@ mod tests {
             cli_packs: Vec::new(),
             policy: OnceCell::new(),
             pack_error: None,
+            run: None,
         }
     }
 
@@ -2204,5 +2432,104 @@ reason = "drops the thing"
             Ok(crate::dev_park::Parked::Granted(1)),
         );
         assert_eq!((code, calls), (ExitCode::from(2), 0));
+    }
+
+    fn two(entry: Entry, expected: bool, call: bool) -> TwoRuns {
+        TwoRuns {
+            entry,
+            expected,
+            run: (expected && call).then_some(crate::dev_park::HookRun {
+                call: [1; 32],
+                blocking: entry != Entry::Base,
+                live: false,
+            }),
+        }
+    }
+
+    const BLOCKING: Entry = Entry::Blocking(Some(150));
+
+    #[test]
+    fn who_may_wait_and_why() {
+        let env = std::ffi::OsStr::new("150");
+        let timeout = |t: TwoRuns| t.timeout("claude", Profile::Host, Some(env));
+        // Without a blocking entry: as before it existed.
+        let alone = PLATFORM_MAY_WAIT.then_some(150);
+        assert_eq!(timeout(two(Entry::Base, false, true)), alone);
+        // With one, on every platform that can have one.
+        assert_eq!(timeout(two(Entry::Base, true, true)), Some(150));
+        assert_eq!(timeout(two(BLOCKING, true, true)), Some(150));
+        // The blocking run takes its flag, never the inherited value.
+        assert_eq!(timeout(two(Entry::Blocking(None), true, true)), None);
+        // Two runs that cannot be told to be of one call.
+        assert_eq!(timeout(two(Entry::Base, true, false)), None);
+        assert_eq!(timeout(two(BLOCKING, true, false)), None);
+        // Not a call that can have a blocking entry (another agent, a box).
+        assert_eq!(timeout(two(BLOCKING, false, true)), None);
+
+        use crate::dev_park::Wait;
+        let wait = |t: TwoRuns, covered, blocks| t.wait(t.basis(|| covered, || blocks), 150);
+        let full = Duration::from_secs(120);
+        let base = two(Entry::Base, true, true);
+        let if_twin = |grace| Wait::IfTwin { grace, then: full };
+        assert_eq!(wait(base, true, false), Wait::For(full));
+        let grace = crate::deadline_scale::scaled(TWIN_GRACE);
+        assert_eq!(wait(base, false, false), if_twin(grace));
+        let alone = two(Entry::Base, false, true);
+        assert_eq!(wait(alone, true, true), Wait::For(full));
+        assert_eq!(wait(alone, false, true), Wait::No);
+        let blocking = two(BLOCKING, true, true);
+        for covered in [true, false] {
+            assert_eq!(wait(blocking, covered, true), if_twin(Duration::ZERO));
+        }
+        assert_eq!(wait(blocking, true, false), Wait::For(full));
+        assert_eq!(wait(blocking, false, false), Wait::No);
+    }
+
+    #[test]
+    fn two_runs_only_for_claude_on_the_host() {
+        let ctx = HookContext {
+            session: Some("s1".into()),
+            tool_use_id: Some("t1".into()),
+            ..HookContext::default()
+        };
+        let of = |agent, profile, ctx: &HookContext| TwoRuns::of(BLOCKING, agent, profile, ctx);
+        let here = saiife_agents::claude_wait::blocking_platform();
+        let t = of("claude", Profile::Host, &ctx);
+        assert_eq!((t.expected, t.run.is_some()), (here, here));
+        assert!(t.run.is_none_or(|r| r.blocking && !r.live));
+        for (agent, profile) in [("codex", Profile::Host), ("claude", Profile::Box)] {
+            let t = of(agent, profile, &ctx);
+            assert!(!t.expected && t.run.is_none(), "{agent}");
+        }
+        let t = of("claude", Profile::Host, &HookContext::default());
+        assert_eq!((t.expected, t.run), (here, None));
+    }
+
+    #[test]
+    fn blocking_checks_table() {
+        use saiife_agents::claude_blocking::{EntryState, Version};
+        let good = BlockingChecks {
+            platform: true,
+            managed: false,
+            version: Some(Version(2, 1, 295)),
+            timeout: 150,
+            entry: Some(EntryState::Exact),
+        };
+        assert!(blocking_may_wait(&good));
+        let broken: [fn(&mut BlockingChecks); 8] = [
+            |c| c.platform = false,
+            |c| c.managed = true,
+            |c| c.version = Some(Version(2, 1, 294)),
+            |c| c.version = None,
+            |c| c.timeout = 149,
+            |c| c.entry = Some(EntryState::Changed),
+            |c| c.entry = Some(EntryState::Absent),
+            |c| c.entry = None,
+        ];
+        for (i, b) in broken.iter().enumerate() {
+            let mut c = good.clone();
+            b(&mut c);
+            assert!(!blocking_may_wait(&c), "{i}");
+        }
     }
 }
