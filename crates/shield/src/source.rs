@@ -538,27 +538,23 @@ fn is_compound_file(mut f: &File) -> std::io::Result<bool> {
     Ok(head == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
 }
 
-/// Whether the sheet has an error cell that `range` does not show: a cell
-/// written twice keeps only its last value, and a formula after the value
-/// hides it.
-fn loses_an_error(
+/// Whether the sheet has a value that `range` does not show: of a cell
+/// written twice only the last value is kept.
+fn loses_a_value(
     wb: &mut calamine::Xlsx<BufReader<File>>,
     sheet: &str,
     range: &calamine::Range<calamine::Data>,
 ) -> Result<bool, calamine::XlsxError> {
-    use calamine::{Data, DataRef, XlsxError};
+    use calamine::{DataRef, XlsxError};
     let mut cells = match wb.worksheet_cells_reader(sheet) {
         Err(XlsxError::NotAWorksheet(_)) => return Ok(false),
         r => r?,
     };
+    let mut written = 0;
     while let Some(c) = cells.next_cell_with_formula_metadata()? {
-        if matches!(c.value, DataRef::Error(_))
-            && !matches!(range.get_value(c.pos), Some(Data::Error(_)))
-        {
-            return Ok(true);
-        }
+        written += usize::from(c.value != DataRef::Empty);
     }
-    Ok(false)
+    Ok(written != range.used_cells().count())
 }
 
 impl XlsxSource {
@@ -584,6 +580,7 @@ impl XlsxSource {
         if is_compound_file(&r).map_err(|_| unreadable())? {
             return Err(unreadable());
         }
+        let checked = crate::xlsx_check::check_workbook(&r, &file)?;
         let mut wb = calamine::Xlsx::new(BufReader::new(r)).map_err(|_| unreadable())?;
         // Only the sheet types listed here: a workbook with an Excel 4.0
         // macro sheet, hidden or not, is refused as a whole.
@@ -596,6 +593,10 @@ impl XlsxSource {
             return Err(unreadable());
         }
         let names = wb.sheet_names();
+        // The check and the import must be about the same sheets.
+        if names != checked {
+            return Err(unreadable());
+        }
         if names.len() > MAX_TABLES {
             return Err(ShieldError::Limit("more than 64 tables"));
         }
@@ -611,8 +612,9 @@ impl XlsxSource {
                 )
             };
             let range = wb.worksheet_range(&name).map_err(|_| no_sheet())?;
-            if loses_an_error(&mut wb, &name, &range).map_err(|_| no_sheet())? {
-                return Err(no_sheet());
+            if loses_a_value(&mut wb, &name, &range).map_err(|_| no_sheet())? {
+                let why = crate::xlsx_check::MALFORMED;
+                return Err(src_err(&file, Some(&name), None, None, why));
             }
             let Some(head) = range.rows().next() else {
                 continue;

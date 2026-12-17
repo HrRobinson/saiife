@@ -839,15 +839,18 @@ fn xlsx_hidden_error_cell_is_refused() {
         write_xlsx(&p, &[("Ark", vec![vec!["id", "beløb"], vec!["1", cell]])]);
         XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx")
     };
-    for cell in [
-        r#"<c r="B2" t="e"><v>#FOO!</v></c><c r="B2"><v>1</v></c>"#,
-        r#"<c r="B2" t="e"><v>#FOO!</v><f>1</f></c>"#,
-        r#"<c r="B2" t="e"><v>#SPILL!</v><f>1</f></c>"#,
+    for (cell, at) in [
+        (
+            r#"<c r="B2" t="e"><v>#FOO!</v></c><c r="B2"><v>1</v></c>"#,
+            "",
+        ),
+        (r#"<c r="B2" t="e"><v>#FOO!</v><f>1</f></c>"#, ", row 2"),
+        (r#"<c r="B2" t="e"><v>#SPILL!</v><f>1</f></c>"#, ", row 2"),
     ] {
         let err = open(cell).err().unwrap();
         assert_eq!(
             err.to_string(),
-            "book.xlsx, table Ark: the sheet could not be read",
+            format!("book.xlsx, table Ark{at}: {MALFORMED}"),
             "{cell}"
         );
     }
@@ -858,6 +861,823 @@ fn xlsx_hidden_error_cell_is_refused() {
     ))
     .unwrap();
     assert_eq!(build(&mut src, dir.path()).unwrap().tables[0].2, 2);
+}
+
+/// Opens a one-row sheet with `cell` in B2, and gives the value read.
+fn read_cell(dir: &Path, cell: &str) -> Result<Cell, String> {
+    let p = dir.join("book.xlsx");
+    write_xlsx(&p, &[("Ark", vec![vec!["id", "note"], vec!["1", cell]])]);
+    let mut src = XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx")
+        .map_err(|e| e.to_string())?;
+    let rows: Result<Vec<_>, _> = src.rows("Ark").unwrap().collect();
+    Ok(rows.map_err(|e| e.to_string())?[0][1].clone())
+}
+
+const MALFORMED: &str =
+    "a cell is malformed; open the workbook in a spreadsheet program and save it again";
+
+/// A cell that calamine would read only in part, or with another value,
+/// refuses the workbook.
+#[test]
+fn xlsx_malformed_cell_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let is = "<is><t>synthetic</t></is>";
+    for (kind, body) in [
+        // A value and inline text.
+        (r#" t="e""#, "<v>#FOO!</v><is><t>synthetic</t></is>"),
+        (r#" t="e""#, "<v>#N/A</v><is><t>synthetic</t></is>"),
+        (r#" t="str""#, "<v>a</v><is><t>synthetic</t></is>"),
+        ("", "<v>1</v><is><t>synthetic</t></is>"),
+        (r#" t="inlineStr""#, "<is><t>synthetic</t></is><v>a</v>"),
+        // Inline text in a cell of another type, and the reverse.
+        ("", is),
+        (r#" t="e""#, is),
+        (r#" t="s""#, is),
+        (r#" t="inlineStr""#, "<v>a</v>"),
+        // Two values, or a value before its formula.
+        ("", "<v>1</v><v>2</v>"),
+        (r#" t="e""#, "<v>#FOO!</v><v>a</v>"),
+        (r#" t="inlineStr""#, "<is><t>a</t></is><is><t>b</t></is>"),
+        ("", "<v>1</v><f>1</f>"),
+        // Not a type, or two.
+        (r#" t="foo""#, is),
+        (r#" t="&#101;""#, is),
+        (r#" t="foo""#, ""),
+        (r#" t="e" t="str""#, "<v>#FOO!</v>"),
+        // Only a part of the value would be read.
+        ("", "<v>1<!-- -->2</v>"),
+        ("", "<v>1&#50;</v>"),
+        ("", "<v><![CDATA[1]]></v>"),
+        (r#" t="str""#, "<v><![CDATA[a]]></v>"),
+        // Not a shared string number: would be the first string.
+        (r#" t="s""#, "<v>a</v>"),
+        (r#" t="s""#, "<v> 1</v>"),
+        (r#" t="s""#, "<v>99999999999999999999999</v>"),
+    ] {
+        let cell = format!(r#"<c r="B2"{kind}>{body}</c>"#);
+        assert_eq!(
+            read_cell(dir.path(), &cell),
+            Err(format!("book.xlsx, table Ark, row 2: {MALFORMED}")),
+            "{cell}"
+        );
+    }
+    // The same cell twice; a shared string that is not there.
+    for (cell, why) in [
+        (r#"<c r="B2"><v>1</v></c><c r="B2"><v>2</v></c>"#, MALFORMED),
+        (
+            r#"<c r="B2" t="s"><v>99</v></c>"#,
+            "the sheet could not be read",
+        ),
+        (r#"<c r="B2"><v>1</w></c>"#, "the sheet could not be read"),
+    ] {
+        assert_eq!(
+            read_cell(dir.path(), cell),
+            Err(format!("book.xlsx, table Ark: {why}")),
+            "{cell}"
+        );
+    }
+}
+
+/// What spreadsheet programs write is read as before.
+#[test]
+fn xlsx_ordinary_cells_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = |s: &str| Cell::Text(s.into());
+    for (cell, want) in [
+        (r#"<c r="B2" s="0"/>"#, Cell::Null),
+        (r#"<c r="B2" t="s"/>"#, Cell::Null),
+        (r#"<c r="B2" s=""><v>-1.5E-3</v></c>"#, Cell::Real(-0.0015)),
+        (r#"<c r="B2"><v></v></c>"#, Cell::Null),
+        (r#"<c r="B2" t="n"><v>1.5</v></c>"#, Cell::Real(1.5)),
+        (r#"<c r="B2"><v>+5</v></c>"#, Cell::Int(5)),
+        (r#"<c r="B2" t="b"><v>1</v></c>"#, Cell::Bool(true)),
+        (r#"<c r="B2" t="s"><v>1</v></c>"#, text("note")),
+        (
+            r#"<c r="B2" t="d"><v>2024-01-31</v></c>"#,
+            text("2024-01-31"),
+        ),
+        (r#"<c r="B2"><f>A2+1</f><v>2</v></c>"#, Cell::Int(2)),
+        (
+            r#"<c r="B2" t="str" cm="1"><f t="array" ref="B2">A2&amp;"b"</f><v>1 &amp; b</v></c>"#,
+            text("1 & b"),
+        ),
+        (r#"<c r="B2" t="str"><f>A1</f><v></v></c>"#, Cell::Null),
+        // An error's text in a text cell is text.
+        (r#"<c r="B2" t="str"><v>#N/A</v></c>"#, text("#N/A")),
+        (
+            r#"<c r="B2" t="inlineStr"><is><t>a</t></is></c>"#,
+            text("a"),
+        ),
+        (
+            r#"<c r="B2" t="inlineStr"><is><r><rPr><b/></rPr><t xml:space="preserve">a </t></r><r><t>b</t></r></is></c>"#,
+            text("a b"),
+        ),
+        // Some programs repeat the inline text as the value.
+        (
+            r#"<c r="B2" t="inlineStr"><v>a</v><is><t>a</t></is></c>"#,
+            text("a"),
+        ),
+        ("<c r=\"B2\">\n  <v>7</v>\n </c>\n", Cell::Int(7)),
+    ] {
+        assert_eq!(read_cell(dir.path(), cell), Ok(want), "{cell}");
+    }
+}
+
+/// Every error value Excel writes gives the spreadsheet error, with and
+/// without a formula, not the malformed cell.
+#[test]
+fn xlsx_every_error_value_is_a_spreadsheet_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for value in [
+        "#N/A",
+        "#DIV/0!",
+        "#REF!",
+        "#VALUE!",
+        "#NAME?",
+        "#NULL!",
+        "#NUM!",
+        "#GETTING_DATA",
+        "#SPILL!",
+        "#CALC!",
+        "#FIELD!",
+        "#BLOCKED!",
+        "#UNKNOWN!",
+        "#CONNECT!",
+        "#BUSY!",
+        "#PYTHON!",
+        "#EXTERNAL!",
+        "#FOO!",
+    ] {
+        for cell in [
+            format!(r#"<c r="B2" t="e"><v>{value}</v></c>"#),
+            format!(r#"<c r="B2" t="e" vm="1"><f>A2</f><v>{value}</v></c>"#),
+        ] {
+            assert_eq!(
+                read_cell(dir.path(), &cell),
+                Err(
+                    "book.xlsx, table Ark, column note, row 2: a cell holds a spreadsheet error"
+                        .into()
+                ),
+                "{cell}"
+            );
+        }
+    }
+}
+
+/// The check reads the same sheet part as the import, wherever it is.
+#[test]
+fn xlsx_malformed_cell_is_found_in_any_sheet_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("book.xlsx");
+    let open = |dir: &str, target: &str, part: &str, cell: &str| {
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let rels = |id: &str, kind: &str, target: &str| {
+            format!(
+                r#"<Relationships xmlns="{PACKAGE}"><Relationship Id="{id}" Type="{rel}/{kind}" Target="{target}"/></Relationships>"#
+            )
+        };
+        let sheet = |cell: &str| {
+            format!(
+                r#"<x:worksheet xmlns:x="{ns}"><x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>note</x:t></x:is></x:c></x:row><x:row r="2">{cell}</x:row></x:sheetData></x:worksheet>"#
+            )
+        };
+        xlsx::write_parts(
+            &p,
+            &[
+                (
+                    "_rels/.rels",
+                    &rels("r1", "officeDocument", &format!("{dir}book.xml")),
+                ),
+                (
+                    &format!("{}book.xml", dir.trim_start_matches('/')),
+                    &format!(
+                        r#"<workbook xmlns="{ns}" xmlns:r="{rel}"><sheets><sheet name="A &amp; B" sheetId="1" r:id="r1"/></sheets></workbook>"#
+                    ),
+                ),
+                (
+                    &format!("{}_rels/book.xml.rels", dir.trim_start_matches('/')),
+                    &rels("r1", "worksheet", target),
+                ),
+                // A decoy where a sheet usually is.
+                ("xl/worksheets/sheet1.xml", &sheet("")),
+                (part, &sheet(cell)),
+            ],
+        );
+        XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx")
+    };
+    for (dir, target, part) in [
+        ("xl/", "worksheets/data.xml", "xl/worksheets/data.xml"),
+        ("/xl/", "/xl/worksheets/data.xml", "xl/worksheets/data.xml"),
+        ("xl/", "worksheets/Data.xml", "XL\\Worksheets\\data.XML"),
+        ("other/", "data.xml", "other/data.xml"),
+        ("", "data.xml", "data.xml"),
+    ] {
+        let good = r#"<x:c r="A2" t="str"><x:v>a</x:v></x:c>"#;
+        let mut src = open(dir, target, part, good).unwrap();
+        let rows: Vec<_> = src.rows("A & B").unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows, [[Cell::Text("a".into())]], "{part}");
+        let bad = r#"<x:c r="A2" t="e"><x:v>#FOO!</x:v><x:is><x:t>a</x:t></x:is></x:c>"#;
+        let err = open(dir, target, part, bad).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!("book.xlsx, table A & B, row 2: {MALFORMED}"),
+            "{part}"
+        );
+    }
+}
+
+// ---- the check and the import read the same thing ----
+
+const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+fn rels(items: &[(&str, &str, &str)]) -> String {
+    let mut x = format!(r#"<Relationships xmlns="{PACKAGE}">"#);
+    for (id, kind, target) in items {
+        x.push_str(&format!(
+            r#"<Relationship Id="{id}" Type="{OFFICE}/{kind}" Target="{target}"/>"#
+        ));
+    }
+    x + "</Relationships>"
+}
+
+fn book(inner: &str) -> String {
+    format!(r#"<workbook xmlns="{MAIN}" xmlns:r="{OFFICE}" xmlns:o="urn:other">{inner}</workbook>"#)
+}
+
+fn sheet(rows: &str) -> String {
+    format!(
+        r#"<worksheet xmlns="{MAIN}" xmlns:o="urn:other"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>note</t></is></c></row>{rows}</sheetData></worksheet>"#
+    )
+}
+
+const GOOD: &str = r#"<row r="2"><c r="A2"><v>1</v></c></row>"#;
+const BAD: &str = r#"<row r="2"><c r="A2"><v>1</v><v>2</v></c></row>"#;
+const ONE_SHEET: &str = r#"<sheets><sheet name="Ark" sheetId="1" r:id="r1"/></sheets>"#;
+
+/// The parts of a workbook with one sheet, with some replaced or added.
+fn package(changes: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut parts = vec![
+        (
+            "_rels/.rels".to_string(),
+            rels(&[("d", "officeDocument", "xl/workbook.xml")]),
+        ),
+        ("xl/workbook.xml".into(), book(ONE_SHEET)),
+        (
+            "xl/_rels/workbook.xml.rels".into(),
+            rels(&[("r1", "worksheet", "worksheets/sheet1.xml")]),
+        ),
+        ("xl/worksheets/sheet1.xml".into(), sheet(GOOD)),
+    ];
+    for (name, body) in changes {
+        match parts.iter_mut().find(|p| p.0 == *name) {
+            Some(p) => p.1 = body.to_string(),
+            None => parts.push((name.to_string(), body.to_string())),
+        }
+    }
+    parts
+}
+
+/// The tables and cells read, or the refusal.
+fn read_package(
+    dir: &Path,
+    parts: &[(String, String)],
+) -> Result<Vec<(String, Vec<Cell>)>, String> {
+    let p = dir.join("book.xlsx");
+    let parts: Vec<(&str, &str)> = parts.iter().map(|p| (&*p.0, &*p.1)).collect();
+    xlsx::write_parts(&p, &parts);
+    let mut src = XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx")
+        .map_err(|e| e.to_string())?;
+    src.tables()
+        .iter()
+        .map(|t| {
+            let rows: Result<Vec<_>, _> = src.rows(&t.name).unwrap().collect();
+            Ok((t.name.clone(), rows.map_err(|e| e.to_string())?.concat()))
+        })
+        .collect()
+}
+
+/// A package the check could read in another way than the import, or that a
+/// spreadsheet program would show differently, is refused.
+#[test]
+fn xlsx_ambiguous_package_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = read_package(dir.path(), &package(&[])).unwrap();
+    assert_eq!(good, [("Ark".to_string(), vec![Cell::Int(1)])]);
+    let two = r#"<sheets><sheet name="Ark" sheetId="1" r:id="r1"/><sheet name="B" sheetId="2" r:id="r2"/></sheets>"#;
+    let (r2, bad, good) = (
+        rels(&[
+            ("r1", "worksheet", "worksheets/sheet1.xml"),
+            ("r2", "worksheet", "worksheets/sheet2.xml"),
+        ]),
+        sheet(BAD),
+        sheet(GOOD),
+    );
+    let one_rel = |t: &str| rels(&[("r1", "worksheet", t)]);
+    let cell = |c: &str| sheet(&format!(r#"<row r="2">{c}</row>"#));
+    let is = |x: &str| cell(&format!(r#"<c r="A2" t="inlineStr"><is>{x}</is></c>"#));
+    let raw = |inner: &str| {
+        format!(r#"<worksheet xmlns="{MAIN}" xmlns:o="urn:other">{inner}</worksheet>"#)
+    };
+    let (wb, wr, s1) = (
+        "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels",
+        "xl/worksheets/sheet1.xml",
+    );
+    let s2 = "xl/worksheets/sheet2.xml";
+    let no_target = format!(
+        r#"<Relationships xmlns="{PACKAGE}"><Relationship Id="a" Type="{OFFICE}/officeDocument" Target="xl/workbook.xml"/><Relationship Id="b" Type="{OFFICE}/officeDocument"/></Relationships>"#
+    );
+    let rows = |x: &str| format!("<sheetData>{x}</sheetData>");
+    let dates = format!(
+        r#"<styleSheet xmlns="{MAIN}"><cellXfs><xf numFmtId="14"/></cellXfs></styleSheet>"#
+    );
+    let mut passed = Vec::new();
+    for (what, changes) in [
+        // The workbook part.
+        (
+            "an office document without a file name",
+            vec![
+                ("_rels/.rels", rels(&[("d", "officeDocument", "xl/")])),
+                ("xl/", book(ONE_SHEET)),
+                ("xl/_rels/.rels", one_rel("worksheets/sheet2.xml")),
+                (s1, bad.clone()),
+                (s2, good.clone()),
+            ],
+        ),
+        (
+            "an office document without a target",
+            vec![("_rels/.rels", no_target)],
+        ),
+        (
+            "two office documents",
+            vec![(
+                "_rels/.rels",
+                rels(&[
+                    ("a", "officeDocument", "xl/other.xml"),
+                    ("b", "officeDocument", "xl/workbook.xml"),
+                ]),
+            )],
+        ),
+        // The list of sheets.
+        (
+            "a nested workbook element",
+            vec![
+                (
+                    wb,
+                    book(&two.replace("<sheet name=\"B\"", "<workbook/><sheet name=\"B\"")),
+                ),
+                (wr, r2.clone()),
+                (s2, bad.clone()),
+            ],
+        ),
+        (
+            "a sheet outside the sheet list",
+            vec![(
+                wb,
+                book(&format!(
+                    "{ONE_SHEET}<o:x>{}</o:x>",
+                    r#"<sheet name="B" sheetId="2" r:id="r1"/>"#
+                )),
+            )],
+        ),
+        (
+            "a sheet of another vocabulary",
+            vec![(
+                wb,
+                book(r#"<sheets><o:sheet name="Ark" sheetId="1" r:id="r1"/></sheets>"#),
+            )],
+        ),
+        (
+            "two sheets of one name",
+            vec![
+                (wb, book(&two.replace("\"B\"", "\"Ark\""))),
+                (wr, r2.clone()),
+                (s2, good.clone()),
+            ],
+        ),
+        (
+            "two relationship ids",
+            vec![(
+                wb,
+                book(r#"<sheets><sheet name="Ark" sheetId="1" r:id="r1" o:id="r1"/></sheets>"#),
+            )],
+        ),
+        (
+            "a relationship id used twice",
+            vec![(
+                wr,
+                rels(&[
+                    ("r1", "worksheet", "worksheets/sheet2.xml"),
+                    ("r1", "worksheet", "worksheets/sheet1.xml"),
+                ]),
+            )],
+        ),
+        (
+            "a date system set by another vocabulary",
+            vec![(
+                wb,
+                book(&format!(r#"<o:workbookPr date1904="1"/>{ONE_SHEET}"#)),
+            )],
+        ),
+        // Part paths.
+        (
+            "a path with a parent folder",
+            vec![
+                (wr, one_rel("../xl/worksheets/sheet1.xml")),
+                ("xl/../xl/worksheets/sheet1.xml", good.clone()),
+            ],
+        ),
+        (
+            "an escaped path",
+            vec![
+                (wr, one_rel("worksheets/sheet%31.xml")),
+                ("xl/worksheets/sheet%31.xml", good.clone()),
+            ],
+        ),
+        (
+            "parts that differ in case only",
+            vec![("xl/worksheets/Sheet1.xml", good.clone())],
+        ),
+        (
+            "shared strings in another part",
+            vec![
+                (
+                    wr,
+                    rels(&[
+                        ("r1", "worksheet", "worksheets/sheet1.xml"),
+                        ("s", "sharedStrings", "strings.xml"),
+                    ]),
+                ),
+                (
+                    "xl/strings.xml",
+                    format!(r#"<sst xmlns="{MAIN}"><si><t>a</t></si></sst>"#),
+                ),
+                (
+                    "xl/sharedStrings.xml",
+                    format!(r#"<sst xmlns="{MAIN}"><si><t>b</t></si></sst>"#),
+                ),
+                (s1, cell(r#"<c r="A2" t="s"><v>0</v></c>"#)),
+            ],
+        ),
+        (
+            "shared strings without a link",
+            vec![
+                (
+                    "xl/sharedStrings.xml",
+                    format!(r#"<sst xmlns="{MAIN}"><si><t>b</t></si></sst>"#),
+                ),
+                (s1, cell(r#"<c r="A2" t="s"><v>0</v></c>"#)),
+            ],
+        ),
+        (
+            "a style without a link",
+            vec![
+                (
+                    "xl/styles.xml",
+                    format!(
+                        r#"<styleSheet xmlns="{MAIN}"><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>"#
+                    ),
+                ),
+                (s1, cell(r#"<c r="A2" s="1"><v>45000</v></c>"#)),
+            ],
+        ),
+        // Attributes that two readers could see differently.
+        (
+            "a second sheet id after a form feed",
+            vec![
+                (
+                    wb,
+                    book("<sheets><sheet name=\"Ark\" r:id=\"r1\" \u{c}id=\"r2\"/></sheets>"),
+                ),
+                (wr, r2.clone()),
+                (s2, bad.clone()),
+            ],
+        ),
+        (
+            "a second sheet id with two prefixes",
+            vec![
+                (
+                    wb,
+                    book(r#"<sheets><sheet name="Ark" r:id="r1" a:b:id="r2"/></sheets>"#),
+                ),
+                (wr, r2.clone()),
+                (s2, bad.clone()),
+            ],
+        ),
+        (
+            "a type after a form feed",
+            vec![(s1, cell("<c r=\"A2\" \u{c}t=\"str\"><v>1</v></c>"))],
+        ),
+        (
+            "a place after a form feed",
+            vec![(s1, cell("<c r=\"A2\" \u{c}r=\"A7\"><v>1</v></c>"))],
+        ),
+        (
+            "a date system after a form feed",
+            vec![(
+                wb,
+                book(&format!("<workbookPr \u{c}date1904=\"1\"/>{ONE_SHEET}")),
+            )],
+        ),
+        (
+            "an escaped relationship type",
+            vec![(
+                "_rels/.rels",
+                rels(&[
+                    ("a", "officeDocumen&#116;", "xl/other.xml"),
+                    ("b", "officeDocument", "xl/workbook.xml"),
+                ]),
+            )],
+        ),
+        // Styles.
+        (
+            "the first style without a link",
+            vec![
+                ("xl/styles.xml", dates.clone()),
+                (s1, cell(r#"<c r="A2" s="0"><v>45000</v></c>"#)),
+            ],
+        ),
+        (
+            "a style of a missing part",
+            vec![
+                (
+                    wr,
+                    rels(&[
+                        ("r1", "worksheet", "worksheets/sheet1.xml"),
+                        ("s", "styles", "styles.xml"),
+                    ]),
+                ),
+                (s1, cell(r#"<c r="A2" s="1"><v>45000</v></c>"#)),
+            ],
+        ),
+        (
+            "a style that is not a number",
+            vec![
+                (
+                    wr,
+                    rels(&[
+                        ("r1", "worksheet", "worksheets/sheet1.xml"),
+                        ("s", "styles", "styles.xml"),
+                    ]),
+                ),
+                ("xl/styles.xml", dates.clone()),
+                (s1, cell(r#"<c r="A2" s="+1"><v>45000</v></c>"#)),
+            ],
+        ),
+        // Values that are not numbers.
+        (
+            "a number that is none",
+            vec![(s1, cell(r#"<c r="A2"><v>NaN</v></c>"#))],
+        ),
+        (
+            "a number with a space",
+            vec![(s1, cell(r#"<c r="A2"><v>5 </v></c>"#))],
+        ),
+        (
+            "text in a number cell",
+            vec![(s1, cell(r#"<c r="A2"><v>#FOO!</v></c>"#))],
+        ),
+        (
+            "a row number past the last row",
+            vec![(s1, sheet(r#"<row r="18446744073709551615"/><row/>"#))],
+        ),
+        // The sheet part.
+        (
+            "a worksheet without cell data",
+            vec![(s1, raw("<sheetPr/>"))],
+        ),
+        (
+            "a macro sheet linked as a worksheet",
+            vec![(s1, good.replace("worksheet", "macrosheet"))],
+        ),
+        (
+            "a second cell table",
+            vec![(s1, raw(&format!("{}{}", rows(GOOD), rows(BAD))))],
+        ),
+        (
+            "a nested cell table",
+            vec![(s1, raw(&format!("<o:x>{}</o:x>{}", rows(GOOD), rows(BAD))))],
+        ),
+        (
+            "a document type",
+            vec![(s1, format!("<!DOCTYPE worksheet>{good}"))],
+        ),
+        (
+            "a value of another vocabulary",
+            vec![(s1, cell(r#"<c r="A2"><o:v>1</o:v></c>"#))],
+        ),
+        (
+            "a cell of another vocabulary",
+            vec![(s1, cell(r#"<o:c r="A2"><v>1</v></o:c>"#))],
+        ),
+        (
+            "a cell outside a row",
+            vec![(s1, sheet(r#"<c r="A2"><v>1</v></c>"#))],
+        ),
+        (
+            "a cell in an unknown element",
+            vec![(s1, cell(r#"<o:x><c r="A2"><v>1</v></c></o:x>"#))],
+        ),
+        (
+            "a cell in another row",
+            vec![(s1, cell(r#"<c r="A3"><v>1</v></c>"#))],
+        ),
+        // Inline text.
+        (
+            "text in an unknown element",
+            vec![(s1, is("<o:x><t>a</t></o:x>"))],
+        ),
+        ("text beside the text", vec![(s1, is("<t>a</t>b"))]),
+        ("nested text", vec![(s1, is("<t>a<t>b</t>c</t>"))]),
+        ("nested inline text", vec![(s1, is("<is><t>a</t></is>"))]),
+        ("a value in inline text", vec![(s1, is("<t>a</t><v>1</v>"))]),
+        (
+            "a formula in inline text",
+            vec![(s1, is("<t>a</t><f>1</f>"))],
+        ),
+        (
+            "a cell in inline text",
+            vec![(s1, is(r#"<t>a</t><c r="A3"/>"#))],
+        ),
+        (
+            "nested phonetic text",
+            vec![(
+                s1,
+                is("<t>a</t><rPh sb=\"0\" eb=\"1\"><rPh/><t>b</t></rPh>"),
+            )],
+        ),
+        (
+            "inline text in phonetic text",
+            vec![(s1, is("<t>a</t><rPh sb=\"0\" eb=\"1\"><is/></rPh>"))],
+        ),
+        (
+            "text in run properties",
+            vec![(s1, is("<r><rPr><t>b</t></rPr><t>a</t></r>"))],
+        ),
+        (
+            "text of another vocabulary",
+            vec![(s1, is("<t>a</t><o:t>b</o:t>"))],
+        ),
+        // The same form in the shared strings.
+        (
+            "nested text in a shared string",
+            vec![
+                (
+                    wr,
+                    rels(&[
+                        ("r1", "worksheet", "worksheets/sheet1.xml"),
+                        ("s", "sharedStrings", "sharedStrings.xml"),
+                    ]),
+                ),
+                (
+                    "xl/sharedStrings.xml",
+                    format!(r#"<sst xmlns="{MAIN}"><si><t>a<t>b</t>c</t></si></sst>"#),
+                ),
+                (s1, cell(r#"<c r="A2" t="s"><v>0</v></c>"#)),
+            ],
+        ),
+    ] {
+        let changes: Vec<(&str, &str)> = changes.iter().map(|c| (c.0, &*c.1)).collect();
+        let parts = package(&changes);
+        if let Ok(read) = read_package(dir.path(), &parts) {
+            let shown: Vec<String> = read
+                .iter()
+                .map(|(t, cells)| {
+                    let c: Vec<String> = cells
+                        .iter()
+                        .map(|c| match c {
+                            Cell::Text(t) => t.clone(),
+                            Cell::Int(i) => i.to_string(),
+                            c => format!("{c:?}"),
+                        })
+                        .collect();
+                    format!("{t}: {}", c.join(","))
+                })
+                .collect();
+            passed.push(format!("{what} -> {}", shown.join(" | ")));
+        }
+    }
+    assert!(passed.is_empty(), "imported:\n{}", passed.join("\n"));
+    // An entry name twice in the zip file.
+    let p = dir.path().join("book.xlsx");
+    let parts = package(&[("xl/worksheets/sheet2.xml", &good)]);
+    let parts: Vec<(&str, &str)> = parts.iter().map(|p| (&*p.0, &*p.1)).collect();
+    xlsx::write_parts(&p, &parts);
+    let mut bytes = std::fs::read(&p).unwrap();
+    let (from, to) = (b"xl/worksheets/sheet2.xml", b"xl/worksheets/sheet1.xml");
+    for i in 0..bytes.len() - from.len() {
+        if bytes[i..].starts_with(from) {
+            bytes[i..i + to.len()].copy_from_slice(to);
+        }
+    }
+    std::fs::write(&p, &bytes).unwrap();
+    assert!(XlsxSource::open(std::fs::File::open(&p).unwrap(), "book.xlsx").is_err());
+}
+
+/// What ordinary programs write around the cells is accepted.
+#[test]
+fn xlsx_ordinary_package_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wb, wr, s1) = (
+        "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels",
+        "xl/worksheets/sheet1.xml",
+    );
+    let strings = |x: &str| format!(r#"<sst xmlns="{MAIN}" count="1" uniqueCount="1">{x}</sst>"#);
+    let shared = sheet(r#"<row r="2" spans="1:1"><c r="A2" s="0" t="s"><v>0</v></c></row>"#);
+    let linked = rels(&[
+        ("r1", "worksheet", "/xl/worksheets/sheet1.xml"),
+        ("s", "sharedStrings", "sharedStrings.xml"),
+        ("t", "styles", "styles.xml"),
+        ("th", "theme", "theme/theme1.xml"),
+    ]);
+    let styles = format!(
+        r#"<styleSheet xmlns="{MAIN}"><cellXfs count="1"><xf numFmtId="0"/></cellXfs></styleSheet>"#
+    );
+    let strict = |x: &str| {
+        x.replace(MAIN, "http://purl.oclc.org/ooxml/spreadsheetml/main")
+            .replace(
+                OFFICE,
+                "http://purl.oclc.org/ooxml/officeDocument/relationships",
+            )
+    };
+    let text = |s: &str| Cell::Text(s.into());
+    for (what, changes, want) in [
+        (
+            // With other vocabularies around the cells, as Excel writes it.
+            "extensions",
+            vec![
+                (
+                    wb,
+                    book(&format!(
+                        r#"<fileVersion appName="xl"/><workbookPr date1904="0"/><o:x><o:y/></o:x>{ONE_SHEET}<calcPr calcId="1"/><extLst><ext uri="u"><o:workbookPr chartTrackingRefBase="1"/></ext></extLst>"#
+                    )),
+                ),
+                (
+                    s1,
+                    format!(
+                        r#"<worksheet xmlns="{MAIN}" xmlns:o="urn:other"><sheetPr/><dimension ref="A1:A2"/><sheetData><row r="1" o:d="0.25"><c r="A1" t="inlineStr"><is><t>note</t></is></c></row>{GOOD}</sheetData><pageMargins left="1"/><extLst><ext uri="u"><o:c><o:v>1</o:v></o:c></ext></extLst></worksheet>"#
+                    ),
+                ),
+            ],
+            Cell::Int(1),
+        ),
+        (
+            "rich and phonetic text",
+            vec![
+                (wr, linked.clone()),
+                ("xl/styles.xml", styles.clone()),
+                (
+                    "xl/sharedStrings.xml",
+                    strings(
+                        r#"<si><r><rPr><b/><sz val="11"/></rPr><t xml:space="preserve">a </t></r><r><t>b</t></r><rPh sb="0" eb="1"><r><t>c</t></r></rPh><rPh sb="1" eb="2"><t>d</t></rPh><phoneticPr fontId="1"/></si>"#,
+                    ),
+                ),
+                (s1, shared.clone()),
+            ],
+            text("a b"),
+        ),
+        (
+            "the strict form",
+            vec![
+                (
+                    "_rels/.rels",
+                    strict(&rels(&[("d", "officeDocument", "xl/workbook.xml")])),
+                ),
+                (wb, strict(&book(ONE_SHEET))),
+                (wr, strict(&linked)),
+                (
+                    "xl/sharedStrings.xml",
+                    strict(&strings("<si><t>a</t></si>")),
+                ),
+                (s1, strict(&shared)),
+            ],
+            text("a"),
+        ),
+        (
+            "parts without a link that no cell uses",
+            vec![
+                ("xl/styles.xml", styles.clone()),
+                ("xl/sharedStrings.xml", strings("")),
+            ],
+            Cell::Int(1),
+        ),
+        (
+            "rows and cells without a reference",
+            vec![(s1, sheet("<row><c><v>1</v></c></row>"))],
+            Cell::Int(1),
+        ),
+    ] {
+        let changes: Vec<(&str, &str)> = changes.iter().map(|c| (c.0, &*c.1)).collect();
+        assert_eq!(
+            read_package(dir.path(), &package(&changes)),
+            Ok(vec![("Ark".to_string(), vec![want])]),
+            "{what}"
+        );
+    }
 }
 
 const UNREADABLE: &str = "book.xlsx: the file is not a readable xlsx workbook";
