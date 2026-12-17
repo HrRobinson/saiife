@@ -12,6 +12,8 @@ pub mod daemon;
 pub mod mcp;
 #[cfg(unix)]
 pub mod personal;
+#[cfg(unix)]
+pub mod phone;
 pub mod tmp;
 
 use std::fs;

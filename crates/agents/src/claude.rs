@@ -468,6 +468,16 @@ pub(crate) fn managed_dirs() -> Vec<PathBuf> {
     MANAGED_DIRS.iter().map(PathBuf::from).collect()
 }
 
+/// Where macOS keeps the configuration profiles an administrator installs.
+/// Debug builds (tests) can replace it with `SAIIFE_TEST_CLAUDE_PROFILES_DIR`.
+pub(crate) fn profiles_dir() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(v) = std::env::var_os("SAIIFE_TEST_CLAUDE_PROFILES_DIR") {
+        return PathBuf::from(v);
+    }
+    PathBuf::from("/Library/Managed Preferences")
+}
+
 /// `blockers` with the managed-settings directories given (tests).
 pub fn blockers_in(
     project: &Path,

@@ -57,6 +57,8 @@ mod box_vmm_helper;
 mod broker;
 mod check;
 mod check_managed;
+#[cfg(unix)]
+mod claude_blocking_cmd;
 mod collection;
 mod connect_cmd;
 mod deadline_scale;

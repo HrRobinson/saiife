@@ -189,6 +189,15 @@ fn restart_command(platform: Platform) -> &'static str {
     }
 }
 
+/// Root does not edit a user's project files.
+#[cfg(unix)]
+const INSTALL_STEP: &str = "saiife: run `saiife init` in your projects: locked mode has its own \
+     hook, so a personal Claude Code entry there is taken out";
+#[cfg(unix)]
+const UNINSTALL_STEP: &str = "saiife: before you delete the saiife program, run `saiife workspace \
+     block-on-failure off` as the user who paired a phone: without saiife, Claude Code's blocking \
+     entry stops every tool call";
+
 pub fn run(action: SystemAction) -> ExitCode {
     match action {
         SystemAction::Install {
@@ -263,6 +272,8 @@ pub fn run(action: SystemAction) -> ExitCode {
                     if let Some(h) = &r.policy_hash {
                         println!("saiife: the daemon reloaded the new config (policy {h})");
                     }
+                    #[cfg(unix)]
+                    println!("{INSTALL_STEP}");
                     let (doctor_text, doctor_failed) = after_install_doctor(&layout, host.as_ref());
                     if package {
                         // The install is done: a log that cannot be written is no reason
@@ -306,6 +317,8 @@ pub fn run(action: SystemAction) -> ExitCode {
                     if lines.is_empty() {
                         println!("saiife: nothing to uninstall (no installed.toml)");
                     }
+                    #[cfg(unix)]
+                    println!("{UNINSTALL_STEP}");
                     for l in lines {
                         match l.strip_prefix("warning: ") {
                             Some(w) => eprintln!("saiife: warning: {w}"),

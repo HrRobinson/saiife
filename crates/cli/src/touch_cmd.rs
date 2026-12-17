@@ -98,6 +98,11 @@ mod cmd {
         finish(target(config).and_then(|t| match action {
             TouchAction::Enrol { label } => enrol(&t, &label),
             TouchAction::Ls { json, all } => ls(&t, json, all),
+            #[cfg(unix)]
+            TouchAction::Rm { id, host } => {
+                crate::claude_blocking_cmd::around(&t, || rm(&t, &id, host))
+            }
+            #[cfg(not(unix))]
             TouchAction::Rm { id, host } => rm(&t, &id, host),
             TouchAction::Test => test(&t),
         }))

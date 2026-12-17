@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::json_hooks::JsonHooks;
-use crate::{claude, fsutil, AgentError, Change};
+use crate::{claude, claude_wait, fsutil, AgentError, Change};
 
 /// The personal settings file, relative to the folder it is in.
 pub const LOCAL_REL: &str = ".claude/settings.local.json";
@@ -151,6 +151,39 @@ pub fn state(dir: &Path) -> Result<EntryState, AgentError> {
     } else {
         EntryState::Changed
     })
+}
+
+/// Whether `dir`'s personal settings file holds, or may hold, a blocking
+/// entry. A file that is not readable as settings is searched for the word.
+pub fn maybe_there(dir: &Path) -> bool {
+    match state(dir) {
+        Ok(s) => s != EntryState::Absent,
+        Err(_) => fs::read(dir.join(LOCAL_REL))
+            .is_ok_and(|b| b.windows(FLAG.len()).any(|w| w == FLAG.as_bytes())),
+    }
+}
+
+/// The folder whose personal settings file Claude Code reads for a session
+/// in `project`: the repository's root (of a linked worktree: the main
+/// checkout's), or `project` itself outside a repository. `None` when that
+/// is not certain.
+pub fn loaded_from(project: &Path) -> Option<PathBuf> {
+    let start = fs::canonicalize(project).ok()?;
+    let mut root = start.clone();
+    for dir in start.ancestors() {
+        match fs::symlink_metadata(dir.join(".git")) {
+            Ok(m) if m.is_dir() => root = dir.to_path_buf(),
+            Ok(m) if m.is_file() => root = claude_wait::main_checkout(dir)?,
+            Ok(_) => return None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+        break;
+    }
+    [root.clone(), root.join(".git"), root.join(".claude")]
+        .iter()
+        .all(|p| owned_by_me(p))
+        .then_some(root)
 }
 
 /// Writes the entry into `dir`'s personal settings file, or repairs it. A
@@ -828,6 +861,42 @@ mod tests {
         }
         let lines = read(&p, EXCLUDE_REL);
         assert_eq!(lines.matches(EXCLUDE_LINE).count(), 1, "{lines}");
+    }
+
+    #[test]
+    fn loaded_from_the_repository_root() {
+        let (_t, p) = repo();
+        git(&p, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        fs::create_dir_all(p.join("a/b")).unwrap();
+        assert_eq!(loaded_from(&p), Some(p.clone()));
+        assert_eq!(loaded_from(&p.join("a/b")), Some(p.clone()));
+        let (_t2, other) = dir();
+        let wt = other.join("wt");
+        git(&p, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+        assert_eq!(loaded_from(&wt), Some(p));
+        let (_t, plain) = dir();
+        assert_eq!(loaded_from(&plain), Some(plain.clone()));
+        // A submodule is not certain.
+        fs::write(plain.join(".git"), "gitdir: ../.git/modules/x\n").unwrap();
+        assert_eq!(loaded_from(&plain), None);
+        assert_eq!(loaded_from(&plain.join("missing")), None);
+    }
+
+    #[test]
+    fn maybe_there_also_in_a_broken_file() {
+        let p = tempfile::tempdir().unwrap();
+        assert!(!maybe_there(p.path()));
+        put(p.path(), LOCAL_REL, "{ // mine\n}");
+        assert!(!maybe_there(p.path()));
+        put(
+            p.path(),
+            LOCAL_REL,
+            "{ // saiife check --blocking-entry 150\n}",
+        );
+        assert!(maybe_there(p.path()));
+        put(p.path(), LOCAL_REL, "{}");
+        install(p.path()).unwrap();
+        assert!(maybe_there(p.path()));
     }
 
     #[test]

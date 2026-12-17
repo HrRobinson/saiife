@@ -830,10 +830,17 @@ fn check_binary(record: &Integrity, problems: &mut Vec<Problem>) {
     }
 }
 
-/// `<path> --version` -> the version after "saiife ". Gives up after 2 s,
-/// also when a grandchild keeps the output pipe open: the first line is read
-/// on a helper thread (at most 4 KiB) and waited for with a deadline.
+/// The version after "saiife " in [`version_line`].
 fn binary_version(path: &Path) -> Option<String> {
+    version_line(path)?
+        .trim()
+        .strip_prefix("saiife ")
+        .map(str::to_string)
+}
+
+/// The first line of `<path> --version`. Gives up after 2 s, also when a grandchild keeps the output pipe open: the first line is read
+/// on a helper thread (at most 4 KiB) and waited for with a deadline.
+pub(crate) fn version_line(path: &Path) -> Option<String> {
     use std::io::{BufRead, BufReader};
 
     let mut child = Command::new(path)
@@ -853,7 +860,7 @@ fn binary_version(path: &Path) -> Option<String> {
     let got = rx.recv_timeout(Duration::from_secs(2)).ok().flatten();
     let _ = child.kill();
     let _ = child.wait();
-    got?.trim().strip_prefix("saiife ").map(str::to_string)
+    got
 }
 
 fn ago(t: OffsetDateTime) -> String {

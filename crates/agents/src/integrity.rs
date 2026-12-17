@@ -51,6 +51,19 @@ pub struct Integrity {
     /// creation order (a directory before what is inside it).
     #[serde(default)]
     pub created: Vec<String>,
+    /// The blocking Claude Code entry (`claude_blocking`), when saiife wrote
+    /// one for this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_blocking: Option<BlockingRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockingRecord {
+    /// The folder whose `.claude/settings.local.json` holds the entry.
+    pub dir: String,
+    /// Whether saiife created that file.
+    #[serde(default)]
+    pub created_file: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +206,7 @@ mod tests {
             config_written_sha256: "ef".repeat(32),
             hooks,
             created: vec![".saiife".into(), ".saiife/config.toml".into()],
+            claude_blocking: None,
         }
     }
 
@@ -207,6 +221,24 @@ mod tests {
         Integrity::delete(&path).unwrap();
         Integrity::delete(&path).unwrap();
         assert_eq!(Integrity::load(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn an_old_record_loads() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("projects/x.json");
+        let mut rec = sample("/p");
+        rec.save(&path).unwrap();
+        assert!(!fs::read_to_string(&path)
+            .unwrap()
+            .contains("claude_blocking"));
+        assert_eq!(Integrity::load(&path).unwrap().unwrap(), rec);
+        rec.claude_blocking = Some(BlockingRecord {
+            dir: "/p".into(),
+            created_file: true,
+        });
+        rec.save(&path).unwrap();
+        assert_eq!(Integrity::load(&path).unwrap().unwrap(), rec);
     }
 
     #[cfg(unix)]
