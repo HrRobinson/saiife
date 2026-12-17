@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::json_hooks::JsonHooks;
+use crate::json_hooks::{is_ours, JsonHooks};
 use crate::{Agent, AgentError, Change, HookBlocker};
 
 pub const SETTINGS_REL: &str = ".claude/settings.json";
@@ -387,6 +387,7 @@ const HOOKS: JsonHooks = JsonHooks {
     rel: SETTINGS_REL,
     event: "PreToolUse",
     group,
+    ours: is_ours,
 };
 
 pub fn install(project: &Path) -> Result<Change, AgentError> {

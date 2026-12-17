@@ -23,7 +23,13 @@ pub(crate) struct JsonHooks {
     pub event: &'static str,
     /// The group `install` adds: `{"matcher": …, "hooks": [handler]}`.
     pub group: fn() -> Value,
+    /// Whether a handler is one this installer may replace or take out
+    /// ([`is_ours`], or a narrower rule).
+    pub ours: fn(&Value) -> bool,
 }
+
+/// How often a checked write starts again on a file another program changed.
+const WRITE_TRIES: usize = 3;
 
 impl JsonHooks {
     pub fn install(&self, project: &Path) -> Result<Change, AgentError> {
@@ -52,6 +58,66 @@ impl JsonHooks {
             }
             Some((out, _)) => fsutil::write(project, self.rel, &out),
         }
+    }
+
+    /// [`JsonHooks::install`] for a file other programs write too: it is
+    /// replaced only while it still holds the text that was read, else the
+    /// edit starts again on the new text. `before` runs just before each
+    /// write (tests change the file there).
+    pub fn install_checked(
+        &self,
+        project: &Path,
+        before: &mut dyn FnMut(),
+    ) -> Result<Change, AgentError> {
+        self.checked(project, before, |path, text| {
+            Ok(self.installed_text(path, text)?.map(fsutil::Edit::Write))
+        })
+    }
+
+    /// [`JsonHooks::remove`], written like [`JsonHooks::install_checked`].
+    pub fn remove_checked(
+        &self,
+        project: &Path,
+        delete_if_empty: bool,
+        before: &mut dyn FnMut(),
+    ) -> Result<Change, AgentError> {
+        self.checked(project, before, |path, text| {
+            let Some(text) = text else {
+                return Ok(None);
+            };
+            Ok(self.removed_text(path, text)?.map(|(out, empty)| {
+                if empty && delete_if_empty {
+                    fsutil::Edit::Delete
+                } else {
+                    fsutil::Edit::Write(out)
+                }
+            }))
+        })
+    }
+
+    fn checked(
+        &self,
+        project: &Path,
+        before: &mut dyn FnMut(),
+        edit: impl Fn(&Path, Option<&str>) -> Result<Option<fsutil::Edit>, AgentError>,
+    ) -> Result<Change, AgentError> {
+        let path = project.join(self.rel);
+        for _ in 0..WRITE_TRIES {
+            fsutil::ensure_inside(project, self.rel)?;
+            let text = fsutil::read_optional(&path)?;
+            let Some(todo) = edit(&path, text.as_deref())? else {
+                return Ok(Change::Unchanged);
+            };
+            if let Some(done) =
+                fsutil::apply_if_unchanged(project, self.rel, text.as_deref(), &todo, before)?
+            {
+                return Ok(done);
+            }
+        }
+        Err(layout(
+            &path,
+            "another program keeps changing it; saiife did not change it",
+        ))
     }
 
     /// [`JsonHooks::install`] for a machine-wide managed file at an absolute
@@ -140,7 +206,7 @@ impl JsonHooks {
         let mut out = Vec::new();
         for g in groups {
             if let Some(handlers) = g.get("hooks").and_then(Value::as_array) {
-                for h in handlers.iter().filter(|h| is_ours(h)) {
+                for h in handlers.iter().filter(|h| (self.ours)(h)) {
                     out.push(entry_fingerprint(g.get("matcher"), h));
                 }
             }
@@ -166,7 +232,7 @@ impl JsonHooks {
                 return true;
             };
             let before = handlers.len();
-            handlers.retain(|h| !is_ours(h));
+            handlers.retain(|h| !(self.ours)(h));
             let gone = before - handlers.len();
             removed += gone;
             !(gone > 0 && handlers.is_empty())
@@ -176,7 +242,7 @@ impl JsonHooks {
 }
 
 /// A saiife handler: runs `saiife check`, or is named `saiife` (Gemini).
-fn is_ours(handler: &Value) -> bool {
+pub(crate) fn is_ours(handler: &Value) -> bool {
     handler
         .get("command")
         .and_then(Value::as_str)
