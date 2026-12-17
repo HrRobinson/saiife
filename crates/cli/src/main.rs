@@ -1520,21 +1520,24 @@ fn daemon_catalog() -> Vec<saiife_policy::PackInfo> {
 
 /// Bad arguments. In hook mode (`saiife check …`) clap's usual exit 2 would
 /// read as "block" to every agent, e.g. after a newer saiife wrote a hook
-/// flag this binary does not know: warn and fail open, silently on stdout.
+/// flag this binary does not know: warn and fail open, silently on stdout
+/// (the blocking entry's run blocks, [`check::arg_error`]).
 /// Everything else (and `--help` / `--version`) keeps clap's behavior.
 fn arg_error(e: clap::Error) -> ExitCode {
     use clap::error::ErrorKind;
-    let hook_mode = std::env::args_os().nth(1).is_some_and(|a| a == "check");
-    if hook_mode && !matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let hook_mode = args.get(1).is_some_and(|a| a == "check");
+    let help = matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion);
+    // Help exits 0, which would let the blocking entry's call through.
+    if hook_mode && (!help || check::names_blocking_entry(&args)) {
         let first = e.to_string();
         let first = first
             .lines()
             .next()
             .unwrap_or("")
             .trim_start_matches("error: ");
-        let args: Vec<String> = std::env::args_os()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
         // Locked mode never falls back to allow, not even on a flag this
         // binary does not know.
         if args.iter().any(|a| a == "--managed") {
