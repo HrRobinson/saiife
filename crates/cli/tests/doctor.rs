@@ -319,3 +319,60 @@ fn developer_mode_doctor_not_failed_by_locked_only_checks() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+/// A system config that cannot be used is named by `doctor` and `status`
+/// with the reason and the repair, also in a project with nothing else
+/// wrong. Both work while it is broken, and pass again once it is repaired.
+#[test]
+fn damaged_system_config_is_named_by_doctor_and_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_str().unwrap();
+    let config = saiife_system::Layout::under(tmp.path()).at(saiife_system::layout::CONFIG);
+    let env = common::Env::new(&["claude"]);
+    assert_eq!(common::code(&env.saiife(&["init"])), 0);
+    let status = || env.saiife(&["status", "--root", root]);
+    let elsewhere = tmp.path().join("elsewhere.toml");
+    std::fs::write(&elsewhere, "version = 2\n").unwrap();
+
+    for (what, reason) in [
+        ("broken", "line 2"),
+        ("symlink", "symlinks are not followed"),
+        ("directory", "not a regular file"),
+    ] {
+        match what {
+            "broken" => write_system_config(tmp.path(), "version = 2\n[guard\n"),
+            "symlink" => std::os::unix::fs::symlink(&elsewhere, &config).unwrap(),
+            _ => std::fs::create_dir(&config).unwrap(),
+        }
+        let out = doctor(tmp.path(), &["--json"]);
+        assert_eq!(out.status.code(), Some(1), "{what}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let c = v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "config.valid")
+            .unwrap_or_else(|| panic!("{v:#}"));
+        assert_eq!(c["status"], "warn", "{what}");
+        let out = status();
+        assert_eq!(common::code(&out), 1, "{what}: {}", common::stdout(&out));
+        for text in [
+            c["detail"].as_str().unwrap().to_string(),
+            common::stdout(&out),
+        ] {
+            for part in ["etc/saiife/config.toml", reason, "counts as", "remove it"] {
+                assert!(text.contains(part), "{what}: {part}: {text}");
+            }
+        }
+        if what == "directory" {
+            std::fs::remove_dir(&config).unwrap();
+        } else {
+            std::fs::remove_file(&config).unwrap();
+        }
+        // Missing again: the default, and nothing to say.
+        assert_eq!(doctor(tmp.path(), &[]).status.code(), Some(0), "{what}");
+        let out = status();
+        assert_eq!(common::code(&out), 0, "{what}: {}", common::stdout(&out));
+        assert!(!common::stdout(&out).contains("config.toml: "), "{what}");
+    }
+}

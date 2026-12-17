@@ -417,6 +417,13 @@ mod tests {
         // And one that is not even TOML.
         fs::write(&etc, "locked = [").unwrap();
         assert!(resolve(None, &etc, &w.env()).is_err());
+        // Nor is one that is empty, or whose `locked` is no boolean, a host
+        // without locked mode.
+        for text in ["", "version = 2\nlocked = \"true\"\n"] {
+            fs::write(&etc, text).unwrap();
+            let e = resolve(None, &etc, &w.env()).unwrap_err();
+            assert!(e.contains("config.toml"), "{e}");
+        }
         // A locked install (the marker) whose config is not locked.
         fs::write(&etc, "version = 2\n").unwrap();
         fs::write(etc.with_file_name("installed.toml"), "").unwrap();

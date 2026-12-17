@@ -93,16 +93,14 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
         .map(Layout::under)
         .unwrap_or_else(Layout::system);
     let locked = locked_block(&layout, builtin);
-    let mut bad_fail = false;
+    let mut bad_config = false;
     if locked.is_none() {
         personal_broker_line();
         // Locked mode refuses such a config above; the project hook reads it
         // in developer mode too.
-        // Locked mode refuses such a config above; the project hook reads it
-        // in developer mode too.
-        if let Some(why) = crate::system_view::bad_fail(&layout.at(CONFIG)) {
-            bad_fail = true;
-            outln!("  WARNING: {}", sanitize(&why));
+        if let Some(p) = crate::system_view::config_problem(&layout.at(CONFIG)) {
+            bad_config = p.closed;
+            outln!("  WARNING: {}", sanitize(&p.text));
         }
     }
     let locked_failed = locked.as_ref().is_some_and(|l| l.failed);
@@ -371,7 +369,7 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
              determined agent running as your user."
         );
     }
-    if bad_fail {
+    if bad_config {
         problems.push(Problem {
             what: "the system config warning above.".into(),
             fix: String::new(),
@@ -1017,7 +1015,7 @@ fn locked_block(layout: &Layout, builtin: &[Pack]) -> Option<LockedState> {
         Err(e) => {
             st.failed = true;
             outln!(
-                "  policy: invalid ({}): every managed hook call is denied and nothing is recorded",
+                "  policy: invalid ({}): every managed hook call is denied and nothing is recorded; ask your administrator to correct the file, then run `saiife policy reload`",
                 sanitize(e)
             );
         }

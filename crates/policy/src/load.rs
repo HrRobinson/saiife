@@ -968,6 +968,12 @@ pub(crate) fn read_policy_file(
     })
 }
 
+/// Why [`open_bounded`] gave no bytes. Names no path.
+enum Unread {
+    Io(std::io::Error),
+    Refused(&'static str),
+}
+
 /// Opens `path` without following a symlink and without blocking (a FIFO
 /// cannot hang the load); anything the handle does not show as a regular
 /// file of at most 1 MiB is refused before it is read.
@@ -977,16 +983,27 @@ pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>, PolicyError> {
 
 /// [`read_regular`] plus the metadata of the handle it read.
 fn read_regular_meta(path: &Path) -> Result<(Vec<u8>, std::fs::Metadata), PolicyError> {
-    let io = |source| PolicyError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    let not_regular = || invalid(path, "not a regular file (symlinks are not followed)");
+    open_bounded(path).map_err(|e| match e {
+        Unread::Io(source) => PolicyError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+        Unread::Refused(why) => invalid(path, why),
+    })
+}
+
+/// The one bounded read behind [`read_regular`] and [`read_config_table`].
+fn open_bounded(path: &Path) -> Result<(Vec<u8>, std::fs::Metadata), Unread> {
+    const NOT_REGULAR: Unread = Unread::Refused("not a regular file (symlinks are not followed)");
+    const TOO_BIG: Unread = Unread::Refused("larger than 1 MiB");
+    const CHANGED: Unread = Unread::Refused("it was removed or replaced while it was read");
     // Clear message for the common case; O_NOFOLLOW below closes the race.
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if !m.file_type().is_file() => return Err(not_regular()),
-        Ok(_) => {}
-        Err(e) => return Err(io(e)),
+    if !std::fs::symlink_metadata(path)
+        .map_err(Unread::Io)?
+        .file_type()
+        .is_file()
+    {
+        return Err(NOT_REGULAR);
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -998,25 +1015,88 @@ fn read_regular_meta(path: &Path) -> Result<(Vec<u8>, std::fs::Metadata), Policy
     let file = match opts.open(path) {
         Ok(f) => f,
         #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(not_regular()),
-        Err(e) => return Err(io(e)),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(NOT_REGULAR),
+        // It was there a moment ago: not a missing file.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(CHANGED),
+        Err(e) => return Err(Unread::Io(e)),
     };
-    let meta = file.metadata().map_err(io)?;
+    let meta = file.metadata().map_err(Unread::Io)?;
     if !meta.is_file() {
-        return Err(not_regular());
+        return Err(NOT_REGULAR);
     }
-    let too_big = || invalid(path, "larger than 1 MiB");
     if meta.len() > MAX_FILE_BYTES {
-        return Err(too_big());
+        return Err(TOO_BIG);
     }
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(io)?;
+        .map_err(Unread::Io)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(too_big());
+        return Err(TOO_BIG);
     }
     Ok((bytes, meta))
+}
+
+/// `config.toml` as a raw table, for every reader that needs a key or two
+/// and not the whole policy: the developer hook, `saiife status`, `doctor`
+/// and `audit`, the choice between the daemon and the personal broker, and
+/// the daemon's start. One function, so they cannot disagree about whether
+/// the file is there, and it opens the file as [`load_system`] does.
+///
+/// - `Ok(None)`: there is no file, so the defaults apply.
+/// - `Err`: the file is there and says nothing that can be relied on: not a
+///   regular file, over 1 MiB, unreadable, not UTF-8, not TOML, without a
+///   single setting, or with a `locked` that is not a boolean. The reason is
+///   one line and does not name the path. No caller may take this for the
+///   defaults: it counts as fail closed.
+///
+/// A key it does not know, or a bad value elsewhere, is no error here: that
+/// is for [`load_system`].
+pub fn read_config_table(path: &Path) -> Result<Option<toml::Table>, String> {
+    let bytes = match open_bounded(path) {
+        Ok((bytes, _)) => bytes,
+        Err(Unread::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if dangling_parent(path) {
+                Err("its folder is a symlink that leads nowhere".into())
+            } else {
+                Ok(None)
+            };
+        }
+        Err(Unread::Io(e)) => return Err(e.to_string()),
+        Err(Unread::Refused(why)) => return Err(why.into()),
+    };
+    let text = String::from_utf8(bytes).map_err(|_| "not valid UTF-8".to_string())?;
+    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| {
+        let why = e.message().replace('\n', "; ");
+        match e.span().and_then(|s| text.as_bytes().get(..s.start)) {
+            Some(before) => {
+                let line = 1 + before.iter().filter(|b| **b == b'\n').count();
+                format!("not valid TOML (line {line}: {why})")
+            }
+            None => format!("not valid TOML ({why})"),
+        }
+    })?;
+    if table.is_empty() {
+        return Err("it holds no settings".into());
+    }
+    match table.get("locked") {
+        None | Some(toml::Value::Boolean(_)) => Ok(Some(table)),
+        Some(other) => Err(format!(
+            "locked is of type {}, not true or false",
+            other.type_str()
+        )),
+    }
+}
+
+/// The folder of `path` is a symlink to nothing: the config is out of reach,
+/// not absent. Not on Windows, where any user can make such a link in
+/// ProgramData.
+fn dangling_parent(path: &Path) -> bool {
+    cfg!(unix)
+        && path.parent().is_some_and(|p| {
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+                && std::fs::metadata(p).is_err()
+        })
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -375,11 +375,29 @@ A call that saiife cannot judge is then blocked. Any other value, for example
 doctor` warn about it. Locked mode always fails closed, and refuses a config
 with such a value: every call is then denied until it is fixed.
 
+A `config.toml` that is there but cannot be used counts as `"closed"` too,
+because saiife cannot know what it asked for. That is a file that:
+
+- is a symlink, a directory or anything else but a regular file;
+- is over 1 MiB, or your user may not read it;
+- is not UTF-8 or not valid TOML, or holds no setting at all;
+- sets `locked` to something other than `true` or `false`.
+
+Calls that saiife can judge go on as before. The hook (on stderr), `saiife
+status` and `saiife doctor` name the file, the reason and the repair; both
+commands exit 1 until it is done. The commands that use the personal broker, and
+`saiife audit`, stop with the same reason. To repair it, correct the file as an
+administrator, or remove it: **without the file the defaults apply**, and nothing
+warns. Then run `saiife status`. Write a new version beside the file and rename it
+into place: saiife cannot tell a file that was cut off after a complete line from
+a short one.
+
+A key that saiife does not know is ignored in developer mode without a warning,
+so check the spelling. Locked mode refuses such a config. On Windows a file that a
+standard user could have put there decides nothing: it is ignored, with a warning.
+
 This does not help when saiife does not run at all: it is missing, or the
-agent's hook timeout ends it. A `config.toml` that is not valid TOML is ignored,
-so the default applies. On Linux and macOS so is one that the hook cannot read:
-your user may not read it, it is a symlink, or it is over 1 MiB. In developer
-mode only the hook warns about these, on stderr.
+agent's hook timeout ends it.
 
 ## Not covered by the developer setup
 

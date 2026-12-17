@@ -1,4 +1,4 @@
-use saiife_policy::{load_system, Fail, Fsync, PolicyError, SystemConfig};
+use saiife_policy::{load_system, read_config_table, Fail, Fsync, PolicyError, SystemConfig};
 use std::fs;
 #[cfg(unix)]
 use std::path::Path;
@@ -1685,4 +1685,66 @@ fn calc_in_dropin_merges_once() {
         &[("c.toml", "[blind.calc]\nmax_boxes = 2\n")],
     );
     assert!(e.contains("blind.calc is already set"), "{e}");
+}
+
+/// The shared raw read: only a file that is not there is "no config". What
+/// is there and cannot be used is an error of one line, never the defaults.
+#[test]
+fn raw_config_is_missing_or_usable_or_an_error() {
+    let (dir, cfg) = etc("version = 2\n", &[]);
+    assert!(read_config_table(&cfg).unwrap().is_some());
+    let missing = dir.path().join("no-such-dir/config.toml");
+    assert_eq!(read_config_table(&missing), Ok(None));
+    assert_eq!(read_config_table(&dir.path().join("none.toml")), Ok(None));
+    // What the full loader judges is no error here.
+    fs::write(&cfg, "version = 3\nnew_key = 1\n[guard]\npacks = 3\n").unwrap();
+    assert!(read_config_table(&cfg).unwrap().is_some());
+
+    for (bytes, reason) in [
+        (&b""[..], "no settings"),
+        (b" \n# version = 2\n", "no settings"),
+        (b"version = 2\n\n[guard\n", "line 3"),
+        (b"version = 2\nversion = 2\n", "line 2"),
+        (b"version = 2 # \xff\n", "not valid UTF-8"),
+        (b"\0\0\0\0", "not valid TOML"),
+        (b"v\0e\0r\0s\0", "not valid TOML"),
+        (b"locked = \"yes\"\n", "locked is of type string"),
+    ] {
+        fs::write(&cfg, bytes).unwrap();
+        let e = read_config_table(&cfg).unwrap_err();
+        assert!(e.contains(reason), "{reason}: {e}");
+        assert_eq!(e.lines().count(), 1, "{e}");
+        assert!(load_system(&cfg).is_err(), "{reason}");
+    }
+    let mut big = b"version = 2\n#".to_vec();
+    big.resize(1024 * 1024 + 1, b'x');
+    fs::write(&cfg, &big).unwrap();
+    assert!(read_config_table(&cfg).unwrap_err().contains("1 MiB"));
+    // At the limit it is read.
+    fs::write(&cfg, &big[..1024 * 1024]).unwrap();
+    assert!(read_config_table(&cfg).unwrap().is_some());
+    fs::remove_file(&cfg).unwrap();
+    fs::create_dir(&cfg).unwrap();
+    assert!(read_config_table(&cfg).unwrap_err().contains("regular"));
+}
+
+#[cfg(unix)]
+#[test]
+fn raw_config_behind_a_link_is_an_error() {
+    use std::os::unix::fs::symlink;
+    let (dir, cfg) = etc("version = 2\n", &[]);
+    let link = dir.path().join("link.toml");
+    symlink(&cfg, &link).unwrap();
+    assert!(read_config_table(&link).unwrap_err().contains("symlinks"));
+    symlink("nowhere", dir.path().join("dangling.toml")).unwrap();
+    assert!(read_config_table(&dir.path().join("dangling.toml")).is_err());
+    // A folder that is a link works, and is out of reach when it dangles.
+    symlink(dir.path(), dir.path().join("etc")).unwrap();
+    assert!(read_config_table(&dir.path().join("etc/config.toml"))
+        .unwrap()
+        .is_some());
+    symlink("nowhere", dir.path().join("gone")).unwrap();
+    assert!(read_config_table(&dir.path().join("gone/config.toml")).is_err());
+    // A file in place of the folder.
+    assert!(read_config_table(&cfg.join("config.toml")).is_err());
 }

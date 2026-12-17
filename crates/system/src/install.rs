@@ -1684,6 +1684,13 @@ impl Run<'_> {
         let text = match new {
             Some(t) => t.to_string(),
             None => match fsops::lstat(&p).map_err(|e| refused(&p, e.to_string()))? {
+                // Reading a FIFO would never end, and a symlink is not followed.
+                Some(m) if !m.is_file() => {
+                    return Err(refused(
+                        &p,
+                        "is not a regular file; move it away, then run the install again",
+                    ))
+                }
                 // An existing config is kept as it is.
                 Some(_) => {
                     let current = std::fs::read(&p).map_err(step("config"))?;

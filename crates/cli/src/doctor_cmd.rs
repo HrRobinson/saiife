@@ -76,15 +76,19 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
         Ok(None)
     );
     // In locked mode `config.valid` fails on it. In developer mode the project
-    // hook still reads the key, and no other check looks at the file.
+    // hook still reads the file, and no other check looks at it.
     if !locked {
         let config = layout.at(saiife_system::layout::CONFIG);
-        if let Some(why) = crate::system_view::bad_fail(&config) {
+        if let Some(p) = crate::system_view::config_problem(&config) {
             report.checks.push(doctor::Check::new(
-                "config.guard-fail",
-                doctor::Status::Warn,
+                p.check,
+                if p.closed {
+                    doctor::Status::Warn
+                } else {
+                    doctor::Status::Info
+                },
                 "system config",
-                why,
+                p.text,
             ));
         }
     }

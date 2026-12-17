@@ -73,15 +73,9 @@ fn source_with(
 /// log. Errors name the path.
 pub fn locked_audit_dir(config: &Path) -> Result<Option<PathBuf>, String> {
     let bad = |e: &str| format!("{}: {e}", config.display());
-    let Some(bytes) =
-        crate::system_view::read_regular(config, false, 1024 * 1024).map_err(|e| bad(&e))?
-    else {
+    let Some(table) = saiife_policy::read_config_table(config).map_err(|e| bad(&e))? else {
         return Ok(None);
     };
-    let text = String::from_utf8(bytes).map_err(|_| bad("not valid UTF-8"))?;
-    let table: toml::Table = text
-        .parse()
-        .map_err(|e: toml::de::Error| bad(e.message()))?;
     if table.get("locked").and_then(toml::Value::as_bool) != Some(true) {
         return Ok(None);
     }

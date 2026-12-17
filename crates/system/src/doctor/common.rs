@@ -135,7 +135,7 @@ pub(super) fn config_valid(ctx: &Ctx) -> Check {
             "config.valid",
             Status::Fail,
             TITLE,
-            format!("{e}. Every managed hook call is denied, and nothing is recorded"),
+            format!("{e}. Every managed hook call is denied, and nothing is recorded. Correct the file as an administrator, then run saiife policy reload"),
         ),
     }
 }
