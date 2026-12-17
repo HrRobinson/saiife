@@ -131,9 +131,10 @@ impl Session {
     /// Whether `handler`'s run blocks the call, and its stderr.
     fn hook(&self, w: &World, handler: &Value, input: &str) -> (bool, String) {
         let command = handler["command"].as_str().unwrap();
-        let limit = match self.cut {
-            Some((text, limit)) if command.contains(text) => limit,
-            _ => Duration::from_secs(handler["timeout"].as_u64().unwrap_or(60)),
+        let cut = self.cut.filter(|(text, _)| command.contains(text));
+        let limit = match cut {
+            Some((_, limit)) => limit,
+            None => Duration::from_secs(handler["timeout"].as_u64().unwrap_or(60)),
         };
         // The environment of a saiife command, for a shell.
         let like = w.cmd(&self.project, &[]);
@@ -169,7 +170,9 @@ impl Session {
         let end = Instant::now() + limit;
         let status = loop {
             match child.try_wait().unwrap() {
-                Some(s) => break Some(s),
+                // On a busy machine the run may end before this looks: one that
+                // is to be cut counts as killed all the same.
+                Some(s) => break Some(s).filter(|_| cut.is_none()),
                 None if Instant::now() >= end => {
                     let _ = child.kill();
                     let _ = child.wait();
