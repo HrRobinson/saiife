@@ -131,7 +131,8 @@ pub(crate) fn locked(config: &Path) -> Result<Target, String> {
     if !loaded.config.locked {
         return Err(format!("{}: locked is not true", config.display()));
     }
-    let owner_uid = daemon_owner(&loaded.config.daemon.user)?;
+    let owner_uid = daemon_owner(&loaded.config.daemon.user)
+        .map_err(|e| format!("{}: {e}", config.display()))?;
     Ok(Target::Locked {
         config: config.to_path_buf(),
         socket_dir: loaded.config.daemon.socket_dir,
@@ -142,7 +143,7 @@ pub(crate) fn locked(config: &Path) -> Result<Target, String> {
 /// Whom the daemon's socket must belong to.
 #[cfg(unix)]
 fn daemon_owner(user: &str) -> Result<u32, String> {
-    system_uid(user).ok_or_else(|| format!("the daemon user {user} does not exist"))
+    system_uid(user).ok_or_else(|| "its daemon user does not exist".to_string())
 }
 
 /// On Windows the pipe's owner is the service's SID (W10), whatever the config names.

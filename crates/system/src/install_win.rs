@@ -522,7 +522,7 @@ fn validated_config(path: &Path, dropins: &Path) -> Result<String, InstallError>
     #[cfg(not(windows))]
     let directory = saiife_policy::Getent;
     let loaded = saiife_policy::load_and_check_with(path, dropins, &directory)
-        .map_err(|e| io_refused(path, e))?;
+        .map_err(|e| refused(path, e.to_string()))?;
     if !loaded.config.locked {
         return Err(refused(
             path,

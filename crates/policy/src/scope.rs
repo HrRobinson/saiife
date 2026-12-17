@@ -223,7 +223,7 @@ mod tests {
         ]);
         let e = check_scopes(&c, &dir).unwrap_err();
         assert_eq!(
-            e.to_string(),
+            e.for_person(),
             "uid collision between alice and bob; rename one or tell the saiife maintainers"
         );
     }

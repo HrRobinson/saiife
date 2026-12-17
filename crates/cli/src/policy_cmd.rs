@@ -229,7 +229,7 @@ fn validate(file: &Path, loaded: LoadedPolicy, dir: &dyn Directory) -> Checked {
         if let PolicyError::ScopeConflict { user, .. } = &e {
             conflicted.push(user.clone());
         }
-        errors.push(e.to_string());
+        errors.push(e.for_person());
     }
     let mut named: Vec<&str> = cfg
         .scope
@@ -278,7 +278,7 @@ fn validate(file: &Path, loaded: LoadedPolicy, dir: &dyn Directory) -> Checked {
     }
 
     if let Err(e) = check_guard_ask(cfg, &pack_catalog()) {
-        errors.push(e);
+        errors.push(e.for_person().to_string());
     }
     Checked {
         loaded,
@@ -299,7 +299,7 @@ fn user_pack_errors(packs: &[saiife_policy::UserPackFile]) -> Vec<String> {
     let mut errors: Vec<String> = Vec::new();
     for profile in [Profile::Host, Profile::Box] {
         if let Err(e) = crate::check::compile_user_packs(packs, profile) {
-            let e = e.to_string();
+            let e = e.for_person();
             if !errors.contains(&e) {
                 errors.push(e);
             }
@@ -315,7 +315,7 @@ pub fn check(file: &Path, dir: &dyn Directory) -> Outcome {
         Err(e) => {
             return Outcome {
                 code: if unreadable(&e) { 2 } else { 1 },
-                err: format!("saiife: {e}\n"),
+                err: format!("saiife: {}\n", e.for_person()),
                 ..Outcome::default()
             }
         }
@@ -372,7 +372,7 @@ pub fn test(file: &Path, dir: &dyn Directory) -> Outcome {
             };
             return Outcome {
                 code,
-                err: format!("saiife: {e}\n"),
+                err: format!("saiife: {}\n", e),
                 ..Outcome::default()
             };
         }
@@ -382,9 +382,6 @@ pub fn test(file: &Path, dir: &dyn Directory) -> Outcome {
     if !c.errors.is_empty() {
         // Examples run against a policy the daemon would refuse prove
         // nothing.
-        for e in &c.errors {
-            o.err.push_str(&format!("saiife: error: {e}\n"));
-        }
         o.err.push_str(&format!(
             "saiife: {} is invalid; run `saiife policy check`\n",
             file.display()
@@ -637,7 +634,7 @@ fn show(config: Option<PathBuf>, effective: bool, user: Option<String>) -> ExitC
             }
         }
         Err(e) => {
-            eprintln!("saiife: {e}");
+            eprintln!("saiife: {}", e);
             return ExitCode::from(2);
         }
     };

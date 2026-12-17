@@ -148,9 +148,7 @@ mod imp {
     use std::sync::{Mutex, MutexGuard, TryLockError};
     use std::time::{Duration, Instant};
 
-    use saiife_agents::config::{
-        find_project_root, has_config, load as load_project, read_config_bytes, CONFIG_REL,
-    };
+    use saiife_agents::config::{find_project_root, has_config, read_config_bytes, CONFIG_REL};
     use saiife_audit::{DecisionKind, NewRecord, Record};
     #[cfg(unix)]
     use saiife_ipc::client::{system_entry, system_uid};
@@ -432,8 +430,8 @@ mod imp {
         let Some(daemon_uid) = daemon_owner(&cfg) else {
             drain_stdin();
             return blocked(&format!(
-                "the saiife daemon user {:?} does not exist",
-                cfg.daemon.user
+                "the saiife daemon user that {} names does not exist",
+                config.display()
             ));
         };
 
@@ -1027,7 +1025,12 @@ mod imp {
         crate::hook_timing::time("config.trust", || {
             crate::win_locked::check_trusted(&crate::win_locked::system_file_trust, config)
         })?;
-        let loaded = load_system(config).map_err(|e| e.to_string())?;
+        let loaded = load_system(config).map_err(|e| {
+            format!(
+                "{}. An administrator sees more with `saiife policy check`",
+                crate::text::for_agent(&e.to_string())
+            )
+        })?;
         if !loaded.config.locked {
             return Err(format!("{}: locked is not true", config.display()));
         }
@@ -1118,17 +1121,13 @@ mod imp {
         let why = match read_config_bytes(dir) {
             Ok(Some(bytes)) => match parse_project(&bytes) {
                 Ok(p) => return Ok(p),
-                Err(e @ PolicyError::Invalid { .. }) => e.to_string(),
-                // The parser's own text quotes the file.
-                Err(_) => match load_project(dir) {
-                    Err(e) => e.to_string(),
-                    Ok(_) => format!("{path}: a setting in it is not valid"),
-                },
+                Err(PolicyError::Invalid { .. }) => format!("{path}: version must be 1 or 2"),
+                Err(e) => format!("{path} ({e})"),
             },
             Ok(None) => format!("{path} leads nowhere"),
             Err(e) => e.to_string(),
         };
-        let why = crate::text::sanitize(&saiife_audit::mask::mask_cut(&why, 2000));
+        let why = crate::text::for_agent(&why);
         Err(format!(
             "project config not usable: {why}. A person has to fix that file in an editor"
         ))

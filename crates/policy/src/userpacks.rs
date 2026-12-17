@@ -92,10 +92,8 @@ pub(crate) fn parse_header(
     prefix: &str,
 ) -> Result<UserPackFile, PolicyError> {
     let bad = |detail: String| invalid(path, detail);
-    let table: toml::Table = toml::from_str(&text).map_err(|e| PolicyError::Parse {
-        path: path.to_path_buf(),
-        detail: e.to_string(),
-    })?;
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|e| PolicyError::toml(path, &text, &e))?;
     let header = table.get("pack").and_then(|v| v.as_table());
     let id = match header.and_then(|h| h.get("id")) {
         Some(toml::Value::String(s)) => s.clone(),

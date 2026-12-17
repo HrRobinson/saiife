@@ -496,7 +496,7 @@ path = \"/var/log/x.jsonl\"
         // The check is real: a second hub target would not load.
         let two = format!("{on}\n[audit.forward.other]\ntype = \"hub\"\n");
         let e = check_loads(&config, &two, true).unwrap_err();
-        assert!(e.message().contains("only one"), "{e:?}");
+        assert!(e.message().contains("not valid"), "{e:?}");
         assert!(
             e.message().contains(&*config.display().to_string()),
             "{e:?}"

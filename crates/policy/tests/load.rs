@@ -153,7 +153,7 @@ fn profile_is_reserved() {
     );
     let e = load_system(&cfg).unwrap_err();
     assert!(matches!(e, PolicyError::Reserved { .. }), "{e:?}");
-    assert!(e.to_string().contains("reserved for v3"), "{e}");
+    assert!(e.for_person().contains("reserved for v3"), "{e}");
 }
 
 /// The loader refuses an unknown `[guard] fail` (locked mode then denies
@@ -166,7 +166,7 @@ fn unknown_guard_fail_is_refused_by_name() {
                 &format!("version = 2\n{locked}[guard]\nfail = {value}\n"),
                 &[],
             );
-            let e = load_system(&cfg).unwrap_err().to_string();
+            let e = load_system(&cfg).unwrap_err().for_person();
             for part in ["[guard] fail", "\"open\"", "\"closed\""] {
                 assert!(e.contains(part), "{value}: {part}: {e}");
             }
@@ -264,7 +264,7 @@ fn service_defined_twice_is_error() {
         }
         other => panic!("expected DuplicateService, got {other:?}"),
     }
-    let msg = e.to_string();
+    let msg = e.for_person();
     assert!(
         msg.contains("10-one.toml") && msg.contains("20-two.toml"),
         "{msg}"
@@ -416,7 +416,7 @@ fn typed_services_reject_unknown_key() {
         )],
     );
     let e = load_system(&cfg).unwrap_err();
-    let msg = e.to_string();
+    let msg = e.for_person();
     assert!(matches!(e, PolicyError::Parse { .. }), "{msg}");
     assert!(
         msg.contains("allwo") && msg.contains("10-shop.toml"),
@@ -427,7 +427,7 @@ fn typed_services_reject_unknown_key() {
         "version = 2\n[services.s]\nconnector = \"c\"\n[services.s.limits]\nrequests_per_min = 1\n",
         &[],
     );
-    let msg = load_system(&cfg).unwrap_err().to_string();
+    let msg = load_system(&cfg).unwrap_err().for_person();
     assert!(
         msg.contains("requests_per_min") && msg.contains("config.toml"),
         "{msg}"
@@ -445,7 +445,7 @@ fn profile_key_reserved() {
         let (_d, cfg) = etc(text, &[]);
         let e = load_system(&cfg).unwrap_err();
         assert!(matches!(e, PolicyError::Reserved { .. }), "{text}: {e:?}");
-        assert!(e.to_string().contains("reserved for v3"), "{e}");
+        assert!(e.for_person().contains("reserved for v3"), "{e}");
     }
     let (_d, cfg) = etc(
         "version = 2\n",
@@ -587,7 +587,7 @@ fn patterns_are_validated_at_load() {
             )],
         );
         let e = load_system(&cfg).unwrap_err();
-        let msg = e.to_string();
+        let msg = e.for_person();
         assert!(matches!(e, PolicyError::Invalid { .. }), "{pat}: {msg}");
         assert!(msg.contains("10-s.toml") && msg.contains(pat), "{msg}");
     }
@@ -615,7 +615,7 @@ fn deploy_patterns_are_validated_at_load() {
             )],
         );
         let e = load_system(&cfg).unwrap_err();
-        let msg = e.to_string();
+        let msg = e.for_person();
         assert!(matches!(e, PolicyError::Invalid { .. }), "{pat}: {msg}");
         assert!(msg.contains("10-s.toml") && msg.contains(pat), "{msg}");
     }
@@ -685,7 +685,7 @@ fn run_allow_hardening() {
     }
     let (_d, cfg) = etc("version = 2\n[secrets.k]\nrun_allow = [\"curl\"]\n", &[]);
     let e = load_system(&cfg).unwrap_err();
-    assert!(e.to_string().contains("absolute"), "{e}");
+    assert!(e.for_person().contains("absolute"), "{e}");
 }
 
 #[test]
@@ -694,7 +694,7 @@ fn non_loopback_tcp_is_config_error_at_load() {
         "version = 2\nlocked = true\n[gateway]\ntcp = \"0.0.0.0:7431\"\n",
         &[],
     );
-    let e = load_system(&cfg).unwrap_err().to_string();
+    let e = load_system(&cfg).unwrap_err().for_person();
     assert!(e.contains("loopback"), "{e}");
     let (_d, cfg) = etc(
         "version = 2\nlocked = true\n[gateway]\ntcp = \"127.0.0.1:0\"\n",
@@ -740,7 +740,7 @@ fn workspace_origins_default_and_parse() {
         "\"https://user@a.test\"",
         "\"\"",
     ] {
-        let e = ok(bad).unwrap_err().to_string();
+        let e = ok(bad).unwrap_err().for_person();
         assert!(e.contains("[workspace] origins"), "{bad}: {e}");
     }
 }
@@ -860,13 +860,13 @@ fn unknown_guard_ask_rule_is_config_error() {
     assert_eq!(check_guard_ask(&ok, &catalog), Ok(()));
     let e = check_guard_ask(&cfg_with("ask = [\"core.git/no-such\"]"), &catalog).unwrap_err();
     assert!(
-        e.contains("core.git/no-such") && e.contains("no rule"),
+        e.for_person().contains("core.git/no-such") && e.for_person().contains("no rule"),
         "{e}"
     );
     // A pack that exists but is not active.
     let e =
         check_guard_ask(&cfg_with("ask = [\"db.postgres/drop-database\"]"), &catalog).unwrap_err();
-    assert!(e.contains("not active"), "{e}");
+    assert!(e.for_person().contains("not active"), "{e}");
     let on = cfg_with("packs = [\"db.postgres\"]\nask = [\"db.postgres/drop-database\"]");
     assert_eq!(check_guard_ask(&on, &catalog), Ok(()));
     // No ask: nothing to check.
@@ -900,7 +900,7 @@ fn svc_cfg(extra: &str) -> Result<saiife_policy::LoadedPolicy, PolicyError> {
 }
 
 fn refused(extra: &str) -> String {
-    svc_cfg(extra).unwrap_err().to_string()
+    svc_cfg(extra).unwrap_err().for_person()
 }
 
 #[test]
@@ -1010,7 +1010,7 @@ fn environment_cannot_set_mode_or_cloud() {
             ),
             &[],
         );
-        let e = load_system(&cfg).unwrap_err().to_string();
+        let e = load_system(&cfg).unwrap_err().for_person();
         assert!(e.contains(key), "{key}: {e}");
     }
 }
@@ -1090,7 +1090,7 @@ fn run_allow_without_file_name_refused() {
             &format!("version = 2\n[secrets.k]\nrun_allow = [{bad:?}]\n"),
             &[],
         );
-        let e = load_system(&cfg).unwrap_err().to_string();
+        let e = load_system(&cfg).unwrap_err().for_person();
         assert!(e.contains("no file name"), "{bad}: {e}");
     }
 }
@@ -1265,7 +1265,7 @@ const BLIND_CRM: &str =
 fn blind_err(config: &str, dropins: &[(&str, &str)]) -> String {
     let (_d, cfg) = etc(config, dropins);
     match load_system(&cfg) {
-        Err(e) => e.to_string(),
+        Err(e) => e.for_person(),
         Ok(_) => panic!("expected an error"),
     }
 }
@@ -1712,6 +1712,7 @@ fn raw_config_is_missing_or_usable_or_an_error() {
     ] {
         fs::write(&cfg, bytes).unwrap();
         let e = read_config_table(&cfg).unwrap_err();
+        let e = e.for_person();
         assert!(e.contains(reason), "{reason}: {e}");
         assert_eq!(e.lines().count(), 1, "{e}");
         assert!(load_system(&cfg).is_err(), "{reason}");
@@ -1719,13 +1720,19 @@ fn raw_config_is_missing_or_usable_or_an_error() {
     let mut big = b"version = 2\n#".to_vec();
     big.resize(1024 * 1024 + 1, b'x');
     fs::write(&cfg, &big).unwrap();
-    assert!(read_config_table(&cfg).unwrap_err().contains("1 MiB"));
+    assert!(read_config_table(&cfg)
+        .unwrap_err()
+        .for_person()
+        .contains("1 MiB"));
     // At the limit it is read.
     fs::write(&cfg, &big[..1024 * 1024]).unwrap();
     assert!(read_config_table(&cfg).unwrap().is_some());
     fs::remove_file(&cfg).unwrap();
     fs::create_dir(&cfg).unwrap();
-    assert!(read_config_table(&cfg).unwrap_err().contains("regular"));
+    assert!(read_config_table(&cfg)
+        .unwrap_err()
+        .for_person()
+        .contains("regular"));
 }
 
 #[cfg(unix)]
@@ -1735,7 +1742,10 @@ fn raw_config_behind_a_link_is_an_error() {
     let (dir, cfg) = etc("version = 2\n", &[]);
     let link = dir.path().join("link.toml");
     symlink(&cfg, &link).unwrap();
-    assert!(read_config_table(&link).unwrap_err().contains("symlinks"));
+    assert!(read_config_table(&link)
+        .unwrap_err()
+        .for_person()
+        .contains("symlinks"));
     symlink("nowhere", dir.path().join("dangling.toml")).unwrap();
     assert!(read_config_table(&dir.path().join("dangling.toml")).is_err());
     // A folder that is a link works, and is out of reach when it dangles.

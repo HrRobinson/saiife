@@ -341,7 +341,7 @@ fn import_one(
 
     // 3. A source already imported is synced, not imported again.
     let existing = saiife_policy::userpacks::read_user_packs(&dir, &mut Vec::new())
-        .map_err(|e| Stop(1, extract::clean(&format!("user pack {e}"))))?;
+        .map_err(|e| Stop(1, extract::clean(&format!("user pack {}", e.for_person()))))?;
     for e in &existing {
         if let Ok(v) = view(&e.text) {
             if v.import.as_ref().is_some_and(|i| i.file == abs_text) {
@@ -442,12 +442,12 @@ fn import_one(
     let acct = store::account_packs(target.config()).map_err(refuse)?;
     srcs.extend(acct.iter().map(|(s, t)| UserSrc { source: s, text: t }));
     for profile in [Profile::Host, Profile::Box] {
-        load_user_packs(&srcs, PathStyle::host(), profile).map_err(|e| refuse(e.to_string()))?;
+        load_user_packs(&srcs, PathStyle::host(), profile).map_err(|e| refuse(e.for_person()))?;
     }
 
     // 10. Write. 11. Say what was written.
     let path = store::write_pack(&dir, &id, &pack, target.is_locked()).map_err(|e| Stop(1, e))?;
-    let v = view(&pack).map_err(|e| Stop(1, extract::clean(&e.to_string())))?;
+    let v = view(&pack).map_err(|e| Stop(1, extract::clean(&e.for_person())))?;
     let ask = v.rules.iter().filter(|r| r.ask).count();
     let why = |w: UnenforcedWhy| v.unenforced.iter().filter(|u| u.why == w).count();
     outln!(
@@ -502,7 +502,12 @@ fn sync(config: Option<PathBuf>, packs: Vec<String>, llm: bool) -> ExitCode {
     let dir = store::packs_dir(&target);
     let existing = match saiife_policy::userpacks::read_user_packs(&dir, &mut Vec::new()) {
         Ok(e) => e,
-        Err(e) => return stop(Stop(1, extract::clean(&format!("user pack {e}")))),
+        Err(e) => {
+            return stop(Stop(
+                1,
+                extract::clean(&format!("user pack {}", e.for_person())),
+            ))
+        }
     };
     // The imported packs, by id.
     let mut imported: Vec<String> = Vec::new();
@@ -578,12 +583,12 @@ fn sync_one(
 
     // Read again: the pack may have changed since the directory was listed.
     let existing = saiife_policy::userpacks::read_user_packs(dir, &mut Vec::new())
-        .map_err(|e| Stop(1, extract::clean(&format!("user pack {e}"))))?;
+        .map_err(|e| Stop(1, extract::clean(&format!("user pack {}", e.for_person()))))?;
     let me = existing
         .iter()
         .find(|e| e.path == path)
         .ok_or_else(|| Stop(1, format!("{} is gone", extract::clean(path))))?;
-    let v = view(&me.text).map_err(|e| Stop(1, extract::clean(&e.to_string())))?;
+    let v = view(&me.text).map_err(|e| Stop(1, extract::clean(&e.for_person())))?;
     let import = v
         .import
         .clone()
@@ -695,7 +700,7 @@ fn sync_one(
     // 5. The new pack text; every pack with it must load, host and box.
     let new_text = sync::apply(&me.text, &plan, &removed, &decided, &unenforced)
         .map_err(|e| Stop(1, format!("{}; nothing written", extract::clean(&e))))?;
-    let nv = view(&new_text).map_err(|e| Stop(1, extract::clean(&e.to_string())))?;
+    let nv = view(&new_text).map_err(|e| Stop(1, extract::clean(&e.for_person())))?;
     let remove_pack = nv.rules.is_empty();
     let refuse = |m: String| Stop(1, format!("{}; nothing written", extract::clean(&m)));
     let bytes = existing
@@ -728,7 +733,7 @@ fn sync_one(
     let acct = store::account_packs(target.config()).map_err(refuse)?;
     srcs.extend(acct.iter().map(|(s, t)| UserSrc { source: s, text: t }));
     for profile in [Profile::Host, Profile::Box] {
-        load_user_packs(&srcs, PathStyle::host(), profile).map_err(|e| refuse(e.to_string()))?;
+        load_user_packs(&srcs, PathStyle::host(), profile).map_err(|e| refuse(e.for_person()))?;
     }
 
     // 6. Write (or delete).
