@@ -228,6 +228,8 @@ fn a_broken_project_config_blocks() {
             "packs = [\"db.postgres\", \"db.nobody\"]\n",
             "unknown pack \"db.nobody\"",
         ),
+        ("packs = [\"db.postgres\", 7]\n", "not text"),
+        ("packs = [[\"db.postgres\"]]\n", "not text"),
     ] {
         let e = Env::new(&[]);
         e.write(CONFIG, text);
@@ -314,6 +316,111 @@ fn a_project_config_that_is_fine_changes_nothing() {
             let o = feed(hook(&e, extra, None), &write);
             assert_eq!(code(&o), 2, "{}", String::from_utf8_lossy(&write));
             assert!(stderr(&o).contains("core.self"), "{}", stderr(&o));
+        }
+    }
+}
+
+/// Something is there and cannot be looked at: not the same as no project.
+/// Only a config that is really missing is.
+#[cfg(unix)]
+#[test]
+fn a_project_config_that_is_no_file_blocks() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let mode = |p: &std::path::Path, m| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    type Damage = fn(&std::path::Path);
+    let damages: [(&str, Damage); 5] = [
+        ("directory", |d| {
+            std::fs::create_dir_all(d.join(CONFIG)).unwrap()
+        }),
+        ("dangling link", |d| {
+            std::fs::create_dir(d.join(".saiife")).unwrap();
+            symlink("nowhere", d.join(CONFIG)).unwrap();
+        }),
+        ("dangling folder", |d| {
+            symlink("nowhere", d.join(".saiife")).unwrap()
+        }),
+        ("link to itself", |d| {
+            std::fs::create_dir(d.join(".saiife")).unwrap();
+            symlink("config.toml", d.join(CONFIG)).unwrap();
+        }),
+        ("shut folder", |d| {
+            std::fs::create_dir(d.join(".saiife")).unwrap()
+        }),
+    ];
+    for (what, damage) in damages {
+        let e = Env::new(&[]);
+        let shut = e.root().join(".saiife");
+        damage(e.root());
+        if what == "shut folder" {
+            e.write(CONFIG, "packs = []\n");
+            mode(&shut, 0o000);
+            if std::fs::read_dir(&shut).is_ok() {
+                continue; // root reads it all the same
+            }
+        }
+        let blocking = feed(hook(&e, &ENTRY, None), &bash("echo hi"));
+        let base = feed(hook(&e, &[], None), &bash("echo hi"));
+        let record = last_record(&e);
+        if what == "shut folder" {
+            mode(&shut, 0o700);
+        }
+        let err = stderr(&blocking);
+        assert_eq!(code(&blocking), 2, "{what}: {err}");
+        assert!(err.contains(".saiife"), "{what}: {err}");
+        assert_eq!(code(&base), 0, "{what}: {}", stderr(&base));
+        assert_eq!(record.0, "error_allowed", "{what}");
+    }
+    // Missing: no `.saiife`, one without a config, one that is a file.
+    let missing: [Damage; 3] = [
+        |_| {},
+        |d| std::fs::create_dir(d.join(".saiife")).unwrap(),
+        |d| std::fs::write(d.join(".saiife"), "").unwrap(),
+    ];
+    for prepare in missing {
+        let e = Env::new(&[]);
+        prepare(e.root());
+        let o = feed(hook(&e, &ENTRY, None), &bash("echo hi"));
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        assert_eq!(last_record(&e).0, "allow");
+    }
+}
+
+/// What the file holds is not repeated: it may be a secret that landed there.
+#[test]
+fn a_broken_project_config_is_not_quoted() {
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    for (text, why) in [
+        (
+            format!("version = 1\ntoken = \"{secret}\" oops\n"),
+            "line 2, column",
+        ),
+        (
+            format!("version = 1\n{secret} {secret}\n"),
+            "line 2, column",
+        ),
+        (format!("{secret} = 1\n{secret} = 2\n"), "line 2, column"),
+        (format!("packs = [\"{secret}\"]\n"), "unknown pack"),
+        (
+            format!("packs = [\"{}\"]\n", "long".repeat(2000)),
+            "unknown pack",
+        ),
+        (
+            format!("packs = [{}]\n", "\"many\", ".repeat(5000)),
+            "unknown pack",
+        ),
+    ] {
+        let e = Env::new(&[]);
+        e.write(CONFIG, &text);
+        for extra in [&ENTRY[..], &[]] {
+            let o = feed(hook(&e, extra, None), &bash("echo hi"));
+            let (err, reason) = (stderr(&o), last_record(&e).1);
+            for said in [&err, &reason] {
+                assert!(said.contains(why) && said.contains("config.toml"), "{said}");
+                assert!(!said.contains(&secret) && !said.contains("oops"), "{said}");
+            }
+            assert!(reason.len() < 1500, "{}", reason.len());
         }
     }
 }

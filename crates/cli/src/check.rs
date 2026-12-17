@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use saiife_audit::chain::{append_chained, sha256_hex, written_unchained};
+use saiife_audit::mask::mask_cut;
 use saiife_audit::{store, DecisionKind, NewRecord, Record};
 use saiifeguard::builtins::Catalog;
 use saiifeguard::canon::PathStyle;
@@ -603,6 +604,9 @@ fn test_fault(fault: &str) -> bool {
     cfg!(debug_assertions) && std::env::var("SAIIFE_TEST_CHECK_FAULT").is_ok_and(|v| v == fault)
 }
 
+/// The most that is said about a project config in an answer and a record.
+const MAX_PROBLEMS_BYTES: usize = 2000;
+
 /// What `engine_for` built.
 struct Active {
     engine: Engine,
@@ -653,7 +657,7 @@ fn engine_for(
     if !project.problems.is_empty() {
         missing.push(format!(
             "project config not usable: {}. A person has to fix that file in an editor",
-            project.problems.join("; ")
+            mask_cut(&project.problems.join("; "), MAX_PROBLEMS_BYTES)
         ));
     }
     let config = match (&project.root, &project.config_sha256) {

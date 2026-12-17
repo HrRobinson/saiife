@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use toml_edit::{Array, DocumentMut, Item};
+use toml_edit::{Array, DocumentMut, Item, TomlError};
 
 use crate::fingerprint::sha256_hex;
 use crate::{fsutil, AgentError, Change};
@@ -25,18 +25,41 @@ pub struct ProjectConfig {
     pub version: i64,
     /// `packs`, in file order. Ids are not checked here.
     pub packs: Vec<String>,
+    /// Entries of `packs` that are not text, so not in `packs` above.
+    pub not_text: usize,
     /// `locked`: reserved (spec §9.1). Read so the field is known; v1
     /// ignores its value.
     pub locked: bool,
 }
 
 /// The nearest directory at or above `start` that contains
-/// `.saiife/config.toml`.
+/// `.saiife/config.toml` ([`has_config`]).
 pub fn find_project_root(start: &Path) -> Option<PathBuf> {
     start
         .ancestors()
-        .find(|d| d.join(CONFIG_REL).is_file())
+        .find(|d| has_config(d))
         .map(Path::to_path_buf)
+}
+
+/// Whether something is at `<dir>/.saiife/config.toml`, usable or not. Only
+/// a missing one is "no config": a folder there, a link that leads nowhere
+/// or a `.saiife` nobody may look into is a config that [`load`] refuses.
+pub fn has_config(dir: &Path) -> bool {
+    let gone = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    };
+    match std::fs::symlink_metadata(dir.join(CONFIG_REL)) {
+        Ok(_) => true,
+        Err(e) if gone(&e) => {
+            // `.saiife` itself as a link that leads nowhere.
+            let parent = dir.join(".saiife");
+            parent.is_symlink() && std::fs::metadata(&parent).is_err()
+        }
+        Err(_) => true,
+    }
 }
 
 /// Read `<project>/.saiife/config.toml`.
@@ -88,17 +111,20 @@ pub fn load_hashed(project: &Path) -> LoadedConfig {
 
 fn parse_config(path: &Path, text: &str) -> Result<ProjectConfig, AgentError> {
     let doc = parse(path, text)?;
-    let packs = match doc.get("packs") {
-        None => Vec::new(),
+    let empty = Array::new();
+    let list = match doc.get("packs") {
+        None => &empty,
         Some(item) => item
             .as_array()
-            .ok_or_else(|| layout(path, "`packs` is not a list"))?
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
+            .ok_or_else(|| layout(path, "`packs` is not a list"))?,
     };
+    let packs: Vec<String> = list
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
     Ok(ProjectConfig {
         version: doc.get("version").and_then(Item::as_integer).unwrap_or(1),
+        not_text: list.len() - packs.len(),
         packs,
         locked: doc.get("locked").and_then(Item::as_bool).unwrap_or(false),
     })
@@ -370,12 +396,24 @@ fn new_file(packs: &[String]) -> String {
     )
 }
 
-fn parse(path: &Path, text: &str) -> Result<DocumentMut, AgentError> {
+pub(crate) fn parse(path: &Path, text: &str) -> Result<DocumentMut, AgentError> {
     text.parse::<DocumentMut>().map_err(|e| AgentError::Parse {
         path: path.to_path_buf(),
         format: "TOML",
-        detail: e.to_string().trim().replace('\n', " "),
+        detail: syntax_error(text, &e),
     })
+}
+
+/// Where `text` stops being TOML. Never quotes the file, as the error itself
+/// does: the line may hold a secret, and the hook repeats this to the agent
+/// and into the audit log.
+pub(crate) fn syntax_error(text: &str, e: &TomlError) -> String {
+    let Some(before) = e.span().and_then(|s| text.get(..s.start)) else {
+        return "syntax error".into();
+    };
+    let line = 1 + before.matches('\n').count();
+    let column = 1 + before.chars().rev().take_while(|c| *c != '\n').count();
+    format!("syntax error at line {line}, column {column}")
 }
 
 fn layout(path: &Path, detail: &str) -> AgentError {
@@ -412,6 +450,7 @@ mod tests {
             ProjectConfig {
                 version: 1,
                 packs: ids(&["core.filesystem", "core.git"]),
+                not_text: 0,
                 locked: false
             }
         );

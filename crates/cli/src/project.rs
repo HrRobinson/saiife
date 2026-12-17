@@ -6,11 +6,14 @@ use std::path::{Path, PathBuf};
 
 use saiife_agents::config::{self, CONFIG_REL};
 use saiife_agents::integrity::{self, Integrity};
+use saiife_audit::mask::{mask, mask_cut};
 use saiifeguard::Pack;
 
+use crate::text::sanitize;
+
 /// The saiife project `status`, `init` and `init --off` work on: the
-/// nearest directory at or above `cwd` that holds `.saiife/config.toml` as a
-/// file or has an integrity record on this machine; `cwd` if none does.
+/// nearest directory at or above `cwd` that holds a `.saiife/config.toml`
+/// (usable or not) or has an integrity record on this machine; `cwd` if none does.
 /// A project whose config was removed is still found by its record, so
 /// `init` restores that project instead of re-baselining a parent's config
 /// or starting a new project below it. A stray `.saiife/` with neither does
@@ -18,7 +21,7 @@ use saiifeguard::Pack;
 /// `config::find_project_root`.)
 pub fn project_root(cwd: &Path) -> PathBuf {
     cwd.ancestors()
-        .find(|d| d.join(CONFIG_REL).is_file() || has_record(d))
+        .find(|d| config::has_config(d) || has_record(d))
         .unwrap_or(cwd)
         .to_path_buf()
 }
@@ -65,27 +68,51 @@ pub fn project_packs_known(start: &Path, known: impl Fn(&str) -> bool) -> Projec
     };
     let loaded = config::load_hashed(&root);
     out.config_sha256 = loaded.sha256;
+    let path = root.join(CONFIG_REL);
+    let mut problem = |what: String, then: &str| {
+        let what = sanitize(&mask(&what));
+        out.warnings.push(format!("{what}; {then}"));
+        out.problems.push(what);
+    };
     match loaded.config {
         Ok(cfg) => {
-            for id in cfg.packs {
-                if known(&id) {
-                    out.enabled.push(id);
-                } else {
-                    let problem =
-                        format!("unknown pack {id:?} in {}", root.join(CONFIG_REL).display());
-                    out.warnings.push(format!("{problem}; ignored"));
-                    out.problems.push(problem);
-                }
+            let (enabled, unknown): (Vec<_>, Vec<_>) =
+                cfg.packs.into_iter().partition(|id| known(id));
+            for id in unknown.iter().take(MAX_NAMED) {
+                let id = mask_cut(id, MAX_ID_BYTES);
+                problem(
+                    format!("unknown pack {id:?} in {}", path.display()),
+                    "ignored",
+                );
             }
+            if let Some(more @ 1..) = unknown.len().checked_sub(MAX_NAMED) {
+                problem(
+                    format!("{more} more unknown packs in {}", path.display()),
+                    "ignored",
+                );
+            }
+            if cfg.not_text > 0 {
+                problem(
+                    format!(
+                        "`packs` in {} has entries that are not text ({})",
+                        path.display(),
+                        cfg.not_text
+                    ),
+                    "ignored",
+                );
+            }
+            out.enabled = enabled;
         }
-        Err(e) => {
-            out.warnings
-                .push(format!("{e}; using the default packs only"));
-            out.problems.push(e.to_string());
-        }
+        Err(e) => problem(e.to_string(), "using the default packs only"),
     }
     out
 }
+
+/// The most unknown packs named one by one, and the most of each name: the
+/// file is not trusted, and what is said about it reaches the agent and the
+/// audit log.
+const MAX_NAMED: usize = 5;
+const MAX_ID_BYTES: usize = 64;
 
 #[cfg(test)]
 mod tests {
