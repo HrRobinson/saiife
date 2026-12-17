@@ -333,6 +333,29 @@ struct Entry {
 struct Requested {
     device: Device,
     short_code: String,
+    kind: DeviceKind,
+    can_approve_commands: bool,
+}
+
+/// What answered a pairing offer, from the keys the machine verified in the
+/// request, never from the device's own label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    /// No app key and no read key: a browser, with or without a passkey.
+    Browser,
+    /// The request carried a verified app touch key or read key.
+    Phone,
+}
+
+impl DeviceKind {
+    /// The name in answers, records and signed fields.
+    pub fn name(self) -> &'static str {
+        match self {
+            DeviceKind::Browser => "browser",
+            DeviceKind::Phone => "phone",
+        }
+    }
 }
 
 pub struct Offers {
@@ -402,6 +425,22 @@ impl Offers {
         known: &DeviceList,
         now: u64,
     ) -> Result<Device, WireError> {
+        self.request_attested(req, known, None, now)
+    }
+
+    /// [`Offers::request`] with what the machine attested about the app
+    /// touch key (see [`attest_app_key`]). It decides whether the status
+    /// says the phone can approve commands; `None` for a request with an app
+    /// key counts as able to, so a caller that does not know over-warns.
+    /// The kind and this answer are set once, with the request: an offer
+    /// takes one request, so neither changes before the confirm.
+    pub fn request_attested(
+        &mut self,
+        req: &PairRequest,
+        known: &DeviceList,
+        app_attest: Option<saiife_touch::AppKeyAttestation>,
+        now: u64,
+    ) -> Result<Device, WireError> {
         let entry = match self.by_id.get_mut(&req.pair_id) {
             Some(e) if now < e.offer.expires_at && e.requested.is_none() => e,
             _ => return Err(WireError::PairExpired),
@@ -436,6 +475,12 @@ impl Offers {
         if touch_pub.is_some() && touch_pub == read_pub {
             return Err(bad_key("read_key is the app touch key"));
         }
+        let kind = if touch_pub.is_some() || read_pub.is_some() {
+            DeviceKind::Phone
+        } else {
+            DeviceKind::Browser
+        };
+        let can_approve_commands = touch_pub.is_some() && app_attest.is_none_or(|a| a.uv_bound());
         let device = Device {
             id,
             label: req.label.clone(),
@@ -450,6 +495,8 @@ impl Offers {
         entry.requested = Some(Requested {
             device: device.clone(),
             short_code: short_code(&entry.offer.machine_pub, &pubkey, &entry.offer.secret),
+            kind,
+            can_approve_commands,
         });
         Ok(device)
     }
@@ -466,6 +513,8 @@ impl Offers {
                 short_code: r.short_code.clone(),
                 label: r.device.label.clone(),
                 device_id: r.device.id.clone(),
+                kind: r.kind,
+                can_approve_commands: r.can_approve_commands,
             },
         }
     }
@@ -488,6 +537,8 @@ pub enum PairStatus {
         short_code: String,
         label: String,
         device_id: String,
+        kind: DeviceKind,
+        can_approve_commands: bool,
     },
     Expired,
 }
@@ -621,6 +672,7 @@ mod tests {
                 short_code: c,
                 label,
                 device_id,
+                ..
             } => {
                 assert_eq!(c, short_code(&o.machine_pub, &d.public_raw(), &o.secret));
                 assert_eq!(label, "my phone");
@@ -968,6 +1020,67 @@ mod tests {
             verify_app_key("AQIDBAUGBwg", &d.public_raw(), &k),
             Err(WireError::Malformed(_))
         ));
+    }
+
+    /// The kind follows the verified keys, the power to approve commands the
+    /// attestation; the label says nothing. An app key whose attestation the
+    /// caller does not know counts as able to.
+    #[test]
+    fn status_names_the_kind_from_the_verified_keys() {
+        use saiife_touch::{AppKeyAttestation, KeySecurity};
+        let att = |security, user_auth| {
+            Some(AppKeyAttestation {
+                security,
+                user_auth,
+            })
+        };
+        let tee = att(KeySecurity::Tee, true);
+        for (app, read, attest, kind, commands) in [
+            (false, false, None, DeviceKind::Browser, false),
+            (false, false, tee, DeviceKind::Browser, false),
+            (false, true, tee, DeviceKind::Phone, false),
+            (true, false, tee, DeviceKind::Phone, true),
+            (
+                true,
+                true,
+                att(KeySecurity::StrongBox, true),
+                DeviceKind::Phone,
+                true,
+            ),
+            (
+                true,
+                false,
+                att(KeySecurity::Tee, false),
+                DeviceKind::Phone,
+                false,
+            ),
+            (
+                true,
+                false,
+                Some(AppKeyAttestation::NONE),
+                DeviceKind::Phone,
+                false,
+            ),
+            (true, false, None, DeviceKind::Phone, true),
+        ] {
+            let mut f = fx();
+            let o = open(&mut f, 100);
+            let d = TestDevice::generate();
+            let mut r = req(&o, &d, "Browser");
+            r.app_key = app.then(|| app_key_for(&o.pair_id, &d, &DerKey::generate()));
+            r.read_key = read.then(|| read_key_for(&o.pair_id, &d, &raw_key()));
+            f.offers
+                .request_attested(&r, &DeviceList::default(), attest, 101)
+                .unwrap();
+            let st = serde_json::to_value(f.offers.status(&o.pair_id, 101)).unwrap();
+            assert_eq!(st["state"], "requested");
+            assert_eq!(st["kind"], kind.name(), "{app} {read} {attest:?}");
+            assert_eq!(
+                st["can_approve_commands"], commands,
+                "{app} {read} {attest:?}"
+            );
+            assert_eq!(st["device_id"], d.device_id());
+        }
     }
 
     #[test]

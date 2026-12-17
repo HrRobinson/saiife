@@ -39,12 +39,54 @@ the page when you pair.
 - The secret is in the part of the link after `#`. The browser never sends that
   part to a server. The page removes it from the address bar at once.
 - A pairing offer works once. It expires after 5 minutes.
+- The terminal says whether a browser or a phone wants to pair. See
+  [When a phone wants to pair](#when-a-phone-wants-to-pair).
 - Accepting may ask for your password, as other commands that grant power do.
 
 The browser makes a key that it cannot export (WebCrypto, kept in IndexedDB).
 Every action is signed with that key. Clearing the site data in the browser
 deletes the key, so the browser is no longer paired. The device stays in the
 list until you revoke it.
+
+### When a phone wants to pair
+
+A phone with the saiife app can be allowed to approve commands. The terminal
+asks about it in its own way:
+
+```
+A PHONE wants to pair. It will be able to approve commands on this machine.
+Phone "my phone" shows: 123 456. If you did not expect a phone, press Enter to refuse.
+Same code, and you want this phone? Type phone to accept it:
+```
+
+Only the word `phone` accepts it. `y`, `yes` and Enter refuse. A browser keeps
+the short question, `Same code? [y/N]`.
+
+- "Phone" comes from the keys that the machine checked, not from the name the
+  device gives itself. The name in quotes is the device's own text. Do not
+  trust it.
+- Some phones cannot show that their key is kept in hardware and asks for
+  your fingerprint or PIN. The terminal then says that the phone cannot
+  approve commands. It may still approve other requests.
+- `saiife workspace pair --phone` says that you expect a phone. It skips no
+  question. If a browser answers instead, the terminal says so. Without
+  `--phone`, the terminal says that a phone was not announced.
+- If you use a local security key, you touch it after you type `phone`.
+
+**If you did not expect a phone**, press Enter. Nothing is paired. Then run
+`saiife workspace pair` again and open the new link yourself. Do not accept a
+phone only because the code matches: anyone who has the pairing link can work
+out the code. That includes the page that shows it. If it happens again, stop
+pairing over that page.
+
+**To check afterwards**, run `saiife workspace devices`. A phone that has a
+touch key has `touch key:` at the end of its line, with what that key may do.
+To remove a device you do not know, run `saiife workspace revoke <device id>`.
+Then look at what it did while it was paired with `saiife audit`.
+
+After an update, restart the saiife daemon. An older daemon does not say what
+wants to pair, so a newer `saiife` pairs nothing with it. An older `saiife`
+cannot pair a phone with a newer daemon.
 
 ## Devices
 
@@ -54,7 +96,7 @@ saiife workspace revoke <device id>
 saiife workspace hub release
 ```
 
-`devices` lists paired browsers with their ids (`d-...`). `revoke` removes
+`devices` lists paired browsers and phones with their ids (`d-...`). `revoke` removes
 one. Revoking is done on the machine, never from the page. `hub release`
 gives up the hub account's claim on this machine (see "Workspace on
 workspace.saiife.com" below).
@@ -327,7 +369,8 @@ asks you to sign in first and then open the link again.
    `https://workspace.saiife.com/#pair=`.
 3. Open the link in the browser you want to pair, signed in to your account.
 4. Check that the short code in the page matches the one in the terminal, and
-   answer `y`. This is the same check as on localhost.
+   answer `y`. This is the same check as on localhost. For a phone with the
+   saiife app, you type `phone` instead.
 
 The secret is in the part of the link after `#`, so it never reaches the hub
 or the web server. The hub sees only the offer's id.
@@ -338,11 +381,11 @@ if the machine were offline. A browser that is paired with the machine but
 signed in to an account that does not own it cannot reach it either.
 
 **Claiming.** The first pairing claims the machine for your account, and
-only once you answer `y` in the terminal. The hub claims a machine only when
+only once you accept it in the terminal. The hub claims a machine only when
 the machine sends a claim it signed, and the machine signs one only after a
 browser proved the pairing secret (from the QR code or link) and you then
 confirmed the short code. Someone who only saw the pairing URL's `pair_id`,
-or a pairing you answer `N` to, claims nothing. The hub never learns the
+or a pairing you refuse, claims nothing. The hub never learns the
 pairing secret. Once a browser's request holds a pairing offer, the machine
 seals no further pairing session for it.
 
@@ -435,6 +478,11 @@ host. If the Workspace moves to another host, pair the touch passkeys again.
   apart from the app's scripts. If workspace.saiife.com is compromised, it can
   still mislead what you see and use the key while the page is open. The
   signature still binds the real action.
+- The page sees the pairing secret while you pair. If it is compromised at that
+  moment, it can pair a device of its own in place of yours and show you the
+  matching code. The terminal tells you when that device is a phone. It cannot
+  tell you whose phone or browser it is. If you are not sure, refuse, and check
+  `saiife workspace devices`.
 - Forgetting a machine in the page's machine list removes it from this
   browser only. It does not revoke the browser on the machine; run
   `saiife workspace revoke` there.

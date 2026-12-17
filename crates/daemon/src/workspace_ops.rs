@@ -21,7 +21,7 @@ use saiife_ipc::msg::{
 };
 use saiife_ipc::peer::{comm, PeerCred};
 use saiife_touch::{Assertion, Credential, TouchClass, TouchError, LOCAL_RP_ID};
-use saiife_wire::pair::{self, PairStatus};
+use saiife_wire::pair::{self, DeviceKind, PairStatus};
 use saiife_wire::WireError;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -282,7 +282,9 @@ async fn begin(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     ok(id, m)
 }
 
-/// `workspace.pair.status {pair_id}` -> the wire's `PairStatus`. Only for the
+/// `workspace.pair.status {pair_id}` -> the wire's `PairStatus`: once a
+/// device answered also its `kind` (`browser` or `phone`) and
+/// `can_approve_commands`, as the machine verified them. Only for the
 /// user who began the offer (not even an admin: the short code is for the
 /// person at the screen).
 async fn status(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
@@ -318,8 +320,11 @@ async fn status(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     ok(id, m)
 }
 
-/// `workspace.pair.confirm {pair_id, accept, auth?, touch?}` -> `{device_id,
-/// state}` (`active` or `rejected`). The user who began the offer or an
+/// `workspace.pair.confirm {pair_id, accept, accept_phone?, auth?, touch?}`
+/// -> `{device_id, state}` (`active` or `rejected`). Accepting a phone needs
+/// `accept_phone: true` (else `phone_not_confirmed`, before any prompt): a
+/// caller that does not know about phones, such as an older CLI, asked its
+/// user about a browser. The user who began the offer or an
 /// admin may confirm. A reject grants nothing and needs no
 /// re-authentication; an accept does (an approver passes `may_turn_off`),
 /// and in the personal broker, once the user has a touch credential, also
@@ -345,6 +350,17 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
             ErrorCode::BadRequest,
             "workspace.pair.confirm takes accept: true|false",
         );
+    };
+    let accept_phone = match req.args.get("accept_phone") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return err(
+                id,
+                ErrorCode::BadRequest,
+                "workspace.pair.confirm takes accept_phone: true|false",
+            )
+        }
     };
     let auth = match auth_of(&req) {
         Ok(a) => a,
@@ -397,6 +413,8 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         short_code,
         label,
         device_id,
+        kind,
+        can_approve_commands,
     } = ctx.workspace.pair_status(&pair_id, now)
     else {
         return err(
@@ -405,6 +423,22 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
             "no device is waiting under this pair_id (it expired, or no device answered)",
         );
     };
+    if accept && kind == DeviceKind::Phone && !accept_phone {
+        return refuse(
+            ctx,
+            conn,
+            id,
+            action,
+            ErrorCode::Forbidden,
+            "phone_not_confirmed",
+            if can_approve_commands {
+                PHONE_NOT_CONFIRMED
+            } else {
+                PHONE_NOT_CONFIRMED_NO_COMMANDS
+            },
+        )
+        .await;
+    }
     if accept {
         if let Err(e) = power(
             ctx,
@@ -425,6 +459,8 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
             pair_id: &pair_id,
             device_id: &device_id,
             short_code: &short_code,
+            kind,
+            can_approve_commands,
         };
         match pair_touch(ctx, conn, id, action, offer, touch).await {
             Ok(a) => a,
@@ -541,6 +577,9 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     rec.extra.insert("device".into(), device_id.clone().into());
     rec.extra.insert("label".into(), label.into());
     rec.extra.insert("pair_id".into(), pair_id.into());
+    rec.extra.insert("device_kind".into(), kind.name().into());
+    rec.extra
+        .insert("can_approve_commands".into(), can_approve_commands.into());
     if let Some(d) = &device {
         rec.extra
             .insert("owner".into(), d.owner_user.clone().into());
@@ -610,11 +649,13 @@ struct PairOffer<'a> {
     pair_id: &'a str,
     device_id: &'a str,
     short_code: &'a str,
+    kind: DeviceKind,
+    can_approve_commands: bool,
 }
 
 impl PairOffer<'_> {
     fn summary(&self) -> String {
-        format!("pair device {}", self.short_code)
+        format!("pair {} {}", self.kind.name(), self.short_code)
     }
 
     fn fields(&self, uid: u32) -> BTreeMap<String, String> {
@@ -622,10 +663,24 @@ impl PairOffer<'_> {
         f.insert("action".to_string(), "pair".to_string());
         f.insert("pair_id".to_string(), self.pair_id.to_string());
         f.insert("device_id".to_string(), self.device_id.to_string());
+        f.insert("device_kind".to_string(), self.kind.name().to_string());
+        f.insert(
+            "can_approve_commands".to_string(),
+            self.can_approve_commands.to_string(),
+        );
         f.insert("uid".to_string(), uid.to_string());
         f
     }
 }
+
+/// The text of a `phone_not_confirmed` refusal. An older CLI shows it after
+/// it asked about a browser.
+const PHONE_NOT_CONFIRMED: &str = "a PHONE wants to pair, not a browser, and it would be able to \
+     approve commands on this machine; nothing is paired. If you expect a phone, update saiife \
+     and run saiife workspace pair again: it asks you about the phone";
+const PHONE_NOT_CONFIRMED_NO_COMMANDS: &str = "a PHONE wants to pair, not a browser; nothing is \
+     paired. If you expect a phone, update saiife and run saiife workspace pair again: it asks \
+     you about the phone";
 
 /// The text of a `pairing_needs_key` refusal.
 const NEEDS_KEY: &str = "pairing a device needs a touch of a security key enrolled on this \
@@ -785,6 +840,8 @@ pub(crate) async fn begin_pair_touch(ctx: &Arc<Ctx>, conn: &Conn, req: &Request)
     let PairStatus::Requested {
         short_code,
         device_id,
+        kind,
+        can_approve_commands,
         ..
     } = ctx.workspace.pair_status(&pair_id, now)
     else {
@@ -826,6 +883,8 @@ pub(crate) async fn begin_pair_touch(ctx: &Arc<Ctx>, conn: &Conn, req: &Request)
         pair_id: &pair_id,
         device_id: &device_id,
         short_code: &short_code,
+        kind,
+        can_approve_commands,
     };
     let uid = conn.peer.uid;
     let (summary, fields) = (offer.summary(), offer.fields(uid));
@@ -2845,7 +2904,7 @@ mod tests {
         )
         .await;
         let code = st["short_code"].as_str().unwrap();
-        assert_eq!(tr.summary, format!("pair device {code}"));
+        assert_eq!(tr.summary, format!("pair browser {code}"));
         let asr = soft.request(&tr).unwrap();
         let c = accept_with(&f, ALICE, &b, Some(&asr)).await;
         assert_eq!(c["ok"], true, "{c}");
