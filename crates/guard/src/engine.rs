@@ -2150,7 +2150,7 @@ impl Engine {
             })
         };
 
-        for op in &ops {
+        for op in ops.iter().filter(|op| !op.on_disk) {
             // A copy target that may be a directory waits for pass 2. In the last
             // look, which may not get there, it is judged as a directory and as
             // the file here too.
@@ -2202,10 +2202,12 @@ impl Engine {
                     return timed_out();
                 }
                 let words = if op.glob {
-                    match self.lexical_glob(op.access, &op.path, *cwd, op.dots, start) {
-                        JudgeOutcome::Decided(d @ Decision::Deny { .. }) => return Some(d),
-                        JudgeOutcome::TimedOut => return timed_out(),
-                        _ => {}
+                    if !op.on_disk {
+                        match self.lexical_glob(op.access, &op.path, *cwd, op.dots, start) {
+                            JudgeOutcome::Decided(d @ Decision::Deny { .. }) => return Some(d),
+                            JudgeOutcome::TimedOut => return timed_out(),
+                            _ => {}
+                        }
                     }
                     match expand_operand_glob_dots(&op.path, *cwd, &self.vars, op.dots) {
                         GlobExpansion::Matches(m) if !m.is_empty() => m
@@ -2216,6 +2218,7 @@ impl Engine {
                             unjudged = Some("glob too large to judge".to_string());
                             continue;
                         }
+                        _ if op.on_disk => continue,
                         _ => vec![op.path.clone()],
                     }
                 } else {
@@ -4219,6 +4222,7 @@ impl<'a> SegmentView<'a> {
                 dots: false,
                 into: Vec::new(),
                 target_dir: false,
+                on_disk: false,
             })
             .collect();
         // Assignments in front of this segment's own command

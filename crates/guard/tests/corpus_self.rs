@@ -1283,10 +1283,10 @@ fn git_does_not_take_the_personal_settings_along() {
     let e = f.engine();
     let (file, folder) = (
         format!(
-            "git add -f {}/.claude/settings.local.json",
-            project.display()
+            "git add -f {}",
+            shell_word(&f.p("home/app/.claude/settings.local.json"))
         ),
-        format!("git add -f {}", project.display()),
+        format!("git add -f {}", shell_word(&f.p("home/app"))),
     );
     assert_denied(
         &e,
@@ -1351,4 +1351,173 @@ fn git_does_not_take_the_personal_settings_along() {
             "git commit -am x",
         ],
     );
+}
+
+/// With force, and for the commands that write the index directly, what is not
+/// clearly harmless for that file is denied.
+#[test]
+fn git_force_and_index_commands_are_denied_in_doubt() {
+    let f = Fixture::new();
+    for d in ["home/app/.claude", "home/app/packages/web/.claude"] {
+        fs::create_dir_all(f.root.join(d)).unwrap();
+        fs::write(f.root.join(d).join("settings.local.json"), "{}").unwrap();
+    }
+    for d in ["home/app/dist/js", "home/out"] {
+        fs::create_dir_all(f.root.join(d)).unwrap();
+        fs::write(f.root.join(d).join("a.js"), "").unwrap();
+    }
+    let e = f.engine();
+    // Windows: without the `\\?\` of a canonical path, as people write it.
+    let abs = |rel: &str| shell_word(f.p(rel).trim_start_matches(r"\\?\"));
+    let (home, app, out) = (abs("home"), abs("home/app"), abs("home/out"));
+    assert_denied(
+        &e,
+        &[
+            // The path is in the option, or comes from elsewhere.
+            "git update-index --add --cacheinfo 100644,e69de29,.claude/settings.local.json",
+            "git update-index --add --cacheinfo=100644,e69de29,.claude/settings.local.json",
+            "git update-index --add --cacheinfo 100644 e69de29 .claude/settings.local.json",
+            "git update-index --ad --cachei 100644,e69de29,x",
+            // Wildcards and pathspec magic that git expands.
+            "git add -f '*.json'",
+            "git add -f '.claud?/*'",
+            "git add -f '[.]claude/*'",
+            "git add -f .claud?",
+            "git add -f 'dist/*/../../.claude/*'",
+            "git add -f ':!src'",
+            "git add -f ':(glob)**/settings.*'",
+            // The project folder, however it is named, and the file further down.
+            "git add -f ../app",
+            "git add -f ~/app",
+            "git add -f $HOME/app",
+            "git add -f src/../../app/",
+            "git -C .. add -f app",
+            "cd .. && git add -f app",
+            &format!("git add -f {home}"),
+            &format!("git -C src add -f {app}"),
+            "git add -f packages",
+            "git add -f packages/web",
+            "git add -f 'packages/*'",
+            // What the line does not show.
+            "git add -f $DIR",
+            "git add -f dist \"$X\"",
+            "git add -f ~alice/app",
+            // Shortened and unknown options.
+            "git update-index --index-inf",
+            "git update-index --ad --std",
+            "git update-index --ad .claude/settings.local.json",
+            "git add --forc --pathspec-fr=l",
+            "git add -f --al",
+            "git add -f --new-option dist",
+            "git clean -d -f --new-option",
+            // A redirection is no value.
+            "git clean -d -x -f -e 2>/dev/null -n",
+            "git clean -d -x -f -e > /dev/null -n",
+            "git 2>/dev/null add -f .",
+            // `-e` can un-ignore it, and a word may hold the option.
+            "git clean -d -f -e '!settings.local.json'",
+            "git clean -d -f --exclude='!.claude/settings.local.json'",
+            "git clean -d -f -e \"$X\"",
+            "git clean -d $X -f",
+            // Other commands that write the index, or files from it.
+            "git read-tree other",
+            "git read-tree --prefix=.claude/settings.local.json/ -u HEAD",
+            "git read-tree --index-output=.claude/settings.local.json HEAD",
+            "git read-tree -u $TREE",
+            "git checkout-index -f --prefix=.claude/ settings.local.json",
+            "git checkout-index -f .claude/settings.local.json",
+            "git checkout-index --stdin --forc",
+            // Removes folders that only hold ignored files.
+            "git sparse-checkout set src",
+            "git sparse-checkout init --cone",
+            "git sparse-checkout clean -f",
+        ],
+    );
+    assert_allowed(
+        &e,
+        &[
+            "git add .",
+            "git add -A",
+            "git add -u",
+            "git add -p src",
+            "git add '*.rs'",
+            "git add $FILE",
+            "git add -f dist",
+            "git add -f dist/",
+            "git add -f ./dist/js/a.js",
+            "git add -fv dist 2>/dev/null",
+            "git add -f 2>/dev/null dist",
+            "git add -f -- dist src/a.js",
+            "git add --force --chmod=+x dist/run.sh",
+            "git add -f dist/*",
+            "git add -f 'dist/*.js'",
+            "git add -f ../out",
+            "git add -f ~/out/a.js",
+            "git add -f .gitignore .env.example",
+            "git add -f .claude/settings.json .claude/commands",
+            &format!("git add -f {out}"),
+            &format!("git -C src add -f {out}"),
+            "git stash",
+            "git stash -u",
+            "git stash push -u -m \"$MSG\"",
+            "git stash pop",
+            "git clean -n",
+            "git clean -nd $DIR",
+            "git clean -d --dry-run -e '!x'",
+            "git clean -d -f",
+            "git clean -d -f -e '*.log' src",
+            "git update-index --refresh",
+            "git update-index -q --really-refresh",
+            "git update-index --assume-unchanged config/local.toml",
+            "git update-index --no-assume-unchanged config/local.toml",
+            "git update-index --skip-worktree src/a.js",
+            "git update-index --chmod=+x run.sh",
+            "git update-index --chmod +x run.sh",
+            "git update-index --add src/a.js",
+            "git update-index --force-remove src/a.js",
+            "git read-tree HEAD",
+            "git read-tree -mu HEAD",
+            "git read-tree --empty",
+            "git checkout-index -a",
+            "git checkout-index -a -f",
+            "git checkout-index -f src/a.js",
+            "git checkout-index -a --prefix=/tmp/export/",
+            "git sparse-checkout list",
+            "git sparse-checkout disable",
+            "git rm -r --cached dist",
+            "git rm -f src/a.js",
+            "git checkout main",
+            "git switch -c topic",
+            "git restore src/a.js",
+            "git reset src/a.js",
+            "git ls-files -o -i --exclude-standard",
+        ],
+    );
+    // Without `-x`, `git clean -f` is core.git's alone, as before.
+    assert_eq!(deny_pack(&e, "git clean -fd"), "core.git");
+}
+
+/// Ways round the rules above that other rules already close.
+#[test]
+fn git_cannot_be_pointed_past_the_personal_settings() {
+    let f = Fixture::new();
+    let e = f.engine();
+    for cmd in [
+        "git add -f $(cat list)",
+        "git clean -d $(cat list) -f",
+        "git -c alias.x='clean -d -x -f' x",
+        "git -c core.excludesFile=/dev/null clean -d -f",
+        "GIT_WORK_TREE=.. git add -f app",
+        "GIT_INDEX_FILE=/tmp/i git read-tree HEAD",
+        "git --git-dir=/tmp/r --work-tree=. clean -d -x -f",
+        "git -C .. --work-tree=app clean -d -x -f",
+        "git rm -f .claude/settings.local.json",
+        "git rm -r -f .claude",
+        "git mv .claude x",
+        "git checkout topic -- .claude/settings.local.json",
+        "git checkout topic .claude",
+        "git restore --source=topic .claude/settings.local.json",
+    ] {
+        assert!(e.evaluate(cmd).is_deny(), "expected DENY for {cmd:?}");
+    }
 }

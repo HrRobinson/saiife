@@ -33,6 +33,9 @@ pub struct Operand {
     /// Named by `-t DIR`/`--target-directory[=]DIR`: a directory, whatever
     /// is on disk (the copy fails if it is not one).
     pub target_dir: bool,
+    /// A pattern for files a command takes along (`git add -f DIR`): only
+    /// what is on disk counts.
+    pub on_disk: bool,
 }
 
 /// A copy/move source, as written.
@@ -147,17 +150,14 @@ pub fn operands_in(
             })
         })
         .collect();
-    let mut i = 1;
-    while i < words.len() {
-        if effective[i].redirect {
-            words[i] = None;
-            if let Some(next) = words.get_mut(i + 1) {
-                *next = None;
-                i += 1;
-            }
-        }
-        i += 1;
-    }
+    let (mut at, mut target) = (0, false);
+    words.retain(|_| {
+        let operator = !target && at > 0 && effective[at].redirect;
+        let dropped = operator || target;
+        target = operator;
+        at += 1;
+        !dropped
+    });
     let rest = &words[1..];
 
     if READERS.contains(&cmd) {
@@ -181,7 +181,7 @@ pub fn operands_in(
             }
         }
     } else if cmd == "git" {
-        git(rest, &mut out);
+        git(rest, &mut out, windows);
     } else if cmd == "dd" {
         for t in rest.iter().flatten() {
             if let Some(p) = t.strip_prefix("if=") {
@@ -243,6 +243,7 @@ impl Out {
                 glob: t.glob,
                 dots: t.dots,
                 target_dir: dir && !into.is_empty(),
+                on_disk: false,
                 into,
             });
         }
@@ -390,6 +391,7 @@ fn rm_like(words: &[Option<Tok>], out: &mut Out, dir: Option<&str>) {
             dots: t.dots,
             into: Vec::new(),
             target_dir: false,
+            on_disk: false,
         });
     }
 }
@@ -409,6 +411,7 @@ fn mv_like(words: &[Option<Tok>], out: &mut Out, dir: Option<&str>) {
             glob,
             dots: t.dots,
             target_dir: target_dir && !into.is_empty(),
+            on_disk: false,
             into,
         });
     };
@@ -727,7 +730,7 @@ fn find(words: &[Option<Tok>], out: &mut Out) {
 /// are judged both ways. git resolves a relative `--work-tree` or
 /// `--git-dir` against the directory after every `-C`, wherever it stands:
 /// with any `-C`, a relative one may write anywhere, so `/`.
-fn git(words: &[Option<Tok>], out: &mut Out) {
+fn git(words: &[Option<Tok>], out: &mut Out, windows: bool) {
     let mut dir: Option<String> = None;
     let mut tree: Option<String> = None;
     let mut has_c = false;
@@ -812,8 +815,23 @@ fn git(words: &[Option<Tok>], out: &mut Out) {
             // What git ignores, the personal settings file is part of.
             Some("clean") if clean_takes_ignored(rest) => rm_like(&[PERSONAL], out, base),
             Some("stash") if stash_takes_ignored(rest) => rm_like(&[PERSONAL], out, base),
+            // Leaves out folders, with the ignored files in them.
+            Some("sparse-checkout")
+                if !matches!(
+                    rest.first(),
+                    None | Some(Some(Tok {
+                        s: "list" | "disable" | "add" | "check-rules",
+                        ..
+                    }))
+                ) =>
+            {
+                rm_like(&[PERSONAL], out, base)
+            }
+            Some("read-tree") if !reads_only_head(rest) => rm_like(&[PERSONAL], out, base),
             // Once git tracks it, a stash, reset or checkout removes it.
-            Some(sub @ ("add" | "stage" | "update-index")) => adds(sub, rest, out, base),
+            Some(sub @ ("add" | "stage" | "update-index" | "checkout-index")) => {
+                index_files(sub, rest, out, base, windows)
+            }
             _ => {}
         }
     }
@@ -836,8 +854,24 @@ fn short_for(name: Name, full: &str, letter: char) -> bool {
     }
 }
 
-/// `git clean -x`/`-X` that deletes: no dry run. The value of `-e` is no
-/// option (`-e -n`), nor is what stands after `--`.
+/// Are all options in `args` in `short`/`long`, where git also accepts a
+/// shortened name?
+fn all_short_for(args: &[Arg], short: &str, long: &[&str]) -> bool {
+    args.iter().all(|a| match a {
+        Arg::Opt(Name::Short(c), _) => short.contains(*c),
+        Arg::Opt(n, _) => long.iter().any(|full| short_for(*n, full, '-')),
+        Arg::Operand(_) => true,
+    })
+}
+
+/// A word whose value the line does not show: it may be an option.
+fn unseen(w: &Option<Tok>) -> bool {
+    w.is_none_or(|t| t.s.starts_with('$'))
+}
+
+/// `git clean` that deletes ignored files: `-x`, `-X`, `-e '!name'`, or an
+/// option or word not known to be harmless, and no dry run. The value of `-e`
+/// is no option (`-e -n`), nor is what stands after `--`.
 fn clean_takes_ignored(rest: &[Option<Tok>]) -> bool {
     // `--e` and up are the short forms of `--exclude`.
     let spec = Spec {
@@ -845,13 +879,28 @@ fn clean_takes_ignored(rest: &[Option<Tok>]) -> bool {
         optional: "",
         long: &["e", "ex", "exc", "excl", "exclu", "exclud", "exclude"],
     };
-    let (mut ignored, mut dry) = (false, false);
-    for a in parse(rest, &spec) {
-        let Arg::Opt(name, _) = a else { continue };
-        ignored |= matches!(name, Name::Short('x' | 'X'));
-        match name {
-            Name::Long(l) if l.len() > 3 && "no-dry-run".starts_with(l) => dry = false,
-            n if short_for(n, "dry-run", 'n') => dry = true,
+    let args = parse(rest, &spec);
+    let known = [
+        "force",
+        "quiet",
+        "interactive",
+        "exclude",
+        "dry-run",
+        "help",
+    ];
+    let mut ignored = !all_short_for(&args, "fdqienh", &known)
+        || rest
+            .iter()
+            .take_while(|w| !matches!(w, Some(t) if t.s == "--"))
+            .any(unseen);
+    let mut dry = false;
+    for a in args {
+        match a {
+            Arg::Opt(Name::Long(l), _) if l.len() > 3 && "no-dry-run".starts_with(l) => dry = false,
+            Arg::Opt(n, _) if short_for(n, "dry-run", 'n') => dry = true,
+            Arg::Opt(n, v) if short_for(n, "exclude", 'e') => {
+                ignored |= unseen(&v) || v.is_some_and(|t| t.s.starts_with('!'));
+            }
             _ => {}
         }
     }
@@ -876,54 +925,160 @@ fn stash_takes_ignored(rest: &[Option<Tok>]) -> bool {
         .any(|a| matches!(a, Arg::Opt(n, _) if short_for(*n, "all", 'a')))
 }
 
-/// `git add`, `git update-index`: the operands that are, or with `--force`
-/// take along, the personal settings file. A folder counts when it is plainly
-/// the project or its `.claude`, or an absolute one that holds the file.
-fn adds(sub: &str, rest: &[Option<Tok>], out: &mut Out, base: Option<&str>) {
+/// `git read-tree` that brings in nothing but the current commit.
+fn reads_only_head(rest: &[Option<Tok>]) -> bool {
+    let args = parse(rest, &NO_VALUES);
+    let known = [
+        "empty",
+        "reset",
+        "dry-run",
+        "verbose",
+        "quiet",
+        "aggressive",
+        "trivial",
+    ];
+    all_short_for(&args, "muinvqh", &known)
+        && !rest.iter().any(unseen)
+        && operands_of(&args).iter().all(|t| t.s == "HEAD")
+}
+
+/// `git add`, `git update-index`, `git checkout-index`: the personal settings
+/// file by name. With force (`--add` for `update-index`) git also takes it
+/// along unseen, so there every option and word that is not clearly harmless
+/// counts.
+fn index_files(sub: &str, rest: &[Option<Tok>], out: &mut Out, base: Option<&str>, windows: bool) {
     let spec = Spec {
         short: "",
         optional: "",
-        long: &["chmod", "pathspec-from-file", "cacheinfo"],
+        long: &["chmod"],
     };
     let args = parse(rest, &spec);
-    let long = |name| has_opt(&args, &[Name::Long(name)]);
-    let force = sub != "update-index"
-        && args
-            .iter()
-            .any(|a| matches!(a, Arg::Opt(n, _) if short_for(*n, "force", 'f')));
-    // Names that the line does not show.
-    let unseen = match sub {
-        "update-index" => long("index-info") || (long("stdin") && long("add")),
-        _ => {
-            force
-                && args.iter().any(|a| {
-                    matches!(a, Arg::Opt(Name::Short('A'), _))
-                        || matches!(a, Arg::Opt(Name::Long(l), _)
-                            if l.len() > 1 && ("all".starts_with(l) || "pathspec-from-file".starts_with(l)))
-                })
-        }
+    let given = |full, letter| {
+        args.iter()
+            .any(|a| matches!(a, Arg::Opt(n, _) if short_for(*n, full, letter)))
     };
-    if unseen {
+    let (force, known) = match sub {
+        "update-index" => {
+            let add = given("add", '-');
+            let known = all_short_for(&args, "qgzh", UPDATE_INDEX_HARMLESS);
+            // Without `--add`, only files git tracks already.
+            (add || !known, known && !(add && given("stdin", '-')))
+        }
+        "checkout-index" => (
+            given("force", 'f'),
+            all_short_for(
+                &args,
+                "afqunh",
+                &["all", "force", "quiet", "index", "no-create"],
+            ),
+        ),
+        _ => (
+            given("force", 'f'),
+            all_short_for(&args, "fvnipeuNh", ADD_HARMLESS),
+        ),
+    };
+    if force && (!known || rest.iter().any(|w| w.is_none())) {
         rm_like(&[PERSONAL], out, base);
     }
     for t in operands_of(&args) {
-        let path = t.s.trim_end_matches('/');
-        let name = path.rsplit('/').next().unwrap_or(path);
+        let path = if windows {
+            t.s.replace('\\', "/")
+        } else {
+            t.s.to_string()
+        };
+        let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
         if name.eq_ignore_ascii_case("settings.local.json") {
             rm_like(&[Some(t)], out, base);
-        } else if force {
-            let holds = std::path::Path::new(t.s).is_absolute()
-                && std::path::Path::new(t.s).join(PERSONAL_PATH).exists();
-            if matches!(name, "" | "." | ".." | "*")
-                || t.s.starts_with(':')
-                || holds
-                || name.eq_ignore_ascii_case(".claude")
-                || path.contains(".claude/")
-            {
-                rm_like(&[PERSONAL], out, base);
-            }
+        }
+        if !force {
+            continue;
+        }
+        let Some(folder) = plain_folder(&path) else {
+            rm_like(&[PERSONAL], out, base);
+            continue;
+        };
+        // A drive starts from the root, so `-C` does not move it.
+        let base = base.filter(|_| !(windows && path.get(1..2) == Some(":")));
+        // `[e]`: a wildcard, so that only what is on disk is found.
+        for below in ["", "*/", "*/*/"] {
+            let below = format!("{folder}/{below}.claud[e]/settings.local.json");
+            let (path, _) = under(base, t.sub(&below));
+            out.0.push(Operand {
+                path,
+                access: Access::Write,
+                glob: true,
+                dots: true,
+                into: Vec::new(),
+                target_dir: false,
+                on_disk: true,
+            });
         }
     }
+}
+
+/// Options that make `git add -f` take nothing but the named files.
+const ADD_HARMLESS: &[&str] = &[
+    "force",
+    "verbose",
+    "dry-run",
+    "interactive",
+    "patch",
+    "edit",
+    "update",
+    "intent-to-add",
+    "refresh",
+    "ignore-errors",
+    "ignore-missing",
+    "sparse",
+    "chmod",
+    "help",
+];
+
+/// Options of `git update-index` that bring in nothing but the named files.
+const UPDATE_INDEX_HARMLESS: &[&str] = &[
+    "add",
+    "remove",
+    "force-remove",
+    "refresh",
+    "really-refresh",
+    "again",
+    "unmerged",
+    "ignore-missing",
+    "ignore-submodules",
+    "assume-unchanged",
+    "no-assume-unchanged",
+    "skip-worktree",
+    "no-skip-worktree",
+    "chmod",
+    "stdin",
+    "verbose",
+    "split-index",
+    "untracked-cache",
+    "index-version",
+    "show-index-version",
+    "help",
+];
+
+/// The folder (or file) that a forced git operand stays in: the operand, or
+/// what stands before its first wildcard. `None` when that may be the whole
+/// project or `.claude`, or cannot be told.
+fn plain_folder(path: &str) -> Option<&str> {
+    let (folder, pattern) = match path.find(['*', '?', '[', '\\']) {
+        Some(at) => path.split_at(path[..at].rfind('/')?),
+        None => (path, ""),
+    };
+    let folder = folder.trim_end_matches('/');
+    let below_home = folder
+        .strip_prefix("~/")
+        .or_else(|| folder.strip_prefix("$HOME/"))
+        .unwrap_or(folder);
+    let name = below_home.rsplit('/').next().unwrap_or("");
+    let unclear = path.starts_with(':')
+        || pattern.contains("..")
+        || below_home.contains(['$', '~', '`', '%'])
+        || matches!(name, "" | "." | "..")
+        || name.eq_ignore_ascii_case(".claude");
+    (!unclear).then_some(folder)
 }
 
 /// `tar`: `-f F` is the archive (written when creating, else read), `-C
@@ -1030,6 +1185,7 @@ fn tar(words: &[Option<Tok>], out: &mut Out, windows: bool) {
             dots: false,
             into: Vec::new(),
             target_dir: false,
+            on_disk: false,
         });
     }
 }
