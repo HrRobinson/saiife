@@ -141,6 +141,8 @@ fn a_payload_that_cannot_be_read_blocks() {
     assert!(stderr(&o).contains("failing open"), "{}", stderr(&o));
 }
 
+/// On Windows both runs already deny a path with an unknown variable.
+#[cfg(unix)]
 #[test]
 fn what_the_guard_cannot_follow_blocks() {
     let line = bash("cd \"$SOMEWHERE\" && cat notes.txt");
