@@ -59,11 +59,20 @@ pub struct ProjectPacks {
 /// problem, and the packs come from the next one above it: a broken entry in
 /// a subfolder must not switch the project's packs off.
 pub fn project_packs(start: &Path, known: &[Pack]) -> ProjectPacks {
-    project_packs_known(start, |id| known.iter().any(|p| p.id == id))
+    project_packs_known(
+        start,
+        |id| known.iter().any(|p| p.id == id),
+        || known.iter().map(|p| p.id.clone()).collect(),
+    )
 }
 
-/// `project_packs` with `known` telling which pack ids exist.
-pub fn project_packs_known(start: &Path, known: impl Fn(&str) -> bool) -> ProjectPacks {
+/// `project_packs` with `known` telling which pack ids exist, and `all`
+/// listing them.
+pub fn project_packs_known(
+    start: &Path,
+    known: impl Fn(&str) -> bool,
+    all: impl Fn() -> Vec<String>,
+) -> ProjectPacks {
     let mut out = ProjectPacks {
         root: config::find_project_root(start),
         ..Default::default()
@@ -71,19 +80,15 @@ pub fn project_packs_known(start: &Path, known: impl Fn(&str) -> bool) -> Projec
     let mut unusable: Vec<String> = Vec::new();
     let mut more = 0usize;
     let mut cfg = None;
+    // Every level up to the first usable config is read, however many broken
+    // ones there are: ending early would switch the project's packs off. Only
+    // too many bytes of broken ones end it, so that they cannot use up the
+    // hook's time; which packs are on is then unknown, so all of them are.
+    let mut bytes = 0;
+    let mut gave_up = false;
     for dir in start.ancestors().filter(|d| config::has_config(d)) {
-        let is_root = out.root.as_deref() == Some(dir);
-        // Past the first few, a folder or a dead link is only counted. Files
-        // are read, so the search ends at too many broken ones.
-        if unusable.len() >= MAX_NAMED && !is_root {
-            more += 1;
-            if dir.join(CONFIG_REL).is_file() {
-                break;
-            }
-            continue;
-        }
         let loaded = config::load_hashed(dir);
-        if is_root {
+        if out.root.as_deref() == Some(dir) {
             out.config_sha256 = loaded.sha256;
         }
         match loaded.config {
@@ -91,7 +96,14 @@ pub fn project_packs_known(start: &Path, known: impl Fn(&str) -> bool) -> Projec
                 cfg = Some((dir, c));
                 break;
             }
-            Err(e) => unusable.push(e.to_string()),
+            Err(e) if unusable.len() < MAX_NAMED => unusable.push(e.to_string()),
+            Err(_) => more += 1,
+        }
+        let size = std::fs::metadata(dir.join(CONFIG_REL)).map_or(0, |m| m.len());
+        bytes += size.min(config::MAX_CONFIG_BYTES);
+        if bytes > MAX_BROKEN_BYTES {
+            gave_up = true;
+            break;
         }
     }
     if more > 0 {
@@ -104,10 +116,14 @@ pub fn project_packs_known(start: &Path, known: impl Fn(&str) -> bool) -> Projec
     };
     let then = match &cfg {
         Some((dir, _)) => sanitize(&format!("using the packs of {}", dir.display())),
+        None if gave_up => "too many to read them all, so every built-in pack is on".to_string(),
         None => "using the default packs only".to_string(),
     };
     for e in unusable {
         problem(e, &then);
+    }
+    if gave_up {
+        out.enabled = all();
     }
     let Some((dir, cfg)) = cfg else {
         return out;
@@ -142,9 +158,12 @@ pub fn project_packs_known(start: &Path, known: impl Fn(&str) -> bool) -> Projec
     out
 }
 
-/// The most unusable configs and unknown packs named one by one, and the most
-/// of each pack name: the file is not trusted, and what is said about it
-/// reaches the agent and the audit log.
+/// The most bytes of unusable configs read for one call.
+const MAX_BROKEN_BYTES: u64 = 512 * 1024;
+
+/// The most unusable configs and unknown packs named one by one (all of them
+/// count), and the most of each pack name: the file is not trusted, and what
+/// is said about it reaches the agent and the audit log.
 const MAX_NAMED: usize = 5;
 const MAX_ID_BYTES: usize = 64;
 

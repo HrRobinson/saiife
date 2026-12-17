@@ -413,6 +413,8 @@ fn a_broken_nested_config_keeps_the_packs_above_it() {
         "shut file",
         "not TOML",
         "many directories",
+        "many files",
+        "mixed",
     ] {
         let e = Env::new(&[]);
         e.write(CONFIG, "packs = [\"db.postgres\"]\n");
@@ -435,8 +437,14 @@ fn a_broken_nested_config_keeps_the_packs_above_it() {
             }
             "not TOML" => std::fs::write(&file, "packs = [\n").unwrap(),
             _ => {
-                for _ in 0..40 {
-                    std::fs::create_dir_all(cwd.join(CONFIG)).unwrap();
+                // More than are named in the message.
+                for i in 0..40 {
+                    if what == "many directories" || (what == "mixed" && i % 7 != 6) {
+                        std::fs::create_dir_all(cwd.join(CONFIG)).unwrap();
+                    } else {
+                        std::fs::create_dir_all(cwd.join(".saiife")).unwrap();
+                        std::fs::write(cwd.join(CONFIG), "packs = [\n").unwrap();
+                    }
                     cwd.push("d");
                 }
                 std::fs::create_dir_all(&cwd).unwrap();
@@ -476,6 +484,37 @@ fn a_broken_nested_config_keeps_the_packs_above_it() {
         assert!(blocked.3.contains("sub/"), "{what}: {}", blocked.3);
         assert!(blocked.3.len() < 2500, "{what}: {}", blocked.3.len());
     }
+}
+
+/// The worst tree the path length allows: a broken config of the largest size
+/// on every level. They must not use up the hook's time: reading stops at some
+/// point, with every built-in pack on.
+#[cfg(unix)]
+#[test]
+fn broken_configs_on_every_level_keep_the_packs_above_them() {
+    let e = Env::new(&[]);
+    e.write(CONFIG, "packs = [\"db.postgres\"]\n");
+    let keys: String = (0..7000).map(|i| format!("k{i}=1\n")).collect();
+    let text = format!("{keys}oops oops\n");
+    assert!(text.len() < 65536);
+    let full = e.root().join("full.toml");
+    std::fs::write(&full, text).unwrap();
+    let mut cwd = e.root().to_path_buf();
+    while cwd.as_os_str().len() < 4000 {
+        cwd.push("d");
+        if std::fs::create_dir_all(cwd.join(".saiife")).is_err() {
+            break;
+        }
+        std::fs::hard_link(&full, cwd.join(CONFIG)).unwrap();
+    }
+    let cwd = cwd.display().to_string();
+    let o = feed(hook(&e, &[], None), &within(&cwd, &bash(DROP_DB)));
+    assert!(stderr(&o).contains("every built-in pack is on"));
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("BLOCKED by db.postgres"));
+    let o = feed(hook(&e, &ENTRY, None), &within(&cwd, &bash("echo hi")));
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert_eq!(last_record(&e).0, "error_denied");
 }
 
 /// A folder name or a path the system cannot hold has no config: no problem,

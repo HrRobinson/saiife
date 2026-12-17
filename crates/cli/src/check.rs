@@ -640,7 +640,11 @@ fn engine_for(
         Some(c) => PathBuf::from(c),
         None => std::env::current_dir().unwrap_or_default(),
     };
-    let project = project_packs_known(&start, |id| catalog.knows(id));
+    let project = project_packs_known(
+        &start,
+        |id| catalog.knows(id),
+        || catalog.headers().into_iter().map(|h| h.0).collect(),
+    );
     let mut enabled = cli_packs.to_vec();
     enabled.extend(project.enabled);
     let (mut packs, pack_warnings) = catalog.load_active(&enabled);
