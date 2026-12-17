@@ -1136,3 +1136,85 @@ fn a_command_word_that_may_expand_to_saiife_is_judged_as_saiife() {
         });
     }
 }
+
+/// Claude Code's personal settings file is one git ignores: what takes ignored
+/// files away, or makes git track it, is a write to it.
+#[test]
+fn git_does_not_take_the_personal_settings_along() {
+    let f = Fixture::new();
+    let project = f.root.join("home/app");
+    fs::create_dir_all(project.join(".claude")).unwrap();
+    fs::write(project.join(".claude/settings.local.json"), "{}").unwrap();
+    let e = f.engine();
+    let (file, folder) = (
+        format!(
+            "git add -f {}/.claude/settings.local.json",
+            project.display()
+        ),
+        format!("git add -f {}", project.display()),
+    );
+    assert_denied(
+        &e,
+        &[
+            "git clean -fdx",
+            "git clean -d -x -f",
+            "git clean --forc -dx",
+            "git -C . clean -x -f -d",
+            "echo 1 | git clean -dxi",
+            "git clean -f -X",
+            "git clean -d -x -f -e -n",
+            "git clean -d -x -f --exclude -n",
+            "git clean -d -x -f -- -n",
+            "git clean -n --no-dry-run -x -f",
+            "git stash -a",
+            "git stash --al",
+            "git stash push -m x --all",
+            "git stash save -ka",
+            "git add -f .claude/settings.local.json",
+            "git add .claude/settings.local.json && git stash",
+            "cd .claude && git add --force settings.local.json",
+            "git -C .claude add -f settings.local.json",
+            &file,
+            &folder,
+            "git add -f .",
+            "git add -Af",
+            "git add . --force",
+            "git add -f ..",
+            "git add -f :/",
+            "git add -f .claude/",
+            "git add -f '.claude/*'",
+            "git add -f --pathspec-from-file=/tmp/l",
+            "git add -f --pathspec-from-file /tmp/l",
+            "git update-index --add .claude/settings.local.json",
+            "git update-index --add --stdin",
+            "git update-index --index-info",
+        ],
+    );
+    assert_allowed(
+        &e,
+        &[
+            "git clean -n",
+            "git clean -ndx",
+            "git clean -d -x -n",
+            "git clean -dx --dry-run",
+            "git stash",
+            "git stash -u",
+            "git stash push -m all",
+            "git stash push -m -a",
+            "git stash list --all",
+            "git stash apply",
+            "git add .",
+            "git add -A",
+            "git add -f dist",
+            "git add -f dist/app.js",
+            "git add -f /srv/other/dist",
+            "git add .claude",
+            "git add .claude/settings.json",
+            "git add --pathspec-from-file=/tmp/l",
+            "git update-index --refresh",
+            "git update-index --stdin",
+            "git update-index --chmod=+x run.sh",
+            "git commit -am x",
+        ],
+    );
+}

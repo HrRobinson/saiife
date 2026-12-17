@@ -36,6 +36,8 @@ server and gateway, the personal broker and fleet packages.
 - The built-in packs are prebuilt into the binary, and each rule's regex is compiled on first use. Building the guard engine went from 30-54 ms to under 1.3 ms (plan 21).
 - The guard can judge a call lexically, for the service's own judgment (plan 21). It then does not follow symlinks or junctions, expand globs, or read the project's config. Those stay the hook's checks.
 
+- An agent cannot have git take `.claude/settings.local.json` away: `git clean -x`, `git stash --all`, and adding the file to git (also with `git add -f` of the whole project) count as writes to it. Dry runs and other folders are as before.
+
 ### Locked mode on Linux
 
 - New `sudo saiife system install` and `sudo saiife system uninstall` set up or remove locked mode on Ubuntu 22.04+, Debian 12+ and RHEL 9+ (Rocky, Alma) with systemd.

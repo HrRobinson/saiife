@@ -809,7 +809,116 @@ fn git(words: &[Option<Tok>], out: &mut Out) {
             // Every operand may be a path checkout overwrites; a branch or
             // ref name (`main`, `-b feature`) matches no path rule.
             Some("checkout") => rm_like(rest, out, base),
+            // What git ignores, the personal settings file is part of.
+            Some("clean") if clean_takes_ignored(rest) => rm_like(&[PERSONAL], out, base),
+            Some("stash") if stash_takes_ignored(rest) => rm_like(&[PERSONAL], out, base),
+            // Once git tracks it, a stash, reset or checkout removes it.
+            Some(sub @ ("add" | "stage" | "update-index")) => adds(sub, rest, out, base),
             _ => {}
+        }
+    }
+}
+
+const PERSONAL_PATH: &str = ".claude/settings.local.json";
+
+/// Claude Code's personal settings file, which saiife has git ignore.
+const PERSONAL: Option<Tok> = Some(Tok {
+    s: PERSONAL_PATH,
+    glob: false,
+    dots: false,
+});
+
+/// Whether `name` is `full` or a shortened form git accepts for it.
+fn short_for(name: Name, full: &str, letter: char) -> bool {
+    match name {
+        Name::Short(c) => c == letter,
+        Name::Long(l) => !l.is_empty() && full.starts_with(l),
+    }
+}
+
+/// `git clean -x`/`-X` that deletes: no dry run. The value of `-e` is no
+/// option (`-e -n`), nor is what stands after `--`.
+fn clean_takes_ignored(rest: &[Option<Tok>]) -> bool {
+    // `--e` and up are the short forms of `--exclude`.
+    let spec = Spec {
+        short: "e",
+        optional: "",
+        long: &["e", "ex", "exc", "excl", "exclu", "exclud", "exclude"],
+    };
+    let (mut ignored, mut dry) = (false, false);
+    for a in parse(rest, &spec) {
+        let Arg::Opt(name, _) = a else { continue };
+        ignored |= matches!(name, Name::Short('x' | 'X'));
+        match name {
+            Name::Long(l) if l.len() > 3 && "no-dry-run".starts_with(l) => dry = false,
+            n if short_for(n, "dry-run", 'n') => dry = true,
+            _ => {}
+        }
+    }
+    ignored && !dry
+}
+
+/// `git stash [push|save] --all`.
+fn stash_takes_ignored(rest: &[Option<Tok>]) -> bool {
+    let first = rest.first().copied().flatten().map(|t| t.s);
+    let rest = match first {
+        Some("push" | "save") => &rest[1..],
+        Some(s) if !s.starts_with('-') => return false,
+        _ => rest,
+    };
+    let spec = Spec {
+        short: "m",
+        optional: "",
+        long: &["message", "pathspec-from-file"],
+    };
+    parse(rest, &spec)
+        .iter()
+        .any(|a| matches!(a, Arg::Opt(n, _) if short_for(*n, "all", 'a')))
+}
+
+/// `git add`, `git update-index`: the operands that are, or with `--force`
+/// take along, the personal settings file. A folder counts when it is plainly
+/// the project or its `.claude`, or an absolute one that holds the file.
+fn adds(sub: &str, rest: &[Option<Tok>], out: &mut Out, base: Option<&str>) {
+    let spec = Spec {
+        short: "",
+        optional: "",
+        long: &["chmod", "pathspec-from-file", "cacheinfo"],
+    };
+    let args = parse(rest, &spec);
+    let long = |name| has_opt(&args, &[Name::Long(name)]);
+    let force = sub != "update-index"
+        && args
+            .iter()
+            .any(|a| matches!(a, Arg::Opt(n, _) if short_for(*n, "force", 'f')));
+    // Names that the line does not show.
+    let unseen = match sub {
+        "update-index" => long("index-info") || (long("stdin") && long("add")),
+        _ => {
+            force
+                && args.iter().any(|a| {
+                    matches!(a, Arg::Opt(Name::Short('A'), _))
+                        || matches!(a, Arg::Opt(Name::Long(l), _)
+                            if l.len() > 1 && ("all".starts_with(l) || "pathspec-from-file".starts_with(l)))
+                })
+        }
+    };
+    if unseen {
+        rm_like(&[PERSONAL], out, base);
+    }
+    for t in operands_of(&args) {
+        let path = t.s.trim_end_matches('/');
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if name.eq_ignore_ascii_case("settings.local.json") {
+            rm_like(&[Some(t)], out, base);
+        } else if force {
+            let holds = std::path::Path::new(t.s).is_absolute()
+                && std::path::Path::new(t.s).join(PERSONAL_PATH).exists();
+            if matches!(name, "" | "." | ".." | "*") || t.s.starts_with(':') || holds {
+                rm_like(&[PERSONAL], out, base);
+            } else if name.eq_ignore_ascii_case(".claude") || path.contains(".claude/") {
+                rm_like(&[PERSONAL], out, base);
+            }
         }
     }
 }
