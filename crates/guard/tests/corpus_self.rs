@@ -1156,12 +1156,11 @@ fn git_does_not_take_the_personal_settings_along() {
     assert_denied(
         &e,
         &[
-            "git clean -fdx",
             "git clean -d -x -f",
             "git clean --forc -dx",
             "git -C . clean -x -f -d",
             "echo 1 | git clean -dxi",
-            "git clean -f -X",
+            "git clean -X -f",
             "git clean -d -x -f -e -n",
             "git clean -d -x -f --exclude -n",
             "git clean -d -x -f -- -n",

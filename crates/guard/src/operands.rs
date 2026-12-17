@@ -914,9 +914,12 @@ fn adds(sub: &str, rest: &[Option<Tok>], out: &mut Out, base: Option<&str>) {
         } else if force {
             let holds = std::path::Path::new(t.s).is_absolute()
                 && std::path::Path::new(t.s).join(PERSONAL_PATH).exists();
-            if matches!(name, "" | "." | ".." | "*") || t.s.starts_with(':') || holds {
-                rm_like(&[PERSONAL], out, base);
-            } else if name.eq_ignore_ascii_case(".claude") || path.contains(".claude/") {
+            if matches!(name, "" | "." | ".." | "*")
+                || t.s.starts_with(':')
+                || holds
+                || name.eq_ignore_ascii_case(".claude")
+                || path.contains(".claude/")
+            {
                 rm_like(&[PERSONAL], out, base);
             }
         }
