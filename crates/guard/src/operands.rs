@@ -809,24 +809,9 @@ fn git(words: &[Option<Tok>], out: &mut Out) {
             // Every operand may be a path checkout overwrites; a branch or
             // ref name (`main`, `-b feature`) matches no path rule.
             Some("checkout") => rm_like(rest, out, base),
-            // Once git tracks it, a stash, reset or checkout removes it.
-            Some("add" | "stage" | "update-index") => {
-                let local: Vec<_> = rest
-                    .iter()
-                    .copied()
-                    .filter(|w| w.is_some_and(|t| is_personal_settings(t.s)))
-                    .collect();
-                rm_like(&local, out, base);
-            }
             _ => {}
         }
     }
-}
-
-/// Claude Code's personal settings file, which holds saiife's blocking entry.
-fn is_personal_settings(path: &str) -> bool {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    name.eq_ignore_ascii_case("settings.local.json")
 }
 
 /// `tar`: `-f F` is the archive (written when creating, else read), `-C

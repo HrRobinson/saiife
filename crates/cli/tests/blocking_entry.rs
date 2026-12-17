@@ -223,6 +223,30 @@ fn a_killed_base_run_is_harmless() {
     assert!(o.ran, "{}", o.text());
 }
 
+/// In personal mode a program the agent runs can do what its user can: delete
+/// the entry, or revoke the phone, which the broker does without a touch. No
+/// text rule stands in the way here. Blocking on failure is then gone; what
+/// needs an approval still does not run without one.
+#[test]
+fn without_the_entry_nothing_more_is_allowed() {
+    let (w, p) = world(1);
+    let s = soon(&Session::new(&p));
+    let denied = |id: &str| {
+        for cmd in [CMD, "echo zz-plain now"] {
+            not_waited(&s.bash(&w, &p, cmd, id));
+        }
+    };
+    fs::remove_file(p.join(LOCAL)).unwrap();
+    denied("t1");
+    assert!(both(&w.run(&p, &["status"])).contains("The blocking saiife entry was removed"));
+    let revoke = json!({"device_id": w.phones[0].0});
+    let v = w.b.call("workspace.revoke", revoke);
+    assert!(v.is_ok(), "the broker refused a revoke");
+    denied("t2");
+    assert_eq!(code(&w.init(&p)), 0);
+    assert!(!has_entry(&p));
+}
+
 /// What is denied without a wait is denied soon: below the 10 s an old entry
 /// may have.
 fn soon(s: &Session) -> Session {

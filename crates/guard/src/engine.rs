@@ -33,7 +33,7 @@ use crate::globalopts::{self, Parsed};
 use crate::globlap;
 use crate::lexer::{
     fed_script_in, fed_script_may_be_stdin, find_all_substitution_kinds, literal_word, readable,
-    split_segments_noted, split_substitution_noted, FedScript, PathKind, Word,
+    shell_reads_stdin, split_segments_noted, split_substitution_noted, FedScript, PathKind, Word,
     BRACES_PAST_LINE_LIMIT, HIDDEN_PAST_LINE_LIMIT, UNREAD_SCRIPT,
 };
 use crate::normalize::{build_argv, windows_program_names};
@@ -3306,16 +3306,11 @@ fn has_literal_path_ref(raw: &str) -> bool {
 /// Whether the command is a shell that reads its script on stdin, or runs
 /// commands the lexer puts after it (`find -exec`, `fd -x`).
 fn runs_later_segments(view: &SegmentView) -> bool {
-    let words = wintable::without_redirects(&view.resolved);
-    let mut args = words.iter().skip(1).map(|w| w.text.as_str());
     match view.argv[0].as_str() {
-        "find" | "fd" | "fdfind" => args.any(|a| a.starts_with('-')),
-        name if name == "fish" || wintable::is_posix_shell(name) => {
-            let cluster_s = |a: &str| a.starts_with('-') && !a.starts_with("--") && a.contains('s');
-            args.clone().any(cluster_s)
-                || args.all(|a| {
-                    a.starts_with('-') || a.starts_with("/dev/") || a.starts_with("/proc/")
-                })
+        "find" | "fd" | "fdfind" => view.argv.iter().skip(1).any(|a| a.starts_with('-')),
+        "fish" => true,
+        name if wintable::is_posix_shell(name) => {
+            shell_reads_stdin(&wintable::without_redirects(&view.resolved))
         }
         _ => false,
     }
