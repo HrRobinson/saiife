@@ -198,18 +198,24 @@ impl Record {
 /// other run's record of the same call, input and decision is there.
 pub fn one_per_call(records: Vec<&Record>) -> Vec<&Record> {
     let same = |r: &Record, call: &str| (call.to_string(), r.input.clone(), r.decision);
-    let base: Vec<_> = records
-        .iter()
-        .filter_map(|r| match r.call() {
-            Some((c, false)) => Some(same(r, c)),
-            _ => None,
-        })
-        .collect();
+    let mut base = std::collections::HashMap::<_, usize>::new();
+    for r in &records {
+        if let Some((c, false)) = r.call() {
+            *base.entry(same(r, c)).or_default() += 1;
+        }
+    }
     if base.is_empty() {
         return records;
     }
-    let base: std::collections::HashSet<_> = base.into_iter().collect();
-    let twin = |r: &Record| matches!(r.call(), Some((c, true)) if base.contains(&same(r, c)));
+    // One record of the base entry stands for one of the blocking entry.
+    let mut twin = |r: &Record| match r.call() {
+        Some((c, true)) => base
+            .get_mut(&same(r, c))
+            .filter(|left| **left > 0)
+            .map(|left| *left -= 1)
+            .is_some(),
+        _ => false,
+    };
     records.into_iter().filter(|r| !twin(r)).collect()
 }
 
@@ -262,6 +268,13 @@ mod tests {
         ];
         let kept = one_per_call(all.iter().collect());
         assert!(kept.iter().copied().eq(&all[1..]));
+        // A repeated id: a second decision of the blocking run alone stays.
+        let twice = [
+            rec(Some(("1", false)), "a", Allow),
+            rec(Some(("1", true)), "a", Allow),
+            rec(Some(("1", true)), "a", Allow),
+        ];
+        assert_eq!(one_per_call(twice.iter().collect()).len(), 2);
     }
 
     #[test]

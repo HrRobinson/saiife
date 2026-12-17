@@ -218,6 +218,9 @@ fn a_killed_base_run_is_harmless() {
     };
     let o = answered(&w, "reject", || s.bash(&w, &p, CMD, "t1"));
     assert!(!o.ran, "{}", o.text());
+    // The blocking run waits on its own, and the phone's yes counts.
+    let o = answered(&w, "approve", || s.bash(&w, &p, CMD, "t2"));
+    assert!(o.ran, "{}", o.text());
 }
 
 /// What is denied without a wait is denied soon: below the 10 s an old entry

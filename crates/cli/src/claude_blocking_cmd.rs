@@ -677,7 +677,7 @@ pub(crate) fn run(action: crate::workspace_cmd::BlockOnFailure) -> ExitCode {
                 match host.phone() {
                     Phone::Yes => outln!("a paired phone can approve commands"),
                     Phone::No => outln!("no paired phone can approve commands, so nothing blocks"),
-                    Phone::Unknown => outln!("cannot check the paired phone now"),
+                    Phone::Unknown => outln!("no paired phone is known that can approve commands"),
                 }
             }
             false
@@ -717,7 +717,14 @@ pub(crate) fn run(action: crate::workspace_cmd::BlockOnFailure) -> ExitCode {
             }
             // Removed now also when the choice cannot be saved.
             let saved = saved(set_switched_off(true));
-            let failed = report(&every_project(true, switch_off));
+            let all = every_project(true, switch_off);
+            let failed = report(&all);
+            if all.iter().any(|(p, _)| !p.is_dir()) {
+                outln!(
+                    "A moved project may still have the entry. Run saiife init --off in its new \
+                     folder."
+                );
+            }
             outln!(
                 "block-on-failure is off: Claude Code goes on when saiife cannot run (turn it on \
                  again: saiife workspace block-on-failure on)"

@@ -527,6 +527,7 @@ pub fn off(system_root: Option<PathBuf>) -> ExitCode {
 
     // Claude Code's blocking entry first: while it is there, the calls are
     // still guarded or blocked.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut blocking_failed = false;
     #[cfg(unix)]
     match crate::claude_blocking_cmd::take_out(&root, record.as_ref()) {

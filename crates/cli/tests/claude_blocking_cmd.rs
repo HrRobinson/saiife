@@ -109,7 +109,14 @@ fn init_removes_it_when_the_phone_is_gone() {
     let p = w.ready("p");
     // Gone without saiife's help: the key is out of the store.
     w.b.stop();
-    fs::remove_file(w.b.state_dir().join("state/touch/credentials.json")).unwrap();
+    let keys = w.b.state_dir().join("state/touch/credentials.json");
+    // A store that is not there says nothing.
+    fs::rename(&keys, keys.with_extension("away")).unwrap();
+    w.b.spawn_and_wait();
+    kept(&w, &p, "cannot check the paired phone");
+    w.b.stop();
+    fs::write(&keys, r#"{"v":1,"credentials":[]}"#).unwrap();
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o600)).unwrap();
     w.b.spawn_and_wait();
     let out = ok(&w.init(&p));
     assert!(
