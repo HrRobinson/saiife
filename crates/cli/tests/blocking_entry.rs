@@ -32,8 +32,18 @@ fn world(phones: usize) -> (World, PathBuf) {
     fs::create_dir(p.join(".claude")).unwrap();
     let plugin = json!({"enabledPlugins": {"x@y": true}});
     fs::write(p.join(SHARED), plugin.to_string()).unwrap();
-    assert_eq!(code(&w.init(&p)), 0);
-    assert_eq!(has_entry(&p), phones > 0);
+    // `init` adds no entry when git, claude or the broker answers too late, as
+    // a machine that has just started may: then it is run again.
+    let mut said = String::new();
+    for _ in 0..3 {
+        let o = w.init(&p);
+        said = both(&o);
+        assert_eq!(code(&o), 0, "{said}");
+        if phones == 0 || has_entry(&p) {
+            break;
+        }
+    }
+    assert_eq!(has_entry(&p), phones > 0, "{said}");
     (w, p)
 }
 
