@@ -921,9 +921,10 @@ pub(crate) async fn begin_pair_touch(ctx: &Arc<Ctx>, conn: &Conn, req: &Request)
 /// Whether `uid` has a phone now that can approve a command: an attested app
 /// key in the touch store that belongs to a device still paired. Both are
 /// needed: a key can be removed while the device stays, and a revoke can fail
-/// to take the key out of the store. `None` when a store cannot be read or the
-/// lookup fails: "no" takes Claude Code's blocking entry away, so it must be
-/// certain.
+/// to take the key out of the store. "No" takes Claude Code's blocking entry
+/// away, so it must be certain: `None` when a store cannot be read, the lookup
+/// fails, or these stores never knew a phone or lost their key file (they may
+/// not be the ones the entry was added with).
 async fn can_approve_commands(ctx: &Arc<Ctx>, uid: u32) -> Option<bool> {
     let c = Arc::clone(ctx);
     tokio::task::spawn_blocking(move || {
@@ -943,7 +944,8 @@ async fn can_approve_commands(ctx: &Arc<Ctx>, uid: u32) -> Option<bool> {
                         && d.touch_credentials.contains(&id)
                 })
             });
-        Some(can)
+        let known = devices.iter().any(|d| !d.touch_credentials.is_empty());
+        (can || (known && c.touch.has_file())).then_some(can)
     })
     .await
     .unwrap_or(None)
@@ -3652,7 +3654,8 @@ mod tests {
     #[tokio::test]
     async fn can_approve_commands_is_live() {
         use saiife_touch::KeySecurity::{Software, Tee};
-        assert_eq!(can_approve(&pfx()).await, false);
+        // Stores that never knew a phone do not say that it is gone.
+        assert_eq!(can_approve(&pfx()).await, Value::Null);
         let key = phone_key(ALICE, Tee);
         let f = with_phones(std::slice::from_ref(&key));
         assert_eq!(can_approve(&f).await, true);
@@ -3663,6 +3666,8 @@ mod tests {
             saiife_wire::device::DeviceState::Active
         );
         assert_eq!(can_approve(&f).await, false);
+        std::fs::remove_file(f.dir.path().join("state/state/touch/credentials.json")).unwrap();
+        assert_eq!(can_approve(&f).await, Value::Null);
         // The device is revoked while its key stays in the store.
         let f = with_phones(&[key]);
         f.ctx
