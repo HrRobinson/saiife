@@ -33,7 +33,7 @@ use crate::globalopts::{self, Parsed};
 use crate::globlap;
 use crate::lexer::{
     fed_script_in, fed_script_may_be_stdin, find_all_substitution_kinds, literal_word, readable,
-    split_segments_noted, split_substitution_noted, FedScript, PathKind, Word,
+    shell_reads_stdin, split_segments_noted, split_substitution_noted, FedScript, PathKind, Word,
     BRACES_PAST_LINE_LIMIT, HIDDEN_PAST_LINE_LIMIT, UNREAD_SCRIPT,
 };
 use crate::normalize::{build_argv, windows_program_names};
@@ -1048,7 +1048,9 @@ impl Engine {
                 return Some(d);
             }
             if let Some(fed) = seg.first().and_then(|w| w.fed_script.as_deref()) {
-                if let Some(d) = self.fed_script_phase(fed, cx, state, found) {
+                let prefix = &seg[..seg.len() - effective.len()];
+                let inner = state.inside(prefix_changes_environment(prefix, cx.literal_path));
+                if let Some(d) = self.fed_script_phase(fed, cx, &inner, found) {
                     return Some(d);
                 }
             }
@@ -1197,13 +1199,16 @@ impl Engine {
         if let Some(d) = self.cd_phase(&view, state, cx) {
             return Some(d);
         }
-        if let Some(d) = self.fish_phase(&view, cx, state, found) {
+        // `HOME=/tmp/x bash -c 'saiife init'`: what stands in front of a shell
+        // holds for all it runs.
+        let inner = state.inside(view.env_changed);
+        if let Some(d) = self.fish_phase(&view, cx, &inner, found) {
             return Some(d);
         }
-        if let Some(d) = self.inline_payload_phase(&view, cx, state, found) {
+        if let Some(d) = self.inline_payload_phase(&view, cx, &inner, found) {
             return Some(d);
         }
-        self.nested_shell_phase(&view, cx, state, found)
+        self.nested_shell_phase(&view, cx, &inner, found)
     }
 
     /// A reader on a Windows-style host: a value it cannot see, on a command a
@@ -1817,6 +1822,7 @@ impl Engine {
         // segments note what they set.
         let mut inner_state = state.clone();
         inner_state.git_env.eval_pending = false;
+        inner_state.env_changed |= view.env_changed;
         let nested = self.recurse(&inner, cx, &inner_state, false, "eval", Some(&mut after));
         state.rule_cwd = after;
         found.nested(nested)
@@ -1826,6 +1832,10 @@ impl Engine {
     /// the rest of the command line (and for nested evaluations).
     fn environment_phase(view: &SegmentView, cx: &Ctx, state: &mut ShellState) {
         state.env_changed |= changes_environment(&view.argv, &view.resolved, cx.literal_path);
+        // What a shell reads on stdin and what `find -exec` runs are segments of
+        // their own after this one. They start in the environment set in front of
+        // it; the rest of the line counts as if it did too.
+        state.env_changed |= view.env_changed && runs_later_segments(view);
     }
 
     /// `cd`/`pushd`: the later segments may run in its target too.
@@ -3205,9 +3215,13 @@ fn peeled_redirections(prefix: &[Word]) -> String {
 /// binary lookup or the settings the hooks live in: Gemini's two system
 /// settings paths, Codex's `CODEX_HOME` and Claude Code's
 /// `CLAUDE_CONFIG_DIR` (each moves where that agent reads its hook config).
+/// The other XDG dirs lead to another personal broker.
 const PROTECTED_ENV: &[&str] = &[
     "HOME",
     "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
     "PATH",
     "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
     "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
@@ -3287,6 +3301,29 @@ fn has_literal_path_ref(raw: &str) -> bool {
         i += 1;
     }
     false
+}
+
+/// Whether the command is a shell that reads its script on stdin, or runs
+/// commands the lexer puts after it (`find -exec`, `fd -x`).
+fn runs_later_segments(view: &SegmentView) -> bool {
+    match view.argv[0].as_str() {
+        "find" | "fd" | "fdfind" => view.argv.iter().skip(1).any(|a| a.starts_with('-')),
+        "fish" => true,
+        name if wintable::is_posix_shell(name) => {
+            shell_reads_stdin(&wintable::without_redirects(&view.resolved))
+        }
+        _ => false,
+    }
+}
+
+/// Whether an assignment among the words peeled off in front of a command
+/// (`HOME=x env CODEX_HOME=y codex`) changes the environment it runs in.
+fn prefix_changes_environment(prefix: &[Word], literal_path: bool) -> bool {
+    prefix.iter().any(|w| {
+        !w.redirect
+            && (w.assignment || is_env_assignment(&w.text))
+            && assignment_changes_environment(&w.text, literal_path)
+    })
 }
 
 /// Does this assignment (`NAME=value`, `NAME+=value`) change what saiife
@@ -3841,6 +3878,17 @@ impl SaiifeVars {
 }
 
 impl ShellState {
+    /// The state a shell starts in that this one runs, with or without a
+    /// changed environment in front of it.
+    fn inside(&self, env_changed: bool) -> Cow<'_, ShellState> {
+        if !env_changed || self.env_changed {
+            return Cow::Borrowed(self);
+        }
+        let mut inner = self.clone();
+        inner.env_changed = true;
+        Cow::Owned(inner)
+    }
+
     /// What each path judged, and each copy of this state, costs on top of the
     /// words themselves, in bytes.
     fn weight(&self) -> usize {
@@ -4176,12 +4224,8 @@ impl<'a> SegmentView<'a> {
         // Assignments in front of this segment's own command
         // (`HOME=$(mktemp -d -p /tmp x) claude`, `env CODEX_HOME=x codex`)
         // change its environment too.
-        let env_changed = state.env_changed
-            || seg[..prefix_len].iter().any(|w| {
-                !w.redirect
-                    && (w.assignment || is_env_assignment(&w.text))
-                    && assignment_changes_environment(&w.text, literal_path)
-            });
+        let env_changed =
+            state.env_changed || prefix_changes_environment(&seg[..prefix_len], literal_path);
         // The peeled-off redirections stay visible to the regex rules
         // (`>/dev/sda cat x` is judged like `cat x > /dev/sda`).
         let peeled = peeled_redirections(&seg[..prefix_len]);

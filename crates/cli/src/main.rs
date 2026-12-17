@@ -57,6 +57,8 @@ mod box_vmm_helper;
 mod broker;
 mod check;
 mod check_managed;
+#[cfg(unix)]
+mod claude_blocking_cmd;
 mod collection;
 mod connect_cmd;
 mod deadline_scale;
@@ -173,6 +175,15 @@ enum Cmd {
         /// leaves out user rules marked `where = "host"`.
         #[arg(long, hide = true, value_parser = ["host", "box"], default_value = "host")]
         profile: String,
+        /// This run is Claude Code's personal entry that blocks the call when
+        /// saiife fails; the value is that entry's timeout in seconds.
+        #[arg(
+            long = "blocking-entry",
+            hide = true,
+            value_name = "SECS",
+            conflicts_with = "managed"
+        )]
+        blocking_entry: Option<String>,
     },
     /// Turn saiife on for this project: write the guard hook into each
     /// agent's project config and create .saiife/config.toml.
@@ -671,6 +682,7 @@ fn main() -> ExitCode {
         system_config,
         event,
         profile,
+        blocking_entry,
     } = &cli.command
     {
         if *managed {
@@ -689,6 +701,10 @@ fn main() -> ExitCode {
             agent,
             system_config.as_deref(),
             Profile::from_name(profile).unwrap_or_default(),
+            match blocking_entry {
+                None => check::Entry::Base,
+                Some(v) => check::Entry::Blocking(dev_park::hook_timeout(Some(v.as_ref()))),
+            },
         );
     }
     if let Cmd::Eval { serve } = cli.command {

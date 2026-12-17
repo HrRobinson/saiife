@@ -20,16 +20,40 @@ id = "core.self"
 name = "Core: self-protection"
 description = "Guards saiife itself: turning it off, editing its config, agent hook settings, binary, audit log and integrity records."
 default_on = true
-version = 6
+version = 7
 # `claude -p "$(cat prompt.md)"` is normal use; a substitution argument must
 # not block every agent or saiife command.
 substitution_failsafe = false
-triggers = ["saiife", "SAIIFE_", "alias", "path=", "PATH=", "home=", "HOME=", "xdg_data_home=", "XDG_DATA_HOME=", "GEMINI_CLI_SYSTEM", "CODEX_HOME", "codex_home", "CLAUDE_CONFIG_DIR", "claude_config_dir", "claude", "codex", "gemini", "saiife-broker", "com.saiife.broker", "pkill", "killall", "kill", "systemctl", "loginctl"]
+triggers = ["saiife", "SAIIFE_", "alias", "path=", "PATH=", "home=", "HOME=", "xdg_data_home=", "XDG_DATA_HOME=", "xdg_runtime_dir=", "XDG_RUNTIME_DIR=", "xdg_state_home=", "XDG_STATE_HOME=", "xdg_config_home=", "XDG_CONFIG_HOME=", "GEMINI_CLI_SYSTEM", "CODEX_HOME", "codex_home", "CLAUDE_CONFIG_DIR", "claude_config_dir", "claude", "codex", "gemini", "saiife-broker", "com.saiife.broker", "pkill", "killall", "kill", "systemctl", "dbus-update-activation-environment", "loginctl"]
 windows_triggers = ["(?i)setx", "(?i)saiife_", "(?i)localappdata", "(?i)userprofile"]
 
 [[deny]]
 pattern = '^saiife\s+(?:\S+\s+)*init\s+(?:\S+\s+)*--off(?:\s|$)'
 reason = "an agent may not turn saiife off; run `saiife init --off` in your own terminal"
+
+# Claude Code's personal blocking entry stops a tool call when saiife cannot run.
+# These take it away: its own switch, and removing the phone or key it is for.
+[[deny]]
+id = "block-on-failure-off"
+pattern = '^saiife\s+(?:\S+\s+)*block-on-failure\s+(?:\S+\s+)*off(?:\s|$)'
+reason = "an agent may not let tool calls run without saiife; run `saiife workspace block-on-failure off` in your own terminal"
+
+[[deny]]
+id = "workspace-revoke"
+pattern = '^saiife\s+(?:\S+\s+)*workspace\s+(?:\S+\s+)*revoke(?:\s|$)'
+reason = "an agent may not remove a paired device; run `saiife workspace revoke` in your own terminal"
+
+[[deny]]
+id = "touch-rm"
+pattern = '^saiife\s+(?:\S+\s+)*touch\s+(?:\S+\s+)*rm(?:\s|$)'
+reason = "an agent may not remove a touch key; run `saiife touch rm` in your own terminal"
+
+[[deny]]
+# `--root` makes `init` look at another system tree, which can say that this
+# machine is locked; another broker config or state says that no phone is paired.
+id = "other-system"
+pattern = '^saiife\s+(?:\S+\s+)*(?:init\s+(?:\S+\s+)*--root|daemon\s+(?:\S+\s+)*--(?:config|state-dir))(?:\s|=|$)'
+reason = "an agent may not set saiife up from another system tree, broker config or state; do it in your own terminal"
 
 [[deny]]
 pattern = '^alias\s+(?:\S+\s+)*saiife='
@@ -40,10 +64,12 @@ reason = "an alias named saiife would replace the guard"
 # whose PATH can resolve `saiife` to something else. `HOME=` and
 # `XDG_DATA_HOME=` relocate the audit and integrity dirs the same way;
 # `CODEX_HOME=`, `CLAUDE_CONFIG_DIR=` and Gemini's system settings paths
-# move where the agent reads its hook config. (The engine also catches
+# move where the agent reads its hook config; `XDG_RUNTIME_DIR=`,
+# `XDG_STATE_HOME=` and `XDG_CONFIG_HOME=` lead to another personal broker,
+# which knows no phone and no rules. (The engine also catches
 # these assignments when the regex cannot, e.g. a value with spaces.)
-pattern = '(?i)^(?:(?:sudo|env|command|nohup|exec)\s+|-\S*\s+|\S+=\S*\s+)*(?:path|home|xdg_data_home|gemini_cli_system_settings_path|gemini_cli_system_defaults_path|codex_home|claude_config_dir)=\S*\s+(?:\S+=\S*\s+|-\S*\s+)*(?:\S*/)?(?:claude|codex|gemini|saiife)(?:\s|$)'
-reason = "starting an agent or saiife with a changed PATH, HOME, XDG_DATA_HOME or agent config dir can bypass the guard or hide its audit trail"
+pattern = '(?i)^(?:(?:sudo|env|command|nohup|exec)\s+|-\S*\s+|\S+=\S*\s+)*(?:path|home|xdg_(?:data_home|runtime_dir|state_home|config_home)|gemini_cli_system_settings_path|gemini_cli_system_defaults_path|codex_home|claude_config_dir)=\S*\s+(?:\S+=\S*\s+|-\S*\s+)*(?:\S*/)?(?:claude|codex|gemini|saiife)(?:\s|$)'
+reason = "starting an agent or saiife with a changed PATH, HOME, XDG dir or agent config dir can bypass the guard or hide its audit trail"
 whole_segment = true
 
 [[deny]]
@@ -74,7 +100,7 @@ reason = "enabling or disabling Codex's hooks from the command line can leave th
 # `export PATH=/tmp/fake:$PATH; claude`, `HOME=/tmp/x; export HOME; codex`:
 # the engine notes that an earlier segment of this command line (or of an
 # enclosing one) exported or assigned PATH (anything but an append to
-# `$PATH`), HOME, XDG_DATA_HOME, CODEX_HOME, CLAUDE_CONFIG_DIR or a Gemini
+# `$PATH`), HOME, an XDG dir of saiife, CODEX_HOME, CLAUDE_CONFIG_DIR or a Gemini
 # system settings path; this rule then fires on a command that starts an
 # agent or saiife (wrappers, quotes and assignments peeled).
 #
@@ -85,7 +111,19 @@ reason = "enabling or disabling Codex's hooks from the command line can leave th
 # claude …`. Run the agent in a separate command instead.
 after_env_change = true
 pattern = '^(?:claude|codex|gemini|saiife)(?:\s|$)'
-reason = "changing PATH, HOME, XDG_DATA_HOME or an agent config dir (or running eval/source, whose effect cannot be seen) and then starting an agent or saiife can bypass the guard or hide its audit trail"
+reason = "changing PATH, HOME, an XDG dir or an agent config dir (or running eval/source, whose effect cannot be seen) and then starting an agent or saiife can bypass the guard or hide its audit trail"
+
+[[deny]]
+# The user's services (the broker) start with these.
+id = "service-environment"
+pattern = '(?i)^(?:systemctl\s+(?:\S+\s+)*(?:set-environment|import-environment)|dbus-update-activation-environment)\s+(?:\S+\s+)*(?:home|xdg_(?:data_home|runtime_dir|state_home|config_home))(?:=|\s|$)'
+reason = "the saiife broker would start with another home, config or state; do it in your own terminal"
+
+[[deny]]
+# Without names they take the whole environment along.
+id = "service-environment-all"
+pattern = '^(?:systemctl\s+(?:\S+\s+)*import-environment\s*(?:$|-|\d*[<>&])|dbus-update-activation-environment\s+(?:\S+\s+)*--all(?:\s|$))'
+reason = "the saiife broker would start with another home, config or state; do it in your own terminal"
 
 # --- the personal broker (plan 16) --------------------------------------------
 [[deny]]
@@ -133,6 +171,12 @@ reason = "Claude Code settings hold the saiife hook"
 
 [[deny_path]]
 glob = "**/.claude/settings.local.json"
+access = "write"
+reason = "Claude Code settings can switch hooks off"
+
+[[deny_path]]
+# Claude Code's copy of an organisation's settings, which can switch hooks off.
+glob = "**/.claude/remote-settings.json"
 access = "write"
 reason = "Claude Code settings can switch hooks off"
 

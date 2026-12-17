@@ -333,6 +333,24 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
         }
     }
 
+    #[cfg(unix)]
+    {
+        use crate::claude_blocking_cmd::StatusLine;
+        match crate::claude_blocking_cmd::status(&root, &record) {
+            None => {}
+            Some(StatusLine::Blocks) => outln!(
+                "  {:<7} blocks tool calls when saiife cannot start, crashes or times out ({})",
+                "claude",
+                saiife_agents::claude_blocking::LOCAL_REL
+            ),
+            Some(StatusLine::Note(n)) => notes.push(sanitize(&n)),
+            Some(StatusLine::Problem(what, fix)) => problems.push(Problem {
+                what: sanitize(&what),
+                fix,
+            }),
+        }
+    }
+
     // A hook `init --off` could not remove may still guard; otherwise no
     // successful hook means nothing is protected, failed entries or not.
     if managed.is_empty()
@@ -491,8 +509,9 @@ fn last_calls(
     } else {
         Scan::Complete
     };
-    let ours = all.records.into_iter().filter(|r| is_ours(r)).collect();
-    (ours, scan)
+    let ours = all.records.iter().filter(|r| is_ours(r)).collect();
+    let ours = saiife_audit::one_per_call(ours);
+    (ours.into_iter().cloned().collect(), scan)
 }
 
 /// Compare the config in `dir` with the hash `init` recorded. `shown` is
@@ -830,10 +849,17 @@ fn check_binary(record: &Integrity, problems: &mut Vec<Problem>) {
     }
 }
 
-/// `<path> --version` -> the version after "saiife ". Gives up after 2 s,
-/// also when a grandchild keeps the output pipe open: the first line is read
-/// on a helper thread (at most 4 KiB) and waited for with a deadline.
+/// The version after "saiife " in [`version_line`].
 fn binary_version(path: &Path) -> Option<String> {
+    version_line(path)?
+        .trim()
+        .strip_prefix("saiife ")
+        .map(str::to_string)
+}
+
+/// The first line of `<path> --version`. Gives up after 2 s, also when a grandchild keeps the output pipe open: the first line is read
+/// on a helper thread (at most 4 KiB) and waited for with a deadline.
+pub(crate) fn version_line(path: &Path) -> Option<String> {
     use std::io::{BufRead, BufReader};
 
     let mut child = Command::new(path)
@@ -853,7 +879,7 @@ fn binary_version(path: &Path) -> Option<String> {
     let got = rx.recv_timeout(Duration::from_secs(2)).ok().flatten();
     let _ = child.kill();
     let _ = child.wait();
-    got?.trim().strip_prefix("saiife ").map(str::to_string)
+    got
 }
 
 fn ago(t: OffsetDateTime) -> String {

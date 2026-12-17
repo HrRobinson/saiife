@@ -66,6 +66,27 @@ pub enum WorkspaceAction {
         #[command(subcommand)]
         action: ActivityAction,
     },
+    /// Whether Claude Code blocks a tool call when saiife cannot run, once a
+    /// phone that can approve commands is paired (on by default). Turn it off
+    /// before you uninstall saiife.
+    BlockOnFailure {
+        #[command(subcommand)]
+        action: BlockOnFailure,
+    },
+}
+
+#[derive(Subcommand, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlockOnFailure {
+    /// Add the entry to your projects' .claude/settings.local.json.
+    On,
+    /// Remove it from every project, and do not add it again.
+    Off {
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Say whether it is on.
+    Status,
 }
 
 #[derive(Subcommand, Clone, Copy, PartialEq, Eq, Debug)]
@@ -228,6 +249,9 @@ mod imp {
     pub fn run(config: Option<PathBuf>, action: WorkspaceAction) -> ExitCode {
         let done = match action {
             WorkspaceAction::Serve { port, hub } => return serve(config, port, hub),
+            WorkspaceAction::BlockOnFailure { action } => {
+                return crate::claude_blocking_cmd::run(action)
+            }
             WorkspaceAction::Pair {
                 label,
                 local,
@@ -331,6 +355,10 @@ mod imp {
         cancel.after.store(AFTER_PAIRED, Ordering::SeqCst);
         // The device id is the daemon's text: sanitized.
         outln!("Paired {}", sanitize(&id));
+        // No project is left with an entry and no record of it by a Ctrl-C.
+        cancel.after.store(AFTER_WRITING, Ordering::SeqCst);
+        crate::claude_blocking_cmd::after_pairing(t);
+        cancel.after.store(AFTER_PAIRED, Ordering::SeqCst);
         // Ask once, after a hosted pairing, with a person at the terminal,
         // while activity counts are off.
         if !local && tty && stdin.is_terminal() {
@@ -447,7 +475,7 @@ mod imp {
     const AFTER_PAIRED: u8 = 1;
     /// Paired; the activity question is open.
     const AFTER_ASKING: u8 = 2;
-    /// Paired; activity counts are being written: Ctrl-C waits.
+    /// Paired; activity counts or project files are being written: Ctrl-C waits.
     const AFTER_WRITING: u8 = 3;
 
     /// What Ctrl-C needs to say.
@@ -811,12 +839,14 @@ mod imp {
     }
 
     fn revoke(t: &Target, device: &str) -> Result<(), Stop> {
-        let mut call = caller(t);
-        let mut a = Map::new();
-        a.insert("device_id".into(), json!(device));
-        call(OP_WORKSPACE_REVOKE, a)?;
-        outln!("Revoked {}", sanitize(device));
-        Ok(())
+        crate::claude_blocking_cmd::around(t, || {
+            let mut call = caller(t);
+            let mut a = Map::new();
+            a.insert("device_id".into(), json!(device));
+            call(OP_WORKSPACE_REVOKE, a)?;
+            outln!("Revoked {}", sanitize(device));
+            Ok(())
+        })
     }
 
     /// `saiife workspace hub release`: the daemon queues a machine-signed

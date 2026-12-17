@@ -393,3 +393,20 @@ fn boxes_with_a_vmm_that_is_not_the_pinned_one_is_refused() {
         .join("etc/systemd/system/saiife-box-m@.service")
         .exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn install_and_uninstall_print_the_step_for_the_blocking_entry() {
+    let root = fake_root();
+    let r = root.path().to_str().unwrap();
+    saiife()
+        .args(["system", "install", "--root", r, "--agents", "claude"])
+        .arg("--non-interactive")
+        .assert()
+        .stdout(contains("run `saiife init` in your projects"));
+    saiife()
+        .args(["system", "uninstall", "--root", r])
+        .assert()
+        .success()
+        .stdout(contains("run `saiife workspace block-on-failure off`"));
+}

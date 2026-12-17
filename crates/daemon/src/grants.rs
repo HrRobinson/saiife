@@ -226,7 +226,8 @@ impl Grants {
     /// Use up the grant for `key` if one is good at `now`: its approval
     /// id. Expired grants are dropped on the way. `Err`: the use could not
     /// be saved; the grant is gone from memory all the same and the call
-    /// is not allowed (a grant is never good twice).
+    /// is not allowed (a grant is good for one tool call; that call's other
+    /// hook run gets the same answer once, `crate::hook_calls`).
     pub fn consume(&self, key: &[u8; 32], now: SystemTime) -> io::Result<Option<u64>> {
         self.consumes.fetch_add(1, Ordering::Relaxed);
         let t = secs(now);

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use crate::json_hooks::JsonHooks;
+use crate::json_hooks::{is_ours, JsonHooks};
 use crate::{fingerprint, Agent, AgentError, Change};
 
 pub const SETTINGS_REL: &str = ".gemini/settings.json";
@@ -34,6 +34,7 @@ const HOOKS: JsonHooks = JsonHooks {
     rel: SETTINGS_REL,
     event: "BeforeTool",
     group,
+    ours: is_ours,
 };
 
 pub fn install(project: &Path) -> Result<Change, AgentError> {
@@ -77,12 +78,14 @@ const MANAGED: JsonHooks = JsonHooks {
     rel: "",
     event: "BeforeTool",
     group: managed_group,
+    ours: is_ours,
 };
 
 const MANAGED_WIN: JsonHooks = JsonHooks {
     rel: "",
     event: "BeforeTool",
     group: managed_group_win,
+    ours: is_ours,
 };
 
 /// Adds saiife's managed group to the system `settings.json` at `file`

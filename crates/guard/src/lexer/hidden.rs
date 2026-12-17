@@ -920,6 +920,25 @@ fn script_operand(args: &[String]) -> Option<usize> {
     None
 }
 
+/// Whether the POSIX shell `argv` may run what it reads on stdin. Only a
+/// script that is plainly a file of its own says no: `-c` may start a shell
+/// that reads it, and what cannot be told counts as yes.
+pub(crate) fn shell_reads_stdin(argv: &[Word]) -> bool {
+    let args: Vec<String> = argv.iter().skip(1).map(|w| w.text.clone()).collect();
+    let Some(at) = script_operand(&args) else {
+        return true;
+    };
+    let options = args[..at].iter().filter(|a| !a.starts_with("--"));
+    let unclear = options
+        .filter(|a| a.starts_with(['-', '+']))
+        .any(|a| a.contains(['s', 'c']) || a.matches(['o', 'O']).count() > 1);
+    let word = &argv[at + 1];
+    unclear
+        || !readable(word)
+        || word.glob
+        || matches!(stdin_path(&word.text), PathKind::Stdin | PathKind::Unread)
+}
+
 /// What a script operand names, read lexically.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PathKind {

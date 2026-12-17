@@ -14,6 +14,12 @@
 //! `approval.show` until it is sent (then `grant.consume` again with the
 //! same arguments) or the wait is over. Every other ending is a deny.
 //!
+//! Claude Code can run two hooks for one tool call: the shared entry's and the
+//! personal blocking entry's ([`HookRun`]). Both name the call, so that one
+//! approval answers both. [`Wait::IfTwin`] waits only when the broker says
+//! that the blocking entry's run of this call is live: then Claude Code blocks
+//! the call whatever happens to the other hook.
+//!
 //! Every failure is an `Err`: the caller keeps its plain deny (fail closed).
 //! A locked host never parks here (its daemon judges managed agents).
 
@@ -39,6 +45,8 @@ const MAX_WAIT: Duration = Duration::from_secs(120);
 const TIMEOUT_MARGIN_SECS: u64 = 30;
 /// A network call during a wait may run this far past the wait's end.
 const CALL_SLACK: Duration = Duration::from_secs(5);
+/// How often the broker is asked whether the call's blocking run is live.
+const TWIN_EVERY: Duration = Duration::from_millis(200);
 /// The longest state name shown (cut past it).
 const MAX_STATE: usize = 32;
 
@@ -49,6 +57,8 @@ pub(crate) enum Parked {
     Granted(u64),
     /// A new pending request: deny, naming it.
     Pending(u64),
+    /// The same, and the broker is too old to wait with the blocking entry.
+    PendingOldBroker(u64),
     /// This user already has the most pending requests the broker keeps.
     TooMany,
     /// The request ended in the named state (rejected, expired, ...)
@@ -103,13 +113,56 @@ impl Broker for Client {
     }
 }
 
-/// How a wait is paced: its length, how often it polls, and the longest
-/// one network call may take.
+/// Whether a new request is watched, and for how long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wait {
+    No,
+    For(Duration),
+    /// For `then`, once the broker says that the call's blocking run is live;
+    /// it is asked for at most `grace`.
+    IfTwin {
+        grace: Duration,
+        then: Duration,
+    },
+}
+
+/// How a wait is paced: how often it polls (for the request, for the other
+/// run) and the longest one network call may take.
 #[derive(Debug, Clone, Copy)]
-struct Wait {
-    total: Duration,
+struct Pace {
     poll: Duration,
+    twin: Duration,
     call: Duration,
+}
+
+/// Which run of a tool call this hook is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HookRun {
+    pub call: [u8; 32],
+    /// The blocking entry's run.
+    pub blocking: bool,
+    /// Claude Code blocks the call when this run fails.
+    pub live: bool,
+}
+
+/// The id of a tool call for the broker and the audit log: a hash of the
+/// session and Claude Code's id of the call. `None` without both.
+pub(crate) fn call_id(session: Option<&str>, tool_use_id: Option<&str>) -> Option<[u8; 32]> {
+    let (s, t) = (
+        session.filter(|s| !s.is_empty())?,
+        tool_use_id.filter(|t| !t.is_empty())?,
+    );
+    let hash = saiife_audit::chain::sha256_hex(format!("saiife.hook-call.v1\0{s}\0{t}").as_bytes());
+    let mut out = [0; 32];
+    for (o, pair) in out.iter_mut().zip(hash.as_bytes().chunks(2)) {
+        *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// `call` as the broker and the audit log take it.
+pub(crate) fn call_hex(call: &[u8; 32]) -> String {
+    call.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Why [`ask`] failed: the broker's error, or an answer without what it
@@ -137,6 +190,8 @@ pub(crate) struct Call<'a> {
     pub pack: &'a str,
     pub rule_id: &'a str,
     pub cwd: &'a Path,
+    /// Set when this call can have two hook runs.
+    pub run: Option<HookRun>,
 }
 
 /// Park `call` with the personal broker of this user. `system_config`
@@ -147,7 +202,7 @@ pub(crate) struct Call<'a> {
 pub(crate) fn park(
     call: &Call,
     system_config: &Path,
-    wait: Option<Duration>,
+    wait: Wait,
     created: &dyn Fn(u64),
 ) -> Result<Parked, String> {
     let target = broker::resolve(None, system_config, &|k| std::env::var_os(k))?;
@@ -159,25 +214,25 @@ pub(crate) fn park(
     let deadline = Instant::now() + call_time;
     let mut client = broker::connect(&target, deadline).map_err(|e| unreachable(&target, &e))?;
     let args = args(call, &cwd, &root);
-    let wait = wait.map(|total| Wait {
-        total,
+    let pace = Pace {
         poll: POLL_EVERY,
+        twin: TWIN_EVERY,
         call: call_time,
-    });
-    ask(&mut client, args, deadline, wait, created).map_err(|e| match e {
+    };
+    ask(&mut client, args, deadline, (wait, pace), created).map_err(|e| match e {
         AskError::Client(e) => failed(&target, &e),
         AskError::Bad(why) => why.into(),
     })
 }
 
 /// `grant.consume` (a grant: allow once), else `approval.create` (a new
-/// request), both by `deadline`; with `wait`, the new request is then
+/// request), both by `deadline`; as `wait` says, the new request is then
 /// watched ([`watch`]).
 fn ask(
     b: &mut dyn Broker,
     args: Map<String, Value>,
     deadline: Instant,
-    wait: Option<Wait>,
+    (wait, pace): (Wait, Pace),
     created: &dyn Fn(u64),
 ) -> Result<Parked, AskError> {
     let ans = b.call(OP_GRANT_CONSUME, args.clone(), deadline)?;
@@ -205,21 +260,66 @@ fn ask(
             };
             created(n);
             Ok(match wait {
-                Some(w) => watch(b, &args, n, w),
-                None => Parked::Pending(n),
+                Wait::No => Parked::Pending(n),
+                Wait::For(total) => watch(b, &args, n, total, pace),
+                Wait::IfTwin { grace, then } => match ans.get("call_blocking") {
+                    Some(Value::Bool(true)) => watch(b, &args, n, then, pace),
+                    Some(Value::Bool(false)) if twin_is_live(b, &args, n, grace, pace) => {
+                        watch(b, &args, n, then, pace)
+                    }
+                    None if args.get("live") == Some(&Value::Bool(true)) => {
+                        Parked::PendingOldBroker(n)
+                    }
+                    _ => Parked::Pending(n),
+                },
             })
         }
         _ => Err(AskError::Bad("the broker's answer has no granted")),
     }
 }
 
-/// Polls request `n` every `w.poll` until `w.total` has passed. `pending`
+/// Whether the broker says within `grace` that the blocking run of this call
+/// is live. An error or another answer: no.
+fn twin_is_live(
+    b: &mut dyn Broker,
+    args: &Map<String, Value>,
+    n: u64,
+    grace: Duration,
+    pace: Pace,
+) -> bool {
+    let end = Instant::now() + grace;
+    while Instant::now() < end {
+        std::thread::sleep(pace.twin.min(end.saturating_duration_since(Instant::now())));
+        let mut show = Map::new();
+        show.insert("request".into(), n.into());
+        show.insert("call".into(), args.get("call").cloned().unwrap_or_default());
+        // Never long past `grace`: this hook may have to answer soon.
+        let deadline = end.max(Instant::now() + pace.twin);
+        match b.call(OP_APPROVAL_SHOW, show, deadline) {
+            Ok(ans) => match ans.get("call_blocking") {
+                Some(Value::Bool(true)) => return true,
+                Some(Value::Bool(false)) => {}
+                _ => return false,
+            },
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Polls request `n` every `w.poll` until `total` has passed. `pending`
 /// and `approved`: on. `sent`: `grant.consume` with the same `args`
 /// (a grant allows once). Any other state: [`Parked::Ended`]. A failed
 /// poll or consume, lockdown included, or the end of the wait: the plain
 /// pending deny. Each call's deadline is `min(w.call, time left + 5 s)`.
-fn watch(b: &mut dyn Broker, args: &Map<String, Value>, n: u64, w: Wait) -> Parked {
-    let end = Instant::now() + w.total;
+fn watch(
+    b: &mut dyn Broker,
+    args: &Map<String, Value>,
+    n: u64,
+    total: Duration,
+    w: Pace,
+) -> Parked {
+    let end = Instant::now() + total;
     let call_deadline = || {
         let left = end.saturating_duration_since(Instant::now());
         Instant::now() + w.call.min(left + CALL_SLACK)
@@ -301,6 +401,13 @@ fn args(call: &Call, cwd: &str, root: &str) -> Map<String, Value> {
         saiife_audit::chain::sha256_hex(call.input.as_bytes()).into(),
     );
     a.insert("project".into(), root.into());
+    if let Some(run) = call.run {
+        a.insert("call".into(), call_hex(&run.call).into());
+        if run.blocking {
+            a.insert("blocking".into(), true.into());
+            a.insert("live".into(), run.live.into());
+        }
+    }
     a
 }
 
@@ -334,6 +441,7 @@ mod tests {
             pack: "core.git",
             rule_id: "force-push",
             cwd: Path::new("/p/sub"),
+            run: None,
         };
         let a = args(&call, "/p/sub", "/p");
         assert_eq!(a["project"], "/p");
@@ -417,16 +525,19 @@ mod tests {
             pack: "core.git",
             rule_id: "force-push",
             cwd: Path::new("/home/dev/shop"),
+            run: None,
         };
         args(&call, "/home/dev/shop", "/home/dev/shop")
     }
 
-    fn fast(total: Duration) -> Option<Wait> {
-        Some(Wait {
-            total,
-            poll: Duration::from_millis(2),
-            call: Duration::from_secs(3),
-        })
+    const PACE: Pace = Pace {
+        poll: Duration::from_millis(2),
+        twin: Duration::from_millis(2),
+        call: Duration::from_secs(3),
+    };
+
+    fn fast(total: Duration) -> (Wait, Pace) {
+        (Wait::For(total), PACE)
     }
 
     fn soon() -> Instant {
@@ -557,7 +668,8 @@ mod tests {
     fn no_wait_without_the_variable() {
         let mut f = Fake::new(vec![consume(false), created()]);
         let seen = std::cell::Cell::new(None);
-        let got = ask(&mut f, the_args(), soon(), None, &|n| seen.set(Some(n))).unwrap();
+        let no = (Wait::No, PACE);
+        let got = ask(&mut f, the_args(), soon(), no, &|n| seen.set(Some(n))).unwrap();
         assert_eq!(got, Parked::Pending(5));
         assert_eq!(seen.get(), Some(5), "the new request is reported");
         assert_eq!(f.ops(), vec![OP_GRANT_CONSUME, OP_APPROVAL_CREATE]);
@@ -595,7 +707,126 @@ mod tests {
             pack: "p",
             rule_id: "r",
             cwd: t.path(),
+            run: None,
         };
-        assert!(park(&call, &cfg, None, &|_| {}).is_err());
+        assert!(park(&call, &cfg, Wait::No, &|_| {}).is_err());
+    }
+
+    #[test]
+    fn a_call_id_needs_both_parts() {
+        let id = call_id(Some("s1"), Some("toolu_1")).unwrap();
+        assert_eq!(
+            call_hex(&id),
+            saiife_audit::chain::sha256_hex(b"saiife.hook-call.v1\0s1\0toolu_1")
+        );
+        assert_ne!(call_id(Some("s1"), Some("toolu_2")), Some(id));
+        for (s, t) in [(None, Some("t")), (Some("s"), None), (Some(""), Some("t"))] {
+            assert_eq!(call_id(s, t), None);
+        }
+        assert_eq!(call_id(Some("s"), Some("")), None);
+    }
+
+    #[test]
+    fn args_name_the_run_only_when_there_can_be_two() {
+        assert!(!["call", "blocking", "live"]
+            .iter()
+            .any(|k| the_args().contains_key(*k)));
+        let a = run_args(false, false);
+        assert_eq!(a["call"], "01".repeat(32));
+        assert!(!a.contains_key("blocking") && !a.contains_key("live"));
+        let a = run_args(true, false);
+        assert_eq!(
+            (&a["blocking"], &a["live"]),
+            (&Value::Bool(true), &Value::Bool(false))
+        );
+    }
+
+    fn run_args(blocking: bool, live: bool) -> Map<String, Value> {
+        let call = Call {
+            agent: "claude",
+            tool: "Bash",
+            input: "git push --force",
+            session: Some("s1"),
+            pack: "core.git",
+            rule_id: "force-push",
+            cwd: Path::new("/home/dev/shop"),
+            run: Some(HookRun {
+                call: [1; 32],
+                blocking,
+                live,
+            }),
+        };
+        args(&call, "/home/dev/shop", "/home/dev/shop")
+    }
+
+    /// `grant.consume`'s or `approval.show`'s answer with what the broker
+    /// says of the blocking run.
+    fn twin(
+        mut a: (&'static str, Result<Value, ClientError>),
+        live: bool,
+    ) -> (&'static str, Result<Value, ClientError>) {
+        a.1.as_mut().unwrap()["call_blocking"] = live.into();
+        a
+    }
+
+    fn if_twin(grace: Duration) -> (Wait, Pace) {
+        let then = Duration::from_secs(10);
+        (Wait::IfTwin { grace, then }, PACE)
+    }
+
+    #[test]
+    fn waits_once_the_other_run_is_live() {
+        // Live at once, or after a few looks.
+        for late in [0, 3] {
+            let mut answers = vec![twin(consume(false), late == 0), created()];
+            answers.extend((0..late).map(|_| twin(state("pending"), false)));
+            if late > 0 {
+                answers.push(twin(state("pending"), true));
+            }
+            answers.extend([state("pending"), state("sent"), consume(true)]);
+            let mut f = Fake::new(answers);
+            let wait = if_twin(Duration::from_secs(10));
+            let got = ask(&mut f, run_args(false, false), soon(), wait, &|_| {}).unwrap();
+            assert_eq!(got, Parked::Granted(5));
+            assert!(f.answers.is_empty());
+            if late > 0 {
+                assert_eq!(f.seen[2].1["call"], "01".repeat(32));
+            }
+        }
+    }
+
+    #[test]
+    fn no_wait_without_the_other_run() {
+        let args = || run_args(false, false);
+        // Never live.
+        let mut answers = vec![twin(consume(false), false), created()];
+        answers.extend((0..10_000).map(|_| twin(state("pending"), false)));
+        let mut f = Fake::new(answers);
+        let t0 = Instant::now();
+        let wait = if_twin(Duration::from_millis(50));
+        let got = ask(&mut f, args(), soon(), wait, &|_| {}).unwrap();
+        assert_eq!(got, Parked::Pending(5));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        // A failed look, and a broker that does not know the question.
+        for last in [(OP_APPROVAL_SHOW, Err(ClientError::Timeout)), state("sent")] {
+            let mut f = Fake::new(vec![twin(consume(false), false), created(), last]);
+            let wait = if_twin(Duration::from_secs(10));
+            let got = ask(&mut f, args(), soon(), wait, &|_| {}).unwrap();
+            assert_eq!(got, Parked::Pending(5));
+            assert!(f.answers.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_old_broker_means_no_wait() {
+        for (live, want) in [
+            (false, Parked::Pending(5)),
+            (true, Parked::PendingOldBroker(5)),
+        ] {
+            let mut f = Fake::new(vec![consume(false), created()]);
+            let wait = if_twin(Duration::from_secs(10));
+            let got = ask(&mut f, run_args(live, live), soon(), wait, &|_| {}).unwrap();
+            assert_eq!(got, want);
+        }
     }
 }

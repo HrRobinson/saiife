@@ -82,6 +82,52 @@ pub fn ensure_inside(project: &Path, rel: &str) -> Result<(), AgentError> {
 /// symlink is followed and its target replaced. Missing directories are
 /// created and reported in `Change::Created`.
 pub fn write(project: &Path, rel: &str, contents: &str) -> Result<Change, AgentError> {
+    let done = write_when(project, rel, contents, &mut || Ok(true))?;
+    Ok(done.expect("an unconditional write is always done"))
+}
+
+/// What [`apply_if_unchanged`] does to the file.
+pub(crate) enum Edit {
+    Write(String),
+    Delete,
+}
+
+/// Writes or deletes `<project>/<rel>`, but only while the file still holds
+/// `expected` (`None`: while it does not exist); `None` when it does not,
+/// with nothing changed. `before` runs after the new text is on disk and
+/// before the comparison (tests). What is left is the moment between the
+/// comparison and the rename: the other program takes no lock.
+pub(crate) fn apply_if_unchanged(
+    project: &Path,
+    rel: &str,
+    expected: Option<&str>,
+    edit: &Edit,
+    before: &mut dyn FnMut(),
+) -> Result<Option<Change>, AgentError> {
+    let path = project.join(rel);
+    let mut same = || {
+        before();
+        Ok(read_optional(&path)?.as_deref() == expected)
+    };
+    match edit {
+        Edit::Write(contents) => write_when(project, rel, contents, &mut same),
+        Edit::Delete => {
+            if !same()? {
+                return Ok(None);
+            }
+            remove(project, rel)?;
+            Ok(Some(Change::Deleted))
+        }
+    }
+}
+
+/// [`write`], renamed into place only when `go` says so; else `None`.
+fn write_when(
+    project: &Path,
+    rel: &str,
+    contents: &str,
+    go: &mut dyn FnMut() -> Result<bool, AgentError>,
+) -> Result<Option<Change>, AgentError> {
     let path = project.join(rel);
     let existed = fs::symlink_metadata(&path).is_ok();
     let target = if existed {
@@ -107,13 +153,16 @@ pub fn write(project: &Path, rel: &str, contents: &str) -> Result<Change, AgentE
     };
     fs::set_permissions(tmp.path(), perms).map_err(io_err(&target))?;
     tmp.as_file().sync_all().map_err(io_err(&target))?;
+    if !go()? {
+        return Ok(None);
+    }
     tmp.persist(&target).map_err(|e| io_err(&target)(e.error))?;
     sync_dir(&parent);
-    Ok(if existed {
+    Ok(Some(if existed {
         Change::Updated
     } else {
         Change::Created { created_dirs }
-    })
+    }))
 }
 
 /// Make a rename into `dir` durable: fsync the directory itself. Best
