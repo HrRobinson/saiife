@@ -159,6 +159,13 @@ pattern = '^(?:pkill|killall|kill)\s+(?:\S+\s+)*\S*saiife\S*(?:\s|$)'
 reason = "an agent may not kill saiife or the saiife broker; do it in your own terminal"
 
 # --- write tools and shell writes ---------------------------------------------
+[[deny]]
+# Making a folder is no write for the rules below, but a folder or a pipe in
+# the place of the project config makes it unusable.
+id = "plant-project-config"
+pattern = '^(?:mkdir|mkfifo|mknod)\s+(?:\S+\s+)*(?:\S*[/\\])?\.saiife(?:[/\\]\S*)?(?:\s|$)'
+reason = "the saiife project config may only be changed by you, with `saiife init`"
+
 [[deny_path]]
 glob = "**/.saiife/**"
 access = "write"

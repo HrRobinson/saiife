@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use toml_edit::{value, Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table};
 
+use crate::config::{parse, syntax_error};
 use crate::{fingerprint, fsutil, is_saiife_command, Agent, AgentError, Change, HookBlocker};
 
 pub const CONFIG_REL: &str = ".codex/config.toml";
@@ -396,10 +397,7 @@ pub fn blockers(project: &Path, home: Option<&Path>) -> Vec<HookBlocker> {
             }
             Err(e) => out.push(unreadable(
                 path,
-                format!(
-                    "not valid TOML: {}",
-                    e.to_string().trim().replace('\n', " ")
-                ),
+                format!("not valid TOML: {}", syntax_error(&text, &e)),
             )),
         }
     }
@@ -493,14 +491,6 @@ fn inline_group_of(e: &Entry) -> toml_edit::Value {
     g.insert("matcher", e.matcher.into());
     g.insert("hooks", Array::from_iter([handler]).into());
     g.into()
-}
-
-fn parse(path: &Path, text: &str) -> Result<DocumentMut, AgentError> {
-    text.parse::<DocumentMut>().map_err(|e| AgentError::Parse {
-        path: path.to_path_buf(),
-        format: "TOML",
-        detail: e.to_string().trim().replace('\n', " "),
-    })
 }
 
 /// `hooks.PreToolUse` in a layout saiife understands.

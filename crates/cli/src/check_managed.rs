@@ -148,7 +148,9 @@ mod imp {
     use std::sync::{Mutex, MutexGuard, TryLockError};
     use std::time::{Duration, Instant};
 
-    use saiife_agents::config::{find_project_root, read_config_bytes, CONFIG_REL};
+    use saiife_agents::config::{
+        find_project_root, has_config, load as load_project, read_config_bytes, CONFIG_REL,
+    };
     use saiife_audit::{DecisionKind, NewRecord, Record};
     #[cfg(unix)]
     use saiife_ipc::client::{system_entry, system_uid};
@@ -160,7 +162,7 @@ mod imp {
     };
     use saiife_policy::{
         active_packs, applied_for, effective_policy, load_system, merge_project, parse_project,
-        policy_hash, Mode, PackInfo, SystemConfig,
+        policy_hash, Mode, PackInfo, PolicyError, ProjectOverlay, SystemConfig,
     };
     use saiifeguard::builtins::Catalog;
     use saiifeguard::payload::{context_from_hook_json_bounded, HookContext};
@@ -1034,8 +1036,7 @@ mod imp {
 
     /// The active pack ids and the `policy` hash for a call in `start`. The
     /// project config adds packs and service rules only (add-only merge);
-    /// an invalid one is ignored with a warning: the system policy alone
-    /// applies.
+    /// one that is there and cannot be used denies the call.
     fn policy_for(
         cfg: &SystemConfig,
         start: Option<&Path>,
@@ -1077,23 +1078,15 @@ mod imp {
             (std::borrow::Cow::Borrowed(cfg), None)
         };
         let cfg: &SystemConfig = &cfg_env;
-        let merged = start.and_then(find_project_root).and_then(|root| {
-            let ignored = |why: &str| {
-                warn(&format!(
-                    "project config {} ignored ({why}); the system policy applies",
-                    root.join(CONFIG_REL).display()
-                ));
-                None
-            };
-            match read_config_bytes(&root) {
-                Ok(None) => None,
-                Ok(Some(bytes)) => match parse_project(&bytes) {
-                    Ok(p) => Some(merge_project(&cfg.guard.packs, &p, Mode::Locked)),
-                    Err(e) => ignored(&e.to_string()),
-                },
-                Err(e) => ignored(&e.to_string()),
-            }
-        });
+        let nearest = start.and_then(|s| s.ancestors().find(|d| has_config(d)));
+        let merged = match nearest {
+            Some(dir) => Some(merge_project(
+                &cfg.guard.packs,
+                &usable_project(dir)?,
+                Mode::Locked,
+            )),
+            None => None,
+        };
         let headers = crate::hook_timing::time("policy.catalog", || Catalog::builtin().headers());
         let catalog: Vec<PackInfo> = headers
             .into_iter()
@@ -1116,6 +1109,29 @@ mod imp {
             env.as_deref(),
         ));
         Ok((packs.into_iter().map(|p| p.id).collect(), hash))
+    }
+
+    /// The project config of `dir`. The reason it cannot be used names the
+    /// file and never quotes it: it goes to the agent and into the record.
+    fn usable_project(dir: &Path) -> Result<ProjectOverlay, String> {
+        let path = dir.join(CONFIG_REL).display().to_string();
+        let why = match read_config_bytes(dir) {
+            Ok(Some(bytes)) => match parse_project(&bytes) {
+                Ok(p) => return Ok(p),
+                Err(e @ PolicyError::Invalid { .. }) => e.to_string(),
+                // The parser's own text quotes the file.
+                Err(_) => match load_project(dir) {
+                    Err(e) => e.to_string(),
+                    Ok(_) => format!("{path}: a setting in it is not valid"),
+                },
+            },
+            Ok(None) => format!("{path} leads nowhere"),
+            Err(e) => e.to_string(),
+        };
+        let why = crate::text::sanitize(&saiife_audit::mask::mask_cut(&why, 2000));
+        Err(format!(
+            "project config not usable: {why}. A person has to fix that file in an editor"
+        ))
     }
 
     /// The running user's scope environment. macOS keeps its accounts in Directory
