@@ -172,7 +172,7 @@ impl Session {
             match child.try_wait().unwrap() {
                 // On a busy machine the run may end before this looks: one that
                 // is to be cut counts as killed all the same.
-                Some(s) => break Some(s).filter(|_| cut.is_none()),
+                Some(s) => break cut.is_none().then_some(s),
                 None if Instant::now() >= end => {
                     let _ = child.kill();
                     let _ = child.wait();
