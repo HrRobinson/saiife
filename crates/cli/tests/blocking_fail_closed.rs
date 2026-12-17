@@ -26,6 +26,7 @@ fn hook(e: &Env, extra: &[&str], fault: Option<&str>) -> Command {
         ],
     );
     c.arg(config).args(extra);
+    c.env_remove("XDG_CONFIG_HOME");
     // A loaded machine must not run out of time unless the test says so.
     c.env("SAIIFE_TEST_DEADLINE_SCALE", "100");
     if let Some(f) = fault {
