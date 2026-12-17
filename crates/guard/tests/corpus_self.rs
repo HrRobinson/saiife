@@ -1398,6 +1398,19 @@ fn git_force_and_index_commands_are_denied_in_doubt() {
             "git add -f packages",
             "git add -f packages/web",
             "git add -f 'packages/*'",
+            // Only a plain literal path is clear from the text.
+            "git add -f dist/*",
+            "git add -f 'dist/*.js'",
+            "git add -f ~/out/a.js",
+            "git add -f '~/out'",
+            "git -C '~/app' add -f dist",
+            "git add -f dist/../packages",
+            "git add -f .claude/settings.json",
+            "git add -f .CLAUDE/commands",
+            "git --icase-pathspecs add -f PACKAGES",
+            "git --glob-pathspecs add -f dist",
+            "git add -f ':(icase)PACKAGES'",
+            "cd $X && git add -f dist",
             // What the line does not show.
             "git add -f $DIR",
             "git add -f dist \"$X\"",
@@ -1449,14 +1462,13 @@ fn git_force_and_index_commands_are_denied_in_doubt() {
             "git add -f 2>/dev/null dist",
             "git add -f -- dist src/a.js",
             "git add --force --chmod=+x dist/run.sh",
-            "git add -f dist/*",
-            "git add -f 'dist/*.js'",
             "git add -f ../out",
-            "git add -f ~/out/a.js",
             "git add -f .gitignore .env.example",
-            "git add -f .claude/settings.json .claude/commands",
+            "git --no-pager add -f dist",
+            "git --icase-pathspecs add dist",
             &format!("git add -f {out}"),
             &format!("git -C src add -f {out}"),
+            &format!("git -C {app} add -f dist"),
             "git stash",
             "git stash -u",
             "git stash push -u -m \"$MSG\"",
@@ -1508,6 +1520,8 @@ fn git_cannot_be_pointed_past_the_personal_settings() {
         "git -c alias.x='clean -d -x -f' x",
         "git -c core.excludesFile=/dev/null clean -d -f",
         "GIT_WORK_TREE=.. git add -f app",
+        "GIT_ICASE_PATHSPECS=1 git add -f PACKAGES",
+        "export GIT_ICASE_PATHSPECS=1; git add -f PACKAGES",
         "GIT_INDEX_FILE=/tmp/i git read-tree HEAD",
         "git --git-dir=/tmp/r --work-tree=. clean -d -x -f",
         "git -C .. --work-tree=app clean -d -x -f",
@@ -1519,5 +1533,67 @@ fn git_cannot_be_pointed_past_the_personal_settings() {
         "git restore --source=topic .claude/settings.local.json",
     ] {
         assert!(e.evaluate(cmd).is_deny(), "expected DENY for {cmd:?}");
+    }
+}
+
+/// A folder added with force is walked as it is on disk: any depth, hidden
+/// folders, any name above it. What cannot be walked to the end is denied.
+#[test]
+fn a_folder_added_with_force_is_walked_to_the_end() {
+    let f = Fixture::new();
+    let hold = |dir: &str| {
+        let dir = f.root.join(dir).join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.local.json"), "{}").unwrap();
+    };
+    hold("home/app/deep/a/b/c/d");
+    hold("home/app/hidden/.cache/x");
+    hold("home/app/src/[id]/web");
+    for d in ["home/app/dist/.vite/a/b/c", "home/app/src/[id]/dist"] {
+        fs::create_dir_all(f.root.join(d)).unwrap();
+        fs::write(f.root.join(d).join("a.js"), "").unwrap();
+    }
+    // Only `.claude` gives the name a meaning.
+    fs::write(f.root.join("home/app/dist/settings.local.json"), "").unwrap();
+    let e = f.engine();
+    assert_denied(
+        &e,
+        &[
+            "git add -f deep",
+            "git add -f hidden",
+            "cd 'src/[id]' && git add -f web",
+        ],
+    );
+    assert_allowed(
+        &e,
+        &[
+            "git add -f dist",
+            "cd 'src/[id]' && git add -f dist",
+            "git add -f not-there",
+        ],
+    );
+
+    let huge = f.root.join("home/app/huge");
+    fs::create_dir_all(&huge).unwrap();
+    for i in 0..5000 {
+        fs::write(huge.join(i.to_string()), "").unwrap();
+    }
+    assert_denied(&e, &["git add -f huge"]);
+    match e.evaluate("git add -f huge") {
+        Decision::Deny { reason, .. } => assert!(reason.contains("without -f"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shut = f.root.join("home/app/dist/shut");
+        fs::create_dir(&shut).unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it all the same.
+        let unreadable = fs::read_dir(&shut).is_err();
+        let denied = e.evaluate("git add -f dist").is_deny();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(denied, unreadable);
     }
 }

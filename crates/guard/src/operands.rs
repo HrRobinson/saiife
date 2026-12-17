@@ -33,9 +33,10 @@ pub struct Operand {
     /// Named by `-t DIR`/`--target-directory[=]DIR`: a directory, whatever
     /// is on disk (the copy fails if it is not one).
     pub target_dir: bool,
-    /// A pattern for files a command takes along (`git add -f DIR`): only
-    /// what is on disk counts.
-    pub on_disk: bool,
+    /// A folder a command takes along with all that is in it (`git add -f
+    /// DIR`): judged by what is on disk. With `glob`: the line does not say
+    /// clearly what it takes.
+    pub taken_along: bool,
 }
 
 /// A copy/move source, as written.
@@ -243,7 +244,7 @@ impl Out {
                 glob: t.glob,
                 dots: t.dots,
                 target_dir: dir && !into.is_empty(),
-                on_disk: false,
+                taken_along: false,
                 into,
             });
         }
@@ -391,7 +392,7 @@ fn rm_like(words: &[Option<Tok>], out: &mut Out, dir: Option<&str>) {
             dots: t.dots,
             into: Vec::new(),
             target_dir: false,
-            on_disk: false,
+            taken_along: false,
         });
     }
 }
@@ -411,7 +412,7 @@ fn mv_like(words: &[Option<Tok>], out: &mut Out, dir: Option<&str>) {
             glob,
             dots: t.dots,
             target_dir: target_dir && !into.is_empty(),
-            on_disk: false,
+            taken_along: false,
             into,
         });
     };
@@ -735,6 +736,7 @@ fn git(words: &[Option<Tok>], out: &mut Out, windows: bool) {
     let mut tree: Option<String> = None;
     let mut has_c = false;
     let mut relative_dir_option = false;
+    let mut pathspecs = false;
     let relative = |s: &str| !s.starts_with('/') && !s.starts_with('~') && !s.starts_with("$HOME");
     let mut i = 0;
     while let Some(w) = words.get(i) {
@@ -779,7 +781,11 @@ fn git(words: &[Option<Tok>], out: &mut Out, windows: bool) {
                 i += 1;
             }
             "-c" | "--namespace" | "--config-env" | "--super-prefix" | "--attr-source" => i += 2,
-            s if s.starts_with('-') => i += 1,
+            s if s.starts_with('-') => {
+                // `--icase-pathspecs` and the like change what an operand names.
+                pathspecs |= s.ends_with("-pathspecs");
+                i += 1;
+            }
             _ => break,
         }
     }
@@ -830,7 +836,7 @@ fn git(words: &[Option<Tok>], out: &mut Out, windows: bool) {
             Some("read-tree") if !reads_only_head(rest) => rm_like(&[PERSONAL], out, base),
             // Once git tracks it, a stash, reset or checkout removes it.
             Some(sub @ ("add" | "stage" | "update-index" | "checkout-index")) => {
-                index_files(sub, rest, out, base, windows)
+                index_files(sub, rest, out, base, windows, pathspecs)
             }
             _ => {}
         }
@@ -945,8 +951,15 @@ fn reads_only_head(rest: &[Option<Tok>]) -> bool {
 /// `git add`, `git update-index`, `git checkout-index`: the personal settings
 /// file by name. With force (`--add` for `update-index`) git also takes it
 /// along unseen, so there every option and word that is not clearly harmless
-/// counts.
-fn index_files(sub: &str, rest: &[Option<Tok>], out: &mut Out, base: Option<&str>, windows: bool) {
+/// counts, and a folder is walked (`Operand::taken_along`).
+fn index_files(
+    sub: &str,
+    rest: &[Option<Tok>],
+    out: &mut Out,
+    base: Option<&str>,
+    windows: bool,
+    pathspecs: bool,
+) {
     let spec = Spec {
         short: "",
         optional: "",
@@ -977,8 +990,20 @@ fn index_files(sub: &str, rest: &[Option<Tok>], out: &mut Out, base: Option<&str
             all_short_for(&args, "fvnipeuNh", ADD_HARMLESS),
         ),
     };
-    if force && (!known || rest.iter().any(|w| w.is_none())) {
-        rm_like(&[PERSONAL], out, base);
+    let mut taken = |path: String, unclear: bool| {
+        out.0.push(Operand {
+            path,
+            access: Access::Write,
+            glob: unclear,
+            dots: false,
+            into: Vec::new(),
+            target_dir: false,
+            taken_along: true,
+        });
+    };
+    let mut named = Vec::new();
+    if force && (!known || pathspecs || rest.iter().any(|w| w.is_none())) {
+        taken(format!("git {sub}"), true);
     }
     for t in operands_of(&args) {
         let path = if windows {
@@ -988,32 +1013,18 @@ fn index_files(sub: &str, rest: &[Option<Tok>], out: &mut Out, base: Option<&str
         };
         let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
         if name.eq_ignore_ascii_case("settings.local.json") {
-            rm_like(&[Some(t)], out, base);
+            named.push(Some(t));
         }
-        if !force {
-            continue;
-        }
-        let Some(folder) = plain_folder(&path) else {
-            rm_like(&[PERSONAL], out, base);
-            continue;
-        };
-        // A drive starts from the root, so `-C` does not move it.
-        let base = base.filter(|_| !(windows && path.get(1..2) == Some(":")));
-        // `[e]`: a wildcard, so that only what is on disk is found.
-        for below in ["", "*/", "*/*/"] {
-            let below = format!("{folder}/{below}.claud[e]/settings.local.json");
-            let (path, _) = under(base, t.sub(&below));
-            out.0.push(Operand {
-                path,
-                access: Access::Write,
-                glob: true,
-                dots: true,
-                into: Vec::new(),
-                target_dir: false,
-                on_disk: true,
-            });
+        if force {
+            // A drive starts from the root, so `-C` does not move it.
+            let base = base.filter(|_| !(windows && path.get(1..2) == Some(":")));
+            let literal =
+                |b: &str| !b.contains(|c| NOT_LITERAL.contains(&c) && !(windows && c == '\\'));
+            let clear = plain_path(&path) && base.is_none_or(literal);
+            taken(under(base, t.sub(&path)).0, !clear);
         }
     }
+    rm_like(&named, out, base);
 }
 
 /// Options that make `git add -f` take nothing but the named files.
@@ -1059,26 +1070,28 @@ const UPDATE_INDEX_HARMLESS: &[&str] = &[
     "help",
 ];
 
-/// The folder (or file) that a forced git operand stays in: the operand, or
-/// what stands before its first wildcard. `None` when that may be the whole
-/// project or `.claude`, or cannot be told.
-fn plain_folder(path: &str) -> Option<&str> {
-    let (folder, pattern) = match path.find(['*', '?', '[', '\\']) {
-        Some(at) => path.split_at(path[..at].rfind('/')?),
-        None => (path, ""),
-    };
-    let folder = folder.trim_end_matches('/');
-    let below_home = folder
-        .strip_prefix("~/")
-        .or_else(|| folder.strip_prefix("$HOME/"))
-        .unwrap_or(folder);
-    let name = below_home.rsplit('/').next().unwrap_or("");
-    let unclear = path.starts_with(':')
-        || pattern.contains("..")
-        || below_home.contains(['$', '~', '`', '%'])
-        || matches!(name, "" | "." | "..")
-        || name.eq_ignore_ascii_case(".claude");
-    (!unclear).then_some(folder)
+/// What the shell or git may read as more than a name. (`\\` is `/` by now
+/// where it separates.)
+const NOT_LITERAL: [char; 8] = ['*', '?', '[', '\\', '$', '~', '`', '%'];
+
+/// Is this forced git operand clearly one file or folder that is neither the
+/// project, a folder above it, nor in `.claude`? git drops `..` by its
+/// spelling, so it may only stand in front.
+fn plain_path(path: &str) -> bool {
+    let mut names = path
+        .split('/')
+        .filter(|c| !matches!(*c, "" | "."))
+        .skip_while(|c| *c == "..")
+        .peekable();
+    !path.starts_with(':')
+        && !path.contains(NOT_LITERAL)
+        && names.peek().is_some()
+        && names.all(|c| {
+            c != ".."
+                && !c
+                    .trim_end_matches(['.', ' '])
+                    .eq_ignore_ascii_case(".claude")
+        })
 }
 
 /// `tar`: `-f F` is the archive (written when creating, else read), `-C
@@ -1185,7 +1198,7 @@ fn tar(words: &[Option<Tok>], out: &mut Out, windows: bool) {
             dots: false,
             into: Vec::new(),
             target_dir: false,
-            on_disk: false,
+            taken_along: false,
         });
     }
 }

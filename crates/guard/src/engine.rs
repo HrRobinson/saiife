@@ -25,7 +25,8 @@ use regex::{Regex, RegexSet};
 
 use crate::canon::{
     canonicalize, expand_operand_glob_dots, fs_is_dir, fs_next_entry, fs_over, fs_read_dir,
-    lexical_form, meter_fs, path_forms, GlobExpansion, PathStyle, PathVars, GLOB_SCAN_LIMIT,
+    fs_view, lexical_form, meter_fs, path_forms, FsView, GlobExpansion, PathStyle, PathVars,
+    GLOB_SCAN_LIMIT,
 };
 use crate::cdtrack::RuleCwd;
 use crate::cmdexe;
@@ -2150,7 +2151,7 @@ impl Engine {
             })
         };
 
-        for op in ops.iter().filter(|op| !op.on_disk) {
+        for op in ops.iter().filter(|op| !op.taken_along) {
             // A copy target that may be a directory waits for pass 2. In the last
             // look, which may not get there, it is judged as a directory and as
             // the file here too.
@@ -2195,19 +2196,30 @@ impl Engine {
         }
 
         // What follows reaches the filesystem.
+        for op in ops.iter().filter(|op| op.taken_along) {
+            if op.glob || (cwd_unknown && !absolute(&op.path)) {
+                if let Some(d) = self.may_take_personal(&op.path, start) {
+                    return Some(d);
+                }
+                continue;
+            }
+            for cwd in anchors(&op.path) {
+                if let Some(d) = self.takes_personal(op, *cwd, start) {
+                    return Some(d);
+                }
+            }
+        }
         let mut unjudged = None;
-        for op in &ops {
+        for op in ops.iter().filter(|op| !op.taken_along) {
             for cwd in anchors(&op.path) {
                 if self.over_budget(start) {
                     return timed_out();
                 }
                 let words = if op.glob {
-                    if !op.on_disk {
-                        match self.lexical_glob(op.access, &op.path, *cwd, op.dots, start) {
-                            JudgeOutcome::Decided(d @ Decision::Deny { .. }) => return Some(d),
-                            JudgeOutcome::TimedOut => return timed_out(),
-                            _ => {}
-                        }
+                    match self.lexical_glob(op.access, &op.path, *cwd, op.dots, start) {
+                        JudgeOutcome::Decided(d @ Decision::Deny { .. }) => return Some(d),
+                        JudgeOutcome::TimedOut => return timed_out(),
+                        _ => {}
                     }
                     match expand_operand_glob_dots(&op.path, *cwd, &self.vars, op.dots) {
                         GlobExpansion::Matches(m) if !m.is_empty() => m
@@ -2218,7 +2230,6 @@ impl Engine {
                             unjudged = Some("glob too large to judge".to_string());
                             continue;
                         }
-                        _ if op.on_disk => continue,
                         _ => vec![op.path.clone()],
                     }
                 } else {
@@ -2263,6 +2274,84 @@ impl Engine {
         unjudged.map(|reason| Decision::Allow {
             trace: AllowTrace::Unjudgeable { reason },
         })
+    }
+
+    /// Does git take Claude Code's personal settings along with `op`
+    /// (`Operand::taken_along`)? One walk through all that is below it, links
+    /// not followed, as git does. What it cannot see to the end is a deny.
+    /// Without a file system (`FsView::Lexical`) this is the hook's check.
+    fn takes_personal(&self, op: &Operand, cwd: Option<&Path>, start: Instant) -> Option<Decision> {
+        if fs_view() == FsView::Lexical {
+            return None;
+        }
+        let unsure = || self.may_take_personal(&op.path, start);
+        let Some(top) = canonicalize(&op.path, cwd, &self.vars) else {
+            return unsure();
+        };
+        if self.is_remote(&top) {
+            return unsure();
+        }
+        let mut dirs = Vec::new();
+        if fs_is_dir(&top) == Some(true) {
+            dirs.push(top);
+        }
+        let named =
+            |p: &Path, name: &str| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name));
+        let mut left = GLOB_SCAN_LIMIT;
+        while let Some(dir) = dirs.pop() {
+            if self.over_budget(start) {
+                return Some(timed_out());
+            }
+            let Some(list) = fs_read_dir(&dir) else {
+                return unsure();
+            };
+            for entry in list {
+                let read = entry.and_then(|e| Ok((e.path(), e.file_type()?)));
+                let (true, true, Ok((path, kind))) = (left > 0, fs_next_entry(), read) else {
+                    return unsure();
+                };
+                left -= 1;
+                if named(&dir, ".claude") && named(&path, "settings.local.json") {
+                    match self.judge_path(op.access, &path, start) {
+                        JudgeOutcome::Decided(d @ Decision::Deny { .. }) => return Some(d),
+                        JudgeOutcome::TimedOut => return Some(timed_out()),
+                        _ => {}
+                    }
+                }
+                if kind.is_dir() {
+                    dirs.push(path);
+                }
+            }
+        }
+        None
+    }
+
+    /// The deny for a git command that may take the personal settings along,
+    /// when a rule guards them.
+    fn may_take_personal(&self, what: &str, start: Instant) -> Option<Decision> {
+        match self.judge_path(
+            Access::Write,
+            Path::new("/.claude/settings.local.json"),
+            start,
+        ) {
+            JudgeOutcome::Decided(Decision::Deny {
+                pack,
+                pattern,
+                via_inline,
+                ..
+            }) => Some(Decision::Deny {
+                pack,
+                pattern,
+                reason: format!(
+                    "git may take .claude/settings.local.json along, and saiife cannot tell for \
+                     `{what}`: add the files without -f, name one small folder, or run it in \
+                     your own terminal"
+                ),
+                via_inline,
+            }),
+            JudgeOutcome::TimedOut => Some(timed_out()),
+            _ => None,
+        }
     }
 
     /// The paths a shell segment touches (`operands`), plus `extra` (files
@@ -4222,7 +4311,7 @@ impl<'a> SegmentView<'a> {
                 dots: false,
                 into: Vec::new(),
                 target_dir: false,
-                on_disk: false,
+                taken_along: false,
             })
             .collect();
         // Assignments in front of this segment's own command
