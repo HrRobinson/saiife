@@ -574,7 +574,17 @@ impl Workspace {
                 "this device key was revoked; make a new key".into(),
             ));
         }
-        let device = offers.request(req, devices, now)?;
+        // What the machine attested about a phone's touch key, for the
+        // status the owner is asked with: the same verdict that later
+        // decides whether the key approves a command.
+        let attest = passkey
+            .as_ref()
+            .filter(|c| c.rp_id == saiife_touch::APP_RP_ID)
+            .map(|c| {
+                c.app_attest
+                    .unwrap_or(saiife_touch::AppKeyAttestation::NONE)
+            });
+        let device = offers.request_attested(req, devices, attest, now)?;
         match offers.status(&req.pair_id, now) {
             PairStatus::Requested { short_code, .. } => {
                 if let Some(c) = passkey {

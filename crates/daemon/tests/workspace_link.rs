@@ -243,6 +243,10 @@ async fn accept_pair(w: &World, pair_id: &Value) -> Value {
     .await;
     assert_eq!(t["ok"], true, "{t}");
     let mut args = json!({"pair_id": pair_id, "accept": true});
+    // As the CLI does once its user typed `phone`.
+    if pair_status(w, &json!({"pair_id": pair_id})).await["kind"] == "phone" {
+        args["accept_phone"] = json!(true);
+    }
     if t["needed"] == true {
         let tr: saiife_touch::TouchRequest = serde_json::from_value(t).unwrap();
         args["touch"] = serde_json::to_value(w.local.request(&tr).unwrap()).unwrap();
@@ -3911,7 +3915,7 @@ async fn unattested_app_key_pairs_without_uv() {
     let c = control(
         &w,
         OP_WORKSPACE_PAIR_CONFIRM,
-        json!({"pair_id": b["pair_id"], "accept": true}),
+        json!({"pair_id": b["pair_id"], "accept": true, "accept_phone": true}),
     )
     .await;
     assert_eq!(c["ok"], true, "{c}");
@@ -3986,7 +3990,7 @@ async fn pair_unattested_app(w: &World, link: &mut Link) -> AppPhone {
     let c = control(
         w,
         OP_WORKSPACE_PAIR_CONFIRM,
-        json!({"pair_id": b["pair_id"], "accept": true}),
+        json!({"pair_id": b["pair_id"], "accept": true, "accept_phone": true}),
     )
     .await;
     assert_eq!(c["ok"], true, "{c}");
@@ -9051,4 +9055,165 @@ async fn account_rules_enable_takes_a_recovery_past_its_delay() {
         (&json!("enable"), &json!([1])),
         "{last}"
     );
+}
+
+// ---- a phone is named and needs its own yes ----
+
+/// A frame as link passes it on for a hub session of `d`.
+async fn send_via_hub(
+    w: &World,
+    link: &mut Link,
+    d: &TestDevice,
+    action: &str,
+    args: Value,
+    touch: Option<Value>,
+) -> Value {
+    let sf = frame_for(&w.ctx.workspace, d, action, args);
+    let mut a = json!({"body": sf.body, "sig": sf.sig, "via": "hub",
+        "channel_device": d.device_id()});
+    if let Some(t) = touch {
+        a["touch"] = t;
+    }
+    link.call(OP_WORKSPACE_FRAME, a).await
+}
+
+/// A phone that labels itself a browser is still named a phone that can
+/// approve commands. An accept that does not say `accept_phone` (an older
+/// CLI) pairs nothing and the offer goes on waiting; with it, the phone
+/// pairs and approves a command as before. With and without a local key.
+#[tokio::test]
+async fn a_phone_is_named_and_needs_accept_phone() {
+    use saiife_touch::Touch as _;
+    for local_key in [false, true] {
+        let w = world().await;
+        let mut link = Link::open(&w).await;
+        approvals_on(&w);
+        if local_key {
+            enrol_local_key(&w);
+        }
+        let mut kp = None;
+        let (b, args, d) = app_pair_args(&w, |pid, d| {
+            let (k, _, p) = app_key_for(pid, d);
+            kp = Some(p);
+            json!({"app_key": k, "label": "Browser on this machine", "hub_session": "S-hub"})
+        })
+        .await;
+        let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+        assert_eq!(f["ok"], true, "{f}");
+        let st = pair_status(&w, &b).await;
+        assert_eq!(st["state"], "requested", "{st}");
+        assert_eq!(st["kind"], "phone", "{st}");
+        assert_eq!(st["can_approve_commands"], true, "{st}");
+        assert_eq!(st["device_id"], d.device_id(), "{st}");
+
+        let mut yes = json!({"pair_id": b["pair_id"], "accept": true});
+        if local_key {
+            let t = control(
+                &w,
+                saiife_ipc::msg::OP_TOUCH_BEGIN,
+                json!({"purpose": "pair", "pair_id": b["pair_id"]}),
+            )
+            .await;
+            assert_eq!(t["needed"], true, "{t}");
+            let tr: saiife_touch::TouchRequest = serde_json::from_value(t).unwrap();
+            let code = st["short_code"].as_str().unwrap();
+            assert_eq!(tr.summary, format!("pair phone {code}"));
+            yes["touch"] = serde_json::to_value(w.local.request(&tr).unwrap()).unwrap();
+        }
+        for said in [None, Some(Value::Null), Some(json!(false))] {
+            let mut args = yes.clone();
+            if let Some(v) = said {
+                args["accept_phone"] = v;
+            }
+            let c = control(&w, OP_WORKSPACE_PAIR_CONFIRM, args).await;
+            assert_eq!(c["ok"], false, "{c}");
+            assert_eq!(c["error"], "forbidden", "{c}");
+            assert_eq!(c["rule"], "phone_not_confirmed", "{c}");
+            let m = c["message"].as_str().unwrap();
+            assert!(m.contains("a PHONE wants to pair"), "{m}");
+            assert!(m.contains("approve commands"), "{m}");
+        }
+        let mut odd = yes.clone();
+        odd["accept_phone"] = json!("yes");
+        let c = control(&w, OP_WORKSPACE_PAIR_CONFIRM, odd).await;
+        assert_eq!(c["error"], "bad_request", "{c}");
+        assert!(w.ctx.workspace.devices().is_empty());
+
+        // What answered the offer cannot change under the question.
+        let (_, args2, _) = app_pair_args(&w, |_, _| json!({})).await;
+        let mut swap = args2;
+        let (_, secret, _, _) = pair::parse_fragment(b["fragment"].as_str().unwrap()).unwrap();
+        let d2 = TestDevice::generate();
+        let pid = b["pair_id"].as_str().unwrap();
+        swap["pair_id"] = b["pair_id"].clone();
+        swap["device_pub"] = b64::enc(&d2.public_raw()).into();
+        swap["proof"] = b64::enc(&pair::proof(&secret, pid, &d2.public_raw())).into();
+        let f2 = link.call(OP_WORKSPACE_PAIR_FINISH, swap).await;
+        assert_eq!(f2["ok"], false, "{f2}");
+        assert_eq!(pair_status(&w, &b).await, st);
+
+        // The touch was not spent by the refusals.
+        yes["accept_phone"] = json!(true);
+        let c = control(&w, OP_WORKSPACE_PAIR_CONFIRM, yes).await;
+        assert_eq!(c["ok"], true, "{c}");
+        let recs = records(&w);
+        let rec = recs
+            .iter()
+            .rfind(|r| field(r, "action") == "paired")
+            .unwrap();
+        assert_eq!(field(rec, "device_kind"), "phone", "{rec}");
+        assert_eq!(field(rec, "can_approve_commands"), &json!(true), "{rec}");
+
+        let ph = AppPhone { d, kp: kp.unwrap() };
+        let r = make_command(&w, Some("egress:external"));
+        let begin = begin_args("approval.approve", json!({"id": r.id}));
+        let a = send_via_hub(&w, &mut link, &ph.d, "workspace.touch.begin", begin, None).await;
+        let tr = touch_request(&a);
+        let rid: u64 = a["result"]["request_id"].as_str().unwrap().parse().unwrap();
+        let a = send_via_hub(
+            &w,
+            &mut link,
+            &ph.d,
+            "approval.approve",
+            json!({"id": r.id}),
+            Some(ph.proof(rid, &tr.challenge)),
+        )
+        .await;
+        assert_eq!(a["ok"], true, "local_key={local_key}: {a}");
+    }
+}
+
+/// A phone whose key is not attested is still a phone, one that cannot
+/// approve commands; so is a device with only a read key. A browser is a
+/// browser whatever it calls itself, and needs no `accept_phone`.
+#[tokio::test]
+async fn pair_status_names_what_the_machine_verified() {
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    let (b, args, _) = app_pair_args(&w, |pid, d| {
+        let mut k = app_key_for(pid, d).0;
+        k.attestation.clear();
+        json!({"app_key": k, "label": "attested phone"})
+    })
+    .await;
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+    assert_eq!(f["ok"], true, "{f}");
+    let st = pair_status(&w, &b).await;
+    assert_eq!(st["kind"], "phone", "{st}");
+    assert_eq!(st["can_approve_commands"], false, "{st}");
+    let yes = json!({"pair_id": b["pair_id"], "accept": true});
+    let c = control(&w, OP_WORKSPACE_PAIR_CONFIRM, yes).await;
+    assert_eq!(c["rule"], "phone_not_confirmed", "{c}");
+    assert!(!c["message"].as_str().unwrap().contains("approve commands"));
+
+    let (b, args, d) = app_pair_args(&w, |_, _| json!({"label": "phone"})).await;
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+    assert_eq!(f["ok"], true, "{f}");
+    let st = pair_status(&w, &b).await;
+    assert_eq!(st["kind"], "browser", "{st}");
+    assert_eq!(st["can_approve_commands"], false, "{st}");
+    let yes = json!({"pair_id": b["pair_id"], "accept": true});
+    let c = control(&w, OP_WORKSPACE_PAIR_CONFIRM, yes).await;
+    assert_eq!(c["ok"], true, "{c}");
+    assert_eq!(c["device_id"], d.device_id(), "{c}");
 }

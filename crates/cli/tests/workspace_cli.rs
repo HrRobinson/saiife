@@ -23,10 +23,35 @@ fn map(v: Value) -> Map<String, Value> {
 /// The browser: `workspace.pair.finish` over `link.sock` for the URL's
 /// fragment.
 fn browser_finishes(b: &TestBroker, url: &str, label: &str) -> (TestDevice, Map<String, Value>) {
+    device_finishes(b, url, label, false)
+}
+
+/// [`browser_finishes`], or a phone: the request then carries a read key.
+fn device_finishes(
+    b: &TestBroker,
+    url: &str,
+    label: &str,
+    phone: bool,
+) -> (TestDevice, Map<String, Value>) {
     let frag = url.split_once("#pair=").unwrap().1;
     let (pair_id, secret, _, _) = pair::parse_fragment(frag).unwrap();
     let d = TestDevice::generate();
     let pk = d.public_raw();
+    let mut args = json!({
+        "pair_id": pair_id,
+        "device_pub": b64::enc(&pk),
+        "label": label,
+        "proof": b64::enc(&pair::proof(&secret, &pair_id, &pk)),
+    });
+    if phone {
+        let key = TestDevice::generate();
+        let msg = pair::key_binding_msg(&pair_id, &pk, &key.public_raw());
+        args["read_key"] = json!({
+            "public_key": b64::enc(&key.public_raw()),
+            "pop_sig": b64::enc(&key.sign_domain(pair::READ_KEY_POP_DOMAIN, &msg)),
+            "device_sig": b64::enc(&d.sign_domain(pair::READ_KEY_SIG_DOMAIN, &msg)),
+        });
+    }
     let mut c = Client::connect_named(
         &b.socket_dir(),
         LINK_SOCKET_NAME,
@@ -35,16 +60,7 @@ fn browser_finishes(b: &TestBroker, url: &str, label: &str) -> (TestDevice, Map<
     )
     .expect("link.sock");
     let ans = c
-        .call(
-            OP_WORKSPACE_PAIR_FINISH,
-            map(json!({
-                "pair_id": pair_id,
-                "device_pub": b64::enc(&pk),
-                "label": label,
-                "proof": b64::enc(&pair::proof(&secret, &pair_id, &pk)),
-            })),
-            dl(),
-        )
+        .call(OP_WORKSPACE_PAIR_FINISH, map(args), dl())
         .expect("pair.finish");
     (d, ans)
 }
@@ -113,6 +129,47 @@ fn workspace_pair_end_to_end() {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let list = b.run_cli(&["workspace", "devices"]);
     assert!(String::from_utf8_lossy(&list.stdout).contains("revoked"));
+}
+
+/// A phone, with the real binary and broker and a piped answer (a script):
+/// `y` and end of input pair nothing, `phone` pairs it.
+#[test]
+fn a_phone_pairs_only_when_phone_is_typed() {
+    let b = TestBroker::start(None);
+    for (answer, pairs) in [("y\n", false), ("", false), ("phone\n", true)] {
+        let mut child = b
+            .cli(&["workspace", "pair", "--local", "--phone"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut url = String::new();
+        out.read_line(&mut url).unwrap();
+        let mut waiting = String::new();
+        out.read_line(&mut waiting).unwrap();
+        assert!(waiting.starts_with("Waiting for the phone"), "{waiting}");
+        let (device, fin) = device_finishes(&b, url.trim(), "Browser", true);
+        let code = fin["short_code"].as_str().unwrap();
+        let mut sin = child.stdin.take().unwrap();
+        sin.write_all(answer.as_bytes()).unwrap();
+        drop(sin);
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
+        let o = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(rest.starts_with("A PHONE wants to pair. "), "{rest}");
+        assert!(rest.contains(&format!("shows: {code}. ")), "{rest}");
+        assert_eq!(o.status.success(), pairs, "{answer:?}: {rest} {err}");
+        let list = b.run_cli(&["workspace", "devices"]);
+        let list = String::from_utf8_lossy(&list.stdout).to_string();
+        assert_eq!(list.contains(&device.device_id()), pairs, "{list}");
+        if !pairs {
+            assert_eq!(o.status.code(), Some(2), "{err}");
+            assert!(err.contains("nothing is paired"), "{err}");
+        }
+    }
 }
 
 #[test]
