@@ -557,7 +557,10 @@ fn assert_denied(e: &Engine, cmds: &[&str]) {
         .collect();
     assert!(missed.is_empty(), "not denied: {missed:#?}");
     for cmd in cmds {
-        assert_eq!(deny_pack(e, cmd), "core.self", "{cmd}");
+        let pack = deny_pack(e, cmd);
+        // On Windows a path that cannot be followed is denied before the packs.
+        let winpath = cfg!(windows) && pack == "guard.winpath";
+        assert!(pack == "core.self" || winpath, "{cmd}: {pack}");
     }
 }
 
@@ -1410,7 +1413,6 @@ fn git_force_and_index_commands_are_denied_in_doubt() {
             "git --icase-pathspecs add -f PACKAGES",
             "git --glob-pathspecs add -f dist",
             "git add -f ':(icase)PACKAGES'",
-            "cd $X && git add -f dist",
             // What the line does not show.
             "git add -f $DIR",
             "git add -f dist \"$X\"",
@@ -1516,6 +1518,8 @@ fn git_cannot_be_pointed_past_the_personal_settings() {
     let e = f.engine();
     for cmd in [
         "git add -f $(cat list)",
+        // On Windows guard.winpath denies this one.
+        "cd $X && git add -f dist",
         "git clean -d $(cat list) -f",
         "git -c alias.x='clean -d -x -f' x",
         "git -c core.excludesFile=/dev/null clean -d -f",
