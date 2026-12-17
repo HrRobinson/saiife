@@ -551,11 +551,18 @@ fn broken_configs_on_every_level_keep_the_packs_above_them() {
 fn a_cwd_too_long_for_the_system_keeps_the_project() {
     let e = Env::new(&[]);
     e.write(CONFIG, "packs = [\"db.postgres\"]\n");
-    let root = e.root().display().to_string();
+    let sep = std::path::MAIN_SEPARATOR;
+    let shown = common::canonical_shown(e.root());
+    // On Windows this one is the verbatim spelling (`\\?\`), where only `\`
+    // separates folders; elsewhere it is the same path.
+    let canonical = std::fs::canonicalize(e.root()).unwrap();
+    let canonical = canonical.display();
     for deep in [
-        format!("{root}/{}", "n".repeat(300)),
-        format!("{root}{}", "/d".repeat(1500)),
-        format!("{root}{}", "/deep".repeat(1500)),
+        format!("{shown}{sep}{}", "n".repeat(300)),
+        format!("{shown}{}", format!("{sep}d").repeat(1500)),
+        format!("{shown}{}", format!("{sep}deep").repeat(1500)),
+        format!("{canonical}{sep}{}", "n".repeat(300)),
+        format!("{canonical}{}", format!("{sep}d").repeat(1500)),
     ] {
         for extra in [&ENTRY[..], &[]] {
             let o = feed(hook(&e, extra, None), &within(&deep, &bash(DROP_DB)));
