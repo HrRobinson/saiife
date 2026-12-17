@@ -24,7 +24,6 @@ use saiife_policy::{
     LoadedPolicy,
 };
 use serde_json::{json, Value};
-use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -38,7 +37,6 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 
 /// Records re-verified at start (spec §6.2).
 const STARTUP_CHECK_RECORDS: usize = 1000;
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// The group that may read the audit log (spec §5.2).
 #[cfg(unix)]
 use crate::audit_query::AUDIT_GROUP;
@@ -281,20 +279,13 @@ struct Bootstrap {
     audit: AuditCfg,
 }
 
-fn read_bounded(path: &Path) -> Option<String> {
-    let f = std::fs::File::open(path).ok()?;
-    let mut s = String::new();
-    f.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut s).ok()?;
-    (s.len() as u64 <= MAX_CONFIG_BYTES).then_some(s)
-}
-
 fn bootstrap(path: &Path) -> Bootstrap {
     let mut b = Bootstrap {
         locked: None,
         daemon: DaemonCfg::default(),
         audit: AuditCfg::default(),
     };
-    let Some(t) = read_bounded(path).and_then(|s| s.parse::<toml::Table>().ok()) else {
+    let Ok(Some(t)) = saiife_policy::read_config_table(path) else {
         return b;
     };
     b.locked = Some(
@@ -718,8 +709,8 @@ pub(crate) fn load_policy_with(
                     config.display()
                 ));
             }
-            let raw = read_bounded(config)
-                .and_then(|s| s.parse::<toml::Table>().ok())
+            let raw = saiife_policy::read_config_table(config)
+                .map_err(|e| format!("{}: {e}", config.display()))?
                 .unwrap_or_default();
             for w in personal::apply(&mut l.config, &raw, p, dir) {
                 eprintln!("saiife: warning: {w}");
@@ -2770,6 +2761,30 @@ mod tests {
             assert_eq!(VAULT_KEY_FILE, "vault.key");
         } else {
             assert_eq!(VAULT_KEY_FILE, "vault-key");
+        }
+    }
+
+    /// The start reads the config as every other reader does: a FIFO does
+    /// not hang it, a link is not followed, and neither says it is unlocked.
+    #[test]
+    fn bootstrap_takes_nothing_from_a_config_it_cannot_use() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real.toml");
+        std::fs::write(&real, "version = 2\n[daemon]\nuser = \"alice\"\n").unwrap();
+        let b = bootstrap(&real);
+        assert_eq!((b.locked, b.daemon.user.as_str()), (Some(false), "alice"));
+        let link = d.path().join("link.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let fifo = d.path().join("fifo.toml");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        for p in [link, fifo, d.path().join("missing.toml")] {
+            let b = bootstrap(&p);
+            assert_eq!(b.locked, None, "{}", p.display());
+            assert_eq!(b.daemon.user, DaemonCfg::default().user);
         }
     }
 

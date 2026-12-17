@@ -228,9 +228,11 @@ When an approver approves, saiife keeps a grant. A grant is narrow:
   another rule denies it as well (`a && git push --force`), there is no request.
   It is a plain deny: "cannot be approved: the command contains masked or
   overlong content". What an approver sees is always exactly what would run.
-- **Scope = the project root.** The grant is for the project the command was
-  run in (the directory with `.saiife/config.toml`, or the working directory),
-  and the working directory must lie inside it.
+- **Scope = project, folder, session and agent name.** The grant is for the
+  project the command was run in (the directory with `.saiife/config.toml`, or
+  the working directory), the exact working directory, which must lie inside the
+  project, the agent session, and the agent's name as the hook gives it. The same
+  command from another folder or another session asks again.
 - **One use.** The first matching run consumes it; the next asks again.
 - **15 minutes.** A grant that is not used within `[approval] grant_ttl` lapses.
 

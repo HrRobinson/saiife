@@ -477,7 +477,7 @@ fn approval_rows(sorted_asc: &[&Record]) -> Vec<ApprovalRow> {
                 };
             }
         } else if matches!(action, "sent" | "send_failed" | "grant_used") {
-            acc.row.outcome = if crate::audit_cmd::unconfirmed_send(r) {
+            acc.row.outcome = if action != "sent" && crate::audit_cmd::unconfirmed_send(r) {
                 format!("{action} (may have been sent)")
             } else {
                 action.to_string()

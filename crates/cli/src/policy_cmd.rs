@@ -706,9 +706,7 @@ fn daemon_for(config: &Path) -> Option<saiife_ipc::client::Client> {
     // Where the daemon is: `[daemon]` of the file even when the rest of it
     // is invalid (read as a plain table), else the defaults.
     let d = saiife_policy::DaemonCfg::default();
-    let table = std::fs::read_to_string(config)
-        .ok()
-        .and_then(|t| t.parse::<toml::Table>().ok());
+    let table = saiife_policy::read_config_table(config).ok().flatten();
     let section = table.as_ref().and_then(|t| t.get("daemon"));
     let field = |k: &str| section.and_then(|s| s.get(k)).and_then(|v| v.as_str());
     let name = field("user").map_or(d.user.clone(), str::to_string);

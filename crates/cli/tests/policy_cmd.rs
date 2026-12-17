@@ -228,6 +228,25 @@ fn developer_mode_show_reads_the_file() {
     assert_eq!(code(&o), 5, "{}", stderr(&o));
 }
 
+/// A FIFO in place of the config is refused, never waited for.
+#[test]
+fn show_refuses_a_fifo() {
+    let t = tempfile::tempdir().unwrap();
+    let config = t.path().join("config.toml");
+    let made = std::process::Command::new("mkfifo").arg(&config).status();
+    assert!(made.unwrap().success());
+    let out = assert_cmd::Command::cargo_bin("saiife")
+        .unwrap()
+        .args(["policy", "show", "--system-config"])
+        .arg(&config)
+        .timeout(std::time::Duration::from_secs(20))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not a regular file"), "{err}");
+}
+
 #[test]
 fn locked_show_without_a_daemon_exits_5_not_the_file() {
     let tmp = common::tmp::short_tempdir();

@@ -1788,7 +1788,8 @@ mod tests {
         assert_status(&r, "config.valid", Status::Fail);
         let d = &get(&r, "config.valid").detail;
         assert!(
-            d.ends_with(". Every managed hook call is denied, and nothing is recorded"),
+            d.contains(". Every managed hook call is denied, and nothing is recorded")
+                && d.ends_with("then run saiife policy reload"),
             "{d}"
         );
         assert!(d.contains("config.toml"), "{d}");

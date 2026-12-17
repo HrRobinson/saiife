@@ -2,21 +2,21 @@
 //! `/etc/saiife`: which agents have a managed hook (their project hook then
 //! goes quiet, spec §6.1.1) and whether this machine asks for fail closed
 //! (spec §11). Read on every hook call, so it stays cheap: the config is
-//! read as a raw TOML table, never through the full policy loader, and a
-//! missing file costs one failed open.
+//! read as a raw TOML table ([`saiife_policy::read_config_table`]), never
+//! through the full policy loader, and a missing file costs one failed look.
+//!
+//! A config that is there but cannot be used may have asked for fail closed,
+//! so it counts as fail closed. Calls that can be judged are not affected.
 
 use std::io::Read;
 use std::path::Path;
 
 use saiife_agents::lock::replaces_project_hook;
 use saiife_policy::installed::read_installed;
-use saiife_policy::Fail;
+use saiife_policy::{read_config_table, Fail};
 use saiife_system::wintrust::Trust;
 
 use crate::warn;
-
-/// Largest system file read here.
-const MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SystemView {
@@ -24,15 +24,27 @@ pub struct SystemView {
     /// `installed.toml` with a fingerprint, and lockable
     /// ([`saiife_agents::lock::replaces_project_hook`]).
     pub managed_agents: Vec<String>,
-    /// `locked = true`, or `[guard] fail` set to anything but `"open"`.
+    /// `locked = true`, `[guard] fail` set to anything but `"open"`, or a
+    /// config that is there and cannot be used.
     pub fail_closed: bool,
-    /// One `warning: <path> ignored: <error>` per invalid file, and one for
-    /// an unknown `[guard] fail`, for the caller to print once it knows the
-    /// hook is not quiet.
+    /// One line per file that cannot be used, and one for an unknown
+    /// `[guard] fail`, for the caller to print once it knows the hook is not
+    /// quiet.
     pub warnings: Vec<String>,
-    /// What is wrong with a `[guard] fail` that is neither `"open"` nor
-    /// `"closed"`, and what it counts as.
-    pub bad_fail: Option<String>,
+    /// What is wrong with the config.
+    pub config_problem: Option<ConfigProblem>,
+}
+
+/// What is wrong with the system config, for `saiife status` and `doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigProblem {
+    /// The doctor check that names it.
+    pub check: &'static str,
+    /// One line: the file, the reason, what it counts as and the repair.
+    pub text: String,
+    /// It counts as fail closed. `false` only on Windows, for a file that is
+    /// not ours ([`Trust::NotOurs`]) and so decides nothing.
+    pub closed: bool,
 }
 
 impl SystemView {
@@ -49,14 +61,15 @@ impl SystemView {
     }
 }
 
-/// [`SystemView::bad_fail`] of `config`, for `saiife status` and `doctor`.
-pub fn bad_fail(config: &Path) -> Option<String> {
-    read(config).bad_fail
+/// [`SystemView::config_problem`] of `config`.
+pub fn config_problem(config: &Path) -> Option<ConfigProblem> {
+    read(config).config_problem
 }
 
-/// Reads `config` and the `installed.toml` next to it. A missing file reads
-/// as the v1 default (nothing managed, fail open). An invalid one reads as
-/// the v1 default too, with one warning in `warnings`.
+/// Reads `config` and the `installed.toml` next to it. A missing config reads
+/// as the v1 default (nothing managed, fail open); one that is there and
+/// cannot be used reads as fail closed, with one warning. An invalid
+/// `installed.toml` manages no agent, with one warning.
 pub fn read(config: &Path) -> SystemView {
     read_with(&crate::win_locked::system_file_trust, config)
 }
@@ -64,52 +77,65 @@ pub fn read(config: &Path) -> SystemView {
 /// [`read`] with the DACL check given. On Windows ProgramData is not root-owned, so a
 /// file there counts only once its descriptors say no non-admin could have written it:
 ///
-/// - `config.toml` on a tree that is not ours is ignored, with a warning: anyone could
-///   have planted it, and it cannot make every other user's hook fail closed. On our
-///   tree it is damaged, so this reads as a locked host: fail closed, with a warning.
+/// - `config.toml` on a tree that is not ours is ignored, with a warning, readable or
+///   not: anyone could have planted it, and it cannot make every other user's hook fail
+///   closed. On our tree it is damaged, so this reads as a locked host: fail closed, with
+///   a warning.
 /// - `installed.toml` that fails is ignored either way, with a warning: no agent is
 ///   managed, so the project hooks stay on.
 fn read_with(trust: &dyn Fn(&Path) -> Trust, config: &Path) -> SystemView {
-    read_on(trust, config, cfg!(windows))
-}
-
-/// [`read_with`] with the OS given. Any user may read the config on Windows, and so may
-/// hold it open with no sharing: a read that fails there says nothing about what the file
-/// holds, and must not open the hook. A file that is not ours stays ignored, so a planted
-/// and locked one cannot fail every other user's hook closed.
-fn read_on(trust: &dyn Fn(&Path) -> Trust, config: &Path, windows: bool) -> SystemView {
     let mut view = SystemView::default();
-    match read_regular(config, false, MAX_BYTES) {
-        Ok(None) => {}
-        Err(e) => {
-            view.fail_closed =
-                windows && matches!(trust(config), Trust::Trusted | Trust::Damaged(_));
-            view.warnings.push(ignored(config, &e));
+    let table = read_config_table(config);
+    // A missing file has no descriptors to check.
+    let trusted = match table {
+        Ok(None) => Trust::Absent,
+        _ => trust(config),
+    };
+    view.config_problem = match (trusted, table) {
+        // Gone again by the time its descriptors were looked at (Windows only).
+        (_, Ok(None)) | (Trust::Absent, _) => None,
+        (Trust::NotOurs(why), _) => Some(ConfigProblem {
+            check: "config.valid",
+            text: format!(
+                "{} ignored: {}. An administrator can remove it, or install locked mode",
+                config.display(),
+                unprotected(&why)
+            ),
+            closed: false,
+        }),
+        (Trust::Damaged(why), _) => Some(unusable(config, &unprotected(&why))),
+        (_, Err(why)) => Some(unusable(config, &why)),
+        (_, Ok(Some(table))) => {
+            let locked = table.get("locked").and_then(toml::Value::as_bool) == Some(true);
+            let fail = Fail::read(&table);
+            view.fail_closed = locked || fail == Ok(Some(Fail::Closed));
+            fail.err().map(|why| ConfigProblem {
+                check: "config.guard-fail",
+                text: format!("{}: {why}. {COUNTS_AS}", config.display()),
+                closed: true,
+            })
         }
-        Ok(Some(bytes)) => match trust(config) {
-            Trust::NotOurs(why) => view.warnings.push(ignored(config, &unprotected(&why))),
-            Trust::Damaged(why) => {
-                view.fail_closed = true;
-                view.warnings.push(ignored(config, &unprotected(&why)));
-            }
-            Trust::Absent | Trust::Trusted => match parse_config(bytes) {
-                Ok((closed, bad_fail)) => {
-                    view.fail_closed = closed;
-                    view.bad_fail = bad_fail.map(|why| {
-                        format!(
-                            "{}: {why}. It counts as \"closed\": a call that cannot be judged is blocked",
-                            config.display()
-                        )
-                    });
-                    view.warnings
-                        .extend(view.bad_fail.iter().map(|w| format!("warning: {w}")));
-                }
-                Err(e) => view.warnings.push(ignored(config, &e)),
-            },
-        },
+    };
+    if let Some(p) = &view.config_problem {
+        view.fail_closed |= p.closed;
+        view.warnings.push(format!("warning: {}", p.text));
     }
     read_installed_into(trust, config, &mut view);
     view
+}
+
+const COUNTS_AS: &str = "It counts as \"closed\": a call that cannot be judged is blocked";
+
+/// A config that is there and cannot be used.
+fn unusable(config: &Path, why: &str) -> ConfigProblem {
+    ConfigProblem {
+        check: "config.valid",
+        text: format!(
+            "{} cannot be used: {why}. {COUNTS_AS}. To repair it, an administrator can correct it (a regular file that every user may read) or remove it to get the defaults",
+            config.display()
+        ),
+        closed: true,
+    }
 }
 
 fn unprotected(why: &str) -> String {
@@ -150,21 +176,6 @@ fn read_installed_into(trust: &dyn Fn(&Path) -> Trust, config: &Path, view: &mut
 
 fn ignored(path: &Path, error: &str) -> String {
     format!("warning: {} ignored: {error}", path.display())
-}
-
-/// `fail_closed` from the config's bytes, and what is wrong with an unknown
-/// `[guard] fail`, which counts as closed.
-fn parse_config(bytes: Vec<u8>) -> Result<(bool, Option<String>), String> {
-    let text = String::from_utf8(bytes).map_err(|_| "not valid UTF-8".to_string())?;
-    let table: toml::Table = text
-        .parse()
-        .map_err(|e: toml::de::Error| e.message().to_string())?;
-    let locked = table.get("locked").and_then(toml::Value::as_bool) == Some(true);
-    let (closed, bad_fail) = match Fail::read(&table) {
-        Ok(fail) => (fail == Some(Fail::Closed), None),
-        Err(why) => (true, Some(why)),
-    };
-    Ok((locked || closed, bad_fail))
 }
 
 /// The bytes of `path`, `Ok(None)` when it does not exist. The open never
@@ -239,16 +250,37 @@ mod tests {
             ("version = 2\n[guard]\nfail = \"closed\"\n", true),
             ("version = 2\nlocked = true\n", true),
             ("version = 2\nlocked = false\n", false),
-            ("version = 2\nlocked = \"true\"\n", false),
-            ("version = = 2\n[guard]\nfail = \"closed\"\n", false),
+            // A key saiife does not know changes nothing.
+            (
+                "version = 2\nlock = true\n[Guard]\nfail = \"closed\"\n",
+                false,
+            ),
         ] {
             let (_d, v) = view(Some(text));
             assert_eq!(v.fail_closed, closed, "{text}");
-            assert_eq!(
-                v.warnings.len(),
-                usize::from(text.contains("= =")),
-                "{text}"
-            );
+            assert!(v.warnings.is_empty(), "{text}: {:?}", v.warnings);
+            assert_eq!(v.config_problem, None, "{text}");
+        }
+    }
+
+    /// A config that is there and cannot be used may have said `closed`.
+    #[test]
+    fn a_config_that_cannot_be_used_is_closed() {
+        for text in [
+            "version = = 2\n[guard]\nfail = \"open\"\n",
+            "version = 2\nlocked = \"true\"\n",
+            "version = 2\nlocked = 0\n",
+            "",
+            "\n# nothing\n",
+        ] {
+            let (_d, v) = view(Some(text));
+            assert!(v.fail_closed, "{text}");
+            assert_eq!(v.warnings.len(), 1, "{text}: {:?}", v.warnings);
+            let w = &v.warnings[0];
+            for part in ["config.toml", "cannot be used", "counts as", "remove it"] {
+                assert!(w.contains(part), "{text}: {part}: {w}");
+            }
+            assert_eq!(w.lines().count(), 1, "{w}");
         }
     }
 
@@ -303,12 +335,14 @@ mod tests {
         std::fs::write(&real, "locked = true\n").unwrap();
         let c = d.path().join("config.toml");
         std::os::unix::fs::symlink(&real, &c).unwrap();
-        assert!(!read(&c).fail_closed);
+        // Not followed, so what it says is unknown.
+        std::fs::write(&real, "version = 2\n").unwrap();
+        assert!(read(&c).fail_closed);
         assert_eq!(
-            read_regular(&c, false, MAX_BYTES).unwrap_err(),
+            read_regular(&c, false, 1024).unwrap_err(),
             "not a regular file (symlinks are not followed)"
         );
-        assert!(read_regular(&c, true, MAX_BYTES).unwrap().is_some());
+        assert!(read_regular(&c, true, 1024).unwrap().is_some());
     }
 
     const INSTALLED_ONE: &str = "[[agents]]\nagent = \"claude\"\nsha256 = \"ab\"\n";
@@ -322,26 +356,26 @@ mod tests {
         (open, read_with(trust, &c))
     }
 
-    /// A file held open with no sharing reads as an error on Windows, and is no reason to
-    /// open the hook. A directory in its place makes the read fail the same way here.
+    /// A file that cannot be read (held open with no sharing on Windows, say) is no reason
+    /// to open the hook. A directory in its place makes the read fail the same way here.
     #[test]
-    fn an_unreadable_config_fails_closed_on_windows_only() {
+    fn an_unreadable_config_fails_closed() {
         let d = tempfile::tempdir().unwrap();
         let c = d.path().join("config.toml");
         std::fs::create_dir(&c).unwrap();
         let trust = |t: Trust| move |_: &Path| t.clone();
 
         for t in [Trust::Trusted, Trust::Damaged("users may write".into())] {
-            let v = read_on(&trust(t), &c, true);
+            let v = read_with(&trust(t), &c);
             assert!(v.fail_closed);
             assert!(!v.warnings.is_empty());
+            assert!(v.config_problem.unwrap().closed);
         }
-        // Linux and macOS stay as they were, and nothing planted closes anyone's hook.
-        let v = read_on(&trust(Trust::Trusted), &c, false);
-        assert!(!v.fail_closed);
-        let v = read_on(&trust(Trust::NotOurs("planted".into())), &c, true);
+        // Nothing planted closes anyone's hook.
+        let v = read_with(&trust(Trust::NotOurs("planted".into())), &c);
         assert!(!v.fail_closed);
         assert!(!v.warnings.is_empty());
+        assert!(!v.config_problem.unwrap().closed);
     }
 
     /// A planted `locked = true` on a tree that is not ours tightens nothing.

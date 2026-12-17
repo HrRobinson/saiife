@@ -371,19 +371,25 @@ pub fn parse_since(s: &str) -> Result<Duration, String> {
 }
 
 /// The record of an approved send that did not finish and may have gone out
-/// all the same: cut off by a stop, or failed at the upstream. It was not
-/// blocked. A command's approval sends nothing.
+/// all the same: cut off by a stop, failed at the upstream, or done but not
+/// noted in the store. It was not blocked. A command's approval sends nothing.
 pub(crate) fn unconfirmed_send(r: &Record) -> bool {
     let extra = |k: &str| r.extra.get(k).and_then(serde_json::Value::as_str);
     let failed = r
         .reason
         .as_deref()
         .and_then(|w| w.strip_prefix("upstream failed: "));
+    let rule = r.rule.as_deref();
     r.kind() == "approval"
-        && extra("action") == Some("send_failed")
         && extra("type") != Some("command")
-        && (r.rule.as_deref() == Some("interrupted")
-            || failed.is_some_and(saiife_broker::pipeline::failed_send_may_have_arrived))
+        && match extra("action") {
+            Some("send_failed") => {
+                matches!(rule, Some("interrupted" | "store_failed"))
+                    || failed.is_some_and(saiife_broker::pipeline::failed_send_may_have_arrived)
+            }
+            Some("sent") => rule == Some("store_failed"),
+            _ => false,
+        }
 }
 
 pub fn render_table(records: &[&Record]) -> String {
@@ -857,6 +863,12 @@ mod tests {
             failed("interrupted", "connector"),
             upstream("upstream timeout"),
             upstream("mcp server exited"),
+            failed("store_failed", "connector"),
+            {
+                let mut r = failed("store_failed", "connector");
+                r.extra.insert("action".into(), "sent".into());
+                r
+            },
         ] {
             let t = render_table(&[&r]);
             assert!(t.contains("UNCONFIRMED") && t.contains("0 blocked"), "{t}");
@@ -865,6 +877,7 @@ mod tests {
         for r in [
             upstream("upstream: connect erp.test:443: refused"),
             failed("interrupted", "command"),
+            failed("store_failed", "command"),
             failed("policy_changed", "connector"),
         ] {
             let t = render_table(&[&r]);

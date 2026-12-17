@@ -37,8 +37,9 @@ pub use environment::{
     applied_for, env_for, env_hashes, EnvGuard, EnvironmentCfg, ServiceOverride,
 };
 pub use load::{
-    check_guard_ask, current_text, load_system, load_system_full, load_system_with, read_current,
-    split_ask, AccountSrc, LoadedPolicy, PolicyError, ACCOUNT_RULES_DIR, CURRENT_FILE,
+    check_guard_ask, current_text, load_system, load_system_full, load_system_with,
+    read_config_table, read_current, split_ask, AccountSrc, LoadedPolicy, PolicyError,
+    ACCOUNT_RULES_DIR, CURRENT_FILE,
 };
 pub use mcp::{decide_tool, tool_kind, valid_server_name, McpServerCfg, Sandbox};
 pub use project::{merge_project, parse_project, Merged, Mode, ProjectOverlay, ServiceOverlay};

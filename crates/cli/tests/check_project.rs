@@ -540,6 +540,113 @@ fn developer_fail_closed_opt_in() {
     assert_eq!(common::code(&o), 2, "{}", common::stderr(&o));
 }
 
+/// The ways a system config can be there and still say nothing, each with a
+/// part of the reason the warning gives.
+fn damaged_configs() -> Vec<(&'static str, &'static str)> {
+    let mut v = vec![
+        ("not TOML", "line 2"),
+        ("not UTF-8", "not valid UTF-8"),
+        ("empty", "no settings"),
+        ("only comments", "no settings"),
+        ("locked is text", "locked"),
+        ("oversized", "larger than 1 MiB"),
+        ("directory", "not a regular file"),
+    ];
+    if cfg!(unix) {
+        v.extend([
+            ("symlink", "not a regular file"),
+            ("dangling symlink", "not a regular file"),
+            ("fifo", "not a regular file"),
+            ("unreadable", "ermission denied"),
+        ]);
+    }
+    v
+}
+
+/// Puts the damage `what` at `path`. `false`: it cannot be made here.
+fn damage(path: &Path, what: &str) -> bool {
+    const OPEN: &str = "version = 2\n[guard]\nfail = \"open\"\n";
+    match what {
+        "not TOML" => std::fs::write(path, "version = 2\nlocked = = true\n").unwrap(),
+        "not UTF-8" => std::fs::write(path, b"version = 2 # \xff\xfe\n").unwrap(),
+        "empty" => std::fs::write(path, "").unwrap(),
+        "only comments" => std::fs::write(path, "# version = 2\n").unwrap(),
+        "locked is text" => std::fs::write(path, "version = 2\nlocked = \"true\"\n").unwrap(),
+        "oversized" => {
+            std::fs::write(path, format!("{OPEN}# {}\n", "x".repeat(1024 * 1024))).unwrap()
+        }
+        "directory" => std::fs::create_dir(path).unwrap(),
+        #[cfg(unix)]
+        "symlink" | "dangling symlink" => {
+            let target = path.with_file_name("elsewhere.toml");
+            if what == "symlink" {
+                std::fs::write(&target, OPEN).unwrap();
+            }
+            std::os::unix::fs::symlink(&target, path).unwrap();
+        }
+        #[cfg(unix)]
+        "fifo" => assert!(std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()),
+        #[cfg(unix)]
+        "unreadable" => {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(path, OPEN).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads through any mode.
+            return std::fs::read(path).is_err();
+        }
+        other => panic!("{other}"),
+    }
+    true
+}
+
+/// A system config that is there but cannot be used counts as fail closed,
+/// and stderr names the file and the reason. Judged calls go on as before,
+/// so nobody is locked out, and removing the file restores the default.
+#[test]
+fn developer_damaged_config_is_closed_with_a_warning() {
+    let bad = fixture("malformed/not-json.txt");
+    let home = common::FixtureHome::new();
+    let ok = home.real(&fixture("claude/bash-allow.json"));
+    for (what, reason) in damaged_configs() {
+        let etc = Etc::new();
+        if !damage(&etc.config(), what) {
+            continue;
+        }
+        let audit = tempfile::tempdir().unwrap();
+        let o = dev_check(&etc, audit.path(), "claude", true, &bad);
+        let err = common::stderr(&o);
+        assert_eq!(common::code(&o), 2, "{what}: {err}");
+        assert!(err.contains("BLOCKED (fail closed)"), "{what}: {err}");
+        for part in ["config.toml", reason, "counts as", "remove it"] {
+            assert!(err.contains(part), "{what}: {part}: {err}");
+        }
+        assert!(o.stdout.is_empty(), "{what}");
+        assert_eq!(
+            guard_records(audit.path())[0].decision,
+            DecisionKind::ErrorDenied,
+            "{what}"
+        );
+
+        let o = dev_check(&etc, audit.path(), "claude", true, &ok);
+        assert_eq!(common::code(&o), 0, "{what}: {}", common::stderr(&o));
+        assert!(o.stdout.is_empty(), "{what}: {}", common::stdout(&o));
+
+        if what == "directory" {
+            std::fs::remove_dir(etc.config()).unwrap();
+        } else {
+            std::fs::remove_file(etc.config()).unwrap();
+        }
+        let o = dev_check(&etc, audit.path(), "claude", true, &bad);
+        let err = common::stderr(&o);
+        assert_eq!(common::code(&o), 0, "{what}: {err}");
+        assert!(!err.contains("config.toml"), "{what}: {err}");
+    }
+}
+
 /// A typo in `[guard] fail` must not fail open: it counts as closed, and
 /// stderr says so. The warning never reaches stdout, where the agent reads
 /// the JSON answer.
@@ -650,8 +757,9 @@ fn developer_default_still_fails_open() {
     }
 }
 
+/// The config may have asked for closed, as this one did.
 #[test]
-fn invalid_system_config_fails_open_with_warning() {
+fn invalid_system_config_fails_closed_with_one_warning() {
     let etc = Etc::new();
     etc.write_config("version = = 2\n[guard]\nfail = \"closed\"\n");
     let audit = tempfile::tempdir().unwrap();
@@ -662,13 +770,16 @@ fn invalid_system_config_fails_open_with_warning() {
         true,
         &fixture("malformed/not-json.txt"),
     );
-    assert_eq!(common::code(&o), 0, "{}", common::stderr(&o));
+    assert_eq!(common::code(&o), 2, "{}", common::stderr(&o));
     let err = common::stderr(&o);
-    let want = format!("saiife: warning: {} ignored: ", etc.config().display());
+    let want = format!(
+        "saiife: warning: {} cannot be used: ",
+        etc.config().display()
+    );
     assert_eq!(err.matches(&want).count(), 1, "{err}");
     let recs = guard_records(audit.path());
     assert_eq!(recs.len(), 1);
-    assert_eq!(recs[0].decision, DecisionKind::ErrorAllowed);
+    assert_eq!(recs[0].decision, DecisionKind::ErrorDenied);
 }
 
 // ---- user packs in the developer hook (plan 32) ----
