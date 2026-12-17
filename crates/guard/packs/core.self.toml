@@ -113,6 +113,12 @@ after_env_change = true
 pattern = '^(?:claude|codex|gemini|saiife)(?:\s|$)'
 reason = "changing PATH, HOME, an XDG dir or an agent config dir (or running eval/source, whose effect cannot be seen) and then starting an agent or saiife can bypass the guard or hide its audit trail"
 
+[[deny]]
+# The user's services (the broker) start with these.
+id = "service-environment"
+pattern = '(?i)^systemctl\s+(?:\S+\s+)*(?:set-environment|import-environment)\s+(?:\S+\s+)*(?:home|xdg_(?:data_home|runtime_dir|state_home|config_home))(?:=|\s|$)'
+reason = "the saiife broker would start with another home, config or state; do it in your own terminal"
+
 # --- the personal broker (plan 16) --------------------------------------------
 [[deny]]
 # `--user` may come before or after the verb, or be left out (a system unit

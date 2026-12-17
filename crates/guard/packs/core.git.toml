@@ -40,12 +40,30 @@ reason = "git clean -f permanently deletes untracked files (no recovery)"
 [[deny]]
 # The personal settings file is one that git ignores: `-x` and `-X` delete it.
 id = "clean-ignored"
-pattern = '^git\s+clean\s+(?:\S+\s+)*(?:-[a-zA-Z]*(?:[xX][a-zA-Z]*f|f[a-zA-Z]*[xX])|-[a-zA-Z]*[xX][a-zA-Z]*\s+(?:\S+\s+)*(?:-[a-zA-Z]*f|--force)|(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\s+(?:\S+\s+)*-[a-zA-Z]*[xX])'
+pattern = '^git\s+clean\s+(?:\S+\s+)*(?:-[a-zA-Z]*(?:[xX][a-zA-Z]*f|f[a-zA-Z]*[xX])|-[a-zA-Z]*[xX][a-zA-Z]*\s+(?:\S+\s+)*(?:-[a-zA-Z]*f|--f[orce]*(?:\s|$))|(?:-[a-zA-Z]*f[a-zA-Z]*|--f[orce]*)\s+(?:\S+\s+)*-[a-zA-Z]*[xX])'
 reason = "deleting ignored files takes .claude/settings.local.json and the saiife hook in it along; do it in your own terminal"
 
 [[deny]]
+# Every other `git clean` that is no dry run: `-i`, or `clean.requireForce` off,
+# needs no `-f`.
+id = "clean"
+pattern = '^git\s+clean(?:(?:\s+(?:-[a-gi-mo-zA-Z]+|-[a-gi-mo-zA-Z]*e\S+|--?|--[^dh\s]\S*|[^-\s]\S*))*\s*$|\s+(?:\S+\s+)*--no-d)'
+reason = "git clean deletes untracked files (no recovery); look first with `git clean -n`"
+
+[[deny]]
+# A file git tracks goes with a later stash, reset or checkout.
+id = "add-ignored"
+pattern = '^git\s+(?:add|stage)\s+(?:\S+\s+)*(?:-[a-zA-Z]*f[a-zA-Z]*|--f[orce]*)(?:\s|$)(?:.*\s)?(?:-[a-zA-Z]*A[a-zA-Z]*|--al?l?|--no-i\S*|:\S*|\S*[*?\[]\S*|(?:\S*/)?(?:\.{1,2}|\.claude)/*)(?:\s|$)'
+reason = "adding every ignored file takes secrets and the saiife hook in .claude/settings.local.json along; name the files"
+
+[[deny]]
+id = "add-ignored-last"
+pattern = '^git\s+(?:add|stage)\s+(?:(?:\S+\s+)*-[a-zA-Z]*(?:A[a-zA-Z]*f|f[a-zA-Z]*A)|(?:.*\s)?(?:-[a-zA-Z]*A[a-zA-Z]*|--al?l?|--no-i\S*|:\S*|\S*[*?\[]\S*|(?:\S*/)?(?:\.{1,2}|\.claude)/*)\s+(?:.*\s)?(?:-[a-zA-Z]*f[a-zA-Z]*|--f[orce]*)(?:\s|$))'
+reason = "adding every ignored file takes secrets and the saiife hook in .claude/settings.local.json along; name the files"
+
+[[deny]]
 id = "stash-all"
-pattern = '^git\s+stash\s+(?:(?:push\s+|save\s+|-\S*\s+)(?:\S+\s+)*)?(?:-[a-zA-Z]*a[a-zA-Z]*|--all)(?:\s|$)'
+pattern = '^git\s+stash\s+(?:(?:push\s+|save\s+|-\S*\s+)(?:\S+\s+)*)?(?:-[a-zA-Z]*a[a-zA-Z]*|--al?l?)(?:\s|$)'
 reason = "stashing ignored files takes .claude/settings.local.json and the saiife hook in it away; use `git stash -u`, or do it in your own terminal"
 
 [[deny]]
