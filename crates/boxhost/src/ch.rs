@@ -633,7 +633,11 @@ mod tests {
     #[test]
     fn connect_refused_is_no_socket() {
         let (d, s) = tmp_sock("stale");
-        drop(UnixListener::bind(&s).unwrap()); // leaves the socket file, no listener
+        // Bound but never listening: leaves the socket file. A listener that is
+        // dropped can still accept through the copy a child of another test has
+        // between fork and exec.
+        let addr = rustix::net::SocketAddrUnix::new(&s).unwrap();
+        rustix::net::bind(nonblocking_stream().unwrap(), &addr).unwrap();
         assert!(s.exists());
         assert_eq!(Api::new(s).ping(), Err(ApiError::NoSocket));
         let _ = std::fs::remove_dir_all(d);
