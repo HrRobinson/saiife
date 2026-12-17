@@ -322,6 +322,7 @@ mod imp {
             tty,
             now: &now_secs,
             sleep: &|| std::thread::sleep(Duration::from_secs(1)),
+            discard_typed: &|| discard_typed(std::io::stdin()),
             cancel: &cancel,
             touch: &mut touch,
         };
@@ -520,11 +521,24 @@ mod imp {
         pub now: &'a dyn Fn() -> u64,
         /// One poll interval.
         pub sleep: &'a dyn Fn(),
+        /// Drops what was typed before the question showed
+        /// ([`discard_typed`]).
+        pub discard_typed: &'a dyn Fn(),
         pub cancel: &'a Cancel,
         /// A touch of one of the user's local security keys over the
         /// request, as the assertion's JSON (asked only when the daemon
         /// says a pairing needs it).
         pub touch: &'a mut dyn FnMut(&TouchRequest) -> Result<Value, Stop>,
+    }
+
+    /// Drops input typed at a terminal and not read yet, so that only an
+    /// answer typed after the question counts. A pipe or file is left as it
+    /// is: its answer was written on purpose.
+    fn discard_typed(input: impl std::os::fd::AsFd) {
+        use rustix::termios::{isatty, tcflush, QueueSelector};
+        if isatty(&input) {
+            let _ = tcflush(&input, QueueSelector::IFlush);
+        }
     }
 
     /// What wants to pair, as the daemon verified it.
@@ -678,6 +692,7 @@ mod imp {
         if let Some(u) = unexpected {
             let _ = writeln!(io.out, "{u}");
         }
+        (io.discard_typed)();
         let _ = write!(io.out, "{prompt}");
         let _ = io.out.flush();
         let mut line = String::new();
@@ -912,6 +927,7 @@ mod imp {
                     tty: false,
                     now: &|| 0,
                     sleep: &|| {},
+                    discard_typed: &|| {},
                     cancel: &cancel,
                     touch: &mut touch,
                 };
@@ -972,6 +988,7 @@ mod imp {
                 tty: false,
                 now: &|| 0,
                 sleep: &|| {},
+                discard_typed: &|| {},
                 cancel: &cancel,
                 touch,
             };
@@ -1009,6 +1026,7 @@ mod imp {
                 tty: false,
                 now: &|| 0,
                 sleep: &|| {},
+                discard_typed: &|| {},
                 cancel: &cancel,
                 touch: &mut touch,
             };
@@ -1046,6 +1064,7 @@ mod imp {
                 tty: false,
                 now: &|| 0,
                 sleep: &|| {},
+                discard_typed: &|| {},
                 cancel: &cancel,
                 touch: &mut touch,
             };
@@ -1270,6 +1289,7 @@ mod imp {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
             let cancel = Cancel::default();
+            let discards = std::cell::Cell::new(0);
             let mut touch = |_: &TouchRequest| -> Result<Value, Stop> { panic!("no touch") };
             let mut io = PairIo {
                 out: &mut out,
@@ -1278,10 +1298,14 @@ mod imp {
                 tty: false,
                 now: &|| 0,
                 sleep: &|| {},
+                discard_typed: &|| discards.set(discards.get() + 1),
                 cancel: &cancel,
                 touch: &mut touch,
             };
             let r = pair_flow(&mut call, &mut io, None, true, 47810, expect_phone);
+            // Typed before the question: dropped once, if one is asked.
+            let asked = String::from_utf8_lossy(&out).contains("Same code");
+            assert_eq!(discards.get(), u32::from(asked));
             (r, String::from_utf8(out).unwrap(), confirms)
         }
 
@@ -1324,6 +1348,41 @@ mod imp {
                 );
                 assert_eq!(text.contains(EXPECTED_NO_PHONE), !expect, "{text}");
             }
+        }
+
+        /// On a real terminal an answer typed too early is gone, and one
+        /// typed afterwards is read. A pipe keeps its answer.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn an_answer_typed_before_the_question_is_dropped() {
+            use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+            let user = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+            grantpt(&user).unwrap();
+            unlockpt(&user).unwrap();
+            let name = ptsname(&user, Vec::new()).unwrap();
+            let term = rustix::fs::open(
+                name.as_c_str(),
+                rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap();
+            let mut user = std::fs::File::from(user);
+            let term = std::fs::File::from(term);
+            user.write_all(b"phone\n").unwrap();
+            discard_typed(&term);
+            user.write_all(b"later\n").unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&term).read_line(&mut line).unwrap();
+            assert_eq!(line, "later\n");
+
+            let (r, w) = rustix::pipe::pipe().unwrap();
+            std::fs::File::from(w).write_all(b"phone\n").unwrap();
+            discard_typed(&r);
+            let mut line = String::new();
+            std::io::BufReader::new(std::fs::File::from(r))
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line, "phone\n");
         }
 
         #[test]

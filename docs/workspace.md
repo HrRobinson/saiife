@@ -60,11 +60,13 @@ Same code, and you want this phone? Type phone to accept it:
 ```
 
 Only the word `phone` accepts it. `y`, `yes` and Enter refuse. A browser keeps
-the short question, `Same code? [y/N]`.
+the short question, `Same code? [y/N]`. Text that you type before the question
+shows is ignored.
 
 - "Phone" comes from the keys that the machine checked, not from the name the
   device gives itself. The name in quotes is the device's own text. Do not
-  trust it.
+  trust it. A phone that pairs through its web browser counts as a browser and
+  cannot approve commands.
 - Some phones cannot show that their key is kept in hardware and asks for
   your fingerprint or PIN. The terminal then says that the phone cannot
   approve commands. It may still approve other requests.
@@ -480,9 +482,12 @@ host. If the Workspace moves to another host, pair the touch passkeys again.
   signature still binds the real action.
 - The page sees the pairing secret while you pair. If it is compromised at that
   moment, it can pair a device of its own in place of yours and show you the
-  matching code. The terminal tells you when that device is a phone. It cannot
-  tell you whose phone or browser it is. If you are not sure, refuse, and check
-  `saiife workspace devices`.
+  matching code. Only a device that pairs with the phone app's key can approve
+  commands, and the terminal calls that device a phone. A device that pairs
+  without such a key is called a browser, whatever it really is. It can still
+  see your sessions and, with a passkey, approve other requests. The terminal
+  cannot tell you whose phone or browser it is. If you are not sure, refuse,
+  and check `saiife workspace devices`.
 - Forgetting a machine in the page's machine list removes it from this
   browser only. It does not revoke the browser on the machine; run
   `saiife workspace revoke` there.
