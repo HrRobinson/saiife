@@ -551,6 +551,11 @@ fn codex_config_keys_are_normalized() {
 }
 
 fn assert_denied(e: &Engine, cmds: &[&str]) {
+    let missed: Vec<_> = cmds
+        .iter()
+        .filter(|c| !matches!(e.evaluate(c), Decision::Deny { .. }))
+        .collect();
+    assert!(missed.is_empty(), "not denied: {missed:#?}");
     for cmd in cmds {
         assert_eq!(deny_pack(e, cmd), "core.self", "{cmd}");
     }
@@ -1134,5 +1139,111 @@ fn a_command_word_that_may_expand_to_saiife_is_judged_as_saiife() {
                 );
             }
         });
+    }
+}
+
+/// Claude Code's blocking entry stops every guarded call when saiife cannot
+/// run. Only a person may take it away: by its own switch, by removing the
+/// phone it is for, or by `init` with another machine's system tree.
+#[test]
+fn the_blocking_entry_cannot_be_switched_off_by_the_agent() {
+    let f = Fixture::new();
+    let claude = f.root.join("home/app/.claude");
+    fs::create_dir_all(&claude).unwrap();
+    fs::write(claude.join("settings.local.json"), "{}").unwrap();
+    let e = f.engine();
+    let bodies = [
+        "workspace block-on-failure off",
+        "workspace revoke d-abc",
+        "touch rm abcdefgh",
+        "touch rm --host abcdefgh",
+        "init --root /tmp/fake",
+        "init --agent claude --root=/tmp/fake",
+        "daemon --user --config /tmp/x.toml",
+        "daemon --user --state-dir=/tmp/x",
+    ];
+    for b in bodies {
+        let cmds = [
+            format!("saiife {b}"),
+            format!("saiife --pack core.git {b}"),
+            format!("/usr/local/bin/saiife {b}"),
+            format!("sudo env FOO=1 saiife {b}"),
+            format!("bash -c 'saiife {b}'"),
+            format!("cd /tmp && yes | saiife {b}"),
+            format!("$(which saiife) {b}"),
+            format!("x=saiife; $x {b}"),
+            format!("nohup saiife {b} >/dev/null 2>&1 &"),
+        ];
+        assert_denied(&e, &cmds.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    assert_denied(
+        &e,
+        &[
+            "saiife workspace --foo block-on-failure --yes off",
+            "saiife workspace 'block-on-failure' \"off\"",
+            "saiife workspace block-on-failure o\\ff",
+            "rm .claude/settings.local.json",
+            "git rm --cached -f .claude/settings.local.json; rm -f .claude/settings.local.json",
+            "rm -f .claude/*",
+            "find .claude -name settings.local.json -delete",
+            "unlink .claude/settings.local.json",
+            "install -m 600 /dev/null .claude/settings.local.json",
+            "ln -sf /dev/null .claude/settings.local.json",
+            "truncate -s0 .claude/settings.local.json",
+            "jq 'del(.hooks)' /tmp/a > .claude/settings.local.json",
+            "echo '{\"a\":1}' > ~/.claude/remote-settings.json",
+            "cp /tmp/x ~/.claude/remote-settings.json",
+            // Another broker, which knows no phone.
+            "XDG_RUNTIME_DIR=/tmp/x saiife init",
+            "env XDG_STATE_HOME=/tmp/x saiife daemon --user",
+            "XDG_CONFIG_HOME=/tmp/x saiife init",
+            "export XDG_RUNTIME_DIR=/tmp/x; saiife init",
+            "XDG_STATE_HOME='/tmp/a b' saiife daemon --user",
+        ],
+    );
+    // The file is one that git ignores.
+    for cmd in [
+        "git clean -fdx",
+        "git clean -d -x -f",
+        "git clean -xd --force",
+        "git clean --force -d -X",
+        "git -C . clean -x -f -d",
+        "git stash -a",
+        "git stash push -m x --all",
+        "git stash save -ka",
+    ] {
+        assert_eq!(deny_pack(&e, cmd), "core.git", "{cmd}");
+    }
+    assert_allowed(
+        &e,
+        &[
+            "saiife workspace block-on-failure status",
+            "saiife workspace block-on-failure on",
+            "saiife workspace devices",
+            "saiife touch ls",
+            "saiife init",
+            "saiife init --agent claude",
+            "saiife daemon --user",
+            "git clean -nd",
+            "git clean -ndx",
+            "git stash",
+            "git stash push -m all",
+            "git stash apply",
+            "git stash list --all",
+            "cat ~/.claude/remote-settings.json",
+            "XDG_RUNTIME_DIR=/tmp/x make",
+            "export XDG_CONFIG_HOME=/tmp/x; cargo test",
+        ],
+    );
+}
+
+#[test]
+fn the_reason_for_the_blocking_entry_names_the_users_own_terminal() {
+    let f = Fixture::new();
+    match f.engine().evaluate("saiife workspace block-on-failure off") {
+        Decision::Deny { reason, .. } => {
+            assert!(reason.contains("in your own terminal"), "{reason}")
+        }
+        other => panic!("{other:?}"),
     }
 }

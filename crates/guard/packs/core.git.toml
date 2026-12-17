@@ -9,7 +9,7 @@ id = "core.git"
 name = "Core: git"
 description = "Guards destructive git operations (hard reset, force-push, clean, branch delete)."
 default_on = true
-version = 1
+version = 2
 triggers = ["git"]
 
 # --- allow carve-outs (evaluated first) --------------------------------------
@@ -36,6 +36,17 @@ reason = "git reset --hard discards all uncommitted changes irreversibly"
 id = "clean-force"
 pattern = '^git\s+clean\s+-[a-zA-Z]*f'
 reason = "git clean -f permanently deletes untracked files (no recovery)"
+
+[[deny]]
+# The personal settings file is one that git ignores: `-x` and `-X` delete it.
+id = "clean-ignored"
+pattern = '^git\s+clean\s+(?:\S+\s+)*(?:-[a-zA-Z]*(?:[xX][a-zA-Z]*f|f[a-zA-Z]*[xX])|-[a-zA-Z]*[xX][a-zA-Z]*\s+(?:\S+\s+)*(?:-[a-zA-Z]*f|--force)|(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\s+(?:\S+\s+)*-[a-zA-Z]*[xX])'
+reason = "deleting ignored files takes .claude/settings.local.json and the saiife hook in it along; do it in your own terminal"
+
+[[deny]]
+id = "stash-all"
+pattern = '^git\s+stash\s+(?:(?:push\s+|save\s+|-\S*\s+)(?:\S+\s+)*)?(?:-[a-zA-Z]*a[a-zA-Z]*|--all)(?:\s|$)'
+reason = "stashing ignored files takes .claude/settings.local.json and the saiife hook in it away; use `git stash -u`, or do it in your own terminal"
 
 [[deny]]
 id = "force-push"

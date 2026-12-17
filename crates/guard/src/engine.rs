@@ -3205,9 +3205,13 @@ fn peeled_redirections(prefix: &[Word]) -> String {
 /// binary lookup or the settings the hooks live in: Gemini's two system
 /// settings paths, Codex's `CODEX_HOME` and Claude Code's
 /// `CLAUDE_CONFIG_DIR` (each moves where that agent reads its hook config).
+/// The other XDG dirs lead to another personal broker.
 const PROTECTED_ENV: &[&str] = &[
     "HOME",
     "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
     "PATH",
     "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
     "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
