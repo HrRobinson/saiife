@@ -758,6 +758,8 @@ mod tests {
         assert_eq!(place(&p.join("a/b"), None), Err(Skip::Nested(p)));
     }
 
+    // Windows, where there is no blocking entry: git takes no `\\?\` path.
+    #[cfg(unix)]
     #[test]
     fn place_refuses_a_linked_worktree() {
         let (_t, p) = repo();
@@ -870,10 +872,13 @@ mod tests {
         fs::create_dir_all(p.join("a/b")).unwrap();
         assert_eq!(loaded_from(&p), Some(p.clone()));
         assert_eq!(loaded_from(&p.join("a/b")), Some(p.clone()));
-        let (_t2, other) = dir();
-        let wt = other.join("wt");
-        git(&p, &["worktree", "add", "-q", wt.to_str().unwrap()]);
-        assert_eq!(loaded_from(&wt), Some(p));
+        #[cfg(unix)]
+        {
+            let (_t2, other) = dir();
+            let wt = other.join("wt");
+            git(&p, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+            assert_eq!(loaded_from(&wt), Some(p));
+        }
         let (_t, plain) = dir();
         assert_eq!(loaded_from(&plain), Some(plain.clone()));
         // A submodule is not certain.

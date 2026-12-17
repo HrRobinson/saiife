@@ -1176,6 +1176,25 @@ fn the_blocking_entry_cannot_be_switched_off_by_the_agent() {
         ];
         assert_denied(&e, &cmds.iter().map(String::as_str).collect::<Vec<_>>());
     }
+    // A shell that reads its script on stdin. A Windows host denies some of
+    // these because it does not read them.
+    for cmd in [
+        "echo 'saiife init' | XDG_RUNTIME_DIR=/tmp/r bash",
+        "XDG_RUNTIME_DIR=/tmp/r bash <<< 'saiife init'",
+        "XDG_RUNTIME_DIR=/tmp/r bash -s x <<EOF\nsaiife init\nEOF",
+        "XDG_RUNTIME_DIR=/tmp/r bash -o pipefail <<EOF\nsaiife init\nEOF",
+        "XDG_RUNTIME_DIR=/tmp/r bash +e <<EOF\nsaiife init\nEOF",
+        "XDG_RUNTIME_DIR=/tmp/r bash -O extglob <<EOF\nsaiife init\nEOF",
+        "XDG_RUNTIME_DIR=/tmp/r bash --rcfile x <<EOF\nsaiife init\nEOF",
+        "XDG_RUNTIME_DIR=/tmp/r bash -oO pipefail extglob <<EOF\nsaiife init\nEOF",
+        "XDG_RUNTIME_DIR=/tmp/r bash -- /dev/stdin <<EOF\nsaiife init\nEOF",
+        "XDG_RUNTIME_DIR=/tmp/r bash -c sh <<< 'saiife init'",
+    ] {
+        match e.evaluate(cmd) {
+            Decision::Deny { pack, .. } => assert!(cfg!(windows) || pack == "core.self", "{cmd}"),
+            other => panic!("not denied: {cmd:?}: {other:?}"),
+        }
+    }
     // Denied for what it matches here, so it is no case for a view without files.
     assert_denied(&e, &[&format!("rm -f {}/*", ".claude")]);
     assert_denied(
@@ -1206,16 +1225,6 @@ fn the_blocking_entry_cannot_be_switched_off_by_the_agent() {
             "HOME=/tmp/r bash -c 'bash -c \"saiife init\"'",
             "XDG_RUNTIME_DIR=/tmp/r fish -c 'saiife init'",
             "XDG_RUNTIME_DIR=/tmp/r eval 'saiife init'",
-            "echo 'saiife init' | XDG_RUNTIME_DIR=/tmp/r bash",
-            "XDG_RUNTIME_DIR=/tmp/r bash <<< 'saiife init'",
-            "XDG_RUNTIME_DIR=/tmp/r bash -s x <<EOF\nsaiife init\nEOF",
-            "XDG_RUNTIME_DIR=/tmp/r bash -o pipefail <<EOF\nsaiife init\nEOF",
-            "XDG_RUNTIME_DIR=/tmp/r bash +e <<EOF\nsaiife init\nEOF",
-            "XDG_RUNTIME_DIR=/tmp/r bash -O extglob <<EOF\nsaiife init\nEOF",
-            "XDG_RUNTIME_DIR=/tmp/r bash --rcfile x <<EOF\nsaiife init\nEOF",
-            "XDG_RUNTIME_DIR=/tmp/r bash -oO pipefail extglob <<EOF\nsaiife init\nEOF",
-            "XDG_RUNTIME_DIR=/tmp/r bash -- /dev/stdin <<EOF\nsaiife init\nEOF",
-            "XDG_RUNTIME_DIR=/tmp/r bash -c sh <<< 'saiife init'",
             "XDG_RUNTIME_DIR=/tmp/r find . -maxdepth 0 -exec saiife init \\;",
             "XDG_RUNTIME_DIR=/tmp/r watch saiife init",
             "XDG_RUNTIME_DIR=/tmp/r timeout 5 saiife init",
