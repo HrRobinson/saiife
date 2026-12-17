@@ -329,6 +329,8 @@ pub(crate) fn off_refusal(r: &Refusal, what: &str) -> (&'static str, String) {
 /// never a failed lockdown: the grants are gone from memory all the same.
 /// File I/O: call it off the runtime thread.
 pub(crate) fn drop_grants(ctx: &Ctx) -> Option<String> {
+    // Which call used which approval goes with them.
+    ctx.hook_calls.clear();
     let e = ctx.grants.clear().err()?;
     let m = format!(
         "lockdown is on and the command grants are dropped, but the empty set could not be saved ({e})"

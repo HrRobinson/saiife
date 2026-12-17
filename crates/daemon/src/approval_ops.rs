@@ -20,6 +20,7 @@ use crate::approvals::{
     Request as ApprovalRequest, SendDisplay, State, Store, StoreError,
 };
 use crate::approvers::{may_decide, Refusal};
+use crate::hook_calls::{CallId, Role, Used};
 use crate::ops::{Conn, Ctx, VERSION};
 use crate::reauth::{parse_auth_hex, Reauth, ReauthResult, Subject};
 use crate::touch::{unix_now, IssueKey};
@@ -36,7 +37,7 @@ use saiife_ipc::peer::PeerCred;
 use saiife_touch::{Assertion, TouchClass, TouchError, TouchEvidence, LOCAL_RP_ID};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
 /// The rule of a request still `approved` at start: the daemon stopped
@@ -560,6 +561,25 @@ async fn show(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value {
                 }
             }
             m.insert("item".into(), it);
+            // A base hook run asks whether its call's blocking run is live.
+            // A show has no call fields: the slot is the shown request's.
+            match hook_call(ctx, &req, &r.agent) {
+                Ok(None) => {}
+                Ok(Some(call)) => {
+                    let live = is_requester(&r, peer)
+                        && slot_of(&r).is_some_and(|slot| {
+                            let k = CallId {
+                                uid: peer.uid,
+                                sid: peer.sid.clone(),
+                                slot,
+                                call,
+                            };
+                            ctx.hook_calls.is_blocking(&k, Instant::now())
+                        });
+                    m.insert("call_blocking".into(), live.into());
+                }
+                Err(v) => return v,
+            }
             ok(id, m)
         }
     }
@@ -1468,6 +1488,34 @@ impl CallFields {
     }
 }
 
+/// `call` of `req`: which tool call of Claude Code this hook run is for, as
+/// 64 lowercase hex. `None` outside personal mode and for any other agent:
+/// the argument is ignored there. The agent's name is only the caller's
+/// claim, so this keeps a mistake out, not a hostile program.
+fn hook_call(ctx: &Ctx, req: &Request, agent: &str) -> Result<Option<[u8; 32]>, Value> {
+    if ctx.mode != crate::ops::Mode::Personal || agent != "claude" {
+        return Ok(None);
+    }
+    let Some(v) = req.args.get("call").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    v.as_str()
+        .and_then(|s| crate::grants::unhex(s).filter(|k| crate::grants::hex(k) == s))
+        .map(Some)
+        .ok_or_else(|| {
+            err(
+                req.id,
+                ErrorCode::BadRequest,
+                "call is 64 lowercase hex digits",
+            )
+        })
+}
+
+/// Whether `req` sets the flag `name`.
+fn flag(req: &Request, name: &str) -> bool {
+    req.args.get(name).and_then(Value::as_bool) == Some(true)
+}
+
 /// `rec` of `req`: `agent`, `project`, `tool` and `input` are strings.
 fn call_fields(req: &Request) -> Result<CallFields, Value> {
     let bad = |m: &str| err(req.id, ErrorCode::BadRequest, m);
@@ -1596,6 +1644,13 @@ fn locked_down_any(ctx: &Ctx, id: u64) -> Option<Value> {
 /// `{granted: true, approval}` once; `{granted: false}` when there is
 /// none (or it lapsed). A failure to save the use is an error: the call
 /// is not allowed. The second value is the approval granted, if any.
+///
+/// A grant is for one tool call. Claude Code may run two saiife hooks for it
+/// (`crate::hook_calls`): with `call` the other run of the same call gets the
+/// same answer, once. `blocking: true` says this is the blocking entry's run,
+/// and `live: true` (from that run only) that it is certain Claude Code blocks
+/// the call when it fails; the answer's `call_blocking` says whether such a
+/// run is known for this call.
 async fn grant_consume(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> (Value, Option<u64>) {
     let id = req.id;
     let f = match call_fields(&req) {
@@ -1621,11 +1676,55 @@ async fn grant_consume(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> (Value,
     }
     // The grant's slot: this call in this folder and session.
     let key = crate::grants::slot_key(&f.key(peer), &f.project, f.session.as_deref());
+    let call = match hook_call(ctx, &req, &f.agent) {
+        Ok(c) => c.map(|call| CallId {
+            uid: peer.uid,
+            sid: peer.sid.clone(),
+            slot: key,
+            call,
+        }),
+        Err(v) => return (v, None),
+    };
+    let role = match flag(&req, "blocking") {
+        true => Role::Blocking,
+        false => Role::Base,
+    };
+    let mut m = Map::new();
+    // Held until the use is remembered: the call's other run waits here.
+    let mut turn = None;
+    let mut epoch = 0;
+    if let Some(k) = &call {
+        turn = Some(ctx.hook_calls.turn().await);
+        epoch = ctx.hook_calls.epoch();
+        let at = Instant::now();
+        if role == Role::Blocking && flag(&req, "live") {
+            ctx.hook_calls.note_blocking(k, at);
+        }
+        m.insert(
+            "call_blocking".into(),
+            ctx.hook_calls.is_blocking(k, at).into(),
+        );
+        let same = match ctx.hook_calls.take_used(k, role, at) {
+            Used::No => None,
+            Used::Same(approval) => Some(Some(approval)),
+            Used::Spent => Some(None),
+        };
+        if let Some(same) = same {
+            // Lockdown may have come on since the check above.
+            if let Some(v) = locked_down_any(ctx, id) {
+                return (v, None);
+            }
+            m.insert("granted".into(), same.is_some().into());
+            if let Some(a) = same {
+                m.insert("approval".into(), a.into());
+            }
+            return (ok(id, m), same);
+        }
+    }
     let c = Arc::clone(ctx);
     let used = tokio::task::spawn_blocking(move || c.grants.consume(&key, now()))
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
-    let mut m = Map::new();
     // Lockdown came on during the use: the grant is spent, the call is
     // still refused.
     if let (Ok(Some(_)), Some(v)) = (&used, locked_down_any(ctx, id)) {
@@ -1646,6 +1745,10 @@ async fn grant_consume(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> (Value,
                 );
                 return (v, None);
             }
+            if let Some(k) = &call {
+                ctx.hook_calls
+                    .note_used(k, role, approval, epoch, Instant::now());
+            }
             m.insert("granted".into(), true.into());
             m.insert("approval".into(), approval.into());
             Some(approval)
@@ -1663,6 +1766,7 @@ async fn grant_consume(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> (Value,
             return (v, None);
         }
     };
+    drop(turn);
     (ok(id, m), granted)
 }
 
@@ -1732,6 +1836,8 @@ async fn refuse_create(
 /// `approval.create {rec}`: a command request for a call a `[guard] ask`
 /// rule denied (`pack` and `rule_id` in `rec` name it), keyed for the
 /// caller's uid. `{request}`; the request counts toward the per-uid cap.
+/// With `call` ([`grant_consume`]) both hook runs of one tool call get one
+/// request, whatever became of it since the first asked.
 async fn command_create(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value {
     let id = req.id;
     let f = match call_fields(&req) {
@@ -1822,6 +1928,25 @@ async fn command_create(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value 
     if ctx.approvals.is_err() {
         return unavailable(id, ctx);
     }
+    let call = match hook_call(ctx, &req, &f.agent) {
+        Ok(c) => c.map(|call| CallId {
+            uid: peer.uid,
+            sid: peer.sid.clone(),
+            slot: crate::grants::slot_key(&f.key(peer), &f.project, f.session.as_deref()),
+            call,
+        }),
+        Err(v) => return v,
+    };
+    // Held until the request is linked: the call's other run waits here.
+    let mut turn = None;
+    if let Some(k) = &call {
+        turn = Some(ctx.hook_calls.turn().await);
+        if let Some(rid) = ctx.hook_calls.linked(k, Instant::now()) {
+            let mut m = Map::new();
+            m.insert("request".into(), rid.into());
+            return ok(id, m);
+        }
+    }
     let touch_class = personal_command_class(ctx, peer).await.map(str::to_string);
     let new = NewRequest {
         uid: peer.uid,
@@ -1844,7 +1969,12 @@ async fn command_create(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value 
         host: Some(crate::signals::hostname()),
         send: SendDisplay::default(),
     };
-    match store_new(ctx, new, None, sys.approval.timeout).await {
+    let made = store_new(ctx, new, None, sys.approval.timeout).await;
+    if let (Some(k), Ok(rid)) = (&call, &made) {
+        ctx.hook_calls.link(k, *rid, Instant::now());
+    }
+    drop(turn);
+    match made {
         Ok(rid) => {
             let mut m = Map::new();
             m.insert("request".into(), rid.into());
@@ -4864,5 +4994,312 @@ pub(crate) mod touch_tests {
         let other_cwd = create_at(&w, "/w", Some("s1")).await;
         assert_ne!(other_cwd, rid);
         assert_eq!(create_at(&w, "/w/sub", Some("s1")).await, rid);
+    }
+
+    // ------------------------------------------- two hook runs of one call
+
+    /// A `call` argument.
+    fn x(n: u8) -> String {
+        crate::grants::hex(&[n; 32])
+    }
+
+    /// [`command_args_at`] `/w/sub`, session `s1`, for `call`; `blocking`:
+    /// from the blocking entry's run, which says it is live.
+    fn hook_args(call: &str, blocking: bool) -> Value {
+        let mut v = command_args_at("/w/sub", Some("s1"));
+        v["call"] = call.into();
+        if blocking {
+            v["blocking"] = true.into();
+            v["live"] = true.into();
+        }
+        v
+    }
+
+    async fn hook_consume(w: &World, call: &str, blocking: bool) -> Value {
+        let v = op(&w.ctx, OWN, OP_GRANT_CONSUME, hook_args(call, blocking)).await;
+        assert_eq!(v["ok"], true, "{v}");
+        v
+    }
+
+    async fn hook_create(w: &World, call: &str, blocking: bool) -> u64 {
+        let v = op(&w.ctx, OWN, OP_APPROVAL_CREATE, hook_args(call, blocking)).await;
+        assert_eq!(v["ok"], true, "{v}");
+        v["request"].as_u64().unwrap()
+    }
+
+    async fn call_blocking(w: &World, uid: u32, rid: u64, call: &str) -> Value {
+        let v = op(
+            &w.ctx,
+            uid,
+            OP_APPROVAL_SHOW,
+            json!({"request": rid, "call": call}),
+        )
+        .await;
+        v["call_blocking"].clone()
+    }
+
+    /// Asks for the command again and approves it: a new grant in the slot.
+    async fn approve_again(w: &World) -> u64 {
+        let rid = create_at(w, "/w/sub", Some("s1")).await;
+        let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(w.ctx.grants.len(), 1);
+        rid
+    }
+
+    fn hook_world() -> World {
+        world_in(crate::ops::Mode::Personal, OWN, ASK_FORCE_PUSH, false)
+    }
+
+    #[tokio::test]
+    async fn the_same_call_gets_the_same_answer() {
+        for base_first in [true, false] {
+            let w = hook_world();
+            let rid = approve_again(&w).await;
+            for blocking in [!base_first, base_first] {
+                let v = hook_consume(&w, &x(1), blocking).await;
+                assert_eq!(v["granted"], true, "{v}");
+                assert_eq!(v["approval"], rid, "{v}");
+            }
+            assert_eq!(approval_records(&w, rid, "grant_used").len(), 1);
+            for blocking in [true, false] {
+                let v = hook_consume(&w, &x(1), blocking).await;
+                assert_eq!(v["granted"], false, "{v}");
+                assert!(v.get("approval").is_none(), "{v}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_third_run_never_uses_a_newer_grant() {
+        let w = hook_world();
+        approve_again(&w).await;
+        for blocking in [false, true] {
+            assert_eq!(hook_consume(&w, &x(1), blocking).await["granted"], true);
+        }
+        let newer = approve_again(&w).await;
+        for blocking in [false, true] {
+            assert_eq!(hook_consume(&w, &x(1), blocking).await["granted"], false);
+        }
+        assert_eq!(w.ctx.grants.len(), 1);
+        let v = hook_consume(&w, &x(2), false).await;
+        assert_eq!(v["approval"], newer, "{v}");
+    }
+
+    #[tokio::test]
+    async fn another_call_gets_nothing() {
+        let w = hook_world();
+        approve_again(&w).await;
+        assert_eq!(hook_consume(&w, &x(1), false).await["granted"], true);
+        assert_eq!(hook_consume(&w, &x(2), true).await["granted"], false);
+        let v = consume_at(&w, "/w/sub", Some("s1")).await;
+        assert_eq!(v["granted"], false, "{v}");
+        // The other run still has its answer.
+        assert_eq!(hook_consume(&w, &x(1), true).await["granted"], true);
+    }
+
+    #[tokio::test]
+    async fn the_answer_is_bound() {
+        let w = hook_world();
+        approve_again(&w).await;
+        assert_eq!(hook_consume(&w, &x(1), false).await["granted"], true);
+        let set = |path: &str, to: &str| {
+            let mut v = hook_args(&x(1), true);
+            *v.pointer_mut(path).unwrap() = to.into();
+            v
+        };
+        let mut other_command = command_args_for("git push --force origin dev");
+        other_command["rec"]["session"] = "s1".into();
+        for k in ["call", "blocking", "live"] {
+            other_command[k] = hook_args(&x(1), true)[k].clone();
+        }
+        for args in [
+            set("/rec/project", "/w"),
+            set("/rec/session", "s2"),
+            set("/rec/tool", "Shell"),
+            set("/rec/agent", "codex"),
+            set("/project", "/"),
+            other_command,
+        ] {
+            let v = op(&w.ctx, OWN, OP_GRANT_CONSUME, args.clone()).await;
+            assert_eq!(v["granted"], false, "{args}: {v}");
+        }
+        let v = op(&w.ctx, 4242, OP_GRANT_CONSUME, hook_args(&x(1), true)).await;
+        assert_ne!(v["granted"], true, "{v}");
+        assert_eq!(hook_consume(&w, &x(1), true).await["granted"], true);
+    }
+
+    #[tokio::test]
+    async fn concurrent_twins_both_get_it() {
+        let w = hook_world();
+        for n in 0..100 {
+            let rid = approve_again(&w).await;
+            let call = x(n);
+            let (a, b) = tokio::join!(
+                hook_consume(&w, &call, false),
+                hook_consume(&w, &call, true)
+            );
+            assert_eq!((&a["granted"], &b["granted"]), (&json!(true), &json!(true)));
+            assert_eq!(approval_records(&w, rid, "grant_used").len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_use_is_not_remembered() {
+        let w = hook_world();
+        approve_again(&w).await;
+        w.ctx.writer.stop(None).await.unwrap();
+        let v = op(&w.ctx, OWN, OP_GRANT_CONSUME, hook_args(&x(1), false)).await;
+        assert_eq!(v["error"], "unrecorded", "{v}");
+        for blocking in [true, false] {
+            assert_eq!(hook_consume(&w, &x(1), blocking).await["granted"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_call_never_opens_two_requests() {
+        for action in ["approve", "reject"] {
+            let w = hook_world();
+            assert_eq!(hook_consume(&w, &x(1), true).await["granted"], false);
+            let rid = hook_create(&w, &x(1), false).await;
+            let v = decide_with(&w.ctx, OWN, rid, action, None).await;
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(hook_create(&w, &x(1), true).await, rid, "{action}");
+            assert_ne!(hook_create(&w, &x(2), true).await, rid, "{action}");
+        }
+        // Both at once.
+        let w = hook_world();
+        let call = x(3);
+        let (a, b) = tokio::join!(hook_create(&w, &call, false), hook_create(&w, &call, true));
+        assert_eq!(a, b);
+    }
+
+    #[tokio::test]
+    async fn lockdown_forgets() {
+        for scope in ["all", "connectors"] {
+            let w = hook_world();
+            approve_again(&w).await;
+            assert_eq!(hook_consume(&w, &x(1), false).await["granted"], true);
+            let lock = |on: bool| {
+                op(
+                    &w.ctx,
+                    OWN,
+                    saiife_ipc::msg::OP_LOCKDOWN_SET,
+                    json!({"on": on, "scope": scope, "reason": "test"}),
+                )
+            };
+            let v = lock(true).await;
+            assert_eq!(v["ok"], true, "{v}");
+            let v = op(&w.ctx, OWN, OP_GRANT_CONSUME, hook_args(&x(1), true)).await;
+            assert_eq!(v["error"], "lockdown", "{v}");
+            w.ctx.lockdown.set(None).unwrap();
+            let v = hook_consume(&w, &x(1), true).await;
+            assert_eq!(v["granted"], false, "{scope}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_is_per_call() {
+        let w = hook_world();
+        let rid = hook_create(&w, &x(1), false).await;
+        assert_eq!(call_blocking(&w, OWN, rid, &x(1)).await, false);
+        // The blocking entry's run, but not certain that it blocks.
+        let mut v = hook_args(&x(1), true);
+        v["live"] = false.into();
+        let v = op(&w.ctx, OWN, OP_GRANT_CONSUME, v).await;
+        assert_eq!(v["call_blocking"], false, "{v}");
+        // A base run cannot announce one.
+        let mut v = hook_args(&x(1), true);
+        v["blocking"] = false.into();
+        let v = op(&w.ctx, OWN, OP_GRANT_CONSUME, v).await;
+        assert_eq!(v["call_blocking"], false, "{v}");
+        let v = hook_consume(&w, &x(1), true).await;
+        assert_eq!(v["call_blocking"], true, "{v}");
+        assert_eq!(hook_consume(&w, &x(1), false).await["call_blocking"], true);
+        assert_eq!(call_blocking(&w, OWN, rid, &x(1)).await, true);
+        assert_eq!(call_blocking(&w, OWN, rid, &x(2)).await, false);
+        assert_ne!(call_blocking(&w, 4242, rid, &x(1)).await, true);
+        // Without `call` there is no such answer.
+        let v = op(&w.ctx, OWN, OP_APPROVAL_SHOW, json!({"request": rid})).await;
+        assert!(v.get("call_blocking").is_none(), "{v}");
+        let v = consume_at(&w, "/w/sub", Some("s1")).await;
+        assert!(v.get("call_blocking").is_none(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn call_is_64_lowercase_hex() {
+        let w = hook_world();
+        let rid = hook_create(&w, &x(1), false).await;
+        for bad in [
+            json!(""),
+            json!("ab"),
+            json!(1),
+            json!("AB".repeat(32)),
+            json!("+1".repeat(32)),
+        ] {
+            let mut args = hook_args(&x(1), true);
+            args["call"] = bad.clone();
+            for o in [OP_GRANT_CONSUME, OP_APPROVAL_CREATE] {
+                let v = op(&w.ctx, OWN, o, args.clone()).await;
+                assert_eq!(v["error"], "bad_request", "{o} {bad}: {v}");
+            }
+            let v = op(
+                &w.ctx,
+                OWN,
+                OP_APPROVAL_SHOW,
+                json!({"request": rid, "call": bad}),
+            )
+            .await;
+            assert_eq!(v["error"], "bad_request", "{v}");
+        }
+    }
+
+    /// The two hook runs are Claude Code's: another agent's `call` changes
+    /// nothing, not even a malformed one.
+    #[tokio::test]
+    async fn only_claude_links_its_hook_runs() {
+        for agent in ["codex", "gemini", "Claude", ""] {
+            let w = hook_world();
+            let args = |call: &str| {
+                let mut v = hook_args(call, true);
+                v["rec"]["agent"] = agent.into();
+                v
+            };
+            let v = op(&w.ctx, OWN, OP_APPROVAL_CREATE, args(&x(1))).await;
+            let rid = v["request"].as_u64().unwrap();
+            let v = op(&w.ctx, OWN, OP_GRANT_CONSUME, args("no hex")).await;
+            assert_eq!(v["granted"], false, "{agent}: {v}");
+            assert!(v.get("call_blocking").is_none(), "{agent}: {v}");
+            assert!(call_blocking(&w, OWN, rid, &x(1)).await.is_null());
+            let v = decide_with(&w.ctx, OWN, rid, "approve", None).await;
+            assert_eq!(v["ok"], true, "{v}");
+            let v = op(&w.ctx, OWN, OP_GRANT_CONSUME, args(&x(1))).await;
+            assert_eq!(v["granted"], true, "{agent}: {v}");
+            let mut base = args(&x(1));
+            base["blocking"] = false.into();
+            let v = op(&w.ctx, OWN, OP_GRANT_CONSUME, base).await;
+            assert_eq!(v["granted"], false, "{agent}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_mode_ignores_call() {
+        let policy = format!("{ASK_FORCE_PUSH}[approval]\napprovers = [\"ann\"]\n");
+        let w = world_in(crate::ops::Mode::Locked, 0, &policy, false);
+        let mut bad = hook_args(&x(1), true);
+        bad["call"] = "no hex".into();
+        for args in [
+            command_args_at("/w/sub", Some("s1")),
+            hook_args(&x(1), true),
+            bad,
+        ] {
+            let v = op(&w.ctx, OWN, OP_GRANT_CONSUME, args.clone()).await;
+            assert_eq!(v, json!({"id": 7, "ok": true, "granted": false}), "{args}");
+            let v = op(&w.ctx, OWN, OP_APPROVAL_CREATE, args).await;
+            let rid = v["request"].as_u64().unwrap();
+            assert_eq!(v, json!({"id": 7, "ok": true, "request": rid}));
+            assert!(call_blocking(&w, OWN, rid, &x(1)).await.is_null());
+        }
+        assert!(!w.ctx.hook_calls.any());
     }
 }

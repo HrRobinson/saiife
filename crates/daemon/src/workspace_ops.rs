@@ -859,7 +859,36 @@ pub(crate) async fn begin_pair_touch(ctx: &Arc<Ctx>, conn: &Conn, req: &Request)
     ok(id, m)
 }
 
-/// `workspace.devices {}` -> `{devices: [Device without public_key]}`.
+/// Whether `uid` has a phone now that can approve a command: an attested app
+/// key in the touch store that belongs to a device still paired. Both are
+/// needed: a key can be removed while the device stays, and a revoke can fail
+/// to take the key out of the store. An unreadable touch store, or a lookup
+/// that fails, is no.
+async fn can_approve_commands(ctx: &Arc<Ctx>, uid: u32) -> bool {
+    let c = Arc::clone(ctx);
+    tokio::task::spawn_blocking(move || {
+        if c.touch.is_unreadable() {
+            return false;
+        }
+        let devices = c.workspace.devices();
+        c.touch
+            .credentials_of(uid)
+            .iter()
+            .filter(|k| crate::touch_ops::is_attested_app_key(k))
+            .map(|k| saiife_wire::b64::enc(&k.id))
+            .any(|id| {
+                devices.iter().any(|d| {
+                    d.state == saiife_wire::device::DeviceState::Active
+                        && d.touch_credentials.contains(&id)
+                })
+            })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// `workspace.devices {}` -> `{devices: [Device without public_key]}`; in
+/// personal mode also [`can_approve_commands`] of the caller.
 async fn devices(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     if let Err(e) = caller(ctx, conn, req.id, "devices").await {
         return e;
@@ -878,6 +907,12 @@ async fn devices(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         .collect();
     let mut m = Map::new();
     m.insert("devices".into(), list.into());
+    if ctx.mode == crate::ops::Mode::Personal {
+        m.insert(
+            "can_approve_commands".into(),
+            can_approve_commands(ctx, conn.peer.uid).await.into(),
+        );
+    }
     ok(req.id, m)
 }
 
@@ -3502,5 +3537,106 @@ mod tests {
         let v = enrol_op(&f, &saiife_touch::soft::SoftAuthenticator::new_es256()).await;
         assert_eq!(v["ok"], false, "{v}");
         assert_eq!(v["error"], "forbidden", "{v}");
+    }
+
+    // -------------------------------------------- a phone for commands
+
+    /// Puts `f`'s device list and touch store in place: one paired device
+    /// per credential, as a pairing leaves them.
+    fn with_phones(creds: &[Credential]) -> Fx {
+        let mut f = pfx();
+        let dir = f.dir.path().join("state").join("devices-for-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut list = saiife_wire::device::DeviceList::default();
+        for (n, c) in creds.iter().enumerate() {
+            f.ctx.touch.add(c.clone()).unwrap();
+            let d = TestDevice::generate();
+            list.devices.push(
+                serde_json::from_value(json!({
+                    "id": d.device_id(), "label": format!("phone {n}"), "owner_user": "alice",
+                    "public_key": b64::enc(&d.public_raw()), "state": "active", "added_at": 1,
+                    "touch_credentials": [b64::enc(&c.id)],
+                }))
+                .unwrap(),
+            );
+        }
+        let path = dir.join("devices.json");
+        std::fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (w, why) = crate::workspace::Workspace::open(dir);
+        assert!(why.is_none(), "{why:?}");
+        Arc::get_mut(&mut f.ctx).unwrap().workspace = Arc::new(w);
+        assert_eq!(f.ctx.workspace.devices().len(), creds.len());
+        f
+    }
+
+    fn phone_key(uid: u32, security: saiife_touch::KeySecurity) -> Credential {
+        let s = saiife_touch::soft::SoftAuthenticator::new_es256();
+        let mut c = s.credential(saiife_touch::APP_RP_ID, uid, "phone");
+        c.app_attest = Some(saiife_touch::AppKeyAttestation {
+            security,
+            user_auth: true,
+        });
+        c
+    }
+
+    async fn can_approve(f: &Fx) -> Value {
+        let v = call(f, ALICE, OP_WORKSPACE_DEVICES, json!({})).await;
+        assert_eq!(v["ok"], true, "{v}");
+        v["can_approve_commands"].clone()
+    }
+
+    #[tokio::test]
+    async fn can_approve_commands_is_live() {
+        use saiife_touch::KeySecurity::{Software, Tee};
+        assert_eq!(can_approve(&pfx()).await, false);
+        let key = phone_key(ALICE, Tee);
+        let f = with_phones(std::slice::from_ref(&key));
+        assert_eq!(can_approve(&f).await, true);
+        // The key goes while the device stays.
+        f.ctx.touch.remove(&key.id).unwrap().unwrap();
+        assert_eq!(
+            f.ctx.workspace.devices()[0].state,
+            saiife_wire::device::DeviceState::Active
+        );
+        assert_eq!(can_approve(&f).await, false);
+        // The device is revoked while its key stays in the store.
+        let f = with_phones(&[key]);
+        f.ctx
+            .workspace
+            .revoke(&f.ctx.workspace.devices()[0].id)
+            .unwrap();
+        assert_eq!(f.ctx.touch.credentials_of(ALICE).len(), 1);
+        assert_eq!(can_approve(&f).await, false);
+        // Not a phone's attested key, or another user's.
+        let soft = saiife_touch::soft::SoftAuthenticator::new_es256();
+        for c in [
+            phone_key(ALICE, Software),
+            phone_key(ALICE + 1, Tee),
+            soft.credential("workspace.example", ALICE, "browser"),
+        ] {
+            let f = with_phones(&[c]);
+            assert_eq!(can_approve(&f).await, false);
+        }
+    }
+
+    #[tokio::test]
+    async fn can_approve_commands_is_personal_only() {
+        let f = fx("deny", ReauthResult::Authorized);
+        let v = call(&f, ADMIN, OP_WORKSPACE_DEVICES, json!({})).await;
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(v.get("can_approve_commands").is_none(), "{v}");
+        // An unreadable touch store is no.
+        let f = pfx_with(|state| {
+            let dir = state.join("state").join("touch");
+            std::fs::create_dir_all(&dir).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(dir.join("credentials.json"), "{").unwrap();
+        });
+        assert!(f.ctx.touch.is_unreadable());
+        assert_eq!(can_approve(&f).await, false);
     }
 }
