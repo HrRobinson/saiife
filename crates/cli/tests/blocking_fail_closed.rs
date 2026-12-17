@@ -486,35 +486,63 @@ fn a_broken_nested_config_keeps_the_packs_above_it() {
     }
 }
 
-/// The worst tree the path length allows: a broken config of the largest size
-/// on every level. They must not use up the hook's time: reading stops at some
-/// point, with every built-in pack on.
+/// The worst trees the path length allows: a broken config on every level, of
+/// the largest size or of none. They must not use up the hook's time: reading
+/// stops at some point, with every built-in pack on.
 #[cfg(unix)]
 #[test]
 fn broken_configs_on_every_level_keep_the_packs_above_them() {
-    let e = Env::new(&[]);
-    e.write(CONFIG, "packs = [\"db.postgres\"]\n");
-    let keys: String = (0..7000).map(|i| format!("k{i}=1\n")).collect();
-    let text = format!("{keys}oops oops\n");
-    assert!(text.len() < 65536);
-    let full = e.root().join("full.toml");
-    std::fs::write(&full, text).unwrap();
-    let mut cwd = e.root().to_path_buf();
-    while cwd.as_os_str().len() < 4000 {
-        cwd.push("d");
-        if std::fs::create_dir_all(cwd.join(".saiife")).is_err() {
-            break;
+    use std::os::unix::fs::symlink;
+    for what in [
+        "full files",
+        "folders",
+        "dead links",
+        "links to a device",
+        "folder links",
+    ] {
+        let e = Env::new(&[]);
+        e.write(CONFIG, "packs = [\"db.postgres\"]\n");
+        let keys: String = (0..7000).map(|i| format!("k{i}=1\n")).collect();
+        let text = format!("{keys}oops oops\n");
+        assert!(text.len() < 65536);
+        let full = e.root().join("full.toml");
+        std::fs::write(&full, text).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("config.toml"), "packs = []\n").unwrap();
+        let mut cwd = e.root().to_path_buf();
+        while cwd.as_os_str().len() < 4000 {
+            cwd.push("d");
+            let file = cwd.join(CONFIG);
+            if what == "folder links" {
+                std::fs::create_dir(&cwd).unwrap();
+                symlink(outside.path(), cwd.join(".saiife")).unwrap();
+                continue;
+            }
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            match what {
+                "full files" => std::fs::hard_link(&full, &file).unwrap(),
+                "folders" => std::fs::create_dir(&file).unwrap(),
+                "dead links" => symlink("nowhere", &file).unwrap(),
+                _ => symlink("/dev/null", &file).unwrap(),
+            }
         }
-        std::fs::hard_link(&full, cwd.join(CONFIG)).unwrap();
+        let cwd = cwd.display().to_string();
+        let started = std::time::Instant::now();
+        let o = feed(hook(&e, &[], None), &within(&cwd, &bash(DROP_DB)));
+        assert_eq!(code(&o), 2, "{what}: {}", stderr(&o));
+        assert!(stderr(&o).contains("BLOCKED by db.postgres"), "{what}");
+        assert!(
+            stderr(&o).contains("every built-in pack is on"),
+            "{what}: {}",
+            stderr(&o)
+        );
+        let o = feed(hook(&e, &ENTRY, None), &within(&cwd, &bash("echo hi")));
+        assert_eq!(code(&o), 2, "{what}: {}", stderr(&o));
+        assert_eq!(last_record(&e).0, "error_denied", "{what}");
+        // Two runs; a debug build on a busy machine takes a few seconds.
+        let took = started.elapsed();
+        assert!(took.as_secs() < 30, "{what}: {took:?}");
     }
-    let cwd = cwd.display().to_string();
-    let o = feed(hook(&e, &[], None), &within(&cwd, &bash(DROP_DB)));
-    assert!(stderr(&o).contains("every built-in pack is on"));
-    assert_eq!(code(&o), 2, "{}", stderr(&o));
-    assert!(stderr(&o).contains("BLOCKED by db.postgres"));
-    let o = feed(hook(&e, &ENTRY, None), &within(&cwd, &bash("echo hi")));
-    assert_eq!(code(&o), 2, "{}", stderr(&o));
-    assert_eq!(last_record(&e).0, "error_denied");
 }
 
 /// A folder name or a path the system cannot hold has no config: no problem,

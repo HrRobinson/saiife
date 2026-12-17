@@ -82,8 +82,8 @@ pub fn project_packs_known(
     let mut cfg = None;
     // Every level up to the first usable config is read, however many broken
     // ones there are: ending early would switch the project's packs off. Only
-    // too many bytes of broken ones end it, so that they cannot use up the
-    // hook's time; which packs are on is then unknown, so all of them are.
+    // too many of them end it (`MAX_BROKEN_BYTES`), so that they cannot use up
+    // the hook's time; which packs are on is then unknown, so all of them are.
     let mut bytes = 0;
     let mut gave_up = false;
     for dir in start.ancestors().filter(|d| config::has_config(d)) {
@@ -99,8 +99,13 @@ pub fn project_packs_known(
             Err(e) if unusable.len() < MAX_NAMED => unusable.push(e.to_string()),
             Err(_) => more += 1,
         }
-        let size = std::fs::metadata(dir.join(CONFIG_REL)).map_or(0, |m| m.len());
-        bytes += size.min(config::MAX_CONFIG_BYTES);
+        let file = dir.join(CONFIG_REL);
+        bytes += if file.is_symlink() || dir.join(".saiife").is_symlink() {
+            config::MAX_CONFIG_BYTES
+        } else {
+            let size = std::fs::metadata(&file).map_or(0, |m| m.len());
+            size.clamp(MIN_LEVEL_BYTES, config::MAX_CONFIG_BYTES)
+        };
         if bytes > MAX_BROKEN_BYTES {
             gave_up = true;
             break;
@@ -158,8 +163,12 @@ pub fn project_packs_known(
     out
 }
 
-/// The most bytes of unusable configs read for one call.
+/// The most bytes of unusable configs looked at for one call, and what one
+/// counts for at least: a folder or a dead link has no size and still costs a
+/// look. A link counts as the largest file: finding out where it leads walks
+/// the whole path. So 8 of the largest files or links, or 128 small entries.
 const MAX_BROKEN_BYTES: u64 = 512 * 1024;
+const MIN_LEVEL_BYTES: u64 = 4096;
 
 /// The most unusable configs and unknown packs named one by one (all of them
 /// count), and the most of each pack name: the file is not trusted, and what
