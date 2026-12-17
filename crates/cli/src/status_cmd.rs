@@ -581,7 +581,7 @@ fn check_project_packs(
         .cloned()
         .collect();
     let ids: Vec<&str> = active.iter().map(|p| p.id.as_str()).collect();
-    outln!("{}", packs_line(root, project.root.as_deref(), &ids));
+    outln!("{}", packs_line(root, project.used.as_deref(), &ids));
     let vars = crate::paths::path_vars(Some(root), Some(root));
     out!("{}", inactive_lines(&active, &vars));
     for n in rules_notes(layout) {
@@ -656,7 +656,6 @@ fn check_nested_configs(root: &Path, problems: &mut Vec<Problem>, notes: &mut Ve
     for dir in scan.found {
         let abs = root.join(&dir);
         let rel = sanitize(&relative_text(&dir.display().to_string(), cfg!(windows)));
-        let has_config = abs.join(CONFIG_REL).is_file();
         match load_record(&abs) {
             Ok(Some(record)) => problems.extend(config_drift(
                 &abs,
@@ -666,7 +665,13 @@ fn check_nested_configs(root: &Path, problems: &mut Vec<Problem>, notes: &mut Ve
                 format!("run `saiife init` in {rel} to restore it"),
             )),
             // A stray `.saiife/` without a config or a record is harmless.
-            Ok(None) if !has_config => {}
+            Ok(None) if !config::has_config(&abs) => {}
+            Ok(None) if config::load(&abs).is_err() => problems.push(Problem {
+                what: format!(
+                    "{rel}/{CONFIG_REL} is not usable; hooks run in {rel} that fail closed block every call they judge, the others use the config above it."
+                ),
+                fix: "delete or repair it".into(),
+            }),
             Ok(None) => problems.push(Problem {
                 what: format!(
                     "{rel}/{CONFIG_REL} is a separate saiife config that was not set up with saiife init; hooks run in {rel} use it instead of this project's config."
@@ -701,7 +706,8 @@ fn relative_text(rel: &str, windows: bool) -> String {
 
 struct NestedScan {
     /// Directories below the root (relative to it) holding a `.saiife/`
-    /// directory (with or without a config file in it).
+    /// directory (with or without a config file in it), or an entry that the
+    /// hook takes for a config it cannot use.
     found: Vec<PathBuf>,
     /// The walk stopped at the entry limit.
     cut_short: bool,
@@ -717,8 +723,14 @@ fn nested_configs(root: &Path, limit: usize) -> NestedScan {
     let mut seen = 0usize;
     while let Some(rel) = queue.pop_front() {
         let dir = root.join(&rel);
-        // Followed like the hook's own lookup (a `.saiife` symlink counts).
-        if !rel.as_os_str().is_empty() && dir.join(".saiife").is_dir() {
+        // Followed like the hook's own lookup (a `.saiife` symlink counts,
+        // also one that leads nowhere). A folder nobody may look into holds
+        // no hook run either.
+        let there = std::fs::symlink_metadata(dir.join(".saiife")).is_ok();
+        if !rel.as_os_str().is_empty()
+            && there
+            && (dir.join(".saiife").is_dir() || config::has_config(&dir))
+        {
             found.push(rel.clone());
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {

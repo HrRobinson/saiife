@@ -32,28 +32,30 @@ pub struct ProjectConfig {
     pub locked: bool,
 }
 
-/// The nearest directory at or above `start` that contains
-/// `.saiife/config.toml` ([`has_config`]).
+/// The nearest directory at or above `start` whose `.saiife/config.toml` is
+/// a file. Anything else there ([`has_config`]) is passed over.
 pub fn find_project_root(start: &Path) -> Option<PathBuf> {
     start
         .ancestors()
-        .find(|d| has_config(d))
+        .find(|d| d.join(CONFIG_REL).is_file())
         .map(Path::to_path_buf)
 }
 
-/// Whether something is at `<dir>/.saiife/config.toml`, usable or not. Only
-/// a missing one is "no config": a folder there, a link that leads nowhere
-/// or a `.saiife` nobody may look into is a config that [`load`] refuses.
+/// Whether something is at `<dir>/.saiife/config.toml`, usable or not: a
+/// folder there, a link that leads nowhere or a `.saiife` nobody may look
+/// into is a config that [`load`] refuses. Only a missing one is none, and
+/// one whose path the system cannot hold.
 pub fn has_config(dir: &Path) -> bool {
-    let gone = |e: &std::io::Error| {
+    use std::io::ErrorKind as K;
+    let none = |e: &std::io::Error| {
         matches!(
             e.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            K::NotFound | K::NotADirectory | K::InvalidFilename | K::InvalidInput
         )
     };
     match std::fs::symlink_metadata(dir.join(CONFIG_REL)) {
         Ok(_) => true,
-        Err(e) if gone(&e) => {
+        Err(e) if none(&e) => {
             // `.saiife` itself as a link that leads nowhere.
             let parent = dir.join(".saiife");
             parent.is_symlink() && std::fs::metadata(&parent).is_err()

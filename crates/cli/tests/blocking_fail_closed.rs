@@ -387,6 +387,158 @@ fn a_project_config_that_is_no_file_blocks() {
     }
 }
 
+fn within(cwd: &str, payload: &[u8]) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(payload).unwrap();
+    v["cwd"] = json!(cwd);
+    v.to_string().into_bytes()
+}
+
+const DROP_DB: &str = "psql -c 'DROP DATABASE prod'";
+
+/// An unusable config in a subfolder does not switch off the packs of the
+/// project above it: anybody can make a folder.
+#[cfg(unix)]
+#[test]
+fn a_broken_nested_config_keeps_the_packs_above_it() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let mode = |p: &std::path::Path, m| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    for what in [
+        "directory",
+        "dead link",
+        "dead folder",
+        "link outside",
+        "shut folder",
+        "shut file",
+        "not TOML",
+        "many directories",
+    ] {
+        let e = Env::new(&[]);
+        e.write(CONFIG, "packs = [\"db.postgres\"]\n");
+        let sub = e.root().join("sub");
+        let (dir, file) = (sub.join(".saiife"), sub.join(CONFIG));
+        std::fs::create_dir(&sub).unwrap();
+        if what != "dead folder" {
+            std::fs::create_dir(&dir).unwrap();
+        }
+        let mut cwd = sub.clone();
+        match what {
+            "directory" => std::fs::create_dir(&file).unwrap(),
+            "dead link" => symlink("nowhere", &file).unwrap(),
+            "dead folder" => symlink("nowhere", &dir).unwrap(),
+            "link outside" => symlink("/etc/hostname", &file).unwrap(),
+            "shut folder" => mode(&dir, 0o000),
+            "shut file" => {
+                std::fs::write(&file, "packs = []\n").unwrap();
+                mode(&file, 0o000);
+            }
+            "not TOML" => std::fs::write(&file, "packs = [\n").unwrap(),
+            _ => {
+                for _ in 0..40 {
+                    std::fs::create_dir_all(cwd.join(CONFIG)).unwrap();
+                    cwd.push("d");
+                }
+                std::fs::create_dir_all(&cwd).unwrap();
+            }
+        }
+        if std::fs::read_dir(&dir).is_ok() && what == "shut folder"
+            || std::fs::read(&file).is_ok() && what == "shut file"
+        {
+            continue; // root reads it all the same
+        }
+        let cwd = cwd.display().to_string();
+        let run = |extra: &[&str], command: &str| {
+            let o = feed(hook(&e, extra, None), &within(&cwd, &bash(command)));
+            let (decision, reason) = last_record(&e);
+            (code(&o), stderr(&o), decision, reason)
+        };
+        let drop = run(&[], DROP_DB);
+        let echo = run(&[], "echo hi");
+        let blocked = run(&ENTRY, "echo hi");
+        if what == "shut folder" {
+            mode(&dir, 0o700);
+        }
+        assert_eq!((drop.0, drop.2.as_str()), (2, "deny"), "{what}: {}", drop.1);
+        assert!(
+            drop.1.contains("BLOCKED by db.postgres"),
+            "{what}: {}",
+            drop.1
+        );
+        assert_eq!((echo.0, echo.2.as_str()), (0, "error_allowed"), "{what}");
+        assert!(echo.1.contains("using the packs of"), "{what}: {}", echo.1);
+        assert_eq!(
+            (blocked.0, blocked.2.as_str()),
+            (2, "error_denied"),
+            "{what}: {}",
+            blocked.1
+        );
+        assert!(blocked.3.contains("sub/"), "{what}: {}", blocked.3);
+        assert!(blocked.3.len() < 2500, "{what}: {}", blocked.3.len());
+    }
+}
+
+/// A folder name or a path the system cannot hold has no config: no problem,
+/// and the project above still counts.
+#[test]
+fn a_cwd_too_long_for_the_system_keeps_the_project() {
+    let e = Env::new(&[]);
+    e.write(CONFIG, "packs = [\"db.postgres\"]\n");
+    let root = e.root().display().to_string();
+    for deep in [
+        format!("{root}/{}", "n".repeat(300)),
+        format!("{root}{}", "/d".repeat(1500)),
+        format!("{root}{}", "/deep".repeat(1500)),
+    ] {
+        for extra in [&ENTRY[..], &[]] {
+            let o = feed(hook(&e, extra, None), &within(&deep, &bash(DROP_DB)));
+            assert_eq!(code(&o), 2, "{}", stderr(&o));
+            let said = stderr(&o);
+            assert!(said.contains("BLOCKED by db.postgres"), "{said}");
+            let o = feed(hook(&e, extra, None), &within(&deep, &bash("echo hi")));
+            assert_eq!(code(&o), 0, "{}", stderr(&o));
+            assert_eq!(last_record(&e).0, "allow");
+        }
+    }
+}
+
+/// An agent cannot make such an entry either.
+#[test]
+fn an_agent_cannot_plant_a_project_config() {
+    let e = Env::new(&[]);
+    std::fs::create_dir(e.root().join("sub")).unwrap();
+    e.write("x", "");
+    for command in [
+        "mkdir -p sub/.saiife/config.toml",
+        "mkdir sub/.saiife",
+        "mkdir -p .saiife",
+        "cd sub && mkdir -p .saiife/config.toml",
+        "ln -s nowhere sub/.saiife/config.toml",
+        "ln -s nowhere sub/.saiife",
+        "ln -s ../x sub/.saiife",
+        "mv x sub/.saiife/config.toml",
+        "mv x sub/.saiife",
+        "cp x sub/.saiife/config.toml",
+        "cp -r x sub/.saiife",
+        "touch sub/.saiife/config.toml",
+        "touch sub/.saiife",
+        "install -D x sub/.saiife/config.toml",
+        "mkfifo sub/.saiife/config.toml",
+        "chmod 000 sub/.saiife",
+    ] {
+        let o = feed(hook(&e, &[], None), &bash(command));
+        let said = stderr(&o);
+        assert!(
+            code(&o) == 2 && said.contains("core.self"),
+            "{command}: {said}"
+        );
+    }
+    for command in ["mkdir -p sub/src", "mkdir my.saiife", "mkdir .saiife-old"] {
+        let o = feed(hook(&e, &[], None), &bash(command));
+        assert_eq!(code(&o), 0, "{command}: {}", stderr(&o));
+    }
+}
+
 /// What the file holds is not repeated: it may be a secret that landed there.
 #[test]
 fn a_broken_project_config_is_not_quoted() {
