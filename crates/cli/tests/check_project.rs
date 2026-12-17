@@ -426,6 +426,40 @@ fn project_hook_quiet_when_agent_managed() {
     );
 }
 
+/// Nor does the check after the run: a project entry that is still there
+/// reads its input, and says and writes nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_check_after_the_run_is_quiet_when_claude_is_managed() {
+    let etc = Etc::new();
+    etc.install(&["claude"]);
+    let audit = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_saiife"));
+    let _sandbox = common::hermetic(&mut cmd, audit.path());
+    etc.trust(&mut cmd);
+    let mut child = cmd
+        .args(["check", "--agent", "claude", "--after-run"])
+        .arg("--system-config")
+        .arg(etc.config())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload =
+        r#"{"session_id":"s","tool_use_id":"t","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(common::code(&o), 0);
+    assert!(o.stdout.is_empty() && o.stderr.is_empty());
+    assert!(std::fs::read_dir(audit.path()).unwrap().next().is_none());
+}
+
 /// A managed hook replaces the project hook only when install wrote it (a
 /// fingerprint on record) and the agent's lock holds (lock label lockable,
 /// with gaps or with caveats). Otherwise the project hook still judges.

@@ -29,6 +29,7 @@ mod out;
 mod account_rules_cmd;
 #[cfg(unix)]
 mod activity_cfg;
+mod after_run;
 mod api_cmd;
 mod approvals_cmd;
 mod audit_cmd;
@@ -184,6 +185,14 @@ enum Cmd {
             conflicts_with = "managed"
         )]
         blocking_entry: Option<String>,
+        /// Claude Code's PostToolUse hook: compare the tool call that ran with
+        /// the one saiife judged. Never blocks; always exits 0.
+        #[arg(
+            long = "after-run",
+            hide = true,
+            conflicts_with_all = ["managed", "blocking_entry", "event"]
+        )]
+        after_run: bool,
     },
     /// Turn saiife on for this project: write the guard hook into each
     /// agent's project config and create .saiife/config.toml.
@@ -683,6 +692,7 @@ fn main() -> ExitCode {
         event,
         profile,
         blocking_entry,
+        after_run,
     } = &cli.command
     {
         if *managed {
@@ -694,6 +704,9 @@ fn main() -> ExitCode {
                 return check_managed::run_denied(agent, config, event.as_deref(), why);
             }
             return check_managed::run(agent, config, event.as_deref());
+        }
+        if *after_run {
+            return after_run::run(agent, system_config.as_deref());
         }
         return check::run(
             &cli.packs,
@@ -1542,6 +1555,10 @@ fn arg_error(e: clap::Error) -> ExitCode {
         // binary does not know.
         if args.iter().any(|a| a == "--managed") {
             return check_managed::run_bad_args(&args, first);
+        }
+        // After the run there is nothing to allow or block.
+        if args.iter().any(|a| a == "--after-run") && !check::names_blocking_entry(&args) {
+            return after_run::arg_error();
         }
         // `--event` belongs to managed hooks only: a hook that passes it
         // without `--managed` is miswritten, not from a newer saiife.
