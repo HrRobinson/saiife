@@ -1176,6 +1176,8 @@ fn the_blocking_entry_cannot_be_switched_off_by_the_agent() {
         ];
         assert_denied(&e, &cmds.iter().map(String::as_str).collect::<Vec<_>>());
     }
+    // Denied for what it matches here, so it is no case for a view without files.
+    assert_denied(&e, &[&format!("rm -f {}/*", ".claude")]);
     assert_denied(
         &e,
         &[
@@ -1184,7 +1186,6 @@ fn the_blocking_entry_cannot_be_switched_off_by_the_agent() {
             "saiife workspace block-on-failure o\\ff",
             "rm .claude/settings.local.json",
             "git rm --cached -f .claude/settings.local.json; rm -f .claude/settings.local.json",
-            "rm -f .claude/*",
             "find .claude -name settings.local.json -delete",
             "unlink .claude/settings.local.json",
             "install -m 600 /dev/null .claude/settings.local.json",
