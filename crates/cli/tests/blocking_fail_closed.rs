@@ -559,7 +559,20 @@ fn a_cwd_too_long_for_the_system_keeps_the_project() {
     ] {
         for extra in [&ENTRY[..], &[]] {
             let o = feed(hook(&e, extra, None), &within(&deep, &bash(DROP_DB)));
-            assert_eq!(code(&o), 2, "{}", stderr(&o));
+            let at = format!("{} bytes, {extra:?}", deep.len());
+            let levels: Vec<String> = std::path::Path::new(&deep)
+                .ancestors()
+                .map(|d| (d, std::fs::symlink_metadata(d.join(CONFIG))))
+                .filter(|(d, m)| m.is_ok() || d.as_os_str().len() == deep.len())
+                .map(|(d, m)| format!("{} {:?}", d.as_os_str().len(), m.map(|m| m.len())))
+                .collect();
+            assert_eq!(
+                code(&o),
+                2,
+                "{at}: {} {:?} {levels:?}",
+                stderr(&o),
+                last_record(&e)
+            );
             let said = stderr(&o);
             assert!(said.contains("BLOCKED by db.postgres"), "{said}");
             let o = feed(hook(&e, extra, None), &within(&deep, &bash("echo hi")));
