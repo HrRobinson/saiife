@@ -1,6 +1,7 @@
 //! `saiife check`: hook mode. Read the agent's pre-tool JSON on stdin, decide,
 //! audit, and answer in the agent's contract. FAIL OPEN on every error,
-//! unless `/etc/saiife` asks for fail closed (spec §11). For an agent whose
+//! unless `/etc/saiife` asks for fail closed (spec §11) or this is the run of
+//! Claude Code's blocking entry ([`Entry::Blocking`]). For an agent whose
 //! managed hook replaces it (written by install, and the agent's lock holds:
 //! `saiife_agents::lock::replaces_project_hook`) it stays quiet: the managed
 //! hook judges and records the call (spec §6.1.1).
@@ -45,8 +46,10 @@ pub enum Entry {
 /// How a call the guard could not judge is answered.
 #[derive(Debug, Clone, Copy)]
 struct Fail {
-    /// `/etc/saiife` asks for fail closed.
+    /// `/etc/saiife` asks for fail closed, or this is the blocking run.
     closed: bool,
+    /// The blocking entry's run: its block says what a person can do.
+    blocking: bool,
     /// Deny with exit 2 + stderr instead of the JSON payload.
     hook_exit: bool,
 }
@@ -70,9 +73,22 @@ impl Fail {
             return allow();
         }
         audit.write(input, DecisionKind::ErrorDenied, None, Some(reason));
-        closed_deny(self.hook_exit, reason)
+        self.deny(reason)
+    }
+
+    /// The fail closed answer, without a record.
+    fn deny(self, reason: &str) -> ExitCode {
+        if self.blocking {
+            closed_deny(self.hook_exit, &format!("{reason}. {WHAT_TO_DO}"))
+        } else {
+            closed_deny(self.hook_exit, reason)
+        }
     }
 }
+
+/// Ends the blocking run's answer to a call it could not judge.
+const WHAT_TO_DO: &str = "saiife could not judge this tool call, so it was blocked. \
+     Try it again, or in smaller steps. In your own terminal run: saiife status.";
 
 /// Fail closed: exit 2 + `saiife: BLOCKED (fail closed): <reason>`, or the
 /// JSON deny without `--hook-exit`.
@@ -120,8 +136,11 @@ pub fn run(
         return allow();
     }
     view.print_warnings();
+    // From here on: what the blocking run cannot judge, it blocks.
+    let blocking = matches!(entry, Entry::Blocking(_));
     let fail = Fail {
-        closed: view.fail_closed,
+        closed: view.fail_closed || blocking,
+        blocking,
         hook_exit,
     };
     let payload = eval::read_payload(&mut std::io::stdin().lock());
@@ -248,7 +267,12 @@ pub fn run(
         Plan::Other => {
             // A broken user pack is reported for a tool the guard does not
             // judge too, so the warning and the record do not depend on
-            // which tool happened to be called first.
+            // which tool happened to be called first. There is nothing to
+            // judge, so the blocking run does not hold the tool up for it.
+            let fail = Fail {
+                closed: view.fail_closed,
+                ..fail
+            };
             if let Err(code) = user_or_absent(fail, &mut audit, profile, "") {
                 return code;
             }
@@ -298,7 +322,7 @@ pub(crate) fn send_guard_check(env: saiife_guest::GuestEnv, wait: std::time::Dur
 
 /// `saiife check` (without `--managed`) got arguments it cannot parse. For
 /// an agent with a managed hook: quiet, as `run`. Otherwise it fails open
-/// (or closed, when `/etc/saiife` says so) and records that like every
+/// (or closed, when `/etc/saiife` says so or it is the blocking entry's run) and records that like every
 /// other failure (spec §1.2 rule 5). `--agent`, `--hook-exit` and
 /// `--system-config` are taken from `args` when present.
 pub fn arg_error(args: &[String], error: &str) -> ExitCode {
@@ -311,15 +335,27 @@ pub fn arg_error(args: &[String], error: &str) -> ExitCode {
     }
     view.print_warnings();
     let reason = format!("bad hook arguments: {error}");
-    if view.fail_closed {
+    let blocking = names_blocking_entry(args);
+    if view.fail_closed || blocking {
         record_arg_error(args, &reason, DecisionKind::ErrorDenied);
-        return closed_deny(args.iter().any(|a| a == "--hook-exit"), &reason);
+        let fail = Fail {
+            closed: true,
+            blocking,
+            hook_exit: args.iter().any(|a| a == "--hook-exit"),
+        };
+        return fail.deny(&reason);
     }
     warn(&format!(
         "bad hook arguments ({error}); failing open (allow)"
     ));
     record_arg_error(args, &reason, DecisionKind::ErrorAllowed);
     allow()
+}
+
+/// Whether arguments that cannot be parsed are the blocking entry's: any word
+/// that starts with its flag (`--blocking-entry=150`, a misspelled one).
+pub fn names_blocking_entry(args: &[String]) -> bool {
+    args.iter().any(|a| a.starts_with("--blocking-entr"))
 }
 
 /// Record a call with bad arguments as `decision` with `reason`. Best
@@ -535,6 +571,9 @@ fn active_engine(
     user: &DevUser,
     profile: Profile,
 ) -> (Engine, PathVars) {
+    if test_fault("panic") {
+        panic!("SAIIFE_TEST_CHECK_FAULT");
+    }
     let active = engine_for(
         &Catalog::builtin(),
         cli_packs,
@@ -547,6 +586,12 @@ fn active_engine(
     }
     let _ = audit.policy.set(active.policy);
     (active.engine, active.vars)
+}
+
+/// Whether a test asked for this fault (`SAIIFE_TEST_CHECK_FAULT`: `panic` or
+/// `timeout`). Debug builds only: a release build reads no variable.
+fn test_fault(fault: &str) -> bool {
+    cfg!(debug_assertions) && std::env::var("SAIIFE_TEST_CHECK_FAULT").is_ok_and(|v| v == fault)
 }
 
 /// What `engine_for` built.
@@ -606,8 +651,13 @@ fn engine_for(
     let vars = path_vars(Some(&start), project.root.as_deref());
     // The engine's 50 ms is the hook's latency contract; a test build may scale it
     // (`deadline_scale`), a release build never does.
+    let budget = if test_fault("timeout") {
+        Duration::ZERO
+    } else {
+        crate::deadline_scale::scaled(DEFAULT_BUDGET)
+    };
     let engine = Engine::new(packs)
-        .with_budget(crate::deadline_scale::scaled(DEFAULT_BUDGET))
+        .with_budget(budget)
         .with_paths(vars.clone());
     Active {
         engine,
@@ -1545,10 +1595,12 @@ mod tests {
 
     const OPEN: Fail = Fail {
         closed: false,
+        blocking: false,
         hook_exit: true,
     };
     const CLOSED: Fail = Fail {
         closed: true,
+        blocking: false,
         hook_exit: true,
     };
 
