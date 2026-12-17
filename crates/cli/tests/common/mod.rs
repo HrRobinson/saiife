@@ -7,6 +7,8 @@
 #[cfg(target_os = "linux")]
 pub mod blind;
 #[cfg(unix)]
+pub mod claude_sim;
+#[cfg(unix)]
 pub mod daemon;
 #[cfg(unix)]
 pub mod mcp;
