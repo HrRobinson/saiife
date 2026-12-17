@@ -36,6 +36,16 @@ A = h("A")
 ONE = [[bash(TOUCH)]]
 PLUGIN = {"/w/plug/.claude-plugin/plugin.json": json.dumps({"name": "plug", "version": "1.0.0", "description": "x"}),
           "/w/plug/hooks/hooks.json": json.dumps(settings(h("P out=/w/out.json")))}
+# The two entries `saiife init` writes.
+D2 = {"type": "command", **BLOCK, "command":
+      "saiife check --hook-exit --agent claude --blocking-entry 150 || { c=$?; [ \"$c\" = 2 ] && exit 2; echo \"saiife could not run (exit $c), so this tool call was blocked. In your own terminal run: saiife status. If saiife is gone, reinstall it or delete the saiife entry from .claude/settings.local.json.\" >&2; exit 2; }"}
+D1 = {"type": "command", "command": "SAIIFE_HOOK_TIMEOUT=150 saiife check --hook-exit --agent claude"}
+
+
+def fake_saiife(script):
+    return dict(files={"/w/bin/saiife": "#!/bin/sh\n" + script + "\n"}, env={"PATH": "/w/bin:/cc:/usr/bin"})
+
+
 # shared, local: the two project files. plan/sub: what the fake API asks for.
 S = {
     "S1": dict(shared=settings(h("A exit=2"))),
@@ -50,8 +60,12 @@ S = {
     "S6": dict(shared=settings(A), local=settings({"type": "command", "command": "/w/no-such-binary check", "timeout": 10, **BLOCK})),
     "S6none": dict(shared=settings(A), local=settings({"type": "command", "command": "/w/no-such-binary check", "timeout": 10})),
     "S6exit1": dict(shared=settings(A), local=settings(h("B exit=1", **BLOCK))),
-    "S6d2": dict(shared=settings(A), local=settings({"type": "command", "timeout": 150, **BLOCK, "command":
-        "saiife check --hook-exit --agent claude --blocking-entry 150 || { c=$?; [ \"$c\" = 2 ] && exit 2; echo \"saiife could not run (exit $c), so this tool call was blocked. In your own terminal run: saiife status. If saiife is gone, reinstall it or delete the saiife entry from .claude/settings.local.json.\" >&2; exit 2; }"})),
+    "S6d2": dict(shared=settings(A), local=settings(dict(D2, timeout=150))),
+    "S13gone": dict(shared=settings(dict(D1, timeout=150)), local=settings(dict(D2, timeout=150))),
+    "S13hang": dict(shared=settings(dict(D1, timeout=3)), local=settings(dict(D2, timeout=3)), **fake_saiife("sleep 20")),
+    "S13crash": dict(shared=settings(dict(D1, timeout=10)), local=settings(dict(D2, timeout=10)), **fake_saiife("exit 101")),
+    "S13deny": dict(shared=settings(dict(D1, timeout=10)), local=settings(dict(D2, timeout=10)), **fake_saiife("echo no >&2; exit 2")),
+    "S13allow": dict(shared=settings(dict(D1, timeout=10)), local=settings(dict(D2, timeout=10)), **fake_saiife("exit 0")),
     "S7": dict(shared=settings(h("X sleep=8", 3)), local=settings(h("X sleep=8", 3, **BLOCK))),
     "S7rev": dict(shared=settings(h("X sleep=8", 3, **BLOCK)), local=settings(h("X sleep=8", 3))),
     "S7time": dict(shared=settings(h("X", 3)), local=settings(h("X", 4))),
@@ -109,6 +123,7 @@ def outer(a):
             put("/w/p/.claude/settings.local.json", json.dumps(s["local"], indent=2))
         for p, t in s.get("files", {}).items():
             put(p, t)
+            os.chmod(w + p[2:], 0o755)
         put("/w/cfg/.claude.json", json.dumps({
             "hasCompletedOnboarding": True, "theme": "dark", "numStartups": 5, "autoUpdates": False,
             "customApiKeyResponses": {"approved": ["test-key-not-real"], "rejected": []},
