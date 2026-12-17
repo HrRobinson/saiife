@@ -236,10 +236,10 @@ pub fn run(
             // the project config, building the engine or hashing the policy
             // fails open too.
             decide_asked(&audit, &command, fail, &park, |c| {
-                let (engine, _) = active_engine(&audit, cli_packs, &user, profile);
+                let (engine, _) = active_engine(fail, &audit, cli_packs, &user, profile)?;
                 let d = engine.evaluate_call(c, dialects);
                 let hit = ask_hit(&engine, (c, dialects), &d, &user.ask, dev_ask);
-                (d, hit)
+                Ok((d, hit))
             })
         }
         Plan::Files(call) => {
@@ -254,10 +254,10 @@ pub fn run(
                 fail,
                 &|_, _| Err(String::new()),
                 |_| {
-                    let (engine, vars) = active_engine(&audit, cli_packs, &user, profile);
+                    let (engine, vars) = active_engine(fail, &audit, cli_packs, &user, profile)?;
                     let d = eval::judge_files(&engine, &vars, &call);
                     let hit = files_ask_note(&engine, &d, &user.ask);
-                    (d, hit)
+                    Ok((d, hit))
                 },
             )
         }
@@ -565,12 +565,15 @@ fn user_or_absent(
 
 /// `engine_for` the built-in packs and the payload's `cwd`: its warnings
 /// printed, its policy hash handed to `audit` for the records of this call.
+/// Packs that should be on and are not: `Err` with the reason when failing
+/// closed, else a warning that `audit` remembers, as [`user_or_absent`].
 fn active_engine(
+    fail: Fail,
     audit: &Audit,
     cli_packs: &[String],
     user: &DevUser,
     profile: Profile,
-) -> (Engine, PathVars) {
+) -> Result<(Engine, PathVars), String> {
     if test_fault("panic") {
         panic!("SAIIFE_TEST_CHECK_FAULT");
     }
@@ -581,11 +584,17 @@ fn active_engine(
         user,
         profile,
     );
+    let _ = audit.policy.set(active.policy);
+    if let Some(why) = active.missing {
+        if fail.closed {
+            return Err(why);
+        }
+        let _ = audit.missing.set(why);
+    }
     for w in &active.warnings {
         warn(w);
     }
-    let _ = audit.policy.set(active.policy);
-    (active.engine, active.vars)
+    Ok((active.engine, active.vars))
 }
 
 /// Whether a test asked for this fault (`SAIIFE_TEST_CHECK_FAULT`: `panic` or
@@ -602,6 +611,9 @@ struct Active {
     /// Broken packs among those compiled, and problems with the project
     /// config.
     warnings: Vec<String>,
+    /// Why a pack or rule that should judge this call does not: a project
+    /// config that is not usable, a broken built-in pack.
+    missing: Option<String>,
     /// `policy_hash` of exactly the packs compiled and the config bytes
     /// they were chosen from.
     policy: String,
@@ -633,6 +645,17 @@ fn engine_for(
         .map(|w| format!("pack warning ({}): {}", w.source, w.message))
         .collect();
     warnings.extend(project.warnings);
+    let mut missing: Vec<String> = pack_warnings
+        .iter()
+        .filter(|w| w.dropped)
+        .map(|w| format!("pack {}: {}", w.source, w.message))
+        .collect();
+    if !project.problems.is_empty() {
+        missing.push(format!(
+            "project config not usable: {}. A person has to fix that file in an editor",
+            project.problems.join("; ")
+        ));
+    }
     let config = match (&project.root, &project.config_sha256) {
         (None, _) => CONFIG_NONE,
         (Some(_), Some(hash)) => hash.as_str(),
@@ -663,6 +686,7 @@ fn engine_for(
         engine,
         vars,
         warnings,
+        missing: (!missing.is_empty()).then(|| missing.join("; ")),
         policy,
     }
 }
@@ -690,7 +714,7 @@ fn decide(
     evaluate: impl FnOnce(&str) -> Decision,
 ) -> ExitCode {
     decide_asked(audit, command, fail, &|_, _| Err(String::new()), |c| {
-        (evaluate(c), None)
+        Ok((evaluate(c), None))
     })
 }
 
@@ -701,20 +725,21 @@ type Park<'a> =
     dyn Fn(&crate::dev_park::Call, &Late) -> Result<crate::dev_park::Parked, String> + 'a;
 
 /// [`decide`], where `evaluate` also says what to do with an ask rule's
-/// deny ([`AskHit`]); `park` parks one.
+/// deny ([`AskHit`]), or why the call is not judged; `park` parks one.
 fn decide_asked(
     audit: &Audit,
     command: &str,
     fail: Fail,
     park: &Park,
-    evaluate: impl FnOnce(&str) -> (Decision, Option<AskHit>),
+    evaluate: impl FnOnce(&str) -> Result<(Decision, Option<AskHit>), String>,
 ) -> ExitCode {
     let hook_exit = fail.hook_exit;
     // A panicking engine must not turn into a non-zero exit the agent may
     // read as "block" or as a hook error: fail open, and say so in the log.
     // (Release keeps the default panic=unwind, so this is reachable.)
     let (decision, hit) = match std::panic::catch_unwind(AssertUnwindSafe(|| evaluate(command))) {
-        Ok(d) => d,
+        Ok(Ok(d)) => d,
+        Ok(Err(why)) => return fail.unjudged(audit, command, &why, None),
         Err(_) => {
             return fail.unjudged(
                 audit,
@@ -1419,6 +1444,8 @@ struct Audit {
     policy: OnceCell<String>,
     /// Why the user packs are off for this call (they did not load).
     pack_error: Option<String>,
+    /// [`Active::missing`], when failing open.
+    missing: OnceCell<String>,
     /// Set when this call can have two hook runs, which both write a record.
     run: Option<crate::dev_park::HookRun>,
 }
@@ -1442,6 +1469,7 @@ impl Audit {
             cli_packs: cli_packs.to_vec(),
             policy: OnceCell::new(),
             pack_error: None,
+            missing: OnceCell::new(),
             run: None,
         }
     }
@@ -1472,9 +1500,17 @@ impl Audit {
         let Some(dir) = &self.dir else {
             return;
         };
-        // The built-ins judged an allowed call without the user packs: say so.
-        let (decision, reason) = match (&self.pack_error, decision) {
-            (Some(e), DecisionKind::Allow) => (DecisionKind::ErrorAllowed, Some(e.as_str())),
+        // An allowed call was judged without some of its packs: say so.
+        let missing: Vec<&str> = [self.pack_error.as_ref(), self.missing.get()]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let missing = missing.join("; ");
+        let (decision, reason) = match decision {
+            DecisionKind::Allow if !missing.is_empty() => {
+                (DecisionKind::ErrorAllowed, Some(missing.as_str()))
+            }
             _ => (decision, reason),
         };
         let mut rec = Record::new(
@@ -1697,6 +1733,7 @@ mod tests {
             cli_packs: Vec::new(),
             policy: OnceCell::new(),
             pack_error: None,
+            missing: OnceCell::new(),
             run: None,
         }
     }
@@ -1732,8 +1769,13 @@ reason = "drops the thing"
         let p = tempfile::tempdir().unwrap();
         let cwd = p.path().to_str().unwrap();
         let Active {
-            engine, warnings, ..
+            engine,
+            warnings,
+            missing,
+            ..
         } = engine_for(&cat, &[], Some(cwd), &DevUser::default(), Profile::Host);
+        let missing = missing.expect("a dropped rule does not judge the call");
+        assert!(missing.contains("core.broken"), "{missing}");
         assert!(
             warnings.iter().any(
                 |w| w.starts_with("pack warning (<t>core.broken): skipping uncompilable regex")

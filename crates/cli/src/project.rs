@@ -40,6 +40,9 @@ pub struct ProjectPacks {
     pub enabled: Vec<String>,
     /// Plain-language problems (unknown ids, unreadable config). Never fatal.
     pub warnings: Vec<String>,
+    /// The same problems without what saiife does about them: some packs the
+    /// project asks for are not on.
+    pub problems: Vec<String>,
     /// Hex SHA-256 of the config's bytes, from the same read as `enabled`;
     /// `None` without a config or when it could not be read.
     pub config_sha256: Option<String>,
@@ -68,16 +71,18 @@ pub fn project_packs_known(start: &Path, known: impl Fn(&str) -> bool) -> Projec
                 if known(&id) {
                     out.enabled.push(id);
                 } else {
-                    out.warnings.push(format!(
-                        "unknown pack {id:?} in {}; ignored",
-                        root.join(CONFIG_REL).display()
-                    ));
+                    let problem =
+                        format!("unknown pack {id:?} in {}", root.join(CONFIG_REL).display());
+                    out.warnings.push(format!("{problem}; ignored"));
+                    out.problems.push(problem);
                 }
             }
         }
-        Err(e) => out
-            .warnings
-            .push(format!("{e}; using the default packs only")),
+        Err(e) => {
+            out.warnings
+                .push(format!("{e}; using the default packs only"));
+            out.problems.push(e.to_string());
+        }
     }
     out
 }

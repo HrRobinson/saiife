@@ -213,3 +213,107 @@ fn what_is_judged_is_answered_as_before() {
         assert_eq!(last_record(&e).0, "deny");
     }
 }
+
+const CONFIG: &str = ".saiife/config.toml";
+
+/// A project config that does not say which packs are on: its opt-in packs
+/// would be missing. Blocked where saiife fails closed (the blocking run, and
+/// `/etc/saiife`), else allowed and recorded as not judged whole.
+#[test]
+fn a_broken_project_config_blocks() {
+    for (text, why) in [
+        ("packs = [\n", "TOML"),
+        ("packs = \"db.postgres\"\n", "`packs` is not a list"),
+        (
+            "packs = [\"db.postgres\", \"db.nobody\"]\n",
+            "unknown pack \"db.nobody\"",
+        ),
+    ] {
+        let e = Env::new(&[]);
+        e.write(CONFIG, text);
+        let read = call("Read", json!({"file_path": "a.txt"}));
+        for guarded in [bash("echo hi"), read] {
+            let o = feed(hook(&e, &ENTRY, None), &guarded);
+            let err = stderr(&o);
+            assert_eq!(code(&o), 2, "{why}: {err}");
+            assert!(stdout(&o).is_empty());
+            assert!(err.contains(why), "{err}");
+            assert!(
+                err.contains("config.toml") && err.contains("in an editor"),
+                "{err}"
+            );
+            assert!(
+                !err.contains("default packs only") && !err.contains("ignored"),
+                "{err}"
+            );
+            let (decision, reason) = last_record(&e);
+            assert_eq!(decision, "error_denied");
+            assert!(reason.contains(why), "{reason}");
+
+            let o = feed(hook(&e, &[], None), &guarded);
+            let err = stderr(&o);
+            assert_eq!(code(&o), 0, "{why}: {err}");
+            assert!(err.contains(why) && !err.contains("BLOCKED"), "{err}");
+            let (decision, reason) = last_record(&e);
+            assert_eq!(decision, "error_allowed", "{why}");
+            assert!(
+                reason.contains(why) && reason.contains("config.toml"),
+                "{reason}"
+            );
+        }
+        // What the other packs deny stays a plain deny.
+        let o = feed(hook(&e, &[], None), &bash("git reset --hard"));
+        assert_eq!(code(&o), 2);
+        assert_eq!(last_record(&e).0, "deny");
+        // Nothing to judge: not held up.
+        let o = feed(hook(&e, &ENTRY, None), &call("WebSearch", json!({})));
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        assert_eq!(last_record(&e).0, "allow");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_config_that_cannot_be_read_blocks() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new(&[]);
+    e.write(CONFIG, "packs = []\n");
+    let file = e.root().join(CONFIG);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&file).is_ok() {
+        return; // root reads it all the same
+    }
+    let o = feed(hook(&e, &ENTRY, None), &bash("echo hi"));
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("config.toml"), "{}", stderr(&o));
+    let o = feed(hook(&e, &[], None), &bash("echo hi"));
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(last_record(&e).0, "error_allowed");
+}
+
+#[test]
+fn a_project_config_that_is_fine_changes_nothing() {
+    let e = Env::new(&[]);
+    e.write(CONFIG, "version = 1\npacks = [\"db.postgres\"]\n");
+    for extra in [&ENTRY[..], &[]] {
+        let o = feed(hook(&e, extra, None), &bash("echo hi"));
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        assert!(stderr(&o).is_empty(), "{}", stderr(&o));
+        assert_eq!(last_record(&e).0, "allow");
+        // An agent can neither break it nor switch packs off in it.
+        let path = e.root().join(CONFIG).display().to_string();
+        for write in [
+            call("Write", json!({"file_path": path, "content": "packs = ["})),
+            call(
+                "Edit",
+                json!({"file_path": CONFIG, "old_string": "a", "new_string": "b"}),
+            ),
+            bash("echo 'packs = [' > .saiife/config.toml"),
+            bash("rm -r .saiife"),
+        ] {
+            let o = feed(hook(&e, extra, None), &write);
+            assert_eq!(code(&o), 2, "{}", String::from_utf8_lossy(&write));
+            assert!(stderr(&o).contains("core.self"), "{}", stderr(&o));
+        }
+    }
+}
