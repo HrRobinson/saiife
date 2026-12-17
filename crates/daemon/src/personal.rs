@@ -577,7 +577,7 @@ secret = "mail"
         let (mut cfg, raw) = parse(&text);
         let w = apply(&mut cfg, &raw, &pcfg(), &dir());
         assert_eq!(w.len(), 1, "{w:?}");
-        assert!(w[0].contains("team") && w[0].contains("mine"), "{w:?}");
+        assert!(w[0].contains("more than one scope"), "{w:?}");
     }
 
     #[test]

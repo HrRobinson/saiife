@@ -111,7 +111,7 @@ pub fn run(layout: &Layout, host: &dyn Host, dir: &dyn Directory, opts: &DoctorO
         dir,
         installed,
         installed_error,
-        config: config.map_err(|e| e.to_string()),
+        config: config.map_err(|e| e.for_person()),
         as_root: if windows {
             host.elevated()
         } else {

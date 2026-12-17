@@ -2100,8 +2100,11 @@ fn unknown_guard_ask_rule_is_config_error() {
     });
     let st = d.status();
     assert_eq!(st["policy_ok"], false, "{st:?}");
+    // The log names the pack, not what the config says.
     assert!(
-        d.stderr_text().contains("core.git/no-such-rule"),
+        d.stderr_text()
+            .contains("ask entry names a rule that pack core.git does not have")
+            && !d.stderr_text().contains("no-such-rule"),
         "{}",
         d.stderr_text()
     );

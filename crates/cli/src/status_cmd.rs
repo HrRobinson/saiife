@@ -1254,7 +1254,7 @@ fn status_client(
         None => (layout.daemon_user().to_string(), layout.at(RUN_DIR)),
     };
     let Some(uid) = host.user(&user).map(|u| u.uid) else {
-        return Err(format!("the daemon user {user} does not exist"));
+        return Err("the daemon user that the config names does not exist".to_string());
     };
     Client::connect(&dir, uid, deadline).map_err(|e| e.to_string())
 }

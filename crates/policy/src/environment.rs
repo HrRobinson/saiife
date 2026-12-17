@@ -72,6 +72,7 @@ fn env_error(env: &str, detail: impl Into<String>) -> PolicyError {
     PolicyError::Environment {
         env: env.to_string(),
         detail: detail.into(),
+        service: None,
     }
 }
 
@@ -91,10 +92,11 @@ pub fn apply(cfg: &SystemConfig, env: &str) -> Result<SystemConfig, PolicyError>
     }
     for (name, o) in &e.services {
         let Some(svc) = out.services.get_mut(name) else {
-            return Err(env_error(
-                env,
-                format!("overrides service {name}, which the base config does not define"),
-            ));
+            return Err(PolicyError::Environment {
+                env: env.to_string(),
+                detail: "overrides a service that the base config does not define".to_string(),
+                service: Some(name.clone()),
+            });
         };
         if let Some(s) = &o.secret {
             svc.secret = Some(s.clone());
@@ -172,6 +174,7 @@ pub fn applied_for<'a>(
         PolicyError::Environment {
             env: "-".to_string(),
             detail: format!("group lookup failed: {detail}"),
+            service: None,
         }
     })??;
     match scope.and_then(|s| s.env.as_deref()) {
@@ -264,7 +267,7 @@ mod tests {
         .unwrap();
         let e = apply(&cfg, "nope").unwrap_err().to_string();
         assert!(e.contains("nope") && e.contains("not defined"), "{e}");
-        let e = apply(&cfg, "e").unwrap_err().to_string();
+        let e = apply(&cfg, "e").unwrap_err().for_person();
         assert!(e.contains("service b"), "{e}");
     }
 }

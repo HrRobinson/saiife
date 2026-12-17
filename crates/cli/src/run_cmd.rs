@@ -479,7 +479,7 @@ mod linux {
             "broker"
         };
         let cfg = saiife_policy::load_system(config.config())
-            .map_err(|e| Stop::Unavailable(format!("cannot read the {what} config: {e}")))?
+            .map_err(|e| Stop::Unavailable(format!("cannot read the {what} config: {}", e)))?
             .config;
         // The project `env` too, by the same rule: only to the personal
         // broker (`project_for` leaves it out for a locked target, whose

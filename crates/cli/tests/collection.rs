@@ -315,7 +315,7 @@ fn reserved_name_collection_not_a_service() {
             ),
         )
         .unwrap();
-        let e = saiife_policy::load_system(&cfg).unwrap_err().to_string();
+        let e = saiife_policy::load_system(&cfg).unwrap_err().for_person();
         assert!(e.contains("reserved"), "{name}: {e}");
     }
     // `saiife api collection ...` is the subcommand: it never becomes a call

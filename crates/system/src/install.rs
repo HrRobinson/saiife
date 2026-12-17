@@ -3360,7 +3360,7 @@ pub(crate) mod tests {
         match e.run(&o) {
             Err(InstallError::Refused { path, detail }) => {
                 assert_eq!(path, bad);
-                assert!(detail.contains("surprise"), "{detail}");
+                assert!(detail.contains("line 3, column 1"), "{detail}");
             }
             other => panic!("{other:?}"),
         }

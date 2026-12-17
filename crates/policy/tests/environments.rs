@@ -71,7 +71,7 @@ fn load(config: &str) -> Result<SystemConfig, PolicyError> {
 fn load_err(config: &str) -> String {
     match load(config) {
         Ok(_) => panic!("expected the policy to be refused"),
-        Err(e) => e.to_string(),
+        Err(e) => e.for_person(),
     }
 }
 
@@ -247,7 +247,7 @@ fn environments_only_in_config_toml() {
         "[environments.dev]\nguard.packs = [\"db.postgres\"]\n",
     )
     .unwrap();
-    let e = load_system(&path).unwrap_err().to_string();
+    let e = load_system(&path).unwrap_err().for_person();
     assert!(
         e.contains("environments may only be set in config.toml"),
         "{e}"

@@ -54,14 +54,8 @@ pub struct Merged {
 /// Parses a project config; versions 1 and 2 are accepted.
 pub fn parse_project(bytes: &[u8]) -> Result<ProjectOverlay, PolicyError> {
     let path = PathBuf::from(PROJECT_CONFIG);
-    let text = std::str::from_utf8(bytes).map_err(|_| PolicyError::Parse {
-        path: path.clone(),
-        detail: "not valid UTF-8".to_string(),
-    })?;
-    let p: ProjectOverlay = toml::from_str(text).map_err(|e| PolicyError::Parse {
-        path: path.clone(),
-        detail: e.to_string(),
-    })?;
+    let text = std::str::from_utf8(bytes).map_err(|_| PolicyError::not_utf8(&path))?;
+    let p: ProjectOverlay = toml::from_str(text).map_err(|e| PolicyError::toml(&path, text, &e))?;
     if !matches!(p.version, 1 | 2) {
         return Err(PolicyError::Invalid {
             path,

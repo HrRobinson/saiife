@@ -789,6 +789,67 @@ fn unparseable_system_config_denies() {
     assert!(sb.is_untouched());
 }
 
+/// The system config and the locked user packs: their text reaches neither
+/// the agent nor the record.
+#[test]
+fn broken_policy_files_are_not_quoted() {
+    // Of no known secret shape, so masking alone does not hide it.
+    const SECRET: &str = "correct_horse_battery";
+    let d = TestDaemon::start(Opts::default());
+    let good = fs::read_to_string(d.config()).unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let call = bash(cwd.path(), "ls");
+    let dir = d.path().join("etc2");
+    fs::create_dir_all(dir.join("policy.d/packs")).unwrap();
+    let config = dir.join("config.toml");
+    for bad in [
+        format!("x = \"{SECRET}\" oops\n{good}"),
+        format!("{SECRET} = 1\n{good}"),
+        good.replace("locked = true", &format!("locked = \"{SECRET}\"")),
+    ] {
+        fs::write(&config, bad).unwrap();
+        let (o, _, _sb) = managed(&config, &call);
+        let err = stderr(&o);
+        assert_eq!(code(&o), 2, "{err}");
+        assert!(
+            err.contains("config.toml") && err.contains("line "),
+            "{err}"
+        );
+        assert!(!err.contains(SECRET) && !err.contains("oops"), "{err}");
+    }
+    // A value of the config that only this host can refuse.
+    let user = good.lines().find(|l| l.starts_with("user = ")).unwrap();
+    if cfg!(unix) {
+        fs::write(&config, good.replace(user, &format!("user = \"{SECRET}\""))).unwrap();
+        let (o, _, _sb) = managed(&config, &call);
+        assert_eq!(code(&o), 2, "{}", stderr(&o));
+        assert!(stderr(&o).contains("config.toml"), "{}", stderr(&o));
+        assert!(!stderr(&o).contains(SECRET), "{}", stderr(&o));
+    }
+    fs::write(&config, &good).unwrap();
+    let pack = dir.join("policy.d/packs/user.t.toml");
+    let text = |pattern: &str| {
+        format!("[pack]\nid = \"user.t\"\ntriggers = [\"zz\"]\n[[deny]]\nid = \"no-zz\"\npattern = {pattern}\nreason = \"r\"\n")
+    };
+    for (bad, why) in [
+        (text(&format!("\"{SECRET}\" oops")), "line 6"),
+        (text(&format!("'({SECRET}'")), "\"no-zz\""),
+        (format!("{}{SECRET} = 1\n", text("'^zz$'")), "line 8"),
+    ] {
+        fs::write(&pack, bad).unwrap();
+        let (o, _, _sb) = managed(&config, &call);
+        let err = stderr(&o);
+        assert_eq!(code(&o), 2, "{err}");
+        assert!(
+            err.contains("user.t.toml") && err.contains(why),
+            "{why}: {err}"
+        );
+        assert!(!err.contains(SECRET) && !err.contains("oops"), "{err}");
+        let log = format!("{:?}", guard_records(&d));
+        assert!(!log.contains(SECRET), "{log}");
+    }
+}
+
 #[test]
 fn unlocked_system_config_denies() {
     let d = TestDaemon::start(Opts::default());

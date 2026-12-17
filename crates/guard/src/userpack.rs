@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::canon::{PathStyle, PathVars};
 use crate::engine::Engine;
-use crate::pack::{load_raw, parse_pack, valid_rule_id, Compile, Pack, PackWarning};
+use crate::pack::{load_raw, valid_rule_id, Compile, Pack, PackError, PackWarning};
 use crate::pack_raw::{RawPathRule, RawRule, RawSource, RawUnenforced};
 pub use crate::pack_raw::{RuleAccess, RuleWhere, UnenforcedWhy};
 use crate::pathrule::Access;
@@ -56,21 +56,78 @@ pub struct UserSrc<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserPackError {
     pub source: String,
-    pub message: String,
+    safe: String,
+    whole: String,
 }
 
+impl UserPackError {
+    /// `whole` may quote the pack; `safe` holds fixed words, and ids only
+    /// when they are valid ones.
+    fn new(source: &str, safe: impl Into<String>, whole: impl Into<String>) -> Self {
+        Self {
+            source: source.to_string(),
+            safe: safe.into(),
+            whole: whole.into(),
+        }
+    }
+
+    /// The whole error, which may quote the pack: only for a command that a
+    /// person runs, never for a hook's answer or a record.
+    pub fn for_person(&self) -> String {
+        format!("user pack {}: {}", self.source, self.whole)
+    }
+
+    /// [`Self::for_person`] without the source.
+    pub fn for_person_message(&self) -> &str {
+        &self.whole
+    }
+}
+
+/// Safe for an agent and the audit log: nothing the pack holds, where a
+/// secret may have landed.
 impl fmt::Display for UserPackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "user pack {}: {}", self.source, self.message)
+        write!(
+            f,
+            "user pack {}: {} (`saiife rules` has more)",
+            self.source, self.safe
+        )
     }
 }
 
 impl std::error::Error for UserPackError {}
 
+/// `message` holds nothing from the pack but valid ids.
 fn err(source: &str, message: impl Into<String>) -> UserPackError {
-    UserPackError {
-        source: source.to_string(),
-        message: message.into(),
+    let message = message.into();
+    UserPackError::new(source, message.clone(), message)
+}
+
+/// Where `text` stops being a user pack, in fixed words.
+fn place(text: &str, e: &toml::de::Error) -> String {
+    let what = "not valid TOML, or a setting a pack does not have";
+    let Some(before) = e.span().and_then(|s| text.get(..s.start)) else {
+        return what.to_string();
+    };
+    let line = 1 + before.matches('\n').count();
+    let column = 1 + before.chars().rev().take_while(|c| *c != '\n').count();
+    format!("line {line}, column {column}: {what}")
+}
+
+/// What is wrong with the rule that `message` quotes: its id, not its text.
+fn broken_rule(raw: &crate::pack_raw::RawPackFile, message: &str) -> String {
+    let id = raw
+        .deny
+        .iter()
+        .chain(raw.allow.iter())
+        .find(|r| message.contains(&format!("{:?}", r.pattern)))
+        .and_then(|r| r.id.as_deref());
+    match id {
+        Some(id) => format!("rule {id:?} cannot be used"),
+        None if message.starts_with("skipping path rule") => {
+            "a path rule cannot be used".to_string()
+        }
+        None => "a rule cannot be used".to_string(),
     }
 }
 
@@ -83,9 +140,12 @@ pub fn load_user_packs(
     let mut out: Vec<Pack> = Vec::new();
     let mut total = 0usize;
     for s in srcs {
-        let raw = parse_pack(s.text).map_err(|e| err(s.source, e.to_string()))?;
-        check_keys(s.text).map_err(|m| err(s.source, m))?;
-        check_rule_ids(&raw).map_err(|m| err(s.source, m))?;
+        let raw: crate::pack_raw::RawPackFile = toml::from_str(s.text).map_err(|e| {
+            let whole = PackError::Toml(e.to_string()).to_string();
+            UserPackError::new(s.source, place(s.text, &e), whole)
+        })?;
+        check_keys(s.source, s.text)?;
+        check_rule_ids(s.source, &raw)?;
         #[cfg(test)]
         crate::pack::note_compiled();
         let mut warnings: Vec<PackWarning> = Vec::new();
@@ -101,16 +161,25 @@ pub fn load_user_packs(
         // A dropped rule is the cause to report, even when it left no rules
         // (`NoRules`).
         if let Some(w) = warnings.iter().find(|w| w.dropped) {
-            return Err(err(s.source, w.message.clone()));
+            let safe = broken_rule(&raw, &w.message);
+            return Err(UserPackError::new(s.source, safe, w.message.clone()));
         }
-        let pack = loaded.map_err(|e| err(s.source, e.to_string()))?;
+        let pack = loaded.map_err(|e| {
+            let safe = match &e {
+                PackError::MissingReason(_) => "a deny rule has no reason".to_string(),
+                PackError::AskWithoutId(_) => "a rule with `ask = true` has no id".to_string(),
+                PackError::Toml(_) => "not valid TOML".to_string(),
+                PackError::MissingId | PackError::NoRules => e.to_string(),
+            };
+            UserPackError::new(s.source, safe, e.to_string())
+        })?;
         let id = raw.pack.id.as_ref();
         if !valid_user_pack_id(id) && !valid_acct_pack_id(id) {
-            return Err(err(
+            let rule = "use `user.` (or `acct.` for account rules) plus 1 to 48 of a-z, 0-9 or `-` (not first)";
+            return Err(UserPackError::new(
                 s.source,
-                format!(
-                    "invalid pack id {id:?}: use `user.` (or `acct.` for account rules) plus 1 to 48 of a-z, 0-9 or `-` (not first)"
-                ),
+                format!("invalid pack id: {rule}"),
+                format!("invalid pack id {id:?}: {rule}"),
             ));
         }
         if out.iter().any(|p| p.id == id) {
@@ -176,19 +245,24 @@ const PACK_KEYS: &[&str] = &[
 
 /// An unknown key is an error in a user pack (a typo such as `[[deny_paths]]`
 /// would drop its rules). The rule tables already refuse unknown keys.
-fn check_keys(text: &str) -> Result<(), String> {
-    let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+fn check_keys(source: &str, text: &str) -> Result<(), UserPackError> {
+    let table: toml::Table = toml::from_str(text)
+        .map_err(|e| UserPackError::new(source, place(text, &e), e.to_string()))?;
     if let Some(k) = table.keys().find(|k| !TOP_KEYS.contains(&k.as_str())) {
-        return Err(format!(
-            "unknown key {k:?}; a user pack has only {}",
-            TOP_KEYS.join(", ")
+        let rest = format!("a user pack has only {}", TOP_KEYS.join(", "));
+        return Err(UserPackError::new(
+            source,
+            format!("unknown key at the top level; {rest}"),
+            format!("unknown key {k:?}; {rest}"),
         ));
     }
     if let Some(meta) = table.get("pack").and_then(toml::Value::as_table) {
         if let Some(k) = meta.keys().find(|k| !PACK_KEYS.contains(&k.as_str())) {
-            return Err(format!(
-                "unknown key {k:?} in [pack]; it has only {}",
-                PACK_KEYS.join(", ")
+            let rest = format!("in [pack]; it has only {}", PACK_KEYS.join(", "));
+            return Err(UserPackError::new(
+                source,
+                format!("unknown key {rest}"),
+                format!("unknown key {k:?} {rest}"),
             ));
         }
     }
@@ -197,17 +271,20 @@ fn check_keys(text: &str) -> Result<(), String> {
 
 /// A bad or repeated rule id is an error in a user pack (a built-in pack
 /// keeps the rule and drops the id: D2 needs every user deny named).
-fn check_rule_ids(raw: &crate::pack_raw::RawPackFile) -> Result<(), String> {
+fn check_rule_ids(source: &str, raw: &crate::pack_raw::RawPackFile) -> Result<(), UserPackError> {
     for (kind, rules) in [("[[allow]]", &raw.allow), ("[[deny]]", &raw.deny)] {
         let mut seen = std::collections::HashSet::new();
         for id in rules.iter().filter_map(|r| r.id.as_deref()) {
             if !valid_rule_id(id) {
-                return Err(format!(
-                    "{kind} rule id {id:?}: use 1 to 64 of a-z, 0-9 or `-` (not first)"
+                let rule = "use 1 to 64 of a-z, 0-9 or `-` (not first)";
+                return Err(UserPackError::new(
+                    source,
+                    format!("a {kind} rule id is not valid: {rule}"),
+                    format!("{kind} rule id {id:?}: {rule}"),
                 ));
             }
             if !seen.insert(id) {
-                return Err(format!("{kind} rule id {id:?} is used twice"));
+                return Err(err(source, format!("{kind} rule id {id:?} is used twice")));
             }
         }
     }
@@ -347,7 +424,10 @@ fn path_view(r: &RawPathRule, kind: RuleKind) -> UserRuleView {
 /// beyond its shape. A parse error names `<text>` as its source: the caller
 /// has no file name, and a pack that does not parse has no id yet.
 pub fn view(text: &str) -> Result<UserPackView, UserPackError> {
-    let raw = parse_pack(text).map_err(|e| err("<text>", e.to_string()))?;
+    let raw: crate::pack_raw::RawPackFile = toml::from_str(text).map_err(|e| {
+        let whole = PackError::Toml(e.to_string()).to_string();
+        UserPackError::new("<text>", place(text, &e), whole)
+    })?;
     let mut rules = Vec::new();
     for r in raw.allow.iter() {
         rules.push(rule_view(r, RuleKind::Allow));
@@ -874,7 +954,7 @@ line_sha256 = "cd"
         )
         .map(|p| format!("loaded {} packs", p.len()))
         .err()
-        .map(|e| e.to_string())
+        .map(|e| e.for_person())
         .unwrap_or_else(|| "loaded".to_string())
     }
 

@@ -26,6 +26,10 @@ pub struct LoadedPolicy {
     pub warnings: Vec<String>,
 }
 
+/// Why a policy file was refused. Its text (`Display`) is safe for an agent
+/// and the audit log: the file and the place, in fixed words, and nothing a
+/// file holds, where a secret may have landed. [`PolicyError::for_person`]
+/// has the rest.
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error("{}: {source}", path.display())]
@@ -34,26 +38,154 @@ pub enum PolicyError {
         #[source]
         source: std::io::Error,
     },
-    #[error("{}: {detail}", path.display())]
-    Parse { path: PathBuf, detail: String },
-    #[error("{}: {detail}", path.display())]
+    #[error("{}: {place}", path.display())]
+    Parse {
+        path: PathBuf,
+        detail: String,
+        place: String,
+    },
+    #[error("{}: {}", path.display(), safe_detail(detail))]
     Invalid { path: PathBuf, detail: String },
     #[error("{}: {key} is reserved for v3", path.display())]
     Reserved { path: PathBuf, key: String },
-    #[error("service {name} is defined in {first} and again in {second}")]
+    #[error("a service is defined in {first} and again in {second}")]
     DuplicateService {
         name: String,
         first: String,
         second: String,
     },
-    #[error("secret {secret}: run_allow entry {} runs arbitrary code (interpreters and shells are refused)", entry.display())]
+    #[error("a run_allow entry runs arbitrary code (interpreters and shells are refused)")]
     RunAllowInterpreter { secret: String, entry: PathBuf },
-    #[error("user {user} matches more than one scope: {}", scopes.join(", "))]
+    #[error("user {user} matches more than one scope")]
     ScopeConflict { user: String, scopes: Vec<String> },
     #[error("environment {env}: {detail}")]
-    Environment { env: String, detail: String },
-    #[error("uid collision between {a} and {b}; rename one or tell the saiife maintainers")]
+    Environment {
+        env: String,
+        detail: String,
+        /// The service of the config that it is about.
+        service: Option<String>,
+    },
+    #[error("uid collision between two user names; rename one or tell the saiife maintainers")]
     UidCollision { a: String, b: String },
+}
+
+impl PolicyError {
+    pub(crate) fn toml(path: &Path, text: &str, e: &toml::de::Error) -> Self {
+        Self::Parse {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+            place: toml_place(text, e),
+        }
+    }
+
+    pub(crate) fn not_utf8(path: &Path) -> Self {
+        Self::Parse {
+            path: path.to_path_buf(),
+            detail: "not valid UTF-8".to_string(),
+            place: "not valid UTF-8".to_string(),
+        }
+    }
+
+    /// The whole error, which may quote the file: only for a command that a
+    /// person runs and for the daemon's own log, never for a hook's answer or
+    /// a record.
+    pub fn for_person(&self) -> String {
+        match self {
+            Self::Parse { path, detail, .. } | Self::Invalid { path, detail } => {
+                format!("{}: {detail}", path.display())
+            }
+            Self::DuplicateService {
+                name,
+                first,
+                second,
+            } => format!("service {name} is defined in {first} and again in {second}"),
+            Self::RunAllowInterpreter { secret, entry } => format!(
+                "secret {secret}: run_allow entry {} runs arbitrary code (interpreters and shells are refused)",
+                entry.display()
+            ),
+            Self::ScopeConflict { user, scopes } => format!(
+                "user {user} matches more than one scope: {}",
+                scopes.join(", ")
+            ),
+            Self::UidCollision { a, b } => format!(
+                "uid collision between {a} and {b}; rename one or tell the saiife maintainers"
+            ),
+            Self::Environment {
+                service: Some(name),
+                ..
+            } => format!("{self} (service {name})"),
+            Self::Io { .. } | Self::Reserved { .. } | Self::Environment { .. } => self.to_string(),
+        }
+    }
+}
+
+const NOT_REGULAR: &str = "not a regular file (symlinks are not followed)";
+const TOO_BIG: &str = "larger than 1 MiB";
+const CHANGED: &str = "it was removed or replaced while it was read";
+const LINKED_DIR: &str = "is a symlink (symlinks are not followed)";
+const NOT_DIR: &str = "not a directory";
+
+/// `detail` when it is about the file itself; else it may quote what the file
+/// holds, and fixed words take its place.
+fn safe_detail(detail: &str) -> &str {
+    if [NOT_REGULAR, TOO_BIG, CHANGED, LINKED_DIR, NOT_DIR].contains(&detail) {
+        detail
+    } else {
+        "it holds something that is not valid; `saiife policy check` says what"
+    }
+}
+
+/// An error about what a file holds, with the same two forms as
+/// [`PolicyError`]: `Display` is safe for an agent and the audit log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileError {
+    safe: String,
+    whole: String,
+}
+
+impl FileError {
+    fn new(safe: impl Into<String>, whole: impl Into<String>) -> Self {
+        Self {
+            safe: safe.into(),
+            whole: whole.into(),
+        }
+    }
+
+    /// See [`PolicyError::for_person`].
+    pub fn for_person(&self) -> &str {
+        &self.whole
+    }
+}
+
+/// `text` holds nothing from the file.
+impl From<String> for FileError {
+    fn from(text: String) -> Self {
+        Self::new(text.clone(), text)
+    }
+}
+
+impl From<&str> for FileError {
+    fn from(text: &str) -> Self {
+        Self::new(text, text)
+    }
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.safe)
+    }
+}
+
+/// Where `text` stops being what saiife reads, in fixed words. The parser's
+/// own message can quote the line, a key or a value.
+pub(crate) fn toml_place(text: &str, e: &toml::de::Error) -> String {
+    let what = "not valid TOML, or a setting saiife does not know or cannot read";
+    let Some(before) = e.span().and_then(|s| text.get(..s.start)) else {
+        return what.to_string();
+    };
+    let line = 1 + before.matches('\n').count();
+    let column = 1 + before.chars().rev().take_while(|c| *c != '\n').count();
+    format!("line {line}, column {column}: {what}")
 }
 
 /// Largest config file or drop-in read (1 MiB).
@@ -158,10 +290,8 @@ pub fn load_system_full(
     let table = parse_table(config_file, &text)?;
     check_reserved(config_file, &table)?;
     Fail::read(&table).map_err(|why| invalid(config_file, why))?;
-    let mut cfg: SystemConfig = toml::from_str(&text).map_err(|e| PolicyError::Parse {
-        path: config_file.to_path_buf(),
-        detail: e.to_string(),
-    })?;
+    let mut cfg: SystemConfig =
+        toml::from_str(&text).map_err(|e| PolicyError::toml(config_file, &text, &e))?;
     if cfg.version != 2 {
         return Err(invalid(
             config_file,
@@ -221,10 +351,7 @@ pub fn load_system_full(
         let table = parse_table(&path, &text)?;
         check_reserved(&path, &table)?;
         check_dropin_keys(&path, &table)?;
-        let d: DropIn = toml::from_str(&text).map_err(|e| PolicyError::Parse {
-            path: path.clone(),
-            detail: e.to_string(),
-        })?;
+        let d: DropIn = toml::from_str(&text).map_err(|e| PolicyError::toml(&path, &text, &e))?;
         let name = path.display().to_string();
 
         cfg.guard.packs.extend(d.guard.packs);
@@ -458,7 +585,7 @@ pub fn split_ask(entry: &str) -> Option<(&str, &str)> {
 /// when locked, or one in `[guard] packs`; project packs never count).
 /// Entries in `cfg.account.ask` (from the account layer) are skipped.
 /// `Err` names the first entry that does not: the policy is invalid.
-pub fn check_guard_ask(cfg: &SystemConfig, catalog: &[PackInfo]) -> Result<(), String> {
+pub fn check_guard_ask(cfg: &SystemConfig, catalog: &[PackInfo]) -> Result<(), FileError> {
     if cfg.guard.ask.is_empty() {
         return Ok(());
     }
@@ -468,17 +595,22 @@ pub fn check_guard_ask(cfg: &SystemConfig, catalog: &[PackInfo]) -> Result<(), S
     let account_ask = cfg.account.as_ref().map_or(&[][..], |a| a.ask.as_slice());
     for e in cfg.guard.ask.iter().filter(|e| !account_ask.contains(e)) {
         let Some((pack, rule)) = split_ask(e) else {
-            return Err(format!("[guard] ask entry {e:?} is not <pack>/<rule>"));
+            return Err(FileError::new(
+                "a [guard] ask entry is not <pack>/<rule>",
+                format!("[guard] ask entry {e:?} is not <pack>/<rule>"),
+            ));
         };
         match active.iter().find(|p| p.id == pack) {
             None => {
-                return Err(format!(
-                    "[guard] ask entry {e:?}: pack {pack} is not active"
+                return Err(FileError::new(
+                    "a [guard] ask entry names a pack that is not active",
+                    format!("[guard] ask entry {e:?}: pack {pack} is not active"),
                 ))
             }
             Some(p) if !p.rules.iter().any(|r| r == rule) => {
-                return Err(format!(
-                    "[guard] ask entry {e:?}: pack {pack} has no rule {rule}"
+                return Err(FileError::new(
+                    format!("a [guard] ask entry names a rule that pack {pack} does not have"),
+                    format!("[guard] ask entry {e:?}: pack {pack} has no rule {rule}"),
                 ))
             }
             Some(_) => {}
@@ -796,8 +928,8 @@ fn validate_environments(
         }
     }
     for env in cfg.environments.keys() {
-        let applied =
-            crate::environment::apply(cfg, env).map_err(|e| invalid(config_file, e.to_string()))?;
+        let applied = crate::environment::apply(cfg, env)
+            .map_err(|e| invalid(config_file, e.for_person()))?;
         validate_services(config_file, &applied, origin).map_err(|e| match e {
             PolicyError::Invalid { path, detail } => PolicyError::Invalid {
                 path,
@@ -824,10 +956,7 @@ fn dup_scope(path: &Path, name: &str, first: &str) -> PolicyError {
 }
 
 fn parse_table(path: &Path, text: &str) -> Result<toml::Table, PolicyError> {
-    toml::from_str(text).map_err(|e| PolicyError::Parse {
-        path: path.to_path_buf(),
-        detail: e.to_string(),
-    })
+    toml::from_str(text).map_err(|e| PolicyError::toml(path, text, &e))
 }
 
 /// `profile` is reserved for v3 at the top level and in `[[scope]]` (§18).
@@ -923,10 +1052,8 @@ fn check_dropin_keys(path: &Path, table: &toml::Table) -> Result<(), PolicyError
 pub(crate) fn dropin_paths(dropin_dir: &Path) -> Result<Vec<PathBuf>, PolicyError> {
     let dir = dropin_dir.to_path_buf();
     match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(invalid(&dir, "is a symlink (symlinks are not followed)"))
-        }
-        Ok(m) if !m.is_dir() => return Err(invalid(&dir, "not a directory")),
+        Ok(m) if m.file_type().is_symlink() => return Err(invalid(&dir, LINKED_DIR)),
+        Ok(m) if !m.is_dir() => return Err(invalid(&dir, NOT_DIR)),
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(source) => return Err(PolicyError::Io { path: dir, source }),
@@ -962,10 +1089,7 @@ pub(crate) fn read_policy_file(
     let digest = Sha256::digest(&bytes);
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     files.push((path.display().to_string(), hex));
-    String::from_utf8(bytes).map_err(|_| PolicyError::Parse {
-        path: path.to_path_buf(),
-        detail: "not valid UTF-8".to_string(),
-    })
+    String::from_utf8(bytes).map_err(|_| PolicyError::not_utf8(path))
 }
 
 /// Why [`open_bounded`] gave no bytes. Names no path.
@@ -994,16 +1118,13 @@ fn read_regular_meta(path: &Path) -> Result<(Vec<u8>, std::fs::Metadata), Policy
 
 /// The one bounded read behind [`read_regular`] and [`read_config_table`].
 fn open_bounded(path: &Path) -> Result<(Vec<u8>, std::fs::Metadata), Unread> {
-    const NOT_REGULAR: Unread = Unread::Refused("not a regular file (symlinks are not followed)");
-    const TOO_BIG: Unread = Unread::Refused("larger than 1 MiB");
-    const CHANGED: Unread = Unread::Refused("it was removed or replaced while it was read");
     // Clear message for the common case; O_NOFOLLOW below closes the race.
     if !std::fs::symlink_metadata(path)
         .map_err(Unread::Io)?
         .file_type()
         .is_file()
     {
-        return Err(NOT_REGULAR);
+        return Err(Unread::Refused(NOT_REGULAR));
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -1015,24 +1136,26 @@ fn open_bounded(path: &Path) -> Result<(Vec<u8>, std::fs::Metadata), Unread> {
     let file = match opts.open(path) {
         Ok(f) => f,
         #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(NOT_REGULAR),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(Unread::Refused(NOT_REGULAR))
+        }
         // It was there a moment ago: not a missing file.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(CHANGED),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Unread::Refused(CHANGED)),
         Err(e) => return Err(Unread::Io(e)),
     };
     let meta = file.metadata().map_err(Unread::Io)?;
     if !meta.is_file() {
-        return Err(NOT_REGULAR);
+        return Err(Unread::Refused(NOT_REGULAR));
     }
     if meta.len() > MAX_FILE_BYTES {
-        return Err(TOO_BIG);
+        return Err(Unread::Refused(TOO_BIG));
     }
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(Unread::Io)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(TOO_BIG);
+        return Err(Unread::Refused(TOO_BIG));
     }
     Ok((bytes, meta))
 }
@@ -1052,7 +1175,7 @@ fn open_bounded(path: &Path) -> Result<(Vec<u8>, std::fs::Metadata), Unread> {
 ///
 /// A key it does not know, or a bad value elsewhere, is no error here: that
 /// is for [`load_system`].
-pub fn read_config_table(path: &Path) -> Result<Option<toml::Table>, String> {
+pub fn read_config_table(path: &Path) -> Result<Option<toml::Table>, FileError> {
     let bytes = match open_bounded(path) {
         Ok((bytes, _)) => bytes,
         Err(Unread::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1062,29 +1185,29 @@ pub fn read_config_table(path: &Path) -> Result<Option<toml::Table>, String> {
                 Ok(None)
             };
         }
-        Err(Unread::Io(e)) => return Err(e.to_string()),
+        Err(Unread::Io(e)) => return Err(e.to_string().into()),
         Err(Unread::Refused(why)) => return Err(why.into()),
     };
     let text = String::from_utf8(bytes).map_err(|_| "not valid UTF-8".to_string())?;
     let table: toml::Table = text.parse().map_err(|e: toml::de::Error| {
         let why = e.message().replace('\n', "; ");
-        match e.span().and_then(|s| text.as_bytes().get(..s.start)) {
+        let whole = match e.span().and_then(|s| text.as_bytes().get(..s.start)) {
             Some(before) => {
                 let line = 1 + before.iter().filter(|b| **b == b'\n').count();
                 format!("not valid TOML (line {line}: {why})")
             }
             None => format!("not valid TOML ({why})"),
-        }
+        };
+        FileError::new(toml_place(&text, &e), whole)
     })?;
     if table.is_empty() {
         return Err("it holds no settings".into());
     }
     match table.get("locked") {
         None | Some(toml::Value::Boolean(_)) => Ok(Some(table)),
-        Some(other) => Err(format!(
-            "locked is of type {}, not true or false",
-            other.type_str()
-        )),
+        Some(other) => {
+            Err(format!("locked is of type {}, not true or false", other.type_str()).into())
+        }
     }
 }
 
