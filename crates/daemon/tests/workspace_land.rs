@@ -1043,7 +1043,7 @@ async fn pair_app_as(w: &World, link: &mut Link, user: &str) -> Phone {
     let c = control(
         w,
         OP_WORKSPACE_PAIR_CONFIRM,
-        json!({"pair_id": pair_id, "accept": true}),
+        json!({"pair_id": pair_id, "accept": true, "accept_phone": true}),
     )
     .await;
     assert_eq!(c["ok"], true, "{c}");

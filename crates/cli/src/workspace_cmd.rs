@@ -17,8 +17,8 @@ const DEFAULT_PORT: u16 = 47810;
 
 #[derive(Subcommand)]
 pub enum WorkspaceAction {
-    /// Pair a browser with this machine (shows a QR code and a link). Say
-    /// which page pairs: --local or --hosted.
+    /// Pair a browser or a phone with this machine (shows a QR code and a
+    /// link). Say which page pairs: --local or --hosted.
     Pair {
         /// A note on this pairing offer, written to its audit record.
         #[arg(long)]
@@ -31,13 +31,17 @@ pub enum WorkspaceAction {
         /// wss://relay.hub.saiife.com` here first.
         #[arg(long)]
         hosted: bool,
+        /// Say that you expect a phone. It skips no question: you still
+        /// confirm the phone, and a browser that answers instead is named.
+        #[arg(long)]
+        phone: bool,
         /// The port of the localhost UI (with --local).
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
     },
-    /// List paired browsers.
+    /// List paired browsers and phones.
     Devices,
-    /// Remove a paired browser.
+    /// Remove a paired browser or phone.
     Revoke {
         /// The device id (`d-…`, as `saiife workspace devices` shows it).
         device: String,
@@ -252,10 +256,13 @@ mod imp {
                 label,
                 local,
                 hosted,
+                phone,
                 port,
             } => page_choice(local, hosted)
                 .map_err(Stop::Refused)
-                .and_then(|local| resolve(config).and_then(|t| pair(&t, label, local, port))),
+                .and_then(|local| {
+                    resolve(config).and_then(|t| pair(&t, label, local, port, phone))
+                }),
             WorkspaceAction::Devices => resolve(config).and_then(|t| devices(&t)),
             WorkspaceAction::Revoke { device } => resolve(config).and_then(|t| revoke(&t, &device)),
             WorkspaceAction::Hub {
@@ -316,7 +323,13 @@ mod imp {
         }
     }
 
-    fn pair(t: &Target, label: Option<String>, local: bool, port: u16) -> Result<(), Stop> {
+    fn pair(
+        t: &Target,
+        label: Option<String>,
+        local: bool,
+        port: u16,
+        phone: bool,
+    ) -> Result<(), Stop> {
         let tty = std::io::stdout().is_terminal();
         let stdin = std::io::stdin();
         let cancel = Arc::new(Cancel::default());
@@ -333,10 +346,11 @@ mod imp {
             tty,
             now: &now_secs,
             sleep: &|| std::thread::sleep(Duration::from_secs(1)),
+            discard_typed: &|| discard_typed(std::io::stdin()),
             cancel: &cancel,
             touch: &mut touch,
         };
-        let id = pair_flow(&mut call, &mut io, label, local, port)?;
+        let id = pair_flow(&mut call, &mut io, label, local, port, phone)?;
         // From here a Ctrl-C leaves a finished pairing: exit 0.
         cancel.after.store(AFTER_PAIRED, Ordering::SeqCst);
         // The device id is the daemon's text: sanitized.
@@ -535,11 +549,75 @@ mod imp {
         pub now: &'a dyn Fn() -> u64,
         /// One poll interval.
         pub sleep: &'a dyn Fn(),
+        /// Drops what was typed before the question showed
+        /// ([`discard_typed`]).
+        pub discard_typed: &'a dyn Fn(),
         pub cancel: &'a Cancel,
         /// A touch of one of the user's local security keys over the
         /// request, as the assertion's JSON (asked only when the daemon
         /// says a pairing needs it).
         pub touch: &'a mut dyn FnMut(&TouchRequest) -> Result<Value, Stop>,
+    }
+
+    /// Drops input typed at a terminal and not read yet, so that only an
+    /// answer typed after the question counts. A pipe or file is left as it
+    /// is: its answer was written on purpose.
+    fn discard_typed(input: impl std::os::fd::AsFd) {
+        use rustix::termios::{isatty, tcflush, QueueSelector};
+        if isatty(&input) {
+            let _ = tcflush(&input, QueueSelector::IFlush);
+        }
+    }
+
+    /// What wants to pair, as the daemon verified it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Wants {
+        Browser,
+        Phone { can_approve_commands: bool },
+    }
+
+    /// `None` when the daemon does not say (an older one) or says something
+    /// this saiife does not know: the user then cannot be asked the right
+    /// question.
+    fn wants(status: &Map<String, Value>) -> Option<Wants> {
+        let commands = status
+            .get("can_approve_commands")
+            .and_then(Value::as_bool)?;
+        match status.get("kind").and_then(Value::as_str)? {
+            "browser" if !commands => Some(Wants::Browser),
+            "phone" => Some(Wants::Phone {
+                can_approve_commands: commands,
+            }),
+            _ => None,
+        }
+    }
+
+    const KIND_UNKNOWN: &str = "the saiife daemon did not say whether a browser or a phone \
+         wants to pair, so nothing is paired. It is probably older than this saiife: restart \
+         it, then pair again";
+    const PHONE_REFUSED: &str =
+        "the phone was not accepted (only typing the word phone accepts one); nothing is paired";
+    const EXPECTED_PHONE: &str =
+        "You started this pairing for a phone (--phone), but a BROWSER wants to pair.";
+    const EXPECTED_NO_PHONE: &str = "You did not start this pairing with --phone.";
+
+    /// The prompt shown when a phone asks to pair: what it is, what it will
+    /// be able to do, its own label (sanitized) and the code. Only the word
+    /// `phone` accepts it.
+    pub fn phone_prompt(label: &str, short_code: &str, can_approve_commands: bool) -> String {
+        let power = if can_approve_commands {
+            "It will be able to approve commands on this machine."
+        } else {
+            "It cannot approve commands on this machine (its key is not verified as \
+             hardware-backed), but it may approve other requests."
+        };
+        format!(
+            "A PHONE wants to pair. {power}\n\
+             Phone \"{}\" shows: {}. If you did not expect a phone, press Enter to refuse.\n\
+             Same code, and you want this phone? Type phone to accept it: ",
+            sanitize(label),
+            sanitize(short_code)
+        )
     }
 
     /// The prompt shown when a browser asks to pair. The label is the
@@ -559,6 +637,7 @@ mod imp {
         label: Option<String>,
         local: bool,
         port: u16,
+        expect_phone: bool,
     ) -> Result<String, Stop> {
         let mut args = Map::new();
         if let Some(l) = label {
@@ -592,16 +671,17 @@ mod imp {
             let _ = write!(io.out, "{}", qr_text(&url));
         }
         let _ = writeln!(io.out, "{url}");
-        let _ = writeln!(io.out, "Waiting for the browser (5 min)…");
+        let awaited = if expect_phone { "phone" } else { "browser" };
+        let _ = writeln!(io.out, "Waiting for the {awaited} (5 min)…");
         let _ = io.out.flush();
-        let (label, code, _device) = loop {
+        let (label, code, wants) = loop {
             let mut a = Map::new();
             a.insert("pair_id".into(), json!(pair_id));
             let st = call(OP_WORKSPACE_PAIR_STATUS, a)?;
             match st.get("state").and_then(Value::as_str) {
                 Some("requested") => {
                     let s = |k: &str| st.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                    break (s("label"), s("short_code"), s("device_id"));
+                    break (s("label"), s("short_code"), wants(&st));
                 }
                 Some("expired") => {
                     return Err(Stop::Refused(
@@ -617,14 +697,48 @@ mod imp {
             }
             (io.sleep)();
         };
-        let _ = write!(io.out, "{}", confirm_prompt(&label, &code));
+        let Some(wants) = wants else {
+            // Drop the offer; the reason to show is ours either way.
+            let mut a = Map::new();
+            a.insert("pair_id".into(), json!(pair_id));
+            a.insert("accept".into(), json!(false));
+            let _ = call(OP_WORKSPACE_PAIR_CONFIRM, a);
+            return Err(Stop::Refused(KIND_UNKNOWN.into()));
+        };
+        let (unexpected, prompt) = match wants {
+            Wants::Browser => (
+                expect_phone.then_some(EXPECTED_PHONE),
+                confirm_prompt(&label, &code),
+            ),
+            Wants::Phone {
+                can_approve_commands,
+            } => (
+                (!expect_phone).then_some(EXPECTED_NO_PHONE),
+                phone_prompt(&label, &code, can_approve_commands),
+            ),
+        };
+        if let Some(u) = unexpected {
+            let _ = writeln!(io.out, "{u}");
+        }
+        (io.discard_typed)();
+        let _ = write!(io.out, "{prompt}");
         let _ = io.out.flush();
         let mut line = String::new();
-        let accept = io.input.read_line(&mut line).is_ok()
-            && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+        let answered = io.input.read_line(&mut line).is_ok();
+        let answer = line.trim().to_ascii_lowercase();
+        let phone = wants != Wants::Browser;
+        let accept = answered
+            && if phone {
+                answer == "phone"
+            } else {
+                matches!(answer.as_str(), "y" | "yes")
+            };
         let mut a = Map::new();
         a.insert("pair_id".into(), json!(pair_id));
         a.insert("accept".into(), json!(accept));
+        if accept && phone {
+            a.insert("accept_phone".into(), json!(true));
+        }
         if accept {
             if let Some(t) = pair_touch(call, io, &pair_id)? {
                 a.insert("touch".into(), t);
@@ -635,7 +749,14 @@ mod imp {
         io.cancel.committing.store(false, Ordering::SeqCst);
         let done = done?;
         if !accept {
-            return Err(Stop::Refused("pairing rejected; nothing is paired".into()));
+            return Err(Stop::Refused(
+                if phone {
+                    PHONE_REFUSED
+                } else {
+                    "pairing rejected; nothing is paired"
+                }
+                .into(),
+            ));
         }
         // Paired on this machine all the same: a warning, not a failure.
         if let Some(w) = done.get("warning").and_then(Value::as_str) {
@@ -676,7 +797,8 @@ mod imp {
         })?;
         let _ = writeln!(
             io.out,
-            "saiife: touch needed ({class}); code {}; check that the same code shows wherever you started this",
+            "saiife: touch needed ({class}) to {}; code {}; check that the same code shows wherever you started this",
+            sanitize(&r.summary),
             sanitize(&r.short_code)
         );
         let _ = io.out.flush();
@@ -687,7 +809,7 @@ mod imp {
         let a = call_to(t, OP_WORKSPACE_DEVICES, Map::new())?;
         let list = a.get("devices").and_then(Value::as_array);
         let Some(list) = list.filter(|l| !l.is_empty()) else {
-            outln!("no paired browsers");
+            outln!("no paired browsers or phones");
             return Ok(());
         };
         for d in list {
@@ -835,10 +957,11 @@ mod imp {
                     tty: false,
                     now: &|| 0,
                     sleep: &|| {},
+                    discard_typed: &|| {},
                     cancel: &cancel,
                     touch: &mut touch,
                 };
-                assert!(pair_flow(&mut call, &mut io, None, local, 47810).is_err());
+                assert!(pair_flow(&mut call, &mut io, None, local, 47810, false).is_err());
                 let text = String::from_utf8(out).unwrap();
                 let hint = text.find("Touches from workspace.saiife.com");
                 let url = text.find("#pair=frag").unwrap();
@@ -871,7 +994,8 @@ mod imp {
                         json!({"pair_id": "p1", "fragment": "frag", "expires_at": 10})
                     }
                     OP_WORKSPACE_PAIR_STATUS => json!({"state": "requested", "label": "phone",
-                        "short_code": "123 456", "device_id": "d-1"}),
+                        "short_code": "123 456", "device_id": "d-1",
+                        "kind": "browser", "can_approve_commands": false}),
                     OP_TOUCH_BEGIN => touch.clone(),
                     _ => json!({"device_id": "d-1", "state": "active"}),
                 };
@@ -894,10 +1018,11 @@ mod imp {
                 tty: false,
                 now: &|| 0,
                 sleep: &|| {},
+                discard_typed: &|| {},
                 cancel: &cancel,
                 touch,
             };
-            let r = pair_flow(call, &mut io, None, true, 47810);
+            let r = pair_flow(call, &mut io, None, true, 47810, false);
             (r, String::from_utf8(out).unwrap())
         }
 
@@ -911,7 +1036,8 @@ mod imp {
                         json!({"pair_id": "p1", "fragment": "frag", "expires_at": 10})
                     }
                     OP_WORKSPACE_PAIR_STATUS => json!({"state": "requested", "label": "phone",
-                        "short_code": "123 456", "device_id": "d-1"}),
+                        "short_code": "123 456", "device_id": "d-1",
+                        "kind": "browser", "can_approve_commands": false}),
                     OP_TOUCH_BEGIN => json!({"needed": false}),
                     _ => json!({"device_id": "d-1", "state": "active",
                         "hub_claim": "not_sent",
@@ -930,10 +1056,11 @@ mod imp {
                 tty: false,
                 now: &|| 0,
                 sleep: &|| {},
+                discard_typed: &|| {},
                 cancel: &cancel,
                 touch: &mut touch,
             };
-            let r = pair_flow(&mut call, &mut io, None, true, 47810);
+            let r = pair_flow(&mut call, &mut io, None, true, 47810, false);
             assert_eq!(r.ok().as_deref(), Some("d-1"));
             let err = String::from_utf8(err).unwrap();
             assert!(
@@ -967,10 +1094,11 @@ mod imp {
                 tty: false,
                 now: &|| 0,
                 sleep: &|| {},
+                discard_typed: &|| {},
                 cancel: &cancel,
                 touch: &mut touch,
             };
-            let r = pair_flow(&mut call, &mut io, None, true, 47810);
+            let r = pair_flow(&mut call, &mut io, None, true, 47810, false);
             assert_eq!(r.ok().as_deref(), Some("d-1"));
             let out = String::from_utf8(out).unwrap();
             let (_, after) = out.split_once("[y/N] ").unwrap();
@@ -1078,7 +1206,7 @@ mod imp {
                 challenge: [7; 32],
                 allow: vec![vec![1, 2, 3]],
                 uv: true,
-                summary: "pair device 123 456".into(),
+                summary: "pair browser 123 456".into(),
                 short_code: "654321".into(),
             };
             let mut answer = serde_json::to_value(&tr).unwrap();
@@ -1099,7 +1227,7 @@ mod imp {
             assert_eq!(done.ok().as_deref(), Some("d-1"));
             assert_eq!(asked, vec![tr]);
             assert!(
-                text.contains("touch needed (touch_enrol); code 654321"),
+                text.contains("touch needed (touch_enrol) to pair browser 123 456; code 654321"),
                 "{text}"
             );
             let ops: Vec<&str> = calls.iter().map(|(o, _)| o.as_str()).collect();
@@ -1142,7 +1270,7 @@ mod imp {
                 challenge: [7; 32],
                 allow: vec![vec![1]],
                 uv: true,
-                summary: "pair device 123 456".into(),
+                summary: "pair browser 123 456".into(),
                 short_code: "654321".into(),
             })
             .unwrap();
@@ -1157,6 +1285,189 @@ mod imp {
             };
             assert!(r.0.is_err());
             assert!(calls.iter().all(|(o, _)| o != OP_WORKSPACE_PAIR_CONFIRM));
+        }
+
+        /// `pair` with `answer` typed, against a daemon whose status adds
+        /// `status`: the result, the text, the args of each confirm.
+        fn answered(
+            status: &Value,
+            answer: &str,
+            expect_phone: bool,
+        ) -> (Result<String, Stop>, String, Vec<Map<String, Value>>) {
+            let mut confirms = Vec::new();
+            let mut call = |op: &str, a: Map<String, Value>| -> Result<Map<String, Value>, Stop> {
+                let v = match op {
+                    OP_WORKSPACE_PAIR_BEGIN => {
+                        json!({"pair_id": "p1", "fragment": "frag", "expires_at": 10})
+                    }
+                    OP_WORKSPACE_PAIR_STATUS => {
+                        let mut v = json!({"state": "requested", "label": "Browser\u{1b}[2J",
+                            "short_code": "123 456", "device_id": "d-1"});
+                        for (k, x) in status.as_object().unwrap() {
+                            v[k] = x.clone();
+                        }
+                        v
+                    }
+                    OP_TOUCH_BEGIN => json!({"needed": false}),
+                    _ => {
+                        confirms.push(a);
+                        json!({"device_id": "d-1", "state": "active"})
+                    }
+                };
+                Ok(v.as_object().unwrap().clone())
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
+            let cancel = Cancel::default();
+            let discards = std::cell::Cell::new(0);
+            let mut touch = |_: &TouchRequest| -> Result<Value, Stop> { panic!("no touch") };
+            let mut io = PairIo {
+                out: &mut out,
+                err: &mut err,
+                input: &mut input,
+                tty: false,
+                now: &|| 0,
+                sleep: &|| {},
+                discard_typed: &|| discards.set(discards.get() + 1),
+                cancel: &cancel,
+                touch: &mut touch,
+            };
+            let r = pair_flow(&mut call, &mut io, None, true, 47810, expect_phone);
+            // Typed before the question: dropped once, if one is asked.
+            let asked = String::from_utf8_lossy(&out).contains("Same code");
+            assert_eq!(discards.get(), u32::from(asked));
+            (r, String::from_utf8(out).unwrap(), confirms)
+        }
+
+        /// Only the word `phone` accepts a phone, with or without --phone;
+        /// y, yes, Enter and end of input (a script) refuse it.
+        #[test]
+        fn a_phone_is_accepted_only_by_typing_phone() {
+            let st = json!({"kind": "phone", "can_approve_commands": true});
+            for expect in [false, true] {
+                for no in [
+                    "y\n",
+                    "yes\n",
+                    "Y\n",
+                    "\n",
+                    "",
+                    "phones\n",
+                    "y phone\n",
+                    "y\nphone\n",
+                ] {
+                    let (r, _, confirms) = answered(&st, no, expect);
+                    assert!(matches!(r, Err(Stop::Refused(_))), "{no:?}");
+                    assert_eq!(confirms.len(), 1, "{no:?}");
+                    assert_eq!(confirms[0]["accept"], false, "{no:?}");
+                    assert!(confirms[0].get("accept_phone").is_none(), "{no:?}");
+                }
+                let (r, text, confirms) = answered(&st, "phone\n", expect);
+                assert_eq!(r.ok().as_deref(), Some("d-1"));
+                assert_eq!(confirms[0]["accept"], true);
+                assert_eq!(confirms[0]["accept_phone"], true);
+                assert!(
+                    text.contains(
+                        "A PHONE wants to pair. It will be able to approve commands on this machine.\n"
+                    ),
+                    "{text}"
+                );
+                assert!(text.contains(" shows: 123 456. "), "{text}");
+                assert!(
+                    !text.contains("[y/N]") && !text.contains('\u{1b}'),
+                    "{text:?}"
+                );
+                assert_eq!(text.contains(EXPECTED_NO_PHONE), !expect, "{text}");
+            }
+        }
+
+        /// On a real terminal an answer typed too early is gone, and one
+        /// typed afterwards is read. A pipe keeps its answer.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn an_answer_typed_before_the_question_is_dropped() {
+            use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+            let user = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+            grantpt(&user).unwrap();
+            unlockpt(&user).unwrap();
+            let name = ptsname(&user, Vec::new()).unwrap();
+            let term = rustix::fs::open(
+                name.as_c_str(),
+                rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap();
+            let mut user = std::fs::File::from(user);
+            let term = std::fs::File::from(term);
+            user.write_all(b"phone\n").unwrap();
+            discard_typed(&term);
+            user.write_all(b"later\n").unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&term).read_line(&mut line).unwrap();
+            assert_eq!(line, "later\n");
+
+            let (r, w) = rustix::pipe::pipe().unwrap();
+            std::fs::File::from(w).write_all(b"phone\n").unwrap();
+            discard_typed(&r);
+            let mut line = String::new();
+            std::io::BufReader::new(std::fs::File::from(r))
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line, "phone\n");
+        }
+
+        #[test]
+        fn a_phone_that_cannot_approve_commands_is_said_to_be_one() {
+            let st = json!({"kind": "phone", "can_approve_commands": false});
+            let (r, text, _) = answered(&st, "y\n", true);
+            assert!(r.is_err());
+            assert!(
+                text.contains("A PHONE wants to pair. It cannot approve commands"),
+                "{text}"
+            );
+            assert!(answered(&st, "phone\n", true).0.is_ok());
+        }
+
+        /// A browser keeps its prompt; --phone only adds that it is not
+        /// what was expected, and `phone` is no yes to it.
+        #[test]
+        fn a_browser_keeps_its_prompt() {
+            let st = json!({"kind": "browser", "can_approve_commands": false});
+            for expect in [false, true] {
+                let (r, text, confirms) = answered(&st, "y\n", expect);
+                assert!(r.is_ok());
+                assert!(confirms[0].get("accept_phone").is_none());
+                assert!(
+                    text.ends_with("shows: 123 456. Same code? [y/N] "),
+                    "{text}"
+                );
+                assert!(!text.contains("PHONE"), "{text}");
+                assert_eq!(text.contains(EXPECTED_PHONE), expect, "{text}");
+                assert!(answered(&st, "phone\n", expect).0.is_err());
+            }
+        }
+
+        /// An older daemon names no kind (or one says something new): the
+        /// offer is dropped unasked, whatever is typed.
+        #[test]
+        fn an_unknown_kind_pairs_nothing() {
+            for st in [
+                json!({}),
+                json!({"kind": "browser"}),
+                json!({"kind": "phone"}),
+                json!({"kind": "browser", "can_approve_commands": true}),
+                json!({"kind": "watch", "can_approve_commands": false}),
+            ] {
+                for a in ["y\n", "phone\n"] {
+                    let (r, text, confirms) = answered(&st, a, false);
+                    let Err(Stop::Refused(m)) = r else {
+                        panic!("{st}: must be refused");
+                    };
+                    assert!(m.contains("restart"), "{m}");
+                    assert!(!text.contains("Same code"), "{text}");
+                    assert_eq!(confirms.len(), 1);
+                    assert_eq!(confirms[0]["accept"], false);
+                }
+            }
         }
 
         #[test]

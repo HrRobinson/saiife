@@ -183,6 +183,9 @@ server and gateway, the personal broker and fleet packages.
 - The phone app's touch key is believed to verify its user only when its Android key attestation checks out at pairing. The key must be in hardware, need user verification (biometric or device PIN) for every signature, and be on a locked, verified-boot phone. The chain must end at a pinned Google root, with no revoked or out-of-date certificate. The revocation snapshot ships in the binary and must be at most 90 days old.
 - `saiife workspace devices` labels each app key `hardware_uv`, `hardware_no_uv` or `not_hardware`.
 - **Re-pair needed:** app keys paired before this change have no attestation. They lose user verification and can approve only what needs none, and their earlier `uv: true` audit records no longer re-verify. Pair the phone again to get it back.
+- `saiife workspace pair` says when a phone wants to pair, not a browser, and whether it will be able to approve commands. Only typing `phone` accepts one. The kind comes from the keys the machine verified, not from the device's name.
+- The daemon refuses to pair a phone for a caller that does not say it asked about one (`phone_not_confirmed`), such as an older `saiife`. A newer `saiife` pairs nothing with an older daemon: restart the daemon after an update.
+- New `saiife workspace pair --phone` says that you expect a phone. It skips no question.
 - The app signs a command approval only when the command is printable ASCII. Others are approved on the machine or in the web Workspace.
 - A land summary cuts each flagged path to 80 characters (keeping both ends) and counts flags that do not fit as `+N more`. Such a land is shown in part, so the app does not sign it.
 - An older saiife can read a devices file a newer one wrote; unknown device fields are ignored.

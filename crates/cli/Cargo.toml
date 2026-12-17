@@ -102,6 +102,8 @@ saiife-shield = { path = "../shield" }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The calculator tests write a fixture snapshot (the version saiife-shield uses).
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
+# A terminal for the test that early typing does not answer a pairing.
+rustix = { version = "1", features = ["pty", "pipe"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Same-user approvals: an empty authorization reference whose external form
