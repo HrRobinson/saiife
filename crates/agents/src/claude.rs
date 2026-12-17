@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::json_hooks::JsonHooks;
+use crate::json_hooks::{is_ours, JsonHooks};
 use crate::{Agent, AgentError, Change, HookBlocker};
 
 pub const SETTINGS_REL: &str = ".claude/settings.json";
@@ -387,6 +387,7 @@ const HOOKS: JsonHooks = JsonHooks {
     rel: SETTINGS_REL,
     event: "PreToolUse",
     group,
+    ours: is_ours,
 };
 
 pub fn install(project: &Path) -> Result<Change, AgentError> {
@@ -465,6 +466,16 @@ pub(crate) fn managed_dirs() -> Vec<PathBuf> {
         return std::env::split_paths(&v).collect();
     }
     MANAGED_DIRS.iter().map(PathBuf::from).collect()
+}
+
+/// Where macOS keeps the configuration profiles an administrator installs.
+/// Debug builds (tests) can replace it with `SAIIFE_TEST_CLAUDE_PROFILES_DIR`.
+pub(crate) fn profiles_dir() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(v) = std::env::var_os("SAIIFE_TEST_CLAUDE_PROFILES_DIR") {
+        return PathBuf::from(v);
+    }
+    PathBuf::from("/Library/Managed Preferences")
 }
 
 /// `blockers` with the managed-settings directories given (tests).

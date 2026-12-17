@@ -271,6 +271,7 @@ pub fn run_with(
         .as_ref()
         .map(|p| p.config_written_sha256.clone())
         .unwrap_or_default();
+    let claude_blocking = previous.as_ref().and_then(|p| p.claude_blocking.clone());
     let mut hooks = previous.map(|p| p.hooks).unwrap_or_default();
 
     // Was the config still exactly what saiife wrote, before this run?
@@ -406,10 +407,20 @@ pub fn run_with(
         config_written_sha256,
         hooks,
         created,
+        claude_blocking,
     };
     if let Err(e) = record.save(&record_path) {
         failed = true;
         lines.push(format!("  integrity record FAILED: {e}"));
+    }
+    // After the record: the blocking entry goes only beside a recorded hook.
+    #[cfg(unix)]
+    {
+        use crate::claude_blocking_cmd::{sync, Host};
+        let blocking = sync(&root, &Host::here());
+        changed |= blocking.changed();
+        failed |= blocking.failed();
+        lines.extend(blocking.line());
     }
 
     say!(out, "saiife is on for {}", root.display());
@@ -514,6 +525,25 @@ pub fn off(system_root: Option<PathBuf>) -> ExitCode {
     // whether the agent's earlier init had failed)
     let mut failed_agents: Vec<(Agent, String, Option<String>, bool)> = Vec::new();
 
+    // Claude Code's blocking entry first: while it is there, the calls are
+    // still guarded or blocked.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut blocking_failed = false;
+    #[cfg(unix)]
+    match crate::claude_blocking_cmd::take_out(&root, record.as_ref()) {
+        Ok(false) => {}
+        Ok(true) => lines.push(format!(
+            "  {:<7} blocking entry removed from {}",
+            "claude",
+            saiife_agents::claude_blocking::LOCAL_REL
+        )),
+        Err(e) => {
+            failed = true;
+            blocking_failed = true;
+            lines.push(format!("  {:<7} FAILED: {e}", "claude"));
+        }
+    }
+
     for agent in Agent::ALL {
         // Only agents saiife hooked (recorded, or a saiife entry in the
         // config). The config of any other agent is not ours: leave it
@@ -610,8 +640,14 @@ pub fn off(system_root: Option<PathBuf>) -> ExitCode {
                 lines.push(format!("  integrity record FAILED: {e}"));
             }
         }
-    } else if let (Some(mut rec), Some(p), false) = (record, &record_path, failed_agents.is_empty())
-    {
+    } else if let (Some(mut rec), Some(p), true) = (
+        record,
+        &record_path,
+        blocking_failed || !failed_agents.is_empty(),
+    ) {
+        if !blocking_failed {
+            rec.claude_blocking = None;
+        }
         // Partly off: keep the record for the agents still hooked, so
         // `status` warns about them and nothing else.
         rec.hooks = failed_agents

@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod claude;
+pub mod claude_blocking;
 pub mod claude_wait;
 pub mod codex;
 pub mod config;

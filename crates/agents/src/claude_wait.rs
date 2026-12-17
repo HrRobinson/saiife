@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::Agent;
+use crate::{claude_blocking, Agent};
 
 /// One settings file as read: its path and its text, `Ok(None)` when it
 /// does not exist, or why it could not be read.
@@ -291,7 +291,7 @@ fn main_checkouts(starts: &[&Path], top: Option<&Path>) -> Option<Vec<PathBuf>> 
 /// The main checkout of the linked worktree `dir`: its `.git` file names the
 /// git folder, whose `commondir` names the main checkout's `.git` folder.
 /// `None` for anything else (a submodule, a bare repository).
-fn main_checkout(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn main_checkout(dir: &Path) -> Option<PathBuf> {
     let line = |file: &Path| {
         let text = read_settings(file).ok()??;
         let line = text.trim_end_matches(['\r', '\n']);
@@ -305,6 +305,46 @@ fn main_checkout(dir: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(common.parent()?.to_path_buf())
+}
+
+/// Whether an administrator or an organisation manages Claude Code on this
+/// machine, or that cannot be ruled out: managed-settings files, the cached
+/// settings of the claude.ai console, and on macOS a configuration profile
+/// for the machine or for `user`.
+pub fn managed_machine(user: Option<&str>) -> bool {
+    let home = saiife_win::profile::home_dir().map(|h| h.join(".claude"));
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    managed_present(&crate::claude::managed_dirs())
+        || home.is_none()
+        || home
+            .iter()
+            .chain(&config_dir)
+            .any(|d| !remote_settings_empty(d))
+        || (cfg!(target_os = "macos")
+            && macos_profile_present(&crate::claude::profiles_dir(), user))
+}
+
+/// Whether `dir` (`/Library/Managed Preferences`) holds a Claude Code profile
+/// for the machine or for `user`. Present, or not certain to be absent, is
+/// yes; so is an unknown user.
+pub fn macos_profile_present(dir: &Path, user: Option<&str>) -> bool {
+    const PLIST: &str = "com.anthropic.claudecode.plist";
+    let there = |p: PathBuf| {
+        !std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let Some(user) = user.filter(|u| !u.is_empty() && !u.contains('/')) else {
+        return true;
+    };
+    there(dir.join(PLIST)) || there(dir.join(user).join(PLIST))
+}
+
+/// Linux that is not WSL (a Windows policy can apply there and cannot be
+/// read), or macOS.
+pub fn blocking_platform() -> bool {
+    cfg!(target_os = "macos")
+        || (cfg!(target_os = "linux") && is_not_wsl(Path::new("/proc/sys/kernel/osrelease")))
 }
 
 /// Whether managed settings are present (or cannot be ruled out) in any of
@@ -339,7 +379,8 @@ pub fn managed_present(dirs: &[PathBuf]) -> bool {
 ///   shape;
 /// - every `PreToolUse` handler that mentions saiife anywhere (case
 ///   ignored) is exactly the entry `saiife init` writes for `n`
-///   ([`is_canonical`]). Handlers that do not mention saiife are ignored.
+///   ([`is_canonical`]), or exactly the personal blocking entry, whose own
+///   timeout is long enough. Handlers that do not mention saiife are ignored.
 pub fn entries_cover_timeout(n: u64, files: &[SettingsRead]) -> bool {
     let mut found = false;
     for (_, read) in files {
@@ -385,7 +426,8 @@ pub fn entries_cover_timeout(n: u64, files: &[SettingsRead]) -> bool {
                 if !h.to_string().to_ascii_lowercase().contains("saiife") {
                     continue;
                 }
-                if !is_canonical(h, n) {
+                let blocking = *h == claude_blocking::handler();
+                if !(is_canonical(h, n) || blocking && claude_blocking::TIMEOUT_SECS >= n) {
                     return false;
                 }
                 found = true;
@@ -568,6 +610,46 @@ fn parse_ppid(stat: &str) -> Option<u32> {
 #[cfg(not(target_os = "linux"))]
 pub fn process_chain() -> Chain {
     Err("the process chain cannot be read on this platform".into())
+}
+
+#[cfg(all(test, unix))]
+mod profile_tests {
+    use super::macos_profile_present;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_profile_for_the_machine_or_the_user_counts() {
+        let d = tempfile::tempdir().unwrap();
+        let there = |u| macos_profile_present(d.path(), u);
+        let plist = "com.anthropic.claudecode.plist";
+        assert!(!macos_profile_present(
+            &d.path().join("none"),
+            Some("alice")
+        ));
+        assert!(!there(Some("alice")));
+        for unknown in [None, Some(""), Some("../x")] {
+            assert!(there(unknown), "{unknown:?}");
+        }
+        let alice = d.path().join("alice");
+        fs::create_dir(&alice).unwrap();
+        fs::write(alice.join("com.example.plist"), "").unwrap();
+        assert!(!there(Some("alice")));
+        fs::write(alice.join(plist), "").unwrap();
+        assert!(there(Some("alice")));
+        assert!(!there(Some("bob")));
+        fs::write(d.path().join(plist), "").unwrap();
+        assert!(there(Some("bob")));
+        fs::remove_file(d.path().join(plist)).unwrap();
+        // A folder that cannot be looked into.
+        if !rustix::process::geteuid().is_root() {
+            fs::remove_file(alice.join(plist)).unwrap();
+            fs::set_permissions(&alice, fs::Permissions::from_mode(0o000)).unwrap();
+            let r = there(Some("alice"));
+            fs::set_permissions(&alice, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(r);
+        }
+    }
 }
 
 // The wait exists on Linux only.
@@ -1348,5 +1430,38 @@ mod tests {
         assert_eq!(at.len() as u64, MAX_SETTINGS_BYTES);
         fs::write(s.home().join(SETTINGS_REL), at).unwrap();
         assert!(s.waits());
+    }
+
+    /// The personal blocking entry beside the shared one is no doubt, but
+    /// only exactly as it is written.
+    #[test]
+    fn only_the_exact_handler_covers() {
+        let covers = |n, h: Value| {
+            let files = [
+                file("a", Some(with_entry(NEW, 150))),
+                file("b", Some(with_handler(h))),
+            ];
+            entries_cover_timeout(n, &files)
+        };
+        let good = claude_blocking::handler();
+        assert!(covers(150, good.clone()));
+        assert!(!covers(151, good.clone()));
+        let changed = |k: &str, v: Value| {
+            let mut h = good.clone();
+            h[k] = v;
+            h
+        };
+        let command = good["command"].as_str().unwrap().replace("150", "151");
+        for h in [
+            changed("timeout", 149.into()),
+            changed("onFailure", "allow".into()),
+            changed("async", true.into()),
+            changed("command", command.into()),
+        ] {
+            assert!(!covers(150, h.clone()), "{h}");
+        }
+        let mut h = good.clone();
+        h.as_object_mut().unwrap().remove("onFailure");
+        assert!(!covers(150, h));
     }
 }

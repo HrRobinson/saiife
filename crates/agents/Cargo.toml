@@ -23,7 +23,7 @@ tempfile = "3"
 [target.'cfg(unix)'.dependencies]
 # Safe syscalls for the project config read: openat2 with RESOLVE_BENEATH
 # on Linux, open flags and fd paths elsewhere. No unsafe in this crate.
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [target."cfg(windows)".dependencies]
 winreg = "=0.56.0"

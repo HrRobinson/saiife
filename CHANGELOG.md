@@ -36,6 +36,11 @@ server and gateway, the personal broker and fleet packages.
 - The built-in packs are prebuilt into the binary, and each rule's regex is compiled on first use. Building the guard engine went from 30-54 ms to under 1.3 ms (plan 21).
 - The guard can judge a call lexically, for the service's own judgment (plan 21). It then does not follow symlinks or junctions, expand globs, or read the project's config. Those stay the hook's checks.
 
+- Claude Code 2.1.295 and later can block a tool call when a hook fails. On a personal Linux or macOS machine with a paired phone that can approve commands, `saiife init` and `saiife workspace pair` add a second, personal hook with `"onFailure": "block"` to `.claude/settings.local.json`. A tool call is then blocked when saiife cannot start, crashes or times out, and a command that needs approval waits for the phone with Claude Code plugins on and on macOS too. The shared `.claude/settings.json` does not change, and neither does anything on a machine without such a phone.
+- One approval answers both hook runs of one tool call, once each. `saiife audit` and the report count them as one decision; the log keeps both records (`call`, `hook`).
+- `saiife workspace block-on-failure off` removes that hook from every project (it asks first; `--yes` for scripts). Run it before you uninstall saiife. saiife itself removes the hook only when no paired phone can approve commands any more, or in locked mode; in any other case it stays, and `saiife status` says what is wrong.
+- core.self 7 denies an agent `saiife workspace block-on-failure off`, `saiife workspace revoke`, `saiife touch rm`, `saiife init --root`, `saiife daemon --config` and `--state-dir`, starting an agent or saiife with a changed `XDG_RUNTIME_DIR`, `XDG_STATE_HOME` or `XDG_CONFIG_HOME`, and writes to `.claude/remote-settings.json`. It also sees a changed environment in front of `bash -c` and other shells.
+
 ### Locked mode on Linux
 
 - New `sudo saiife system install` and `sudo saiife system uninstall` set up or remove locked mode on Ubuntu 22.04+, Debian 12+ and RHEL 9+ (Rocky, Alma) with systemd.

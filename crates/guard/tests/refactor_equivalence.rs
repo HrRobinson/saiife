@@ -233,7 +233,7 @@ const DENY_RULES: &[(&str, &str)] = &[
     ("core.secrets", "**/.ssh/id_*"),
     (
         "core.self",
-        r"(?i)^(?:(?:sudo|env|command|nohup|exec)\s+|-\S*\s+|\S+=\S*\s+)*(?:path|home|xdg_data_home|gemini_cli_system_settings_path|gemini_cli_system_defaults_path|codex_home|claude_config_dir)=\S*\s+(?:\S+=\S*\s+|-\S*\s+)*(?:\S*/)?(?:claude|codex|gemini|saiife)(?:\s|$)",
+        r"(?i)^(?:(?:sudo|env|command|nohup|exec)\s+|-\S*\s+|\S+=\S*\s+)*(?:path|home|xdg_(?:data_home|runtime_dir|state_home|config_home)|gemini_cli_system_settings_path|gemini_cli_system_defaults_path|codex_home|claude_config_dir)=\S*\s+(?:\S+=\S*\s+|-\S*\s+)*(?:\S*/)?(?:claude|codex|gemini|saiife)(?:\s|$)",
     ),
     ("core.self", "**/.claude/settings.json"),
     ("core.self", r"^(?:claude|codex|gemini|saiife)(?:\s|$)"),

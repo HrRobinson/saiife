@@ -193,7 +193,9 @@ fn split_noted(cmd: &str, body_top: bool) -> (Vec<Segment>, Option<&'static str>
 }
 
 mod hidden;
-pub(crate) use hidden::{fed_script_in, fed_script_may_be_stdin, readable, PathKind};
+pub(crate) use hidden::{
+    fed_script_in, fed_script_may_be_stdin, readable, shell_reads_stdin, PathKind,
+};
 pub use hidden::{HIDDEN_PAST_LINE_LIMIT, UNREAD_SCRIPT};
 
 /// Shell keywords that only ever *introduce* a real command inside a

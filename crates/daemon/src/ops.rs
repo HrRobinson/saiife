@@ -378,6 +378,8 @@ pub struct Ctx {
     pub reauth_cooldowns: Mutex<crate::reauth::Cooldowns>,
     /// One-use command grants (`[guard] ask`, spec §6.10.4).
     pub grants: crate::grants::Grants,
+    /// Which hook runs belong to one tool call (personal mode).
+    pub hook_calls: crate::hook_calls::HookCalls,
     /// The touch devices, the instance id and the live touch challenges.
     pub touch: Arc<crate::touch::TouchState>,
     /// The per-uid "touch required" marker (`crate::touch_required`).
@@ -804,6 +806,7 @@ impl Ctx {
             reauth: crate::reauth::host_reauth(),
             reauth_cooldowns: Mutex::default(),
             grants: i.grants,
+            hook_calls: Default::default(),
             touch: i.touch,
             touch_required: i.touch_required,
             web_touch: Arc::new(crate::workspace_touch::WebTouches::new()),

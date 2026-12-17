@@ -1851,6 +1851,7 @@ mod tests {
                 })
                 .collect::<BTreeMap<_, _>>(),
             created: vec![],
+            claude_blocking: None,
         };
         let dir = home.join(".local/share/saiife/projects");
         fs::create_dir_all(&dir).unwrap();

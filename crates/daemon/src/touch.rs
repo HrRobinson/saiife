@@ -187,6 +187,12 @@ impl TouchState {
         self.unreadable.is_some()
     }
 
+    /// Whether a credentials file is there: without one no key was ever
+    /// enrolled, or the file was taken away.
+    pub fn has_file(&self) -> bool {
+        self.creds_path().is_file()
+    }
+
     pub fn instance_id(&self) -> [u8; 16] {
         self.instance_id
     }
