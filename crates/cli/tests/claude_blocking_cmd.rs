@@ -120,24 +120,62 @@ fn init_removes_it_when_the_phone_is_gone() {
     assert!(record(&w, &p).1.get("claude_blocking").is_none());
 }
 
+/// The way out that every line about a kept entry names.
+const WAY_OUT: &str = "To remove it: saiife workspace block-on-failure off)";
+
+/// Nothing but the broker's word, locked mode or the user's own command takes
+/// an entry out: everything else could be the work of the guarded agent.
+#[track_caller]
+fn kept(w: &World, p: &Path, why: &str) {
+    let o = w.init(p);
+    let out = ok(&o);
+    let line = out.lines().find(|l| l.contains("(blocking entry kept: "));
+    let line = line.unwrap_or_else(|| panic!("{}", both(&o)));
+    assert!(line.contains(why) && line.ends_with(WAY_OUT), "{line}");
+    assert!(has_entry(p));
+}
+
 #[test]
-fn init_removes_it_after_a_downgrade() {
+fn a_downgrade_keeps_it_with_a_warning() {
     let w = World::new(1);
     let p = w.ready("p");
     w.claude("echo '2.1.294 (Claude Code)'");
-    let out = ok(&w.init(&p));
-    assert!(
-        out.contains("Claude Code 2.1.294 does not support"),
-        "{out}"
-    );
-    assert!(!has_entry(&p));
-    // And it is not added for an old one; a phone owner is told why.
-    let out = ok(&w.init(&p));
+    kept(&w, &p, "Claude Code 2.1.294 does not support");
+    // It is not added for an old one; a phone owner is told why.
+    let q = w.project("q");
+    let out = ok(&w.init(&q));
     assert!(
         out.contains("no blocking entry: Claude Code 2.1.294"),
         "{out}"
     );
-    assert!(!has_entry(&p));
+    assert!(!q.join(LOCAL).exists());
+}
+
+/// What can be planted in or around the project does not take it out.
+#[test]
+fn a_place_that_is_no_longer_right_keeps_it() {
+    let w = World::new(1);
+    let p = w.ready("p");
+    git(&p, &["add", "-f", LOCAL]);
+    kept(&w, &p, "git tracks");
+    git(&p, &["rm", "-q", "--cached", LOCAL]);
+    let nested = w.ready("outer/b");
+    fs::remove_dir_all(nested.join(".git")).unwrap();
+    git(nested.parent().unwrap(), &["init", "-q"]);
+    kept(&w, &nested, "is inside the repository");
+    // The shared hook's record is gone or says otherwise.
+    fs::write(record(&w, &p).0, "{").unwrap();
+    w.init(&p);
+    assert!(has_entry(&p));
+}
+
+/// The choice on disk says "off", but nobody ran the command.
+#[test]
+fn a_planted_choice_keeps_it() {
+    let w = World::new(1);
+    let p = w.ready("p");
+    fs::write(w.b.path().join("hookdata/claude-block-on-failure-off"), "").unwrap();
+    kept(&w, &p, "block-on-failure is off");
 }
 
 #[test]
@@ -358,7 +396,16 @@ fn one_bad_project_does_not_stop_the_others() {
 fn block_on_failure_off_removes_and_stays_off() {
     let mut w = World::new(1);
     let p = w.ready("p");
-    let choice = |a: &str| ok(&w.run(w.b.path(), &["workspace", "block-on-failure", a]));
+    let choice = |a: &str| {
+        let mut args = vec!["workspace", "block-on-failure", a];
+        args.extend((a == "off").then_some("--yes"));
+        ok(&w.run(w.b.path(), &args))
+    };
+    // With nobody to ask it wants `--yes`, and changes nothing.
+    let o = w.run(w.b.path(), &["workspace", "block-on-failure", "off"]);
+    assert_eq!(code(&o), 1, "{}", both(&o));
+    assert!(both(&o).contains("--yes"), "{}", both(&o));
+    assert!(has_entry(&p));
     assert!(choice("status").starts_with("block-on-failure: on\n"));
     let out = choice("off");
     assert!(
@@ -376,94 +423,99 @@ fn block_on_failure_off_removes_and_stays_off() {
     assert!(has_entry(&p));
     // Off needs no broker: it is the step before saiife is removed.
     w.b.stop();
-    let o = w.run(w.b.path(), &["workspace", "block-on-failure", "off"]);
+    let o = w.run(
+        w.b.path(),
+        &["workspace", "block-on-failure", "off", "--yes"],
+    );
     ok(&o);
     assert!(!has_entry(&p));
 }
 
+/// `--root` names another system tree; whether this machine is locked is read
+/// from its own.
 #[test]
-fn locked_host_gets_nothing() {
+fn a_made_up_root_is_not_a_locked_machine() {
     let w = World::new(1);
     let p = w.ready("p");
     let root = w.b.path().join("root");
     let installed = saiife_system::Layout::under(&root).at(saiife_system::layout::INSTALLED);
     fs::create_dir_all(installed.parent().unwrap()).unwrap();
     fs::write(&installed, "agents = []\n").unwrap();
-    let o = w.run(
-        &p,
-        &[
-            "init",
-            "--agent",
-            "claude",
-            "--root",
-            root.to_str().unwrap(),
-        ],
-    );
+    let root = root.to_str().unwrap();
+    w.run(&p, &["init", "--agent", "claude", "--root", root]);
+    assert!(has_entry(&p));
+}
+
+#[test]
+fn locked_host_gets_nothing() {
+    let w = World::new(1);
+    let p = w.ready("p");
+    let config = w.b.path().join("system.toml");
+    fs::write(&config, "version = 2\nlocked = true\n").unwrap();
+    let o = w
+        .cmd(&p, &["init", "--agent", "claude"])
+        .env("SAIIFE_TEST_SYSTEM_CONFIG", &config)
+        .output()
+        .unwrap();
+    let out = stdout(&o);
     assert!(
-        stdout(&o).contains("(blocking entry removed: this machine is in locked mode"),
+        out.contains("(blocking entry removed: this machine is in locked mode"),
         "{}",
         both(&o)
     );
     assert!(!has_entry(&p));
 }
 
+/// Settings of an organisation: not added there, and an entry that is there
+/// stays, since the agent can write one of the files this is read from.
 #[test]
-fn managed_machine_gets_nothing() {
+fn managed_machine_is_not_given_one_and_keeps_one() {
     let w = World::new(1);
-    let p = w.ready("p");
-    fs::create_dir(w.b.path().join("managed")).unwrap();
-    let file = w.b.path().join("managed/managed-settings.json");
-    fs::write(&file, "{}").unwrap();
-    let out = ok(&w.init(&p));
-    assert!(out.contains("an organisation manages Claude Code"), "{out}");
-    assert!(!has_entry(&p));
-    fs::remove_file(file).unwrap();
-    // Settings from the claude.ai console.
+    let (p, q) = (w.ready("p"), w.project("q"));
+    let why = "an organisation manages Claude Code";
     let remote = w.b.home().join(".claude/remote-settings.json");
-    fs::create_dir_all(remote.parent().unwrap()).unwrap();
-    fs::write(&remote, "{\"model\": \"x\"}").unwrap();
-    ok(&w.init(&p));
-    assert!(!has_entry(&p));
-    fs::remove_file(remote).unwrap();
-    ok(&w.init(&p));
-    assert!(has_entry(&p));
+    let managed = w.b.path().join("managed/managed-settings.json");
+    let profile = w.b.path().join("profiles/com.anthropic.claudecode.plist");
+    let mut files = vec![(managed, "{}"), (remote, "{\"model\": \"x\"}")];
     if cfg!(target_os = "macos") {
-        let profiles = w.b.path().join("profiles");
-        fs::create_dir(&profiles).unwrap();
-        fs::write(profiles.join("com.anthropic.claudecode.plist"), "").unwrap();
-        ok(&w.init(&p));
-        assert!(!has_entry(&p));
+        files.push((profile, ""));
     }
+    for (file, text) in files {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+        kept(&w, &p, why);
+        let out = ok(&w.init(&q));
+        assert!(
+            out.contains("no blocking entry: ") && out.contains(why),
+            "{out}"
+        );
+        assert!(!q.join(LOCAL).exists());
+        fs::remove_file(file).unwrap();
+    }
+    ok(&w.init(&q));
+    assert!(has_entry(&q));
 }
 
 #[test]
 fn not_on_path_is_never_added() {
     let w = World::new(1);
-    let exe = env!("CARGO_BIN_EXE_saiife");
+    let link = w.bin().join("saiife");
+    let why = "the saiife on your PATH";
+    let p = w.ready("p");
     for other in [false, true] {
-        let p = w.project(&format!("p{other}"));
-        let link = w.bin().join("saiife");
         let _ = fs::remove_file(&link);
-        std::os::unix::fs::symlink(exe, &link).unwrap();
-        ok(&w.init(&p));
-        assert!(has_entry(&p));
-        fs::remove_file(&link).unwrap();
         if other {
             common::fake_exe(&w.bin(), "saiife", "echo 'saiife 0.0.1'");
         }
         // `init` itself runs by its full path.
-        let out = ok(&w.init(&p));
+        kept(&w, &p, why);
+        let q = w.project(&format!("q{other}"));
+        let out = ok(&w.init(&q));
         assert!(
-            out.contains("(blocking entry removed: the saiife on your PATH"),
+            out.contains("no blocking entry: ") && out.contains(why),
             "{out}"
         );
-        assert!(!has_entry(&p));
-        let out = ok(&w.init(&p));
-        assert!(
-            out.contains("no blocking entry: the saiife on your PATH"),
-            "{out}"
-        );
-        assert!(!has_entry(&p));
+        assert!(!q.join(LOCAL).exists());
     }
 }
 
@@ -515,4 +567,47 @@ fn a_project_in_a_repository_subfolder_is_told_why() {
         "{out}"
     );
     assert!(!p.join(LOCAL).exists());
+}
+
+#[test]
+fn status_says_what_the_entry_is() {
+    let w = World::new(1);
+    let p = w.ready("p");
+    let files = |p: &Path| {
+        let o = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("find . -path ./.git/index -prune -o -type f -exec cksum {} + | sort")
+            .current_dir(p)
+            .output()
+            .unwrap();
+        stdout(&o)
+    };
+    let before = files(&p);
+    let status = || w.run(&p, &["status"]);
+    let out = ok(&status());
+    let line = "  claude  blocks tool calls when saiife cannot start, crashes or times out (.claude/settings.local.json)";
+    assert!(out.lines().any(|l| l == line), "{out}");
+    assert_eq!(files(&p), before, "status changes nothing");
+    let text = read(&p, LOCAL);
+    fs::write(p.join(LOCAL), text.replace("\"block\"", "\"allow\"")).unwrap();
+    let o = status();
+    assert_eq!(code(&o), 1);
+    assert!(stdout(&o).contains("was changed"), "{}", both(&o));
+    fs::remove_file(p.join(LOCAL)).unwrap();
+    let o = status();
+    assert_eq!(code(&o), 1);
+    assert!(stdout(&o).contains("was removed"), "{}", both(&o));
+    // Switched off by the user: nothing to say.
+    ok(&w.run(&p, &["workspace", "block-on-failure", "off", "--yes"]));
+    ok(&status());
+}
+
+/// With and without a broker, and no phone: the same status as ever.
+#[test]
+fn status_without_a_phone_is_unchanged() {
+    for w in [World::prepare(1), World::new(0)] {
+        let p = w.ready("p");
+        let out = ok(&w.run(&p, &["status"]));
+        assert!(!out.contains("block") && !out.contains("phone"), "{out}");
+    }
 }

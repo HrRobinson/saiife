@@ -107,57 +107,60 @@ pub(crate) struct Facts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Want {
     Add,
-    /// It does not belong here: take it out, or do not add it.
+    /// It does not belong here any more: take it out.
     Remove(String),
-    /// Cannot be told now: change nothing.
-    Leave(String),
+    /// Do not add one; one that is there stays.
+    No(String),
 }
 
-/// A reason to remove wins over one to leave things as they are.
+/// The guarded agent may try to have the entry taken out, so only what it
+/// cannot write does that: a locked system, and the broker's word that no
+/// phone can approve commands. Everything else only stops an entry from being
+/// added. `block-on-failure off` and `init --off` are the user's own ways out.
 pub(crate) fn decide(f: &Facts) -> Want {
-    let remove = |why: &str| Want::Remove(why.to_string());
-    if !f.platform {
-        return remove("Claude Code's blocking entry is for Linux and macOS.");
-    }
+    let no = |why: &str| Want::No(why.to_string());
     if !f.personal {
-        return remove("this machine is in locked mode, which has its own hook.");
-    }
-    if f.switched_off {
-        return remove("block-on-failure is off.");
-    }
-    if !f.base_hook {
-        return remove("saiife's Claude Code hook is not set up in this project.");
-    }
-    if f.managed {
-        return remove("an organisation manages Claude Code on this machine.");
+        return Want::Remove("this machine is in locked mode, which has its own hook.".into());
     }
     if f.phone == Phone::No {
-        return remove("no paired phone can approve commands.");
+        return Want::Remove("no paired phone can approve commands.".into());
+    }
+    if !f.platform {
+        return no("Claude Code's blocking entry is for Linux and macOS.");
+    }
+    if f.switched_off {
+        return no("block-on-failure is off.");
+    }
+    if !f.base_hook {
+        return no("saiife's Claude Code hook is not set up in this project.");
+    }
+    if f.managed {
+        return no("an organisation manages Claude Code on this machine.");
     }
     if !f.on_path {
-        return remove(
+        return no(
             "the saiife on your PATH is missing or is another one, so every tool call would be \
              blocked.",
         );
     }
     if let ClaudeVersion::Known(v) = f.claude {
         if v < entry::MIN_VERSION {
-            return Want::Remove(format!(
+            return Want::No(format!(
                 "Claude Code {v} does not support blocking when a hook fails (needs {}).",
                 entry::MIN_VERSION
             ));
         }
     }
     if let Err(skip) = &f.place {
-        return Want::Remove(skip.text());
+        return Want::No(skip.text());
     }
     if f.phone == Phone::Unknown {
-        return Want::Leave("cannot check the paired phone now.".into());
+        return no("cannot check the paired phone now.");
     }
     match f.claude {
         ClaudeVersion::Known(_) => Want::Add,
-        ClaudeVersion::NotFound => Want::Leave("claude is not on your PATH.".into()),
-        ClaudeVersion::Unknown => Want::Leave("cannot read the version of Claude Code.".into()),
+        ClaudeVersion::NotFound => no("claude is not on your PATH."),
+        ClaudeVersion::Unknown => no("cannot read the version of Claude Code."),
     }
 }
 
@@ -176,17 +179,18 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    /// This machine. `locked`: the caller knows it is in locked mode.
-    pub(crate) fn here(locked: bool) -> Host {
+    /// This machine. Whether it is locked is read from its own system files,
+    /// never from a tree the caller names.
+    pub(crate) fn here() -> Host {
         let platform = claude_wait::blocking_platform();
         let target = broker::resolve_here(None);
-        let user =
-            saiife_ipc::client::system_entry(rustix::process::getuid().as_raw()).map(|e| e.name);
+        let config = crate::audit_locked::locked_audit_dir(&broker::system_config());
+        let locked = matches!(config, Ok(Some(_))) || crate::init_cmd::is_locked(None);
         Host {
-            personal: !locked && !target.as_ref().is_ok_and(Target::is_locked),
+            personal: !locked,
             reachable: target.is_ok(),
             platform,
-            managed: claude_wait::managed_machine(user.as_deref()),
+            managed: claude_wait::managed_machine(crate::check::own_name().as_deref()),
             on_path: saiife_on_path(),
             switched_off: switched_off(),
             phone: OnceCell::new(),
@@ -226,7 +230,8 @@ impl Host {
             claude: ClaudeVersion::Unknown,
             place: Ok(()),
         };
-        if !(f.personal && f.platform && f.base_hook) || f.switched_off {
+        let possible = f.platform && f.base_hook && !f.switched_off;
+        if !f.personal || !(possible || there) {
             return f;
         }
         f.phone = self.phone();
@@ -267,7 +272,13 @@ impl Synced {
             ),
             Synced::Repaired => (true, "(blocking entry repaired)".to_string()),
             Synced::Removed(why) => (true, format!("(blocking entry removed: {why})")),
-            Synced::Kept(why) => (true, format!("(blocking entry kept: {why})")),
+            Synced::Kept(why) => (
+                true,
+                format!(
+                    "(blocking entry kept: {why} To remove it: saiife workspace block-on-failure \
+                     off)"
+                ),
+            ),
             Synced::NotAdded(why) => (false, format!("no blocking entry: {why}")),
             Synced::Failed(why) => (false, format!("FAILED: {why}")),
         };
@@ -306,17 +317,32 @@ pub(crate) fn sync(project: &Path, host: &Host) -> Synced {
             Ok(s) => s,
             Err(e) => Synced::Failed(e),
         },
-        Want::Remove(why) if there => match take_out(project, rec.as_ref()) {
-            Ok(_) => match forget(&path, rec) {
-                Ok(()) => Synced::Removed(why),
-                Err(e) => Synced::Failed(e),
-            },
-            Err(e) => Synced::Failed(e),
-        },
-        Want::Leave(why) if there => Synced::Kept(why),
-        Want::Remove(why) | Want::Leave(why) if paired => Synced::NotAdded(why),
-        Want::Remove(_) | Want::Leave(_) => Synced::Quiet,
+        Want::Remove(why) if there => remove(project, &path, rec, why),
+        Want::No(why) if there => Synced::Kept(why),
+        Want::Remove(why) | Want::No(why) if paired => Synced::NotAdded(why),
+        Want::Remove(_) | Want::No(_) => Synced::Quiet,
     }
+}
+
+/// Takes the entry out of the files and then off the record.
+fn remove(project: &Path, path: &Path, rec: Option<Integrity>, why: String) -> Synced {
+    match take_out(project, rec.as_ref()).and_then(|_| forget(path, rec)) {
+        Ok(()) => Synced::Removed(why),
+        Err(e) => Synced::Failed(e),
+    }
+}
+
+/// The user's own command: out, whatever else is true.
+fn switch_off(project: &Path) -> Synced {
+    let Ok(Some(path)) = integrity::record_path(project) else {
+        return Synced::Quiet;
+    };
+    let rec = Integrity::load(&path).ok().flatten();
+    if !may_hold(project, rec.as_ref()) {
+        // Perhaps taken out by hand before: no longer expected there.
+        return forget(&path, rec).map_or_else(Synced::Failed, |()| Synced::Quiet);
+    }
+    remove(project, &path, rec, "block-on-failure is off.".into())
 }
 
 /// The folders whose personal file can hold the project's entry: the project
@@ -407,10 +433,10 @@ fn forget(path: &Path, rec: Option<Integrity>) -> Result<(), String> {
     }
 }
 
-/// [`sync`] for every project `init` recorded, in a fixed order. A record
+/// `f` for every project `init` recorded, in a fixed order. A record
 /// that cannot be read and a project folder that is gone are skipped, with a
 /// line when `loud` (a phone is or was paired).
-pub(crate) fn sync_all(host: &Host, loud: bool) -> Vec<(PathBuf, Synced)> {
+fn every_project(loud: bool, f: impl Fn(&Path) -> Synced) -> Vec<(PathBuf, Synced)> {
     let Some(dir) = integrity::data_dir().map(|d| d.join("projects")) else {
         return Vec::new();
     };
@@ -422,13 +448,13 @@ pub(crate) fn sync_all(host: &Host, loud: bool) -> Vec<(PathBuf, Synced)> {
         .collect();
     files.sort();
     let mut out = Vec::new();
-    for f in files {
-        let rec = match Integrity::load(&f) {
+    for file in files {
+        let rec = match Integrity::load(&file) {
             Ok(Some(r)) => r,
             Ok(None) => continue,
             Err(e) => {
                 let why = format!("skipped, the record is unreadable: {e}");
-                out.extend(loud.then_some((f, Synced::Failed(why))));
+                out.extend(loud.then_some((file, Synced::Failed(why))));
                 continue;
             }
         };
@@ -438,12 +464,17 @@ pub(crate) fn sync_all(host: &Host, loud: bool) -> Vec<(PathBuf, Synced)> {
             out.extend(loud.then_some((project, Synced::NotAdded(why))));
             continue;
         }
-        out.push((project.clone(), sync(&project, host)));
+        let done = f(&project);
+        out.push((project, done));
     }
     out
 }
 
-/// Prints what [`sync_all`] did; whether something failed.
+fn sync_all(host: &Host, loud: bool) -> Vec<(PathBuf, Synced)> {
+    every_project(loud, |p| sync(p, host))
+}
+
+/// Prints what was done; whether something failed.
 fn report(all: &[(PathBuf, Synced)]) -> bool {
     for (project, s) in all {
         if let Some(l) = s.line() {
@@ -459,7 +490,7 @@ pub(crate) fn after_pairing(t: &Target) {
     if t.is_locked() {
         return;
     }
-    let host = Host::here(false);
+    let host = Host::here();
     if host.phone() == Phone::Yes {
         report(&sync_all(&host, true));
     }
@@ -474,8 +505,120 @@ pub(crate) fn around<T>(t: &Target, f: impl FnOnce() -> T) -> T {
     }
     let had = phone_state() == Phone::Yes;
     let r = f();
-    report(&sync_all(&Host::here(false), had));
+    report(&sync_all(&Host::here(), had));
     r
+}
+
+/// What `saiife status` says about the entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StatusLine {
+    /// As it should be.
+    Blocks,
+    Note(String),
+    /// What is wrong, and the fix.
+    Problem(String, String),
+}
+
+/// The entry of `project`. Changes nothing, and says nothing to anyone
+/// without a paired phone and without an entry.
+pub(crate) fn status(project: &Path, rec: &Integrity) -> Option<StatusLine> {
+    let there = may_hold(project, Some(rec));
+    let host = Host::here();
+    let facts = host.facts(project, Some(rec), there);
+    let state = folders(project, Some(rec))
+        .iter()
+        .map(|d| entry::state(d))
+        .find(|s| !matches!(s, Ok(EntryState::Absent)))
+        .unwrap_or(Ok(EntryState::Absent))
+        .map_err(|e| e.to_string());
+    status_of(&facts, there, rec.claude_blocking.is_some(), state)
+}
+
+fn status_of(
+    f: &Facts,
+    there: bool,
+    recorded: bool,
+    state: Result<EntryState, String>,
+) -> Option<StatusLine> {
+    let problem = |what: String, fix: &str| Some(StatusLine::Problem(what, fix.to_string()));
+    let want = decide(f);
+    if !there {
+        return match want {
+            Want::Remove(_) => None,
+            _ if recorded => problem(
+                format!("The blocking saiife entry was removed from {LOCAL_REL}."),
+                "run `saiife init` to restore it, or `saiife workspace block-on-failure off` if \
+                 you do not want it",
+            ),
+            Want::Add => Some(StatusLine::Note(
+                "Claude Code does not block yet when saiife cannot run, so it cannot wait for \
+                 your phone with plugins or on macOS. Run saiife init."
+                    .into(),
+            )),
+            Want::No(why) if f.phone == Phone::Yes => Some(StatusLine::Note(format!(
+                "Claude Code has no blocking saiife entry here: {why}"
+            ))),
+            Want::No(_) => None,
+        };
+    }
+    if f.personal && f.phone == Phone::No {
+        return problem(
+            "No phone is paired any more, but Claude Code still blocks when saiife cannot run."
+                .into(),
+            "run `saiife init` to remove the entry",
+        );
+    }
+    if let Want::Remove(why) = want {
+        return problem(
+            format!("There is a blocking saiife entry in {LOCAL_REL}, but {why}"),
+            "run `saiife init` to remove the entry",
+        );
+    }
+    match state {
+        Ok(EntryState::Exact) => {}
+        Ok(_) => {
+            return problem(
+                format!("The blocking saiife entry in {LOCAL_REL} was changed."),
+                "run `saiife init`",
+            )
+        }
+        Err(e) => {
+            return problem(
+                format!("The blocking saiife entry cannot be checked: {e}"),
+                "repair the file, then run `saiife init`",
+            )
+        }
+    }
+    if !f.on_path {
+        return problem(
+            "The saiife on your PATH is missing or is another one, so Claude Code may block every \
+             guarded tool call."
+                .into(),
+            "put this saiife on your PATH, or run `saiife workspace block-on-failure off`",
+        );
+    }
+    match f.claude {
+        ClaudeVersion::Known(v) if v < entry::MIN_VERSION => {
+            return problem(
+                format!(
+                    "Claude Code {v} does not support blocking when a hook fails (needs {}).",
+                    entry::MIN_VERSION
+                ),
+                "update Claude Code, or run `saiife workspace block-on-failure off`",
+            )
+        }
+        _ => {}
+    }
+    Some(match want {
+        Want::Add => StatusLine::Blocks,
+        Want::No(_) if f.phone == Phone::Unknown => {
+            StatusLine::Note("Cannot check the paired phone now; the blocking entry stays.".into())
+        }
+        Want::No(why) | Want::Remove(why) => StatusLine::Note(format!(
+            "The blocking saiife entry stays in {LOCAL_REL}, but saiife would not add it now: \
+             {why} To remove it: saiife workspace block-on-failure off."
+        )),
+    })
 }
 
 fn off_file() -> Option<PathBuf> {
@@ -511,13 +654,21 @@ fn set_switched_off(off: bool) -> Result<(), String> {
     done.map_err(|e| format!("cannot save the choice ({}): {e}", f.display()))
 }
 
+/// Whether the choice was saved; an error is printed.
+fn saved(r: Result<(), String>) -> bool {
+    if let Err(e) = &r {
+        eprintln!("saiife: {}", sanitize(e));
+    }
+    r.is_ok()
+}
+
 /// `saiife workspace block-on-failure on|off|status`. `off` needs no broker:
 /// it is the step before saiife is uninstalled.
 pub(crate) fn run(action: crate::workspace_cmd::BlockOnFailure) -> ExitCode {
     use crate::workspace_cmd::BlockOnFailure as A;
     let failed = match action {
         A::Status => {
-            let host = Host::here(false);
+            let host = Host::here();
             outln!(
                 "block-on-failure: {}",
                 if host.switched_off { "off" } else { "on" }
@@ -531,29 +682,47 @@ pub(crate) fn run(action: crate::workspace_cmd::BlockOnFailure) -> ExitCode {
             }
             false
         }
-        A::On | A::Off => {
-            let off = action == A::Off;
-            let saved = set_switched_off(off);
-            if let Err(e) = &saved {
-                eprintln!("saiife: {}", sanitize(e));
-            }
-            let mut host = Host::here(false);
-            // Removed now also when the choice could not be saved.
-            host.switched_off |= off;
+        A::On => {
+            let saved = saved(set_switched_off(false));
+            let host = Host::here();
             let failed = report(&sync_all(&host, true));
             outln!(
                 "{}",
-                match (off, host.phone.get()) {
-                    (true, _) =>
-                        "block-on-failure is off: Claude Code goes on when saiife cannot \
-                                  run (turn it on again: saiife workspace block-on-failure on)",
-                    (false, Some(Phone::Yes)) => "block-on-failure is on",
+                match host.phone.get() {
+                    Some(Phone::Yes) => "block-on-failure is on",
                     _ =>
                         "block-on-failure is on: it takes effect once a phone that can approve \
                           commands is paired",
                 }
             );
-            failed || saved.is_err()
+            failed || !saved
+        }
+        A::Off { yes } => {
+            let ask = "Claude Code will then run tool calls also when saiife cannot check them, \
+                       in every project. Turn blocking off?";
+            match crate::dev_cmd::confirm(ask, yes) {
+                Ok(true) => {}
+                Ok(false) => {
+                    outln!("nothing was changed");
+                    return ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    let e = match e == crate::dev_cmd::NEED_YES {
+                        true => "this needs a yes. Run it in a terminal, or add --yes.",
+                        false => e.as_str(),
+                    };
+                    eprintln!("saiife: {}", sanitize(e));
+                    return ExitCode::FAILURE;
+                }
+            }
+            // Removed now also when the choice cannot be saved.
+            let saved = saved(set_switched_off(true));
+            let failed = report(&every_project(true, switch_off));
+            outln!(
+                "block-on-failure is off: Claude Code goes on when saiife cannot run (turn it on \
+                 again: saiife workspace block-on-failure on)"
+            );
+            failed || !saved
         }
     };
     ExitCode::from(u8::from(failed))
@@ -580,46 +749,110 @@ mod tests {
     #[test]
     fn decide_table() {
         assert_eq!(decide(&good()), Want::Add);
-        let no: Vec<Box<dyn Fn(&mut Facts)>> = vec![
-            Box::new(|f| f.personal = false),
-            Box::new(|f| f.platform = false),
-            Box::new(|f| f.base_hook = false),
-            Box::new(|f| f.on_path = false),
-            Box::new(|f| f.managed = true),
-            Box::new(|f| f.switched_off = true),
-            Box::new(|f| f.phone = Phone::No),
-            Box::new(|f| f.claude = ClaudeVersion::Known(Version(2, 1, 294))),
-            Box::new(|f| f.place = Err(Skip::Nested("/w".into()))),
-            Box::new(|f| f.place = Err(Skip::LinkedWorktree)),
-            Box::new(|f| f.place = Err(Skip::GitFile)),
-            Box::new(|f| f.place = Err(Skip::Home)),
-            Box::new(|f| f.place = Err(Skip::NotOwned("/w".into()))),
-            Box::new(|f| f.place = Err(Skip::Tracked)),
-            Box::new(|f| f.place = Err(Skip::NoGit)),
-            Box::new(|f| f.place = Err(Skip::NotIgnored)),
-        ];
-        let unsure: Vec<Box<dyn Fn(&mut Facts)>> = vec![
-            Box::new(|f| f.phone = Phone::Unknown),
-            Box::new(|f| f.claude = ClaudeVersion::Unknown),
-            Box::new(|f| f.claude = ClaudeVersion::NotFound),
-        ];
-        for u in &unsure {
-            let mut f = good();
-            u(&mut f);
-            assert!(matches!(decide(&f), Want::Leave(_)), "{f:?}");
-        }
-        for n in &no {
-            let mut f = good();
-            n(&mut f);
-            assert!(matches!(decide(&f), Want::Remove(_)), "{f:?}");
-            // Also when something else cannot be told.
-            for u in &unsure {
+        let only = |want: fn(&Want) -> bool, changes: &[fn(&mut Facts)]| {
+            for c in changes {
                 let mut f = good();
-                u(&mut f);
-                n(&mut f);
-                assert!(matches!(decide(&f), Want::Remove(_)), "{f:?}");
+                c(&mut f);
+                assert!(want(&decide(&f)), "{f:?}");
             }
+        };
+        // What the agent can have a hand in never takes an entry out.
+        let no: [fn(&mut Facts); 17] = [
+            |f| f.platform = false,
+            |f| f.base_hook = false,
+            |f| f.on_path = false,
+            |f| f.managed = true,
+            |f| f.switched_off = true,
+            |f| f.claude = ClaudeVersion::Known(Version(2, 1, 294)),
+            |f| f.claude = ClaudeVersion::Unknown,
+            |f| f.claude = ClaudeVersion::NotFound,
+            |f| f.phone = Phone::Unknown,
+            |f| f.place = Err(Skip::Nested("/w".into())),
+            |f| f.place = Err(Skip::LinkedWorktree),
+            |f| f.place = Err(Skip::GitFile),
+            |f| f.place = Err(Skip::Home),
+            |f| f.place = Err(Skip::NotOwned("/w".into())),
+            |f| f.place = Err(Skip::Tracked),
+            |f| f.place = Err(Skip::NoGit),
+            |f| f.place = Err(Skip::NotIgnored),
+        ];
+        only(|w| matches!(w, Want::No(_)), &no);
+        let gone: [fn(&mut Facts); 2] = [|f| f.personal = false, |f| f.phone = Phone::No];
+        only(|w| matches!(w, Want::Remove(_)), &gone);
+    }
+
+    #[test]
+    fn status_rows() {
+        use EntryState::{Absent, Changed, Exact};
+        let with = |c: fn(&mut Facts)| {
+            let mut f = good();
+            c(&mut f);
+            f
+        };
+        let problem = |f: &Facts, there, rec, s, text: &str| match status_of(f, there, rec, Ok(s)) {
+            Some(StatusLine::Problem(what, fix)) => {
+                assert!(what.contains(text) && !fix.is_empty(), "{what}")
+            }
+            other => panic!("{other:?}"),
+        };
+        let note = |f: &Facts, there, rec, s, text: &str| match status_of(f, there, rec, Ok(s)) {
+            Some(StatusLine::Note(n)) => assert!(n.contains(text), "{n}"),
+            other => panic!("{other:?}"),
+        };
+        let no_phone = with(|f| f.phone = Phone::No);
+        let old = with(|f| f.claude = ClaudeVersion::Known(Version(2, 1, 294)));
+        let unsure = with(|f| f.phone = Phone::Unknown);
+        assert_eq!(
+            status_of(&good(), true, true, Ok(Exact)),
+            Some(StatusLine::Blocks)
+        );
+        note(&good(), false, false, Absent, "does not block yet");
+        problem(&good(), true, true, Changed, "was changed");
+        problem(&good(), false, true, Absent, "was removed");
+        problem(&unsure, false, true, Absent, "was removed");
+        problem(&no_phone, true, true, Exact, "No phone is paired any more");
+        problem(
+            &old,
+            true,
+            true,
+            Exact,
+            "Claude Code 2.1.294 does not support",
+        );
+        problem(
+            &with(|f| f.on_path = false),
+            true,
+            true,
+            Exact,
+            "on your PATH",
+        );
+        problem(
+            &with(|f| f.personal = false),
+            true,
+            true,
+            Exact,
+            "locked mode",
+        );
+        note(&old, false, false, Absent, "2.1.294");
+        note(
+            &unsure,
+            true,
+            true,
+            Exact,
+            "Cannot check the paired phone now",
+        );
+        note(
+            &with(|f| f.managed = true),
+            true,
+            true,
+            Exact,
+            "entry stays",
+        );
+        // Nobody to tell.
+        for f in [&no_phone, &unsure] {
+            assert_eq!(status_of(f, false, false, Ok(Absent)), None);
         }
+        let bad = status_of(&good(), true, true, Err("no JSON".into()));
+        assert!(matches!(bad, Some(StatusLine::Problem(w, _)) if w.contains("no JSON")));
     }
 
     /// An older broker does not say: unknown, never "no".

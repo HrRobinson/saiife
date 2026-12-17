@@ -76,7 +76,11 @@ pub enum BlockOnFailure {
     /// Add the entry to your projects' .claude/settings.local.json.
     On,
     /// Remove it from every project, and do not add it again.
-    Off,
+    Off {
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Say whether it is on.
     Status,
 }

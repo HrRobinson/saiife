@@ -862,16 +862,18 @@ pub(crate) async fn begin_pair_touch(ctx: &Arc<Ctx>, conn: &Conn, req: &Request)
 /// Whether `uid` has a phone now that can approve a command: an attested app
 /// key in the touch store that belongs to a device still paired. Both are
 /// needed: a key can be removed while the device stays, and a revoke can fail
-/// to take the key out of the store. An unreadable touch store, or a lookup
-/// that fails, is no.
-async fn can_approve_commands(ctx: &Arc<Ctx>, uid: u32) -> bool {
+/// to take the key out of the store. `None` when a store cannot be read or the
+/// lookup fails: "no" takes Claude Code's blocking entry away, so it must be
+/// certain.
+async fn can_approve_commands(ctx: &Arc<Ctx>, uid: u32) -> Option<bool> {
     let c = Arc::clone(ctx);
     tokio::task::spawn_blocking(move || {
-        if c.touch.is_unreadable() {
-            return false;
+        if c.touch.is_unreadable() || c.workspace.locked() {
+            return None;
         }
         let devices = c.workspace.devices();
-        c.touch
+        let can = c
+            .touch
             .credentials_of(uid)
             .iter()
             .filter(|k| crate::touch_ops::is_attested_app_key(k))
@@ -881,10 +883,11 @@ async fn can_approve_commands(ctx: &Arc<Ctx>, uid: u32) -> bool {
                     d.state == saiife_wire::device::DeviceState::Active
                         && d.touch_credentials.contains(&id)
                 })
-            })
+            });
+        Some(can)
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(None)
 }
 
 /// `workspace.devices {}` -> `{devices: [Device without public_key]}`; in
@@ -908,10 +911,9 @@ async fn devices(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     let mut m = Map::new();
     m.insert("devices".into(), list.into());
     if ctx.mode == crate::ops::Mode::Personal {
-        m.insert(
-            "can_approve_commands".into(),
-            can_approve_commands(ctx, conn.peer.uid).await.into(),
-        );
+        if let Some(can) = can_approve_commands(ctx, conn.peer.uid).await {
+            m.insert("can_approve_commands".into(), can.into());
+        }
     }
     ok(req.id, m)
 }
@@ -3628,7 +3630,7 @@ mod tests {
         let v = call(&f, ADMIN, OP_WORKSPACE_DEVICES, json!({})).await;
         assert_eq!(v["ok"], true, "{v}");
         assert!(v.get("can_approve_commands").is_none(), "{v}");
-        // An unreadable touch store is no.
+        // With an unreadable touch store it is not known.
         let f = pfx_with(|state| {
             let dir = state.join("state").join("touch");
             std::fs::create_dir_all(&dir).unwrap();
@@ -3637,6 +3639,6 @@ mod tests {
             std::fs::write(dir.join("credentials.json"), "{").unwrap();
         });
         assert!(f.ctx.touch.is_unreadable());
-        assert_eq!(can_approve(&f).await, false);
+        assert_eq!(can_approve(&f).await, Value::Null);
     }
 }

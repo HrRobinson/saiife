@@ -417,7 +417,7 @@ pub fn run_with(
     #[cfg(unix)]
     {
         use crate::claude_blocking_cmd::{sync, Host};
-        let blocking = sync(&root, &Host::here(locked.is_some()));
+        let blocking = sync(&root, &Host::here());
         changed |= blocking.changed();
         failed |= blocking.failed();
         lines.extend(blocking.line());
