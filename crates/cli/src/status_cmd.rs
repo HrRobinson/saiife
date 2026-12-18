@@ -278,6 +278,9 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
                         Scan::Complete => "no call yet".into(),
                     })
                 );
+                if agent == Agent::Claude {
+                    check_after_run(&root, &record, &mut problems, &mut notes);
+                }
             }
             Ok(f) if f.is_empty() => problems.push(Problem {
                 what: format!(
@@ -406,6 +409,49 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
         outln!("{} check(s) failed.", problems.len());
         ExitCode::from(1)
     }
+}
+
+/// Claude Code's second entry, the check after the run. One that `init` never
+/// wrote (an older saiife's project) is a note, not a failed check.
+fn check_after_run(
+    root: &Path,
+    record: &Integrity,
+    problems: &mut Vec<Problem>,
+    notes: &mut Vec<String>,
+) {
+    use saiife_agents::claude::{after_run_entries, after_run_expected, SETTINGS_REL};
+    let found = after_run_entries(root);
+    if found
+        .as_ref()
+        .is_ok_and(|f| f.contains(&after_run_expected()))
+    {
+        outln!(
+            "  {:<7} also checks after each run that the checked command is the one that ran",
+            "claude"
+        );
+        return;
+    }
+    let same = |f: &Vec<String>| {
+        record
+            .claude_after_run
+            .as_ref()
+            .is_some_and(|r| f.contains(r))
+    };
+    if record.claude_after_run.is_none() || found.as_ref().is_ok_and(same) {
+        notes.push(format!(
+            "saiife can now also check after each run that Claude Code ran the command saiife checked. To switch it on, run `saiife init` in {}",
+            shown(root)
+        ));
+        return;
+    }
+    let word = match found {
+        Ok(f) if f.is_empty() => "was removed from",
+        _ => "was changed in",
+    };
+    problems.push(Problem {
+        what: format!("The saiife hook that checks what Claude Code ran {word} {SETTINGS_REL}."),
+        fix: restore(root),
+    });
 }
 
 /// How far `last_calls` got through the audit log.

@@ -7,7 +7,7 @@ use saiife_agents::config::{self, CONFIG_REL};
 use saiife_agents::detect::{detect_agents, which};
 use saiife_agents::fingerprint::sha256_hex;
 use saiife_agents::integrity::{self, HookRecord, Integrity, INTEGRITY_VERSION};
-use saiife_agents::{Agent, Change};
+use saiife_agents::{claude, Agent, Change};
 use saiifeguard::Pack;
 
 use saiife_policy::installed::read_installed;
@@ -272,6 +272,7 @@ pub fn run_with(
         .map(|p| p.config_written_sha256.clone())
         .unwrap_or_default();
     let claude_blocking = previous.as_ref().and_then(|p| p.claude_blocking.clone());
+    let mut claude_after_run = previous.as_ref().and_then(|p| p.claude_after_run.clone());
     let mut hooks = previous.map(|p| p.hooks).unwrap_or_default();
 
     // Was the config still exactly what saiife wrote, before this run?
@@ -321,7 +322,26 @@ pub fn run_with(
             continue;
         }
         match agent.install(&root) {
-            Ok(change) => {
+            Ok(mut change) => {
+                let mut no_after_run = None;
+                if *agent == Agent::Claude {
+                    claude_after_run = None;
+                    match claude::install_after_run(&root) {
+                        Ok(after) => {
+                            claude_after_run = Some(claude::after_run_expected());
+                            if change == Change::Unchanged {
+                                change = after;
+                            }
+                        }
+                        Err(e) => {
+                            failed = true;
+                            no_after_run = Some(format!(
+                                "  {:<7} FAILED: the guard is on, but the check after each run could not be added: {e}",
+                                agent.name()
+                            ));
+                        }
+                    }
+                }
                 changed |= change != Change::Unchanged;
                 note_created(&mut created, &change, agent.config_rel());
                 hooks.insert(
@@ -342,6 +362,7 @@ pub fn run_with(
                     agent.config_rel(),
                     describe(&change, "hook added", "already set up")
                 ));
+                lines.extend(no_after_run);
             }
             Err(e) => {
                 failed = true;
@@ -408,6 +429,7 @@ pub fn run_with(
         hooks,
         created,
         claude_blocking,
+        claude_after_run,
     };
     if let Err(e) = record.save(&record_path) {
         failed = true;
@@ -551,7 +573,10 @@ pub fn off(system_root: Option<PathBuf>) -> ExitCode {
         let recorded = record
             .as_ref()
             .is_some_and(|r| r.hooks.contains_key(agent.name()));
-        if !recorded && !agent.entries(&root).is_ok_and(|e| !e.is_empty()) {
+        let found = agent.entries(&root).is_ok_and(|e| !e.is_empty())
+            || (agent == Agent::Claude
+                && claude::after_run_entries(&root).is_ok_and(|e| !e.is_empty()));
+        if !recorded && !found {
             continue;
         }
         let ours = created.iter().any(|c| c == agent.config_rel());

@@ -55,6 +55,10 @@ pub struct Integrity {
     /// one for this project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_blocking: Option<BlockingRecord>,
+    /// Fingerprint of Claude Code's `PostToolUse` entry (the check after the
+    /// run), when `init` wrote one. Not in records from older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_after_run: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +211,7 @@ mod tests {
             hooks,
             created: vec![".saiife".into(), ".saiife/config.toml".into()],
             claude_blocking: None,
+            claude_after_run: None,
         }
     }
 
