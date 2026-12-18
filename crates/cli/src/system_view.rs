@@ -13,7 +13,7 @@ use std::path::Path;
 
 use saiife_agents::lock::replaces_project_hook;
 use saiife_policy::installed::read_installed;
-use saiife_policy::{read_config_table, Fail};
+use saiife_policy::{read_config_table, Fail, FileError};
 use saiife_system::wintrust::Trust;
 
 use crate::warn;
@@ -41,7 +41,10 @@ pub struct ConfigProblem {
     /// The doctor check that names it.
     pub check: &'static str,
     /// One line: the file, the reason, what it counts as and the repair.
+    /// Safe for the hook to print: nothing the file holds.
     pub text: String,
+    /// The whole of it, for a command that a person runs.
+    pub for_person: String,
     /// It counts as fail closed. `false` only on Windows, for a file that is
     /// not ours ([`Trust::NotOurs`]) and so decides nothing.
     pub closed: bool,
@@ -94,16 +97,20 @@ fn read_with(trust: &dyn Fn(&Path) -> Trust, config: &Path) -> SystemView {
     view.config_problem = match (trusted, table) {
         // Gone again by the time its descriptors were looked at (Windows only).
         (_, Ok(None)) | (Trust::Absent, _) => None,
-        (Trust::NotOurs(why), _) => Some(ConfigProblem {
-            check: "config.valid",
-            text: format!(
+        (Trust::NotOurs(why), _) => {
+            let text = format!(
                 "{} ignored: {}. An administrator can remove it, or install locked mode",
                 config.display(),
                 unprotected(&why)
-            ),
-            closed: false,
-        }),
-        (Trust::Damaged(why), _) => Some(unusable(config, &unprotected(&why))),
+            );
+            Some(ConfigProblem {
+                check: "config.valid",
+                for_person: text.clone(),
+                text,
+                closed: false,
+            })
+        }
+        (Trust::Damaged(why), _) => Some(unusable(config, &unprotected(&why).into())),
         (_, Err(why)) => Some(unusable(config, &why)),
         (_, Ok(Some(table))) => {
             let locked = table.get("locked").and_then(toml::Value::as_bool) == Some(true);
@@ -111,7 +118,11 @@ fn read_with(trust: &dyn Fn(&Path) -> Trust, config: &Path) -> SystemView {
             view.fail_closed = locked || fail == Ok(Some(Fail::Closed));
             fail.err().map(|why| ConfigProblem {
                 check: "config.guard-fail",
-                text: format!("{}: {why}. {COUNTS_AS}", config.display()),
+                for_person: format!("{}: {why}. {COUNTS_AS}", config.display()),
+                text: format!(
+                    "{}: [guard] fail is not a known value: use \"closed\" or \"open\". {COUNTS_AS}",
+                    config.display()
+                ),
                 closed: true,
             })
         }
@@ -127,13 +138,17 @@ fn read_with(trust: &dyn Fn(&Path) -> Trust, config: &Path) -> SystemView {
 const COUNTS_AS: &str = "It counts as \"closed\": a call that cannot be judged is blocked";
 
 /// A config that is there and cannot be used.
-fn unusable(config: &Path, why: &str) -> ConfigProblem {
-    ConfigProblem {
-        check: "config.valid",
-        text: format!(
+fn unusable(config: &Path, why: &FileError) -> ConfigProblem {
+    let say = |why: &str| {
+        format!(
             "{} cannot be used: {why}. {COUNTS_AS}. To repair it, an administrator can correct it (a regular file that every user may read) or remove it to get the defaults",
             config.display()
-        ),
+        )
+    };
+    ConfigProblem {
+        check: "config.valid",
+        text: say(&why.to_string()),
+        for_person: say(why.for_person()),
         closed: true,
     }
 }

@@ -73,7 +73,7 @@ fn resolve(system_config: Option<PathBuf>) -> Result<Place, String> {
 fn locked_flag(config: PathBuf) -> Result<Place, String> {
     crate::win_locked::check_trusted(&crate::win_locked::system_file_trust, &config)?;
     let loaded = load_system(&config)
-        .map_err(|e| format!("cannot read the system config {}: {e}", config.display()))?;
+        .map_err(|e| format!("cannot read the system config {}: {}", config.display(), e))?;
     if !loaded.config.locked {
         return Err(format!("{}: locked is not true", config.display()));
     }

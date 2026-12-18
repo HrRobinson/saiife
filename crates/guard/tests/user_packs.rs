@@ -24,7 +24,7 @@ fn load(text: &str) -> Result<usize, String> {
     }];
     load_user_packs(&srcs, PathStyle::Posix, Profile::Host)
         .map(|p| p.len())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.for_person())
 }
 
 const DENY: &str = r#"

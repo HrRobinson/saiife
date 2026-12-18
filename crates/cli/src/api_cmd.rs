@@ -140,7 +140,7 @@ pub(crate) mod linux {
             .map_err(|e| unavailable(broker::unreachable(t, &e)))?;
         let what = if t.is_locked() { "system" } else { "broker" };
         let cfg = load_system(t.config())
-            .map_err(|e| unavailable(format!("cannot read the {what} config: {e}")))?
+            .map_err(|e| unavailable(format!("cannot read the {what} config: {}", e)))?
             .config;
         Ok(Daemon {
             client,
@@ -194,7 +194,7 @@ pub(crate) mod linux {
             Ok(Some(b)) => match parse_project(&b) {
                 Ok(p) => Some(p),
                 Err(e) => {
-                    eprintln!("saiife: warning: project config ignored ({e})");
+                    eprintln!("saiife: warning: project config ignored ({})", e);
                     None
                 }
             },

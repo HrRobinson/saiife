@@ -19,13 +19,14 @@ pub(crate) fn load(config: &Path) -> Result<Vec<String>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         _ => {}
     }
-    let loaded = saiife_policy::load_system(config).map_err(|e| e.to_string())?;
+    let loaded =
+        saiife_policy::load_system(config).map_err(|e| crate::text::for_agent(&e.to_string()))?;
     let cfg = &loaded.config;
     if cfg.guard.ask.is_empty() {
         return Ok(Vec::new());
     }
     saiife_policy::check_guard_ask(cfg, &crate::policy_cmd::pack_catalog())
-        .map_err(|e| format!("{}: {e}", config.display()))?;
+        .map_err(|e| crate::text::for_agent(&format!("{}: {e}", config.display())))?;
     Ok(cfg.guard.ask.clone())
 }
 
@@ -103,16 +104,19 @@ mod tests {
             &[],
         );
         let e = load(&cfg).unwrap_err();
-        assert!(e.contains("has no rule no-such-rule"), "{e}");
+        assert!(
+            e.contains("core.filesystem does not have") && !e.contains("no-such-rule"),
+            "{e}"
+        );
         assert!(e.contains("config.toml"), "{e}");
         let (_t, cfg) = dir_with("version = 2\n[guard]\nask = [\"nope.pack/x\"]\n", &[]);
-        assert!(load(&cfg).unwrap_err().contains("is not active"));
+        assert!(load(&cfg).unwrap_err().contains("that is not active"));
     }
 
     #[test]
     fn bad_shape_is_an_error() {
         let (_t, cfg) = dir_with("version = 2\n[guard]\nask = [\"nope\"]\n", &[]);
-        assert!(load(&cfg).unwrap_err().contains("is not <pack>/<rule>"));
+        assert!(load(&cfg).unwrap_err().contains("not valid"));
         let (_t, cfg) = dir_with("version = [\n", &[]);
         assert!(load(&cfg).is_err());
     }

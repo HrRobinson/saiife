@@ -3,6 +3,7 @@
 //! lists, `doctor` compares the files against it, and the managed hook reads
 //! it to learn which agents are locked. No tokio: the hook path links this.
 
+use crate::load::toml_place;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -153,7 +154,7 @@ pub fn read_installed(path: &Path) -> Result<Option<Installed>, String> {
     }
     let text = String::from_utf8(bytes).map_err(|_| format!("{shown}: not valid UTF-8"))?;
     let installed: Installed =
-        toml::from_str(&text).map_err(|e| format!("{shown}: {}", e.message()))?;
+        toml::from_str(&text).map_err(|e| format!("{shown}: {}", toml_place(&text, &e)))?;
     if installed.version != INSTALLED_VERSION {
         return Err(format!(
             "{shown}: version {} is not supported (this saiife reads version {INSTALLED_VERSION})",
@@ -373,7 +374,7 @@ mod tests {
         text.insert_str(0, "surprise = 1\n");
         std::fs::write(&p, text).unwrap();
         let err = read_installed(&p).unwrap_err();
-        assert!(err.contains("surprise"), "{err}");
+        assert!(err.contains("line 1, column 1"), "{err}");
     }
 
     #[cfg(unix)]

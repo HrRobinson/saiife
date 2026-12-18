@@ -73,7 +73,8 @@ fn source_with(
 /// log. Errors name the path.
 pub fn locked_audit_dir(config: &Path) -> Result<Option<PathBuf>, String> {
     let bad = |e: &str| format!("{}: {e}", config.display());
-    let Some(table) = saiife_policy::read_config_table(config).map_err(|e| bad(&e))? else {
+    let Some(table) = saiife_policy::read_config_table(config).map_err(|e| bad(&e.to_string()))?
+    else {
         return Ok(None);
     };
     if table.get("locked").and_then(toml::Value::as_bool) != Some(true) {

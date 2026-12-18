@@ -438,7 +438,7 @@ pub fn verify(p: &mut Proposal, vars: &PathVars) -> Result<(), String> {
         style,
         Profile::Host,
     )
-    .map_err(|e| e.message)?;
+    .map_err(|e| e.for_person_message().to_string())?;
     let engine = Engine::new(packs.clone())
         .with_paths(vars.clone())
         .with_budget(VERIFY_BUDGET);

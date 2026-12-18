@@ -1569,7 +1569,7 @@ fn dev_user_pack_list(profile: Profile) -> Vec<saiifeguard::Pack> {
     match check::compile_user_packs(&files, profile) {
         Ok(p) => p,
         Err(e) => {
-            warn(&format!("{e} (not loaded)"));
+            warn(&format!("{} (not loaded)", e));
             Vec::new()
         }
     }

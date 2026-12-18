@@ -32,6 +32,7 @@ use crate::eval::{self, Plan, PARSE_MAX_BYTES};
 use crate::paths::path_vars;
 use crate::project::project_packs_known;
 use crate::system_view::{self, SystemView};
+use crate::text::for_agent;
 use crate::warn;
 
 /// Which hook entry started this run.
@@ -486,11 +487,11 @@ impl DevUser {
     /// reason (`user pack …`) of the first one that does not load: the caller
     /// fails open with it (D3), it never denies for this alone.
     fn load(profile: Profile) -> Result<Self, String> {
-        let files = dev_user_packs()?;
+        let files = dev_user_packs().map_err(|e| for_agent(&e))?;
         if files.is_empty() {
             return Ok(Self::default());
         }
-        let packs = compile_user_packs(&files, profile).map_err(|e| e.to_string())?;
+        let packs = compile_user_packs(&files, profile).map_err(|e| for_agent(&e.to_string()))?;
         let ask = packs
             .iter()
             .flat_map(|p| p.ask_ids.iter().map(move |r| format!("{}/{r}", p.id)))
