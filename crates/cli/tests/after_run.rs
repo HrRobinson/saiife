@@ -479,14 +479,20 @@ fn the_agent_may_not_touch_the_notes_or_the_hook() {
     let env = Env::new(&["claude"]);
     assert_eq!(code(&env.saiife(&["init"])), 0);
     before(&env, "t1", "Bash", bash("ls"));
-    let note = remembered(&env).remove(0);
-    let (note, dir) = (note.display(), judged_dir(&env));
-    for cmd in [
-        format!("rm {note}"),
-        format!("rm -rf {}", dir.display()),
-        format!("echo x > {note}"),
-        "sed -i s/PostToolUse/x/ .claude/settings.json".to_string(),
+    let note = remembered(&env).remove(0).display().to_string();
+    let dir = judged_dir(&env).display().to_string();
+    // Quoted: unquoted, the shell takes the `\` of a Windows path away (the
+    // command then names another file). And spelled with `/` too.
+    let mut cmds = vec!["sed -i s/PostToolUse/x/ .claude/settings.json".to_string()];
+    for (note, dir) in [
+        (note.clone(), dir.clone()),
+        (note.replace('\\', "/"), dir.replace('\\', "/")),
     ] {
+        cmds.push(format!("rm '{note}'"));
+        cmds.push(format!("rm -rf '{dir}'"));
+        cmds.push(format!("echo x > '{note}'"));
+    }
+    for cmd in cmds {
         let p = payload(&env, "PreToolUse", "t2", "Bash", bash(&cmd)).to_string();
         assert_eq!(code(&hook(&env, CHECK, &p)), 2, "{cmd}");
     }
