@@ -140,11 +140,14 @@ fn secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Grant {
     approval: u64,
     /// Unix seconds; the grant is good while `now < expires`.
     expires: u64,
+    /// The Workspace device whose approval left the grant: revoking it
+    /// drops the grant ([`Grants::revoke_device`]).
+    device: Option<std::sync::Arc<str>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -152,6 +155,8 @@ struct FileGrant {
     key: String,
     approval: u64,
     expires: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -209,6 +214,18 @@ impl Grants {
     /// grant already there for the key is replaced. `Err`: it could not be
     /// saved, and it is not kept.
     pub fn insert(&self, key: [u8; 32], approval: u64, expires: SystemTime) -> io::Result<()> {
+        self.insert_by(key, approval, expires, None)
+    }
+
+    /// [`Grants::insert`] for an approval that Workspace device `device`
+    /// gave: revoking that device drops the grant.
+    pub fn insert_by(
+        &self,
+        key: [u8; 32],
+        approval: u64,
+        expires: SystemTime,
+        device: Option<&str>,
+    ) -> io::Result<()> {
         let mut cur = lock(&self.cur);
         let mut next = cur.clone();
         next.insert(
@@ -216,6 +233,7 @@ impl Grants {
             Grant {
                 approval,
                 expires: secs(expires),
+                device: device.map(Into::into),
             },
         );
         self.save(&next)?;
@@ -250,6 +268,26 @@ impl Grants {
             return Ok(());
         }
         self.save(&cur)
+    }
+
+    /// Drop every grant that an approval of Workspace device `device` left
+    /// (the device is revoked): the approval ids dropped, in order. `Err`:
+    /// the removal could not be saved (a restart could load them again);
+    /// they are gone from memory all the same, with the ids.
+    pub fn revoke_device(&self, device: &str) -> (Vec<u64>, io::Result<()>) {
+        let mut cur = lock(&self.cur);
+        let mut gone: Vec<u64> = cur
+            .values()
+            .filter(|g| g.device.as_deref() == Some(device))
+            .map(|g| g.approval)
+            .collect();
+        if gone.is_empty() {
+            return (gone, Ok(()));
+        }
+        gone.sort_unstable();
+        cur.retain(|_, g| g.device.as_deref() != Some(device));
+        let saved = self.save(&cur);
+        (gone, saved)
     }
 
     /// Drop every grant (lockdown coming on). When the empty set cannot be
@@ -331,6 +369,7 @@ fn read(path: &Path) -> io::Result<HashMap<[u8; 32], Grant>> {
             Grant {
                 approval: g.approval,
                 expires: g.expires,
+                device: g.device.map(Into::into),
             },
         );
     }
@@ -348,6 +387,7 @@ fn write(file: &Path, m: &HashMap<[u8; 32], Grant>) -> io::Result<()> {
             key: hex(k),
             approval: g.approval,
             expires: g.expires,
+            device: g.device.as_deref().map(str::to_string),
         })
         .collect();
     grants.sort_by_key(|g| g.approval);
@@ -477,6 +517,34 @@ mod tests {
         g.revoke(&key(UID, CMD)).unwrap();
         assert!(g.is_empty());
         assert!(Grants::open(p, t0()).0.is_empty());
+    }
+
+    /// Revoking a device drops the grants its approvals left, and only
+    /// those, on disk too.
+    #[test]
+    fn revoking_a_device_drops_its_grants() {
+        let d = crate::fsx::TestDir::new();
+        let p = path_in(d.path());
+        let (g, _) = Grants::open(p.clone(), t0());
+        g.insert_by(key(UID, CMD), 42, t0() + ttl(), Some("phone-p"))
+            .unwrap();
+        g.insert_by(key(UID, "ls"), 43, t0() + ttl(), Some("phone-q"))
+            .unwrap();
+        g.insert_by(key(UID, "rm x"), 44, t0() + ttl(), Some("phone-p"))
+            .unwrap();
+        g.insert(key(UID, "pwd"), 45, t0() + ttl()).unwrap();
+        drop(g);
+        let (g, _) = Grants::open(p.clone(), t0());
+        let (gone, saved) = g.revoke_device("phone-p");
+        saved.unwrap();
+        assert_eq!(gone, vec![42, 44]);
+        assert_eq!(g.consume(&key(UID, CMD), t0()).unwrap(), None);
+        let (g, _) = Grants::open(p, t0());
+        assert_eq!(g.len(), 2);
+        assert_eq!(g.consume(&key(UID, "rm x"), t0()).unwrap(), None);
+        assert_eq!(g.consume(&key(UID, "ls"), t0()).unwrap(), Some(43));
+        assert_eq!(g.consume(&key(UID, "pwd"), t0()).unwrap(), Some(45));
+        assert_eq!(g.revoke_device("phone-p").0, Vec::<u64>::new());
     }
 
     #[test]

@@ -1073,6 +1073,11 @@ async fn revoke(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     // failed removal left behind is taken out now (a retry).
     if ctx.workspace.revoked_and_saved(&device_id) {
         ctx.web_touch.close_device(&device_id);
+        if let (_, Err(e)) = ctx.grants.revoke_device(&device_id) {
+            eprintln!(
+                "saiife: warning: the grants of device {device_id} are dropped, but that could not be saved: {e}"
+            );
+        }
         let r = take_passkeys(ctx, &device.touch_credentials).await;
         audit_removal(ctx, conn, &device_id, &r, REVOKED_KEEPS).await;
         return revoked_answer(id, device_id);
@@ -1091,8 +1096,11 @@ async fn revoke(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         return e;
     }
     let outcome = ctx.workspace.revoke(&device_id);
-    // Its steer windows end with it, whatever the outcome of the save.
+    // Its steer windows end with it, whatever the outcome of the save, and
+    // so do the command grants its approvals left (unused): the device is
+    // marked first, so a grant kept meanwhile is dropped by its own check.
     ctx.web_touch.close_device(&device_id);
+    let (grants_gone, grants_saved) = ctx.grants.revoke_device(&device_id);
     // The revoke is in effect in memory now (plan 29 ordering). Its passkeys
     // leave the touch store next; a failure there never undoes the revoke.
     let removal = take_passkeys(ctx, &device.touch_credentials).await;
@@ -1100,8 +1108,19 @@ async fn revoke(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
     rec.extra.insert("device".into(), device_id.clone().into());
     rec.extra.insert("label".into(), device.label.into());
     rec.extra.insert("owner".into(), device.owner_user.into());
-    // Already revoked and saved: nothing changed, nothing to record.
-    if matches!(outcome, Ok(false)) {
+    if !grants_gone.is_empty() {
+        rec.extra
+            .insert("grants_dropped".into(), json!(grants_gone));
+    }
+    if let Err(e) = &grants_saved {
+        eprintln!(
+            "saiife: warning: the grants of device {device_id} are dropped, but that could not be saved: {e}"
+        );
+        rec.extra.insert("grants_saved".into(), false.into());
+    }
+    // Already revoked and saved: nothing changed, nothing to record (unless
+    // grants were dropped: a revoke racing an approval).
+    if matches!(outcome, Ok(false)) && grants_gone.is_empty() {
         audit_removal(ctx, conn, &device_id, &removal, REVOKED_KEEPS).await;
         return revoked_answer(id, device_id);
     }
@@ -1687,6 +1706,46 @@ mod tests {
         )
         .await;
         assert_eq!(r["error"], "bad_request", "{r}");
+    }
+
+    /// Revoking a device drops the unused command grants its approvals left
+    /// (and only those), and the `revoked` record names them.
+    #[tokio::test]
+    async fn revoke_drops_the_devices_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = fx("deny", ReauthResult::Authorized);
+        let (ws, _) = crate::workspace::Workspace::open(crate::workspace::dir_in(dir.path()));
+        Arc::get_mut(&mut f.ctx).unwrap().workspace = Arc::new(ws);
+        let b = call(&f, ADMIN, OP_WORKSPACE_PAIR_BEGIN, json!({})).await;
+        let d = TestDevice::generate();
+        finish(&f, &b, &d);
+        call(
+            &f,
+            ADMIN,
+            OP_WORKSPACE_PAIR_CONFIRM,
+            json!({"pair_id": b["pair_id"], "accept": true}),
+        )
+        .await;
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(600);
+        let g = &f.ctx.grants;
+        g.insert_by([1; 32], 7, later, Some(&d.device_id()))
+            .unwrap();
+        g.insert_by([2; 32], 8, later, Some("d-other")).unwrap();
+        g.insert([3; 32], 9, later).unwrap();
+        let r = call(
+            &f,
+            ADMIN,
+            OP_WORKSPACE_REVOKE,
+            json!({"device_id": d.device_id()}),
+        )
+        .await;
+        assert_eq!(r["ok"], true, "{r}");
+        let now = std::time::SystemTime::now();
+        assert_eq!(g.consume(&[1; 32], now).unwrap(), None);
+        assert_eq!(g.consume(&[2; 32], now).unwrap(), Some(8));
+        assert_eq!(g.consume(&[3; 32], now).unwrap(), Some(9));
+        let text = audit_text(&f);
+        assert!(text.contains("\"grants_dropped\":[7]"), "{text}");
     }
 
     #[tokio::test]

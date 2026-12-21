@@ -996,6 +996,11 @@ async fn apply_decision(
     if approve && evidence.is_none() && ctx.mode == crate::ops::Mode::Personal {
         rec.extra.insert("assurance".into(), WORKFLOW_AID.into());
     }
+    let workspace_device = workspace
+        .as_ref()
+        .and_then(|w| w.get("device"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     if let Some(w) = workspace {
         rec.extra.insert("workspace".into(), w);
     }
@@ -1024,8 +1029,11 @@ async fn apply_decision(
         tokio::spawn(async move { send(c, r, by).await });
     } else if approve {
         // A command: the grant is kept before the answer, so the command
-        // can run as soon as the approver is told.
-        match grant(ctx, &r).await {
+        // can run as soon as the approver is told. It names the device
+        // that approved (from the Workspace, or by its passkey's touch):
+        // revoking that device drops it.
+        let device = approving_device(ctx, workspace_device.as_deref(), evidence);
+        match grant(ctx, &r, device.as_deref()).await {
             Ok(()) => {}
             Err((ErrorCode::Lockdown, why)) => {
                 return Err(DecideErr::Other(
@@ -2044,7 +2052,30 @@ fn slot_of(r: &ApprovalRequest) -> Option<[u8; 32]> {
 /// cannot be kept is `send_failed` (`grants_unavailable`); one kept while
 /// lockdown came on is revoked and `send_failed` (`lockdown`, see
 /// [`revoke_if_locked_down`]). `Err`: the code to answer and why.
-async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), (ErrorCode, String)> {
+/// The Workspace device an approval came from: the one that sent it
+/// (`from`), else the device whose passkey made the touch. `None`: no
+/// device approved (a local approval without a device's touch).
+fn approving_device(
+    ctx: &Ctx,
+    from: Option<&str>,
+    evidence: Option<&TouchEvidence>,
+) -> Option<String> {
+    if let Some(d) = from {
+        return Some(d.to_string());
+    }
+    let cred = &evidence?.credential_id;
+    ctx.workspace
+        .devices()
+        .into_iter()
+        .find(|d| d.touch_credentials.iter().any(|c| c == cred))
+        .map(|d| d.id)
+}
+
+async fn grant(
+    ctx: &Arc<Ctx>,
+    r: &ApprovalRequest,
+    device: Option<&str>,
+) -> Result<(), (ErrorCode, String)> {
     let Some(key) = slot_of(r) else {
         let why = "the request has no valid grant key";
         fail(ctx, r, "grant_invalid", why).await;
@@ -2057,12 +2088,18 @@ async fn grant(ctx: &Arc<Ctx>, r: &ApprovalRequest) -> Result<(), (ErrorCode, St
         .unwrap_or_else(|| saiife_policy::ApprovalCfg::default().grant_ttl);
     let c = Arc::clone(ctx);
     let rid = r.id;
-    let kept = tokio::task::spawn_blocking(move || c.grants.insert(key, rid, now() + ttl))
-        .await
-        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+    let by = device.map(str::to_string);
+    let kept = tokio::task::spawn_blocking(move || {
+        c.grants.insert_by(key, rid, now() + ttl, by.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
     match kept {
         Ok(()) => {
             revoke_if_locked_down(ctx, r, key).await?;
+            if let Some(d) = device {
+                revoke_if_device_revoked(ctx, r, key, d).await?;
+            }
             let none = Detail {
                 rule: None,
                 reason: None,
@@ -2111,6 +2148,38 @@ async fn revoke_if_locked_down(
     let why = crate::lockdown::message(&l);
     fail(ctx, r, "lockdown", &why).await;
     Err((ErrorCode::Lockdown, why))
+}
+
+/// After the grant of `r` is kept in its slot `key`, the device that
+/// approved is checked again: one revoked since (its revoke may have
+/// dropped its grants before this one was in) revokes the grant, and `r`
+/// fails with rule `device_revoked`. The revoke marks the device before it
+/// drops grants, and this runs after the grant is in, so no grant of a
+/// revoked device outlives the revoke either way.
+async fn revoke_if_device_revoked(
+    ctx: &Arc<Ctx>,
+    r: &ApprovalRequest,
+    key: [u8; 32],
+    device: &str,
+) -> Result<(), (ErrorCode, String)> {
+    // Devices are never deleted, and an approval names only a device the
+    // Workspace checked (or whose passkey made the touch): one revoked.
+    let revoked = ctx
+        .workspace
+        .device(device)
+        .is_some_and(|d| d.state == saiife_wire::device::DeviceState::Revoked);
+    if !revoked {
+        return Ok(());
+    }
+    if let Err(e) = ctx.grants.revoke(&key) {
+        eprintln!(
+            "saiife: warning: the grant of approval #{} is revoked, but that could not be saved: {e}",
+            r.id
+        );
+    }
+    let why = format!("device {device} was revoked; approve the request again");
+    fail(ctx, r, "device_revoked", &why).await;
+    Err((ErrorCode::Forbidden, why))
 }
 
 // ------------------------------------------------------------ send
@@ -4663,6 +4732,50 @@ pub(crate) mod touch_tests {
         assert_eq!(a["state"], "rejected", "{a}");
     }
 
+    /// A command approved from phone P leaves a grant that names P;
+    /// revoking P drops it unused, so the command needs a new approval.
+    #[tokio::test]
+    async fn revoking_the_approving_phone_drops_its_grant() {
+        let w = personal(ASK_FORCE_PUSH);
+        let rid = create_command(&w).await;
+        let ev = Some(evidence("app", true));
+        let a = decide_remote(&w.ctx, OWN, "agent", rid, true, None, ev, &device())
+            .await
+            .unwrap();
+        assert_eq!(a["state"], "approved", "{a}");
+        let (gone, saved) = w.ctx.grants.revoke_device("dev-1");
+        saved.unwrap();
+        assert_eq!(gone, vec![rid]);
+        let v = consume(&w).await;
+        assert_eq!(v["granted"], false, "{v}");
+        // Another device's revoke leaves a grant alone; a new approval works.
+        let again = create_command(&w).await;
+        assert_ne!(again, rid);
+        let ev = Some(evidence("app", true));
+        decide_remote(&w.ctx, OWN, "agent", again, true, None, ev, &device())
+            .await
+            .unwrap();
+        assert!(w.ctx.grants.revoke_device("dev-2").0.is_empty());
+        let v = consume(&w).await;
+        assert_eq!(v["granted"], true, "{v}");
+        assert_eq!(v["approval"], again, "{v}");
+    }
+
+    /// A local approval names the device whose passkey made the touch, and
+    /// none without one.
+    #[tokio::test]
+    async fn the_approving_device_is_the_sender_or_the_touch() {
+        let w = personal(ASK_FORCE_PUSH);
+        assert_eq!(
+            approving_device(&w.ctx, Some("dev-9"), None).as_deref(),
+            Some("dev-9")
+        );
+        assert_eq!(approving_device(&w.ctx, None, None), None);
+        // A credential no device holds names none.
+        let ev = evidence("app", true);
+        assert_eq!(approving_device(&w.ctx, None, Some(&ev)), None);
+    }
+
     // ------------------------------------------------------------- lockdown
 
     fn lock_down(ctx: &Ctx, scope: saiife_broker::pipeline::LockScope) {
@@ -4815,7 +4928,7 @@ pub(crate) mod touch_tests {
             )
             .unwrap();
         lock_down(&w.ctx, saiife_broker::pipeline::LockScope::Connectors);
-        let (code, why) = grant(&w.ctx, &r).await.unwrap_err();
+        let (code, why) = grant(&w.ctx, &r, None).await.unwrap_err();
         assert_eq!(code, ErrorCode::Lockdown, "{why}");
         assert!(w.ctx.grants.is_empty());
         assert_eq!(state(&w, rid), State::SendFailed);
@@ -4941,7 +5054,7 @@ pub(crate) mod touch_tests {
             )
             .unwrap();
         lock_down(&w.ctx, saiife_broker::pipeline::LockScope::Connectors);
-        let (code, why) = grant(&w.ctx, &r).await.unwrap_err();
+        let (code, why) = grant(&w.ctx, &r, None).await.unwrap_err();
         assert_eq!(code, ErrorCode::Lockdown, "{why}");
         assert!(w.ctx.grants.is_empty());
         assert_eq!(state(&w, rid), State::SendFailed);
