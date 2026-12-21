@@ -1073,8 +1073,11 @@ fn hook_timeout_for(
 /// start together, so it is there soon or not at all.
 const TWIN_GRACE: Duration = Duration::from_secs(2);
 
-/// How long the look for a blocking entry on disk may take.
-const LOOK_LIMIT: Duration = Duration::from_millis(500);
+/// How long the look for a blocking entry on disk may take. As long as the
+/// twin's grace: a look that misses makes the base run block a call its twin
+/// has had approved (and spends the approval), so a slow disk may take as
+/// long here as the twin may take to show up. Only a slow read waits.
+const LOOK_LIMIT: Duration = TWIN_GRACE;
 
 /// Why a hook may wait for a decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1662,6 +1665,22 @@ fn emit_deny(reason: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A look at the agent's settings that takes a second (a loaded machine,
+    /// a slow disk) still finds the blocking entry; one that never answers
+    /// gives up.
+    #[test]
+    fn a_slow_look_still_counts() {
+        assert!(LOOK_LIMIT >= TWIN_GRACE);
+        assert!(within(LOOK_LIMIT, || {
+            std::thread::sleep(Duration::from_secs(1));
+            true
+        }));
+        assert!(!within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(1));
+            true
+        }));
+    }
 
     #[test]
     fn agent_is_taken_from_args_when_present() {
