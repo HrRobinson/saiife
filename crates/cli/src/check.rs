@@ -27,6 +27,7 @@ use saiifeguard::profile::Profile;
 use saiifeguard::userpack::{load_user_packs, UserSrc};
 use saiifeguard::Pack;
 
+use crate::after_run::Judged;
 use crate::check_managed::SYSTEM_CONFIG;
 use crate::eval::{self, Plan, PARSE_MAX_BYTES};
 use crate::paths::path_vars;
@@ -115,10 +116,8 @@ fn drain_stdin() {
     let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
 }
 
-/// `cli_packs`: `--pack` ids. The project's own packs are added from the
-/// `.saiife/config.toml` at or above the payload's `cwd`. Only the active
-/// built-in packs are compiled. `system_config`: the `/etc` config to read
-/// (default `/etc/saiife/config.toml`).
+/// [`judge`], then a note of the call it let through, for the check after the
+/// run ([`crate::after_run`]).
 pub fn run(
     cli_packs: &[String],
     hook_exit: bool,
@@ -126,6 +125,43 @@ pub fn run(
     system_config: Option<&Path>,
     profile: Profile,
     entry: Entry,
+) -> ExitCode {
+    let mut seen = None;
+    let code = judge(
+        cli_packs,
+        hook_exit,
+        agent,
+        system_config,
+        profile,
+        entry,
+        &mut seen,
+    );
+    // Without `--hook-exit` a deny exits 0 too.
+    if let (Some(call), true) = (seen, hook_exit && code == ExitCode::SUCCESS) {
+        call.remember();
+    }
+    code
+}
+
+/// Whether the managed hook stands in for `agent`'s project hooks.
+pub(crate) fn is_managed(agent: &str, system_config: Option<&Path>) -> bool {
+    system_view(system_config).is_managed(agent)
+}
+
+/// `seen`: set to the call, once it is read.
+///
+/// `cli_packs`: `--pack` ids. The project's own packs are added from the
+/// `.saiife/config.toml` at or above the payload's `cwd`. Only the active
+/// built-in packs are compiled. `system_config`: the `/etc` config to read
+/// (default `/etc/saiife/config.toml`).
+fn judge(
+    cli_packs: &[String],
+    hook_exit: bool,
+    agent: &str,
+    system_config: Option<&Path>,
+    profile: Profile,
+    entry: Entry,
+    seen: &mut Option<Judged>,
 ) -> ExitCode {
     // The hook's own clock: a waiting hook's watchdog counts from here.
     let started = Instant::now();
@@ -176,6 +212,7 @@ pub fn run(
     let two = TwoRuns::of(entry, agent, profile, &audit.ctx);
     audit.run = two.run;
     let plan = eval::plan(&buf, Some(agent));
+    *seen = Judged::of(agent, profile, &audit.ctx, &plan);
     let fail = Fail {
         closed: fail.closed || eval::must_fail_closed(&plan, &buf),
         ..fail

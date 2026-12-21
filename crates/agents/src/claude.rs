@@ -390,12 +390,54 @@ const HOOKS: JsonHooks = JsonHooks {
     ours: is_ours,
 };
 
+/// saiife's `PostToolUse` group: after the run, compare what ran with what
+/// the hook judged. The same on every platform; it never waits.
+fn after_run_group() -> Value {
+    json!({
+        "matcher": MATCHER,
+        "hooks": [{
+            "type": "command",
+            "command": "saiife check --agent claude --after-run",
+            "timeout": TIMEOUT_SECS,
+        }]
+    })
+}
+
+const AFTER_RUN: JsonHooks = JsonHooks {
+    rel: SETTINGS_REL,
+    event: "PostToolUse",
+    group: after_run_group,
+    ours: is_ours,
+};
+
+/// The guard hook alone; the check after the run is a step of its own
+/// ([`install_after_run`]), so that its failure never costs the guard.
 pub fn install(project: &Path) -> Result<Change, AgentError> {
     HOOKS.install(project)
 }
 
+pub fn install_after_run(project: &Path) -> Result<Change, AgentError> {
+    AFTER_RUN.install(project)
+}
+
+/// Fingerprints of saiife's `PostToolUse` entries.
+pub fn after_run_entries(project: &Path) -> Result<Vec<String>, AgentError> {
+    AFTER_RUN.entries(project)
+}
+
+pub fn after_run_expected() -> String {
+    AFTER_RUN.expected()
+}
+
+/// Both entries.
 pub fn remove(project: &Path, delete_if_empty: bool) -> Result<Change, AgentError> {
-    HOOKS.remove(project, delete_if_empty)
+    let guard = HOOKS.remove(project, delete_if_empty)?;
+    match AFTER_RUN.remove(project, delete_if_empty) {
+        Ok(Change::Unchanged) => Ok(guard),
+        // `PostToolUse` in another shape holds nothing that saiife wrote.
+        Err(AgentError::Layout { .. }) => Ok(guard),
+        other => other,
+    }
 }
 
 pub fn entries(project: &Path) -> Result<Vec<String>, AgentError> {
