@@ -45,8 +45,11 @@ fn init_without_a_phone_changes_nothing_new() {
             assert!(o.stderr.is_empty(), "{}", both(&o));
             out += &ok(&o).replace(&p.display().to_string(), "<p>");
         }
-        assert!(!p.join(LOCAL).exists());
-        assert_eq!(exclude(&p), before);
+        // The check after each run is personal: the file and git's
+        // exclude line, never a blocking entry.
+        assert!(!has_entry(&p));
+        assert!(exclude(&p).ends_with("/.claude/settings.local.json\n"));
+        let _ = before;
         assert!(!out.contains("block"), "{out}");
         assert!(record(w, &p).1.get("claude_blocking").is_none());
         seen.push((out, read(&p, SHARED)));
@@ -75,7 +78,14 @@ fn init_with_a_phone_adds_it() {
     assert!(stdout(&o).contains(SHARED) && !stdout(&o).contains(LOCAL));
     let b = record(&w, &p).1["claude_blocking"].clone();
     assert_eq!(b["dir"], p.display().to_string());
-    assert_eq!(b["created_file"], true);
+    // The check after each run, written first, created the file; init
+    // records that it did, so `--off` still deletes it.
+    assert_eq!(b["created_file"], false);
+    let created = record(&w, &p).1["created"].clone();
+    assert!(
+        created.as_array().unwrap().iter().any(|c| c == LOCAL),
+        "{created}"
+    );
 }
 
 #[test]
@@ -86,7 +96,7 @@ fn init_twice_is_quiet() {
     let out = ok(&w.init(&p));
     assert!(!out.contains("settings.local.json"), "{out}");
     assert_eq!(read(&p, LOCAL), before);
-    assert_eq!(record(&w, &p).1["claude_blocking"]["created_file"], true);
+    assert_eq!(record(&w, &p).1["claude_blocking"]["created_file"], false);
 }
 
 #[test]
@@ -123,7 +133,7 @@ fn init_removes_it_when_the_phone_is_gone() {
         out.contains("(blocking entry removed: no paired phone"),
         "{out}"
     );
-    assert!(!p.join(LOCAL).exists());
+    assert!(!has_entry(&p));
     assert!(record(&w, &p).1.get("claude_blocking").is_none());
 }
 
@@ -155,7 +165,7 @@ fn a_downgrade_keeps_it_with_a_warning() {
         out.contains("no blocking entry: Claude Code 2.1.294"),
         "{out}"
     );
-    assert!(!q.join(LOCAL).exists());
+    assert!(!has_entry(&q));
 }
 
 /// What can be planted in or around the project does not take it out.
@@ -201,7 +211,7 @@ fn what_cannot_be_told_changes_nothing() {
         out.contains("no blocking entry: cannot read the version"),
         "{out}"
     );
-    assert!(!without.join(LOCAL).exists());
+    assert!(!has_entry(&without));
     // The broker is down.
     w.claude("echo '2.1.346 (Claude Code)'");
     w.b.stop();
@@ -212,7 +222,7 @@ fn what_cannot_be_told_changes_nothing() {
     );
     assert!(has_entry(&with));
     ok(&w.init(&without));
-    assert!(!without.join(LOCAL).exists());
+    assert!(!has_entry(&without));
 }
 
 #[test]
@@ -270,7 +280,7 @@ fn revoke_of_the_last_phone_removes_everywhere() {
     let (p, q) = (w.ready("p"), w.ready("q"));
     let out = revoke(&w, 0);
     for d in [&p, &q] {
-        assert!(!d.join(LOCAL).exists());
+        assert!(!has_entry(d));
         assert!(out.contains(&d.display().to_string()), "{out}");
         // The shared hook stays.
         assert!(read(d, SHARED).contains("saiife check"));
@@ -374,7 +384,7 @@ fn pair_of_a_browser_changes_no_project() {
     w.b.spawn_and_wait();
     let o = pair(&w);
     let out = ok(&o);
-    assert!(!p.join(LOCAL).exists());
+    assert!(!has_entry(&p));
     assert_eq!(out.matches("Paired ").count(), 1, "{out}");
     assert!(
         !out.contains("claude") && !out.contains("bad.json"),
@@ -496,7 +506,7 @@ fn managed_machine_is_not_given_one_and_keeps_one() {
             out.contains("no blocking entry: ") && out.contains(why),
             "{out}"
         );
-        assert!(!q.join(LOCAL).exists());
+        assert!(!has_entry(&q));
         fs::remove_file(file).unwrap();
     }
     ok(&w.init(&q));
@@ -522,7 +532,7 @@ fn not_on_path_is_never_added() {
             out.contains("no blocking entry: ") && out.contains(why),
             "{out}"
         );
-        assert!(!q.join(LOCAL).exists());
+        assert!(!has_entry(&q));
     }
 }
 
@@ -573,7 +583,7 @@ fn a_project_in_a_repository_subfolder_is_told_why() {
         out.contains("this project is inside the repository"),
         "{out}"
     );
-    assert!(!p.join(LOCAL).exists());
+    assert!(!has_entry(&p));
 }
 
 #[test]

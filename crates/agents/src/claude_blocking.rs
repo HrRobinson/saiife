@@ -234,7 +234,15 @@ pub enum Skip {
 impl Skip {
     /// One sentence for the user.
     pub fn text(&self) -> String {
-        let why = match self {
+        format!(
+            "Claude Code does not block here when saiife cannot run: {}.",
+            self.why()
+        )
+    }
+
+    /// Why, without a verb or the full stop: `git tracks …`.
+    pub fn why(&self) -> String {
+        match self {
             Skip::Nested(root) => {
                 format!("this project is inside the repository {}", root.display())
             }
@@ -249,8 +257,7 @@ impl Skip {
             Skip::Tracked => format!("git tracks {LOCAL_REL}"),
             Skip::NoGit => "git is missing or cannot read this repository".to_string(),
             Skip::NotIgnored => format!("git does not ignore {LOCAL_REL}"),
-        };
-        format!("Claude Code does not block here when saiife cannot run: {why}.")
+        }
     }
 }
 

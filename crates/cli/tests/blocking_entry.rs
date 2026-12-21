@@ -402,7 +402,13 @@ fn a_teammate_sees_no_difference() {
     };
     assert_eq!(files(&clone), "");
     assert_eq!(code(&other.init(&clone)), 0);
-    assert_eq!(files(&clone), "");
+    // Only the personal file, which git ignores: the check after each run,
+    // no blocking entry.
+    assert_eq!(files(&clone), "!! .claude/settings.local.json\n");
+    assert!(!has_entry(&clone));
+    assert!(!fs::read_to_string(clone.join(SHARED))
+        .unwrap()
+        .contains("--after-run"));
     // Without saiife every call runs.
     fs::remove_file(other.bin().join("saiife")).unwrap();
     assert!(Session::new(&clone).bash(&other, &clone, "ls", "t1").ran);

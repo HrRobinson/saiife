@@ -411,15 +411,20 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
     }
 }
 
-/// Claude Code's second entry, the check after the run. One that `init` never
-/// wrote (an older saiife's project) is a note, not a failed check.
+/// Claude Code's second entry, the check after the run, in the personal
+/// settings file. Missing (an older saiife's project, one left in the shared
+/// file by a 0.2 preview, or a folder where it cannot be written) is a note,
+/// not a failed check: it only detects, after the run. Changed is a problem.
 fn check_after_run(
     root: &Path,
     record: &Integrity,
     problems: &mut Vec<Problem>,
     notes: &mut Vec<String>,
 ) {
-    use saiife_agents::claude::{after_run_entries, after_run_expected, SETTINGS_REL};
+    use saiife_agents::claude::{
+        after_run_entries, after_run_expected, shared_after_run_entries, SETTINGS_REL,
+    };
+    use saiife_agents::claude_blocking::LOCAL_REL;
     let found = after_run_entries(root);
     if found
         .as_ref()
@@ -431,25 +436,25 @@ fn check_after_run(
         );
         return;
     }
-    let same = |f: &Vec<String>| {
-        record
-            .claude_after_run
-            .as_ref()
-            .is_some_and(|r| f.contains(r))
-    };
-    if record.claude_after_run.is_none() || found.as_ref().is_ok_and(same) {
+    if shared_after_run_entries(root).is_ok_and(|f| !f.is_empty()) {
         notes.push(format!(
-            "saiife can now also check after each run that Claude Code ran the command saiife checked. To switch it on, run `saiife init` in {}",
+            "The check after each run is in {SETTINGS_REL}, where a teammate's older saiife runs it too. To move it to {LOCAL_REL}, run `saiife init` in {}",
             shown(root)
         ));
         return;
     }
-    let word = match found {
-        Ok(f) if f.is_empty() => "was removed from",
-        _ => "was changed in",
-    };
+    let changed = found.as_ref().is_ok_and(|f| !f.is_empty()) || found.is_err();
+    if !changed || record.claude_after_run.is_none() {
+        notes.push(format!(
+            "saiife can also check after each run that Claude Code ran the command saiife checked. To switch it on, run `saiife init` in {}",
+            shown(root)
+        ));
+        return;
+    }
     problems.push(Problem {
-        what: format!("The saiife hook that checks what Claude Code ran {word} {SETTINGS_REL}."),
+        what: format!(
+            "The saiife hook that checks what Claude Code ran was changed in {LOCAL_REL}."
+        ),
         fix: restore(root),
     });
 }
