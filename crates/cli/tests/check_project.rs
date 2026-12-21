@@ -1181,7 +1181,10 @@ fn no_broken_file_is_quoted_to_the_agent_or_the_log() {
             In::Pack => "user.t.toml",
             In::Project | In::Ask => "config.toml",
         };
-        assert!(said.contains(file), "{place:?} {text}: {said}");
+        // Windows looks no daemon user up (the pipe's owner is the service),
+        // so there that file is fine: the secret must stay out all the same.
+        let fine = cfg!(windows) && text.contains("[daemon]");
+        assert!(fine || said.contains(file), "{place:?} {text}: {said}");
         for file in std::fs::read_dir(env.audit.path()).unwrap() {
             let file = file.unwrap().path();
             if file.is_file() {
