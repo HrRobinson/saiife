@@ -510,7 +510,14 @@ fn broken_configs_on_every_level_keep_the_packs_above_them() {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("config.toml"), "packs = []\n").unwrap();
         let mut cwd = e.root().to_path_buf();
-        while cwd.as_os_str().len() < 4000 {
+        // Every level's config path must fit the system's path limit
+        // (PATH_MAX 4096 on Linux, 1024 on macOS, both counting the NUL).
+        let limit = if cfg!(target_os = "macos") {
+            1024
+        } else {
+            4096
+        };
+        while cwd.as_os_str().len() + "/d/".len() + CONFIG.len() < limit {
             cwd.push("d");
             let file = cwd.join(CONFIG);
             if what == "folder links" {
