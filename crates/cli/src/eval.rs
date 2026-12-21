@@ -1359,10 +1359,20 @@ mod tests {
 
     const BUDGET: Duration = Duration::from_secs(5);
 
+    /// `cwd` as a whole path of this host: on Windows a `/…` path is put on
+    /// drive `C:` (a cwd rooted on no drive is not judged).
+    fn host_cwd(cwd: &str) -> String {
+        if cfg!(windows) && cwd.starts_with('/') {
+            format!("C:{cwd}")
+        } else {
+            cwd.to_string()
+        }
+    }
+
     fn payload(cwd: &str, tool: &str, input: serde_json::Value) -> String {
         serde_json::json!({
             "session_id": "s",
-            "cwd": cwd,
+            "cwd": host_cwd(cwd),
             "hook_event_name": "PreToolUse",
             "tool_name": tool,
             "tool_input": input,
@@ -1762,7 +1772,8 @@ mod tests {
             assert_eq!(a.verdict, Verdict::Unjudged, "{a:?}");
             assert!(a.reason.unwrap().contains("cwd"));
         }
-        assert!(check_cwd(Some(&"/".repeat(MAX_CWD_BYTES))).is_ok());
+        let longest = host_cwd(&"/".repeat(MAX_CWD_BYTES - if cfg!(windows) { 2 } else { 0 }));
+        assert!(check_cwd(Some(&longest)).is_ok());
         assert!(check_cwd(None).is_ok());
     }
 
