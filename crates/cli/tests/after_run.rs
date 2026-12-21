@@ -534,6 +534,11 @@ fn status(env: &Env) -> (i32, String) {
 fn older_install(env: &Env) {
     assert_eq!(code(&env.saiife(&["init"])), 0);
     std::fs::remove_file(env.root().join(LOCAL)).unwrap();
+    forget_after_run(env);
+}
+
+/// The integrity record as if `init` never wrote the check after the run.
+fn forget_after_run(env: &Env) {
     for e in std::fs::read_dir(env.data.path().join("projects")).unwrap() {
         let p = e.unwrap().path();
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
@@ -581,6 +586,8 @@ fn init_moves_a_shared_entry_to_the_personal_file() {
     env.write(SETTINGS, &serde_json::to_string_pretty(&shared).unwrap());
     let own = json!({"model": "opus", "hooks": {"PreToolUse": [theirs]}});
     env.write(LOCAL, &serde_json::to_string_pretty(&own).unwrap());
+    // As a 0.2 preview left it: its record has no personal entry.
+    forget_after_run(&env);
     let (c, text) = status(&env);
     assert_eq!(c, 0, "a note, not a failure: {text}");
     assert!(
@@ -684,32 +691,41 @@ fn an_older_install_gets_a_note_and_init_adds_it() {
     assert!(!text.contains("can also check"), "{text}");
 }
 
-/// A removed entry is a note (it only detects, after the run); a changed
-/// one fails `status`.
+/// Once `init` wrote the entry, a removed or changed one fails `status`, as
+/// the guard hook does; so does one found only in the shared file.
 #[test]
-fn a_removed_entry_is_a_note_and_a_changed_one_fails_status() {
+fn a_removed_or_changed_entry_fails_status() {
     let env = Env::new(&["claude"]);
     assert_eq!(code(&env.saiife(&["init"])), 0);
     let good = local(&env);
     let mut gone = good.clone();
     gone["hooks"].as_object_mut().unwrap().remove("PostToolUse");
-    env.write(LOCAL, &gone.to_string());
-    let (c, text) = status(&env);
-    assert_eq!(c, 0, "{text}");
-    assert!(text.contains("can also check after each run"), "{text}");
     let mut other = good.clone();
     other["hooks"]["PostToolUse"][0]["matcher"] = "Read".into();
-    env.write(LOCAL, &other.to_string());
+    for (v, word) in [(gone, "was removed from"), (other, "was changed in")] {
+        env.write(LOCAL, &v.to_string());
+        let (c, text) = status(&env);
+        assert_eq!(c, 1, "{text}");
+        assert!(
+            text.contains(&format!(
+                "The saiife hook that checks what Claude Code ran {word} .claude/settings.local.json."
+            )),
+            "{text}"
+        );
+        assert_eq!(code(&env.saiife(&["init"])), 0);
+        assert_eq!(status(&env).0, 0);
+    }
+    // Only in the shared file, while the record expects the personal one.
+    std::fs::remove_file(env.root().join(LOCAL)).unwrap();
+    let mut shared = settings(&env);
+    shared["hooks"]["PostToolUse"] = json!([after_group()]);
+    env.write(SETTINGS, &shared.to_string());
     let (c, text) = status(&env);
     assert_eq!(c, 1, "{text}");
     assert!(
-        text.contains(
-            "The saiife hook that checks what Claude Code ran was changed in .claude/settings.local.json."
-        ),
+        text.contains("was removed from .claude/settings.local.json."),
         "{text}"
     );
-    assert_eq!(code(&env.saiife(&["init"])), 0);
-    assert_eq!(status(&env).0, 0);
 }
 
 /// `PostToolUse` in a shape saiife does not know: the guard is on all the

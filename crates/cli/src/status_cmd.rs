@@ -412,9 +412,9 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
 }
 
 /// Claude Code's second entry, the check after the run, in the personal
-/// settings file. Missing (an older saiife's project, one left in the shared
-/// file by a 0.2 preview, or a folder where it cannot be written) is a note,
-/// not a failed check: it only detects, after the run. Changed is a problem.
+/// settings file. Once `init` wrote it (the record says so), missing or
+/// changed is a failed check, as for the guard hook. Never written here (an
+/// older saiife's project, a teammate who has not run `init`): a note.
 fn check_after_run(
     root: &Path,
     record: &Integrity,
@@ -436,25 +436,27 @@ fn check_after_run(
         );
         return;
     }
-    if shared_after_run_entries(root).is_ok_and(|f| !f.is_empty()) {
-        notes.push(format!(
-            "The check after each run is in {SETTINGS_REL}, where a teammate's older saiife runs it too. To move it to {LOCAL_REL}, run `saiife init` in {}",
-            shown(root)
-        ));
+    if record.claude_after_run.is_none() {
+        let note = if shared_after_run_entries(root).is_ok_and(|f| !f.is_empty()) {
+            format!(
+                "The check after each run is in {SETTINGS_REL}, where a teammate's older saiife runs it too. To move it to {LOCAL_REL}, run `saiife init` in {}",
+                shown(root)
+            )
+        } else {
+            format!(
+                "saiife can also check after each run that Claude Code ran the command saiife checked. To switch it on, run `saiife init` in {}",
+                shown(root)
+            )
+        };
+        notes.push(note);
         return;
     }
-    let changed = found.as_ref().is_ok_and(|f| !f.is_empty()) || found.is_err();
-    if !changed || record.claude_after_run.is_none() {
-        notes.push(format!(
-            "saiife can also check after each run that Claude Code ran the command saiife checked. To switch it on, run `saiife init` in {}",
-            shown(root)
-        ));
-        return;
-    }
+    let word = match found {
+        Ok(f) if f.is_empty() => "was removed from",
+        _ => "was changed in",
+    };
     problems.push(Problem {
-        what: format!(
-            "The saiife hook that checks what Claude Code ran was changed in {LOCAL_REL}."
-        ),
+        what: format!("The saiife hook that checks what Claude Code ran {word} {LOCAL_REL}."),
         fix: restore(root),
     });
 }
