@@ -1122,6 +1122,16 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
     if let Some(why) = &workspace_warning {
         eprintln!("saiife: warning: {why}: the Workspace trusts no device");
     }
+    // A revoke whose grant drop could not be saved holds across the restart.
+    match workspace.drop_revoked_grants(&grants) {
+        (gone, _) if gone.is_empty() => {}
+        (gone, Ok(())) => eprintln!(
+            "saiife: the command grants of revoked devices are dropped (approvals {gone:?})"
+        ),
+        (gone, Err(e)) => eprintln!(
+            "saiife: warning: the command grants of revoked devices are dropped (approvals {gone:?}), but that could not be saved: {e}"
+        ),
+    }
     // The "touch required" marker, seeded from the credentials and the
     // devices (revoked ones too); anything it cannot tell sets it for every
     // user (a `touch_required_unavailable` record).

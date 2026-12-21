@@ -1040,6 +1040,21 @@ impl Workspace {
         }
     }
 
+    /// Drops the command grants of every revoked device from `grants`: at
+    /// start, so a revoke whose drop could not be saved still holds. The
+    /// approval ids dropped, and whether that was saved.
+    pub fn drop_revoked_grants(
+        &self,
+        grants: &crate::grants::Grants,
+    ) -> (Vec<u64>, io::Result<()>) {
+        let g = self.inner();
+        grants.drop_devices(&|d| {
+            g.devices
+                .get(d)
+                .is_some_and(|d| d.state == DeviceState::Revoked)
+        })
+    }
+
     /// Whether `id` is revoked and nothing about it waits to be saved (a
     /// revoke of it changes nothing).
     pub fn revoked_and_saved(&self, id: &str) -> bool {
@@ -1411,6 +1426,41 @@ mod tests {
             again.device(&d.device_id()).unwrap().state,
             DeviceState::Revoked
         );
+    }
+
+    /// A revoked device's grant that a failed save left on disk is dropped
+    /// at the next start; another device's grant stays.
+    #[test]
+    fn a_start_drops_the_grants_of_revoked_devices() {
+        let t = tempfile::tempdir().unwrap();
+        let (ws, _) = Workspace::open(dir_in(t.path()));
+        let (p, q) = (TestDevice::generate(), TestDevice::generate());
+        for d in [&p, &q] {
+            let (o, _) = pair(&ws, d);
+            ws.confirm_pair(&o.pair_id, true, NOW).unwrap();
+        }
+        let now = std::time::SystemTime::now();
+        let later = now + std::time::Duration::from_secs(600);
+        let path = crate::grants::path_in(t.path());
+        let (g, _) = crate::grants::Grants::open(path.clone(), now);
+        g.insert_by([1; 32], 7, later, Some(&p.device_id()))
+            .unwrap();
+        g.insert_by([2; 32], 8, later, Some(&q.device_id()))
+            .unwrap();
+        g.insert([3; 32], 9, later).unwrap();
+        drop(g);
+        // Revoked, but its grants were never dropped from the file.
+        assert!(ws.revoke(&p.device_id()).unwrap());
+        drop(ws);
+        let (ws, _) = Workspace::open(dir_in(t.path()));
+        let (g, _) = crate::grants::Grants::open(path.clone(), now);
+        let (gone, saved) = ws.drop_revoked_grants(&g);
+        saved.unwrap();
+        assert_eq!(gone, vec![7]);
+        let (g, _) = crate::grants::Grants::open(path, now);
+        assert_eq!(g.consume(&[1; 32], now).unwrap(), None);
+        assert_eq!(g.consume(&[2; 32], now).unwrap(), Some(8));
+        assert_eq!(g.consume(&[3; 32], now).unwrap(), Some(9));
     }
 
     #[test]
