@@ -610,7 +610,10 @@ fn status_says_what_the_entry_is() {
     let o = status();
     assert_eq!(code(&o), 1);
     assert!(stdout(&o).contains("was changed"), "{}", both(&o));
-    fs::remove_file(p.join(LOCAL)).unwrap();
+    // The blocking entry alone taken out (the file also holds the check
+    // after each run).
+    fs::write(p.join(LOCAL), &text).unwrap();
+    claude_blocking::remove(&p, false).unwrap();
     let o = status();
     assert_eq!(code(&o), 1);
     assert!(stdout(&o).contains("was removed"), "{}", both(&o));
