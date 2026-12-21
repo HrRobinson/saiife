@@ -1110,7 +1110,10 @@ impl TwoRuns {
         let possible = agent == "claude"
             && profile == Profile::Host
             && saiife_agents::claude_wait::blocking_platform();
-        let expected = possible && (blocking || within(LOOK_LIMIT, blocking_entry_on_disk));
+        // Scaled in a debug build only, like the twin's grace: missing the
+        // look makes the base run block a call its twin has had approved.
+        let look = crate::deadline_scale::scaled(LOOK_LIMIT);
+        let expected = possible && (blocking || within(look, blocking_entry_on_disk));
         let call = crate::dev_park::call_id(ctx.session.as_deref(), ctx.tool_use_id.as_deref());
         TwoRuns {
             entry,
