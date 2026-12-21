@@ -1040,18 +1040,20 @@ impl Workspace {
         }
     }
 
-    /// Drops the command grants of every revoked device from `grants`: at
-    /// start, so a revoke whose drop could not be saved still holds. The
+    /// Drops every command grant whose approving device is not an active
+    /// device in this store (revoked, pending, or not there at all: a store
+    /// that could not be read trusts none). At start, so a revoke whose
+    /// drop could not be saved still holds. Grants with no device stay. The
     /// approval ids dropped, and whether that was saved.
-    pub fn drop_revoked_grants(
+    pub fn drop_untrusted_grants(
         &self,
         grants: &crate::grants::Grants,
     ) -> (Vec<u64>, io::Result<()>) {
         let g = self.inner();
         grants.drop_devices(&|d| {
-            g.devices
+            !g.devices
                 .get(d)
-                .is_some_and(|d| d.state == DeviceState::Revoked)
+                .is_some_and(|d| d.state == DeviceState::Active)
         })
     }
 
@@ -1429,7 +1431,8 @@ mod tests {
     }
 
     /// A revoked device's grant that a failed save left on disk is dropped
-    /// at the next start; another device's grant stays.
+    /// at the next start, and so is one from a pending device or one the
+    /// store does not have; an active device's grant and one with no device stay.
     #[test]
     fn a_start_drops_the_grants_of_revoked_devices() {
         let t = tempfile::tempdir().unwrap();
@@ -1439,6 +1442,9 @@ mod tests {
             let (o, _) = pair(&ws, d);
             ws.confirm_pair(&o.pair_id, true, NOW).unwrap();
         }
+        // Paired but never confirmed: pending.
+        let r = TestDevice::generate();
+        let _ = pair(&ws, &r);
         let now = std::time::SystemTime::now();
         let later = now + std::time::Duration::from_secs(600);
         let path = crate::grants::path_in(t.path());
@@ -1448,19 +1454,25 @@ mod tests {
         g.insert_by([2; 32], 8, later, Some(&q.device_id()))
             .unwrap();
         g.insert([3; 32], 9, later).unwrap();
+        g.insert_by([4; 32], 10, later, Some("d-not-in-the-store"))
+            .unwrap();
+        g.insert_by([5; 32], 11, later, Some(&r.device_id()))
+            .unwrap();
         drop(g);
         // Revoked, but its grants were never dropped from the file.
         assert!(ws.revoke(&p.device_id()).unwrap());
         drop(ws);
         let (ws, _) = Workspace::open(dir_in(t.path()));
         let (g, _) = crate::grants::Grants::open(path.clone(), now);
-        let (gone, saved) = ws.drop_revoked_grants(&g);
+        let (gone, saved) = ws.drop_untrusted_grants(&g);
         saved.unwrap();
-        assert_eq!(gone, vec![7]);
+        assert_eq!(gone, vec![7, 10, 11]);
         let (g, _) = crate::grants::Grants::open(path, now);
         assert_eq!(g.consume(&[1; 32], now).unwrap(), None);
         assert_eq!(g.consume(&[2; 32], now).unwrap(), Some(8));
         assert_eq!(g.consume(&[3; 32], now).unwrap(), Some(9));
+        assert_eq!(g.consume(&[4; 32], now).unwrap(), None);
+        assert_eq!(g.consume(&[5; 32], now).unwrap(), None);
     }
 
     #[test]
