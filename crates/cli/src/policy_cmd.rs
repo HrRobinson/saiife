@@ -277,6 +277,9 @@ fn validate(file: &Path, loaded: LoadedPolicy, dir: &dyn Directory) -> Checked {
         Err(e) => errors.push(e.to_string()),
     }
 
+    if let Err(e) = saiife_policy::check_guard_packs(cfg, &pack_catalog()) {
+        errors.push(e.for_person().to_string());
+    }
     if let Err(e) = check_guard_ask(cfg, &pack_catalog()) {
         errors.push(e.for_person().to_string());
     }

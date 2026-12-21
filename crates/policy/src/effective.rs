@@ -47,6 +47,8 @@ pub fn active_packs(
     for id in requested {
         if catalog.iter().any(|p| &p.id == id) {
             ids.insert(id.as_str());
+        } else if cfg.user_packs.iter().any(|u| &u.id == id) {
+            // A user or account pack: always active, added below.
         } else {
             let w = format!("unknown pack {id} skipped");
             if !warnings.contains(&w) {
@@ -373,6 +375,28 @@ mod tests {
         assert_eq!(packs.len(), 2);
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("db.oracle"), "{w:?}");
+    }
+
+    /// A user (or account) pack named in `[guard] packs` is active anyway:
+    /// no warning, which would make the policy invalid.
+    #[test]
+    fn a_user_pack_in_guard_packs_is_known() {
+        let mut c = cfg("version = 2\n[guard]\npacks = [\"user.mine\"]\n");
+        let (_, w) = active_packs(&c, &catalog(), None);
+        assert_eq!(w.len(), 1, "{w:?}");
+        c.user_packs.push(crate::userpacks::UserPackFile {
+            path: "/etc/saiife/packs/mine.toml".into(),
+            sha256: String::new(),
+            text: String::new(),
+            id: "user.mine".into(),
+            version: 1,
+            rules: Vec::new(),
+            ask: Vec::new(),
+        });
+        let (packs, w) = active_packs(&c, &catalog(), None);
+        assert!(w.is_empty(), "{w:?}");
+        assert!(packs.iter().any(|p| p.id == "user.mine"));
+        assert_eq!(crate::load::check_guard_packs(&c, &catalog()), Ok(()));
     }
 
     #[test]

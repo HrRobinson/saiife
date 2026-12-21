@@ -674,15 +674,21 @@ fn engine_for(
     user: &DevUser,
     profile: Profile,
 ) -> Active {
+    // A cwd that is not a whole path is never looked up (no project), and
+    // the call is not judged whole.
+    let bad_cwd = cwd.and_then(|c| crate::eval::whole_path_cwd(c).err());
     let start = match cwd {
         Some(c) => PathBuf::from(c),
         None => std::env::current_dir().unwrap_or_default(),
     };
-    let project = project_packs_known(
-        &start,
-        |id| catalog.knows(id),
-        || catalog.headers().into_iter().map(|h| h.0).collect(),
-    );
+    let project = match bad_cwd {
+        Some(_) => Default::default(),
+        None => project_packs_known(
+            &start,
+            |id| catalog.knows(id),
+            || catalog.headers().into_iter().map(|h| h.0).collect(),
+        ),
+    };
     let mut enabled = cli_packs.to_vec();
     enabled.extend(project.enabled);
     let (mut packs, pack_warnings) = catalog.load_active(&enabled);
@@ -696,6 +702,21 @@ fn engine_for(
         .filter(|w| w.dropped)
         .map(|w| format!("pack {}: {}", w.source, w.message))
         .collect();
+    if let Some(why) = bad_cwd {
+        missing.push(why);
+    }
+    // A `--pack` typo would judge with fewer packs than the hook asks for.
+    let unknown: Vec<&str> = cli_packs
+        .iter()
+        .filter(|id| !catalog.knows(id))
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        missing.push(format!(
+            "--pack names a pack saiife does not know: {} (`saiife packs` lists them)",
+            mask_cut(&unknown.join(", "), MAX_PROBLEMS_BYTES)
+        ));
+    }
     if !project.problems.is_empty() {
         missing.push(format!(
             "project config not usable: {}. A person has to fix that file in an editor",
@@ -1874,6 +1895,32 @@ reason = "drops the thing"
         )
         .engine;
         assert!(engine.evaluate("thing drop").is_deny());
+    }
+
+    /// A `--pack` id that no pack has (a typo in the hook's command) is
+    /// named, so the call is not judged with fewer packs than asked for.
+    #[test]
+    fn an_unknown_cli_pack_is_missing() {
+        let cat = Catalog::from_sources(&[("<t>opt.thing", OPT_IN)]);
+        let run = |packs: &[String]| {
+            engine_for(&cat, packs, None, &DevUser::default(), Profile::Host).missing
+        };
+        assert_eq!(run(&["opt.thing".into()]), None);
+        let missing = run(&["opt.thing".into(), "opt.thnig".into()]).expect("named");
+        assert!(
+            missing.contains("--pack") && missing.contains("opt.thnig"),
+            "{missing}"
+        );
+    }
+
+    /// A payload cwd that is not a whole path is not looked up: the project's
+    /// packs are unknown, so the call is not judged whole.
+    #[test]
+    fn a_cwd_that_is_not_a_whole_path_is_missing() {
+        let cat = Catalog::from_sources(&[("<t>opt.thing", OPT_IN)]);
+        let a = engine_for(&cat, &[], Some("proj"), &DevUser::default(), Profile::Host);
+        let missing = a.missing.expect("named");
+        assert!(missing.contains("cwd"), "{missing}");
     }
 
     #[test]

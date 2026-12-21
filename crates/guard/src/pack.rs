@@ -157,12 +157,17 @@ pub struct Rule {
 
 impl Rule {
     /// Does the rule's pattern match `line`? A pattern compiled on first use
-    /// that does not compile never matches, as a rule dropped at load would
-    /// not (the tests compile every built-in rule).
+    /// that does not compile never matches here; the engine asks
+    /// [`Rule::matches`], which tells that case apart.
     pub fn is_match(&self, line: &str) -> bool {
-        self.regex
-            .get(&self.pattern)
-            .is_some_and(|re| re.is_match(line))
+        self.matches(line).unwrap_or(false)
+    }
+
+    /// Whether the rule's pattern matches `line`; `None` when it was to be
+    /// compiled on first use and does not compile (the tests compile every
+    /// built-in rule, so only a bug gets here). A deny rule then denies.
+    pub fn matches(&self, line: &str) -> Option<bool> {
+        self.regex.get(&self.pattern).map(|re| re.is_match(line))
     }
 
     /// The compiled pattern (compiled now, if it was not yet); `None` if it

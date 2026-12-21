@@ -387,6 +387,50 @@ fn policy_check_reports_a_broken_user_pack() {
     );
 }
 
+/// `policy check` names a `[guard] packs` id that no pack has (a typo); a
+/// user pack's id is known.
+#[test]
+fn policy_check_reports_an_unknown_pack() {
+    let tmp = common::tmp::short_tempdir();
+    let p = tmp.path();
+    fs::write(p.join("passwd"), "agent-shop:x:4001:4001::/h:/bin/sh\n").unwrap();
+    fs::write(p.join("group"), "").unwrap();
+    let cfg = p.join("config.toml");
+    let packs = p.join("policy.d/packs");
+    fs::create_dir_all(&packs).unwrap();
+    fs::write(
+        packs.join("user.t.toml"),
+        "[pack]\nid = \"user.t\"\ntriggers = [\"zz\"]\n[[deny]]\nid = \"d\"\npattern = '^zz$'\nreason = \"r\"\n",
+    )
+    .unwrap();
+    let run = |packs: &str| {
+        fs::write(
+            &cfg,
+            format!("version = 2\n{}[guard]\npacks = [{packs}]\n", no_daemon(p)),
+        )
+        .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_saiife"))
+            .args(["policy", "check"])
+            .arg(&cfg)
+            .arg("--passwd")
+            .arg(p.join("passwd"))
+            .arg("--group")
+            .arg(p.join("group"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let o = run("\"db.postgress\"");
+    assert_eq!(code(&o), 1, "{}", stdout(&o));
+    assert!(
+        stderr(&o).contains("unknown pack \"db.postgress\""),
+        "{}",
+        stderr(&o)
+    );
+    let o = run("\"db.postgres\", \"user.t\"");
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+}
+
 /// `policy test` judges a command example with the policy's user packs: a
 /// `user.*` deny is a deny, and its `ask = true` rule an ask.
 #[test]

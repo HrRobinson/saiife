@@ -55,8 +55,20 @@ pub fn check_cwd(cwd: Option<&str>) -> Result<(), String> {
         Some(c) if c.contains('\0') => {
             Err("hook payload cwd contains a NUL byte; not judged".to_string())
         }
-        _ => Ok(()),
+        Some(c) => whole_path_cwd(c),
+        None => Ok(()),
     }
+}
+
+/// `Err` when the payload `cwd` is not a whole path of this host: relative,
+/// drive-relative (`C:x`) and, on Windows, rooted on no drive (`\x`) would
+/// have the project looked up against this process's own directory; a
+/// device path (`\\.\`) names no folder.
+pub fn whole_path_cwd(c: &str) -> Result<(), String> {
+    if !std::path::Path::new(c).is_absolute() || c.starts_with(r"\\.\") || c.starts_with("//./") {
+        return Err("hook payload cwd is not a whole path; not judged".to_string());
+    }
+    Ok(())
 }
 
 /// One user pack file as the worker is sent it (plan 32): where it was read
@@ -652,6 +664,18 @@ pub(crate) fn askable(
 /// The user packs (compiled for `profile`) follow the built-ins; any one that
 /// does not load is an `Err` with the reason (the call is then `unjudged`).
 fn engine_for(
+    spec: (&[String], &[UserPackSrc], Profile),
+    cwd: Option<&str>,
+    budget: Duration,
+    paths: (Option<&LockedPaths>, Option<&EnvList>),
+) -> Result<(Engine, PathVars), String> {
+    engine_from(&Catalog::builtin(), spec, cwd, budget, paths)
+}
+
+/// [`engine_for`] from the packs of `catalog`. `Err` also when a pack of it
+/// that should judge does not load whole: its rules would not be in force.
+fn engine_from(
+    catalog: &Catalog,
     (packs, user, profile): (&[String], &[UserPackSrc], Profile),
     cwd: Option<&str>,
     budget: Duration,
@@ -671,8 +695,19 @@ fn engine_for(
             .as_deref()
             .and_then(saiife_agents::config::find_project_root),
     };
-    // Broken built-ins are skipped; their rules are not in force.
-    let (mut packs, _warnings) = Catalog::builtin().load_active(packs);
+    // A broken built-in would judge without its rules: not judged at all.
+    let (mut packs, warnings) = catalog.load_active(packs);
+    let dropped: Vec<String> = warnings
+        .iter()
+        .filter(|w| w.dropped)
+        .map(|w| format!("pack {}: {}", w.source, w.message))
+        .collect();
+    if !dropped.is_empty() {
+        return Err(crate::text::for_agent(&format!(
+            "a built-in pack does not load whole: {}",
+            dropped.join("; ")
+        )));
+    }
     packs.extend(load_user(user, profile)?);
     let vars = match env {
         Some(env) => path_vars_locked_env(start.as_deref(), project.as_deref(), locked, env),
@@ -1278,6 +1313,35 @@ fn overflow(n: u64) -> u64 {
 mod tests {
     use super::*;
     use crate::paths::path_vars;
+
+    /// A built-in pack that does not load whole leaves the call unjudged
+    /// (the worker answers `Unjudged`, which locked mode denies), as the
+    /// personal hook does: its rules would not be in force.
+    #[test]
+    fn a_broken_builtin_pack_leaves_the_call_unjudged() {
+        let broken = "[pack]\nid = \"core.broken\"\ntriggers = [\"thing\"]\n\
+                      [[deny]]\npattern = '('\nreason = \"bad\"\n\
+                      [[deny]]\npattern = '^thing'\nreason = \"thing\"\n";
+        let good = "[pack]\nid = \"core.fine\"\ntriggers = [\"thing\"]\n\
+                    [[deny]]\npattern = '^thing'\nreason = \"thing\"\n";
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let run = |cat: &Catalog| {
+            engine_from(
+                cat,
+                (&[], &[], Profile::Host),
+                Some(cwd),
+                Duration::from_secs(5),
+                (None, None),
+            )
+        };
+        let cat = Catalog::from_sources(&[("<t>core.broken", broken)]);
+        let why = run(&cat).err().expect("not judged");
+        assert!(why.contains("core.broken"), "{why}");
+        let cat = Catalog::from_sources(&[("<t>core.fine", good)]);
+        let (engine, _) = run(&cat).unwrap();
+        assert!(engine.evaluate("thing").is_deny());
+    }
     use saiifeguard::builtins::builtin_packs;
     use saiifeguard::profile::select_active;
 
@@ -1700,6 +1764,36 @@ mod tests {
         }
         assert!(check_cwd(Some(&"/".repeat(MAX_CWD_BYTES))).is_ok());
         assert!(check_cwd(None).is_ok());
+    }
+
+    /// A cwd that is not a whole path of this host would have the project
+    /// config looked up against this process's own directory (relative,
+    /// drive-relative, rooted on no drive) or a device: not judged.
+    #[test]
+    fn a_cwd_that_is_not_a_whole_path_is_unjudged() {
+        let mut bad = vec![
+            "proj",
+            "./proj",
+            "",
+            "C:proj",
+            r"\\.\C:\proj",
+            "//./C:/proj",
+        ];
+        if cfg!(windows) {
+            bad.extend([r"\proj", "/proj"]);
+        }
+        for cwd in bad {
+            let why = check_cwd(Some(cwd)).expect_err(cwd);
+            assert!(why.contains("cwd"), "{why}");
+        }
+        let good: &[&str] = if cfg!(windows) {
+            &[r"C:\proj", r"\\server\share\proj", r"\\?\C:\proj"]
+        } else {
+            &["/proj", "/"]
+        };
+        for cwd in good {
+            assert_eq!(check_cwd(Some(cwd)), Ok(()), "{cwd}");
+        }
     }
 
     fn config_change(source: &str, file_path: &str) -> String {
