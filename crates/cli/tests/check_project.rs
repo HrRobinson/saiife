@@ -1065,7 +1065,8 @@ fn a_broken_system_config_is_not_quoted() {
             r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#,
             "not json",
         ] {
-            let mut cmd = env.command_in(env.root(), &["check", "--hook-exit", "--agent", "claude"]);
+            let mut cmd =
+                env.command_in(env.root(), &["check", "--hook-exit", "--agent", "claude"]);
             cmd.arg("--system-config").arg(&config);
             etc.trust(&mut cmd);
             let mut child = cmd

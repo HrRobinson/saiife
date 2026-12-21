@@ -112,11 +112,14 @@ fn unknown_fail_value_is_named_by_doctor_and_status() {
     };
     // `doctor` quotes the value; `status`, which an agent may run, does not.
     let detail = c["detail"].as_str().unwrap().to_string();
-    let status = status();
+    let shown = status();
     assert!(detail.contains("[guard] fail = \"Closed\""), "{detail}");
-    assert!(status.contains("[guard] fail is not a known value"), "{status}");
-    assert!(!status.contains("Closed"), "{status}");
-    for text in [detail, status] {
+    assert!(
+        shown.contains("[guard] fail is not a known value"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Closed"), "{shown}");
+    for text in [detail, shown] {
         assert!(
             text.contains("\"open\"") && text.contains("\"closed\""),
             "{text}"
