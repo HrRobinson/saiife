@@ -1056,16 +1056,19 @@ fn a_broken_system_config_is_not_quoted() {
         ),
     ] {
         let env = common::Env::new(&["claude"]);
-        let config = env.home.path().join("system.toml");
+        // In a tree the system-file check trusts: on Windows a file in the
+        // runner's temp folder is ignored, not read.
+        let etc = Etc::new();
+        let config = etc.dir.path().join("etc/saiife/system.toml");
         std::fs::write(&config, &text).unwrap();
         for payload in [
             r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#,
             "not json",
         ] {
-            let mut child = env
-                .command_in(env.root(), &["check", "--hook-exit", "--agent", "claude"])
-                .arg("--system-config")
-                .arg(&config)
+            let mut cmd = env.command_in(env.root(), &["check", "--hook-exit", "--agent", "claude"]);
+            cmd.arg("--system-config").arg(&config);
+            etc.trust(&mut cmd);
+            let mut child = cmd
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -1131,7 +1134,8 @@ fn no_broken_file_is_quoted_to_the_agent_or_the_log() {
     ];
     for (place, text) in cases {
         let env = common::Env::new(&["claude"]);
-        let system = env.home.path().join("system.toml");
+        let etc = Etc::new();
+        let system = etc.dir.path().join("etc/saiife/system.toml");
         let dev = common::personal_packs_dir(env.home.path());
         let dev = dev.parent().unwrap().parent().unwrap().join("config.toml");
         put_user_pack(&env, USER_PACK);
@@ -1151,10 +1155,10 @@ fn no_broken_file_is_quoted_to_the_agent_or_the_log() {
                 r#"{"tool_name":"WebSearch","tool_input":{"query":"x"}}"#,
                 "not json",
             ] {
-                let mut child = env
-                    .command_in(env.root(), &["check", "--agent", "claude"])
-                    .arg("--system-config")
-                    .arg(&system)
+                let mut cmd = env.command_in(env.root(), &["check", "--agent", "claude"]);
+                cmd.arg("--system-config").arg(&system);
+                etc.trust(&mut cmd);
+                let mut child = cmd
                     .args(extra)
                     .env_remove("XDG_CONFIG_HOME")
                     .stdin(Stdio::piped())
