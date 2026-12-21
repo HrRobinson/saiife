@@ -1071,6 +1071,47 @@ fn nested_config_without_record_fails_status() {
     assert!(text.contains("1 check(s) failed."), "{text}");
 }
 
+/// Entries the hook cannot use are named too, dead links included; a folder
+/// nobody may look into is not one.
+#[cfg(unix)]
+#[test]
+fn nested_config_that_is_not_usable_fails_status() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let env = initialized(&["claude"]);
+    let mode = |rel: &str, m| {
+        let mode = std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(env.root().join(rel), mode).unwrap()
+    };
+    for d in [
+        "folder/.saiife/config.toml",
+        "link/.saiife",
+        "dead",
+        "empty/.saiife",
+    ] {
+        std::fs::create_dir_all(env.root().join(d)).unwrap();
+    }
+    symlink("nowhere", env.root().join("link/.saiife/config.toml")).unwrap();
+    symlink("nowhere", env.root().join("dead/.saiife")).unwrap();
+    env.write("broken/.saiife/config.toml", "packs = [\n");
+    env.write("shut/.saiife/config.toml", "packs = []\n");
+    env.write("vault/x", "");
+    mode("shut/.saiife", 0o000);
+    mode("vault", 0o000);
+    let root = std::fs::read_dir(env.root().join("vault")).is_ok();
+    let (c, text) = status(&env);
+    mode("shut/.saiife", 0o700);
+    mode("vault", 0o700);
+    assert_eq!(c, 1, "{text}");
+    for d in ["folder", "link", "dead", "broken", "shut"] {
+        if d == "shut" && root {
+            continue;
+        }
+        let want = format!("WARNING: {d}/.saiife/config.toml is not usable");
+        assert!(text.contains(&want), "{d}: {text}");
+    }
+    assert!(!text.contains("vault") && !text.contains("empty"), "{text}");
+}
+
 #[test]
 fn nested_config_with_record_is_fine() {
     let env = initialized(&["claude"]);

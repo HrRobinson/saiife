@@ -728,16 +728,34 @@ fn project_config_is_add_only() {
     assert_eq!(last_guard(&d)["decision"], "deny");
 }
 
+/// A project config that is there and cannot be used: its packs would be
+/// missing, so the call is denied, also when the project above has a good one.
 #[test]
-fn invalid_project_config_warns_and_system_policy_applies() {
+fn unusable_project_config_denies() {
     let d = TestDaemon::start(Opts::default());
-    let p = project_with("packs = [\n");
-    let (o, _, _sb) = managed(&d.config(), &bash(p.path(), "rm -rf /"));
-    assert_eq!(code(&o), 2, "stderr: {}", stderr(&o));
-    assert!(stderr(&o).contains("BLOCKED by core.filesystem"));
-    assert!(stderr(&o).contains("ignored"), "{}", stderr(&o));
-    let (o, _, _sb) = managed(&d.config(), &bash(p.path(), "ls"));
-    assert_eq!(code(&o), 0, "stderr: {}", stderr(&o));
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    for text in [
+        "packs = [\n".to_string(),
+        format!("token = \"{secret}\" oops\n"),
+        format!("packs = \"{secret}\"\n"),
+        "version = 9\n".to_string(),
+    ] {
+        let p = project_with(&text);
+        let (o, _, _sb) = managed(&d.config(), &bash(p.path(), "ls"));
+        assert_eq!(code(&o), 2, "{text}: {}", stderr(&o));
+        assert!(stderr(&o).contains("config.toml"), "{}", stderr(&o));
+        let r = last_guard(&d);
+        assert_eq!(r["decision"], "error_denied", "{r}");
+        for said in [stderr(&o), r.to_string()] {
+            assert!(!said.contains(&secret) && !said.contains("oops"), "{said}");
+        }
+    }
+    let p = project_with("packs = [\"db.postgres\"]\n");
+    let sub = p.path().join("sub");
+    fs::create_dir_all(sub.join(".saiife/config.toml")).unwrap();
+    let (o, _, _sb) = managed(&d.config(), &bash(&sub, "ls"));
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert_eq!(last_guard(&d)["decision"], "error_denied");
 }
 
 #[test]

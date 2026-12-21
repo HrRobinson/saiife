@@ -706,13 +706,17 @@ fn project_view(project: &str, packs: &[Pack]) -> ProjectPacksView {
                     "No saiife config in this folder now; the default packs are shown.".to_string(),
                 ),
             ),
-            Some(root) if saiife_agents::config::load(root).is_err() => (
-                Vec::new(),
-                Some(format!(
-                    "The saiife config in {} could not be read; the default packs are shown.",
+            Some(root) if found.used.as_deref() != Some(root) => {
+                let shown = match &found.used {
+                    Some(dir) => format!("the packs of {} are shown", dir.display()),
+                    None => "the default packs are shown".to_string(),
+                };
+                let note = format!(
+                    "The saiife config in {} could not be read; {shown}.",
                     root.display()
-                )),
-            ),
+                );
+                (found.enabled, Some(note))
+            }
             Some(root) if same_dir(root, path) => (found.enabled, None),
             Some(root) => (
                 found.enabled,

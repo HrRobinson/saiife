@@ -523,6 +523,33 @@ fn developer_fail_closed_opt_in() {
         DecisionKind::ErrorDenied
     );
 
+    // A project config that does not load: its packs would be missing.
+    let p = project("\"db.postgres\"");
+    let call = |tool: &str, field: &str| {
+        serde_json::json!({"hook_event_name": "PreToolUse", "cwd": p.path(),
+            "tool_name": tool, "tool_input": {field: "echo hi"}})
+        .to_string()
+    };
+    std::fs::write(p.path().join(".saiife/config.toml"), "packs = [\n").unwrap();
+    let o = dev_check(&etc, audit.path(), "claude", true, &call("Bash", "command"));
+    assert_eq!(common::code(&o), 2, "{}", common::stderr(&o));
+    let err = common::stderr(&o);
+    assert!(
+        err.starts_with("saiife: BLOCKED (fail closed): project config"),
+        "{err}"
+    );
+    let o = dev_check(
+        &etc,
+        audit.path(),
+        "claude",
+        true,
+        &call("WebSearch", "query"),
+    );
+    assert_eq!(common::code(&o), 0, "{}", common::stderr(&o));
+    let recs = guard_records(audit.path());
+    assert_eq!(recs[2].decision, DecisionKind::ErrorDenied);
+    assert_eq!(recs[3].decision, DecisionKind::Allow);
+
     // A judged call is unchanged.
     let home = common::FixtureHome::new();
     let o = dev_check(

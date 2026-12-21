@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use saiife_agents::config::{self, CONFIG_REL};
 use saiife_agents::integrity::{self, Integrity};
+use saiife_audit::mask::{mask, mask_cut};
 use saiifeguard::Pack;
+
+use crate::text::sanitize;
 
 /// The saiife project `status`, `init` and `init --off` work on: the
 /// nearest directory at or above `cwd` that holds `.saiife/config.toml` as a
@@ -34,53 +37,144 @@ pub fn has_record(dir: &Path) -> bool {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ProjectPacks {
-    /// Directory holding `.saiife/config.toml`, if one was found.
+    /// Directory holding `.saiife/config.toml` as a file, if one was found.
     pub root: Option<PathBuf>,
+    /// Directory of the config the packs were read from: `root`, or one above
+    /// it when that cannot be used.
+    pub used: Option<PathBuf>,
     /// Known pack ids from the config, in file order.
     pub enabled: Vec<String>,
     /// Plain-language problems (unknown ids, unreadable config). Never fatal.
     pub warnings: Vec<String>,
-    /// Hex SHA-256 of the config's bytes, from the same read as `enabled`;
+    /// The same problems without what saiife does about them: some packs the
+    /// project asks for are not on.
+    pub problems: Vec<String>,
+    /// Hex SHA-256 of the bytes of `root`'s config, from the same read;
     /// `None` without a config or when it could not be read.
     pub config_sha256: Option<String>,
 }
 
 /// Find the project config at or above `start` and read its packs. Unknown
-/// pack ids are warned about and ignored.
+/// pack ids are warned about and ignored. A config that cannot be used is a
+/// problem, and the packs come from the next one above it: a broken entry in
+/// a subfolder must not switch the project's packs off.
 pub fn project_packs(start: &Path, known: &[Pack]) -> ProjectPacks {
-    project_packs_known(start, |id| known.iter().any(|p| p.id == id))
+    project_packs_known(
+        start,
+        |id| known.iter().any(|p| p.id == id),
+        || known.iter().map(|p| p.id.clone()).collect(),
+    )
 }
 
-/// `project_packs` with `known` telling which pack ids exist.
-pub fn project_packs_known(start: &Path, known: impl Fn(&str) -> bool) -> ProjectPacks {
-    let Some(root) = config::find_project_root(start) else {
-        return ProjectPacks::default();
-    };
+/// `project_packs` with `known` telling which pack ids exist, and `all`
+/// listing them.
+pub fn project_packs_known(
+    start: &Path,
+    known: impl Fn(&str) -> bool,
+    all: impl Fn() -> Vec<String>,
+) -> ProjectPacks {
     let mut out = ProjectPacks {
-        root: Some(root.clone()),
+        root: config::find_project_root(start),
         ..Default::default()
     };
-    let loaded = config::load_hashed(&root);
-    out.config_sha256 = loaded.sha256;
-    match loaded.config {
-        Ok(cfg) => {
-            for id in cfg.packs {
-                if known(&id) {
-                    out.enabled.push(id);
-                } else {
-                    out.warnings.push(format!(
-                        "unknown pack {id:?} in {}; ignored",
-                        root.join(CONFIG_REL).display()
-                    ));
-                }
-            }
+    let mut unusable: Vec<String> = Vec::new();
+    let mut more = 0usize;
+    let mut cfg = None;
+    // Every level up to the first usable config is read, however many broken
+    // ones there are: ending early would switch the project's packs off. Only
+    // too many of them end it (`MAX_BROKEN_BYTES`), so that they cannot use up
+    // the hook's time; which packs are on is then unknown, so all of them are.
+    let mut bytes = 0;
+    let mut gave_up = false;
+    for dir in start.ancestors().filter(|d| config::has_config(d)) {
+        let loaded = config::load_hashed(dir);
+        if out.root.as_deref() == Some(dir) {
+            out.config_sha256 = loaded.sha256;
         }
-        Err(e) => out
-            .warnings
-            .push(format!("{e}; using the default packs only")),
+        match loaded.config {
+            Ok(c) => {
+                cfg = Some((dir, c));
+                break;
+            }
+            Err(e) if unusable.len() < MAX_NAMED => unusable.push(e.to_string()),
+            Err(_) => more += 1,
+        }
+        let file = dir.join(CONFIG_REL);
+        bytes += if file.is_symlink() || dir.join(".saiife").is_symlink() {
+            config::MAX_CONFIG_BYTES
+        } else {
+            let size = std::fs::metadata(&file).map_or(0, |m| m.len());
+            size.clamp(MIN_LEVEL_BYTES, config::MAX_CONFIG_BYTES)
+        };
+        if bytes > MAX_BROKEN_BYTES {
+            gave_up = true;
+            break;
+        }
     }
+    if more > 0 {
+        unusable.push(format!("{more} more like that above it"));
+    }
+    let mut problem = |what: String, then: &str| {
+        let what = sanitize(&mask(&what));
+        out.warnings.push(format!("{what}; {then}"));
+        out.problems.push(what);
+    };
+    let then = match &cfg {
+        Some((dir, _)) => sanitize(&format!("using the packs of {}", dir.display())),
+        None if gave_up => "too many to read them all, so every built-in pack is on".to_string(),
+        None => "using the default packs only".to_string(),
+    };
+    for e in unusable {
+        problem(e, &then);
+    }
+    if gave_up {
+        out.enabled = all();
+    }
+    let Some((dir, cfg)) = cfg else {
+        return out;
+    };
+    let path = dir.join(CONFIG_REL);
+    let (enabled, unknown): (Vec<_>, Vec<_>) = cfg.packs.into_iter().partition(|id| known(id));
+    for id in unknown.iter().take(MAX_NAMED) {
+        let id = mask_cut(id, MAX_ID_BYTES);
+        problem(
+            format!("unknown pack {id:?} in {}", path.display()),
+            "ignored",
+        );
+    }
+    if let Some(more @ 1..) = unknown.len().checked_sub(MAX_NAMED) {
+        problem(
+            format!("{more} more unknown packs in {}", path.display()),
+            "ignored",
+        );
+    }
+    if cfg.not_text > 0 {
+        problem(
+            format!(
+                "`packs` in {} has entries that are not text ({})",
+                path.display(),
+                cfg.not_text
+            ),
+            "ignored",
+        );
+    }
+    out.enabled = enabled;
+    out.used = Some(dir.to_path_buf());
     out
 }
+
+/// The most bytes of unusable configs looked at for one call, and what one
+/// counts for at least: a folder or a dead link has no size and still costs a
+/// look. A link counts as the largest file: finding out where it leads walks
+/// the whole path. So 8 of the largest files or links, or 128 small entries.
+const MAX_BROKEN_BYTES: u64 = 512 * 1024;
+const MIN_LEVEL_BYTES: u64 = 4096;
+
+/// The most unusable configs and unknown packs named one by one (all of them
+/// count), and the most of each pack name: the file is not trusted, and what
+/// is said about it reaches the agent and the audit log.
+const MAX_NAMED: usize = 5;
+const MAX_ID_BYTES: usize = 64;
 
 #[cfg(test)]
 mod tests {
