@@ -186,6 +186,7 @@ server and gateway, the personal broker and fleet packages.
 ### Phone app approvals
 
 - The phone app's touch key is believed to verify its user only when its Android key attestation checks out at pairing. The key must be in hardware, need user verification (biometric or device PIN) for every signature, and be on a locked, verified-boot phone. The chain must end at a pinned Google root, with no revoked or out-of-date certificate. The revocation snapshot ships in the binary and must be at most 90 days old.
+- Revoking a device (`saiife workspace revoke`) now also drops the one-use command grants its approvals left unused: the command needs a new approval. The `revoked` record lists them (`grants_dropped`). An approval that races the revoke is dropped as well (`send_failed`, rule `device_revoked`).
 - `saiife workspace devices` labels each app key `hardware_uv`, `hardware_no_uv` or `not_hardware`.
 - **Re-pair needed:** app keys paired before this change have no attestation. They lose user verification and can approve only what needs none, and their earlier `uv: true` audit records no longer re-verify. Pair the phone again to get it back.
 - `saiife workspace pair` says when a phone wants to pair, not a browser, and whether it will be able to approve commands. Only typing `phone` accepts one. The kind comes from the keys the machine verified, not from the device's name.
