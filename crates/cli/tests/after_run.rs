@@ -739,13 +739,23 @@ fn the_check_after_a_failed_call_needs_a_claude_code_that_knows_it() {
     claude("2.0.56");
     assert_eq!(code(&env.saiife(&["init"])), 0);
     assert_eq!(failure(&env), Some(json!([after_group()])));
+    assert_eq!(status(&env).0, 0, "{}", status(&env).1);
     assert_eq!(local(&env)["hooks"]["PostToolUse"], json!([after_group()]));
     let again = env.read(LOCAL);
     assert_eq!(code(&env.saiife(&["init"])), 0);
     assert_eq!(env.read(LOCAL), again);
+    // Claude Code downgraded since `init`: status fails until init runs.
     claude("2.0.55");
+    let (c, text) = status(&env);
+    assert_eq!(c, 1, "{text}");
+    assert!(
+        text.contains("Claude Code 2.0.55 does not know the PostToolUseFailure hook")
+            && text.contains("run `saiife init` again in"),
+        "{text}"
+    );
     assert_eq!(code(&env.saiife(&["init"])), 0);
     assert_eq!(failure(&env), None, "taken out for an older Claude Code");
+    assert_eq!(status(&env).0, 0);
     claude("2.1.353");
     assert_eq!(code(&env.saiife(&["init"])), 0);
     assert!(failure(&env).is_some());

@@ -411,6 +411,32 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
     }
 }
 
+/// The check after a failed call (`PostToolUseFailure`) in the personal file,
+/// and a Claude Code on `PATH` older than the event (a downgrade since
+/// `init`): it ignores that whole file, the blocking entry with it. A failed
+/// check; an unknown version says nothing.
+fn failure_entry_too_new(root: &Path, problems: &mut Vec<Problem>) {
+    use saiife_agents::claude::{after_failure_entries, FAILURE_MIN_VERSION};
+    use saiife_agents::claude_blocking::{parse_version_output, LOCAL_REL};
+    if !after_failure_entries(root).is_ok_and(|f| !f.is_empty()) {
+        return;
+    }
+    let Some(v) = saiife_agents::detect::which("claude")
+        .and_then(|p| version_line(&p))
+        .and_then(|l| parse_version_output(&l))
+    else {
+        return;
+    };
+    if v < FAILURE_MIN_VERSION {
+        problems.push(Problem {
+            what: format!(
+                "Claude Code {v} does not know the PostToolUseFailure hook in {LOCAL_REL}, so it ignores every hook in that file, saiife's blocking entry too (it needs {FAILURE_MIN_VERSION} or later)."
+            ),
+            fix: format!("run `saiife init` again in {}", shown(root)),
+        });
+    }
+}
+
 /// Claude Code's second entry, the check after the run, in the personal
 /// settings file. Once `init` wrote it (the record says so), missing or
 /// changed is a failed check, as for the guard hook. Never written here (an
@@ -425,6 +451,7 @@ fn check_after_run(
         after_run_entries, after_run_expected, shared_after_run_entries, SETTINGS_REL,
     };
     use saiife_agents::claude_blocking::LOCAL_REL;
+    failure_entry_too_new(root, problems);
     let found = after_run_entries(root);
     if found
         .as_ref()
