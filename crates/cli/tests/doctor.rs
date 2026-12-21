@@ -110,11 +110,18 @@ fn unknown_fail_value_is_named_by_doctor_and_status() {
         ]);
         common::stdout(&out)
     };
-    for text in [c["detail"].as_str().unwrap().to_string(), status()] {
+    // `doctor` quotes the value; `status`, which an agent may run, does not.
+    let detail = c["detail"].as_str().unwrap().to_string();
+    let shown = status();
+    assert!(detail.contains("[guard] fail = \"Closed\""), "{detail}");
+    assert!(
+        shown.contains("[guard] fail is not a known value"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Closed"), "{shown}");
+    for text in [detail, shown] {
         assert!(
-            text.contains("[guard] fail = \"Closed\"")
-                && text.contains("\"open\"")
-                && text.contains("\"closed\""),
+            text.contains("\"open\"") && text.contains("\"closed\""),
             "{text}"
         );
     }

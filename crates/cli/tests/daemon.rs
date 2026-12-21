@@ -505,11 +505,10 @@ fn invalid_policy_at_start_still_accepts_audit() {
     });
     let inv = d.events("policy_invalid");
     assert_eq!(inv.len(), 1);
-    assert!(
-        inv[0]["reason"].as_str().unwrap().contains("bogus"),
-        "{}",
-        inv[0]
-    );
+    // The place in the file, not the key it holds.
+    let reason = inv[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("config.toml: line "), "{}", inv[0]);
+    assert!(!reason.contains("bogus"), "{}", inv[0]);
     let mut c = d.client();
     assert!(append(&mut c, guard_rec("audit still works")).is_ok());
     let s = d.status();

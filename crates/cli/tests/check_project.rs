@@ -953,3 +953,244 @@ fn dev_broken_user_pack_is_reported_for_unjudged_tools_too() {
     let recs = read_all(env.audit.path()).records;
     assert_eq!(recs.last().unwrap().decision, DecisionKind::ErrorAllowed);
 }
+
+/// Words of no known secret shape, so masking alone does not hide them.
+const SECRET: &str = "correct_horse_battery";
+
+/// What a broken user pack holds reaches neither the agent nor the log: the
+/// error names the file, the place and, where it has one, the rule.
+#[test]
+fn dev_broken_user_pack_is_not_quoted() {
+    let rule = |from: &str, to: &str| USER_PACK.replace(from, to);
+    let pattern = r"'^deploy-prod\b'";
+    for (text, why) in [
+        (
+            format!("{USER_PACK}x = \"{SECRET}\" oops\n"),
+            "line 8, column",
+        ),
+        (format!("{USER_PACK}{SECRET} = 1\n"), "line 8, column"),
+        (format!("{USER_PACK}ask = \"{SECRET}\"\n"), "not valid"),
+        (
+            rule("[[deny]]", &format!("default_on = \"{SECRET}\"\n[[deny]]")),
+            "line 4, column",
+        ),
+        (
+            format!("{USER_PACK}[{SECRET}]\n[{SECRET}]\n"),
+            "line 9, column",
+        ),
+        (format!("{USER_PACK}[{SECRET}]\n"), "unknown key"),
+        (
+            rule("[[deny]]", &format!("{SECRET} = 1\n[[deny]]")),
+            "unknown key",
+        ),
+        (rule(pattern, &format!("'({SECRET}'")), "\"no-prod\""),
+        (
+            rule(pattern, &format!("'{SECRET}'"))
+                .replace("reason = \"never deploy prod from here\"", ""),
+            "reason",
+        ),
+        (
+            format!("{USER_PACK}[[deny_path]]\nglob = \"{SECRET}/[\"\nreason = \"r\"\n"),
+            "path rule",
+        ),
+    ] {
+        let env = common::Env::new(&["claude"]);
+        put_user_pack(&env, &text);
+        let (code, err) = personal_check(&env, "ls");
+        assert_eq!(code, 0, "{err}");
+        let recs = read_all(env.audit.path()).records;
+        let last = recs.last().unwrap();
+        assert_eq!(last.decision, DecisionKind::ErrorAllowed, "{text}");
+        let reason = last.reason.clone().unwrap_or_default();
+        for said in [&err, &reason] {
+            assert!(
+                said.contains("user.t.toml") && said.contains(why),
+                "{why}: {said}"
+            );
+            assert!(!said.contains(SECRET) && !said.contains("oops"), "{said}");
+        }
+        // In the person's own terminal nothing is left out.
+        let mut own = env.command_in(env.root(), &["rules"]);
+        let own = own.env_remove("XDG_CONFIG_HOME").output().unwrap();
+        let own = String::from_utf8_lossy(&own.stderr).to_string();
+        assert!(
+            own.contains(SECRET) || why == "not valid" || own.contains("path rule"),
+            "{own}"
+        );
+    }
+}
+
+/// The developer `[guard] ask` config, read when an ask rule could apply.
+#[test]
+fn dev_broken_ask_config_is_not_quoted() {
+    let env = common::Env::new(&["claude"]);
+    put_user_pack(&env, USER_PACK);
+    let dir = common::personal_packs_dir(env.home.path());
+    let config = dir.parent().unwrap().parent().unwrap().join("config.toml");
+    for text in [
+        format!("version = 2\ntoken = \"{SECRET}\" oops\n"),
+        format!("version = 2\n{SECRET} = 1\n"),
+        format!("version = 2\nlocked = \"{SECRET}\"\n"),
+        format!("version = 2\n[guard]\nfail = \"{SECRET}\"\n"),
+    ] {
+        std::fs::write(&config, &text).unwrap();
+        let (code, err) = personal_check(&env, "deploy-prod --now");
+        assert_eq!(code, 2, "{err}");
+        assert!(
+            err.contains("config.toml") && err.contains("not used"),
+            "{err}"
+        );
+        assert!(!err.contains(SECRET) && !err.contains("oops"), "{err}");
+    }
+}
+
+/// The system config, whose error every hook run prints.
+#[test]
+fn a_broken_system_config_is_not_quoted() {
+    for (text, why) in [
+        (format!("token = \"{SECRET}\" oops\n"), "line 1, column"),
+        (format!("{SECRET} = 1\n{SECRET} = 2\n"), "line 2, column"),
+        (
+            format!("version = 2\n[guard]\nfail = \"{SECRET}\"\n"),
+            "[guard] fail",
+        ),
+    ] {
+        let env = common::Env::new(&["claude"]);
+        // In a tree the system-file check trusts: on Windows a file in the
+        // runner's temp folder is ignored, not read.
+        let etc = Etc::new();
+        let config = etc.dir.path().join("etc/saiife/system.toml");
+        std::fs::write(&config, &text).unwrap();
+        for payload in [
+            r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+            "not json",
+        ] {
+            let mut cmd =
+                env.command_in(env.root(), &["check", "--hook-exit", "--agent", "claude"]);
+            cmd.arg("--system-config").arg(&config);
+            etc.trust(&mut cmd);
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(payload.as_bytes()).unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(err.contains("system.toml") && err.contains(why), "{err}");
+            assert!(!err.contains(SECRET) && !err.contains("oops"), "{err}");
+        }
+        let log = format!("{:?}", read_all(env.audit.path()).records);
+        assert!(!log.contains(SECRET), "{log}");
+    }
+}
+
+/// One secret in each kind of broken file, and every way the hook answers:
+/// it is in no stdout, no stderr and no audit record.
+#[test]
+fn no_broken_file_is_quoted_to_the_agent_or_the_log() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum In {
+        System,
+        Project,
+        Pack,
+        Ask,
+    }
+    let rule = |from: &str, to: &str| USER_PACK.replace(from, to);
+    let ask = |entry: &str| format!("version = 2\n[guard]\nask = [\"{entry}\"]\n");
+    let cases = [
+        (In::System, format!("token = \"{SECRET}\" oops\n")),
+        (In::System, format!("{SECRET} = 1\n{SECRET} = 2\n")),
+        (In::System, format!("locked = \"{SECRET}\"\n")),
+        (
+            In::System,
+            format!("version = 2\nlocked = true\n{SECRET} = 1\n"),
+        ),
+        (
+            In::System,
+            format!("version = 2\nlocked = true\n[daemon]\nuser = \"{SECRET}\"\n"),
+        ),
+        (In::System, format!("[guard]\nfail = \"{SECRET}\"\n")),
+        (In::Project, format!("token = \"{SECRET}\" oops\n")),
+        (In::Project, format!("packs = \"{SECRET}\"\n")),
+        (In::Project, format!("packs = [[\"{SECRET}\"]]\n")),
+        (In::Pack, format!("{USER_PACK}x = \"{SECRET}\" oops\n")),
+        (In::Pack, format!("{USER_PACK}{SECRET} = 1\n")),
+        (In::Pack, format!("{USER_PACK}[{SECRET}]\n")),
+        (In::Pack, rule("user.t", &format!("user.{SECRET}"))),
+        (In::Pack, rule("no-prod", SECRET)),
+        (
+            In::Pack,
+            rule("[[deny]]", &format!("version = \"{SECRET}\"\n[[deny]]")),
+        ),
+        (In::Pack, rule(r"'^deploy-prod\b'", &format!("'({SECRET}'"))),
+        (In::Ask, ask(SECRET)),
+        (In::Ask, ask(&format!("{SECRET}/x"))),
+        (In::Ask, ask(&format!("core.git/{SECRET}"))),
+        (In::Ask, format!("version = 2\ntoken = \"{SECRET}\" oops\n")),
+        (In::Ask, format!("version = 2\n[guard]\n{SECRET} = 1\n")),
+    ];
+    for (place, text) in cases {
+        let env = common::Env::new(&["claude"]);
+        let etc = Etc::new();
+        let system = etc.dir.path().join("etc/saiife/system.toml");
+        let dev = common::personal_packs_dir(env.home.path());
+        let dev = dev.parent().unwrap().parent().unwrap().join("config.toml");
+        put_user_pack(&env, USER_PACK);
+        // An ask rule of the developer config, so that a deny is parked.
+        std::fs::write(&dev, ask("user.t/no-prod")).unwrap();
+        match place {
+            In::System => std::fs::write(&system, &text).unwrap(),
+            In::Project => env.write(".saiife/config.toml", &text),
+            In::Pack => put_user_pack(&env, &text),
+            In::Ask => std::fs::write(&dev, &text).unwrap(),
+        }
+        let mut said = String::new();
+        for extra in [&[][..], &["--hook-exit"], &["--blocking-entry", "150"]] {
+            for payload in [
+                r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+                r#"{"tool_name":"Bash","tool_input":{"command":"deploy-prod --now"}}"#,
+                r#"{"tool_name":"WebSearch","tool_input":{"query":"x"}}"#,
+                "not json",
+            ] {
+                let mut cmd = env.command_in(env.root(), &["check", "--agent", "claude"]);
+                cmd.arg("--system-config").arg(&system);
+                etc.trust(&mut cmd);
+                let mut child = cmd
+                    .args(extra)
+                    .env_remove("XDG_CONFIG_HOME")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                stdin.write_all(payload.as_bytes()).unwrap();
+                drop(stdin);
+                let out = child.wait_with_output().unwrap();
+                said += &String::from_utf8_lossy(&out.stdout);
+                said += &String::from_utf8_lossy(&out.stderr);
+            }
+        }
+        // The file is named, so the case did break it.
+        let file = match place {
+            In::System => "system.toml",
+            In::Pack => "user.t.toml",
+            In::Project | In::Ask => "config.toml",
+        };
+        // Windows looks no daemon user up (the pipe's owner is the service),
+        // so there that file is fine: the secret must stay out all the same.
+        let fine = cfg!(windows) && text.contains("[daemon]");
+        assert!(fine || said.contains(file), "{place:?} {text}: {said}");
+        for file in std::fs::read_dir(env.audit.path()).unwrap() {
+            let file = file.unwrap().path();
+            if file.is_file() {
+                said += &String::from_utf8_lossy(&std::fs::read(file).unwrap());
+            }
+        }
+        assert!(!said.contains(SECRET), "{place:?} {text}: {said}");
+    }
+}

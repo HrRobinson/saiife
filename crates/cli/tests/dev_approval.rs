@@ -195,7 +195,10 @@ fn unknown_ask_entry_is_plain_deny_with_warning() {
     let e = err(&o);
     assert_eq!(o.status.code(), Some(2), "{e}");
     assert!(e.contains("developer [guard] ask not used"), "{e}");
-    assert!(e.contains("has no rule no-such-rule"), "{e}");
+    assert!(
+        e.contains("a rule that pack user.park does not have") && !e.contains("no-such-rule"),
+        "{e}"
+    );
     assert!(!e.contains("Needs approval"), "{e}");
     assert_eq!(hook_records(&b).pop().unwrap()["decision"], "deny");
 }

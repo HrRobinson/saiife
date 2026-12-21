@@ -214,7 +214,10 @@ pub fn run(config: Option<PathBuf>, json: bool) -> ExitCode {
     let files = match saiife_policy::userpacks::read_user_packs(&dir, &mut Vec::new()) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("saiife: {}", clean(&format!("user pack {e}")));
+            eprintln!(
+                "saiife: {}",
+                clean(&format!("user pack {}", e.for_person()))
+            );
             return ExitCode::from(1);
         }
     };
@@ -230,7 +233,7 @@ pub fn run(config: Option<PathBuf>, json: bool) -> ExitCode {
     let compiled = load_user_packs(&srcs, PathStyle::host(), Profile::Host).unwrap_or_else(|e| {
         crate::warn(&format!(
             "warning: {}; BROAD marks left out",
-            clean(&e.to_string())
+            clean(&e.for_person())
         ));
         Vec::new()
     });
@@ -248,7 +251,7 @@ pub fn run(config: Option<PathBuf>, json: bool) -> ExitCode {
             Err(e) => crate::warn(&format!(
                 "warning: {}: {}; skipped",
                 clean(&f.path),
-                clean(&e.to_string())
+                clean(&e.for_person())
             )),
         }
     }

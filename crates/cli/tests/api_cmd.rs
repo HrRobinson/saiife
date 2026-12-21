@@ -1424,8 +1424,13 @@ fn non_loopback_tcp_rejected_at_reload() {
         &w.d, "rejected"
     )
     .is_empty()));
+    // Only the address changed, so it is what was refused. The record names
+    // the file, not what it holds.
     let r = &policy_records(&w.d, "rejected")[0];
-    assert!(r["reason"].as_str().unwrap().contains("loopback"), "{r}");
+    let reason = r["reason"].as_str().unwrap();
+    assert!(reason.contains("config.toml"), "{r}");
+    assert!(reason.contains("`saiife policy check` says what"), "{r}");
+    assert!(!reason.contains("7431"), "{r}");
     // The listener stays as started.
     assert_eq!(tcp_addr(&w.d), Some(addr));
 }

@@ -36,7 +36,7 @@ fn mcp_dropin_parses() {
 fn mcp_dropin_is_load_error_off_linux() {
     for config in [LOCKED, "version = 2\n"] {
         let (_d, cfg) = etc(config, &[("mcp-linear.toml", LINEAR)]);
-        let e = load_system(&cfg).unwrap_err().to_string();
+        let e = load_system(&cfg).unwrap_err().for_person();
         assert!(e.contains(saiife_policy::mcp::MCP_NEEDS_LINUX), "{e}");
     }
 }
@@ -55,7 +55,7 @@ fn mcp_duplicate_across_files_is_error() {
 #[test]
 fn gateway_refused_outside_locked() {
     let (_d, cfg) = etc("version = 2\n", &[("mcp-linear.toml", LINEAR)]);
-    let e = load_system(&cfg).unwrap_err().to_string();
+    let e = load_system(&cfg).unwrap_err().for_person();
     assert!(e.contains("the MCP gateway needs locked mode"), "{e}");
 }
 
@@ -70,7 +70,7 @@ fn allow_servers_overlap_refused_with_message() {
             ("x.toml", "[guard.mcp]\nallow_servers = [\"linear\"]\n"),
         ],
     );
-    let e = load_system(&cfg).unwrap_err().to_string();
+    let e = load_system(&cfg).unwrap_err().for_person();
     assert!(
         e.contains("MCP server linear is both unbrokered ([guard.mcp] allow_servers) and brokered ([mcp.linear]); remove it from allow_servers"),
         "{e}"
@@ -92,7 +92,7 @@ fn saiife_in_allow_servers_accepted_exactly() {
         LOCKED,
         &[("x.toml", "[guard.mcp]\nallow_servers = [\"Saiife\"]\n")],
     );
-    let e = load_system(&cfg).unwrap_err().to_string();
+    let e = load_system(&cfg).unwrap_err().for_person();
     assert!(
         e.contains("[guard.mcp] allow_servers may not contain \"Saiife\"; write \"saiife\""),
         "{e}"

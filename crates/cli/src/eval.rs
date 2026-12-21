@@ -697,7 +697,8 @@ fn load_user(user: &[UserPackSrc], profile: Profile) -> Result<Vec<saiifeguard::
             text: &u.text,
         })
         .collect();
-    load_user_packs_cached(&srcs, PathStyle::host(), profile).map_err(|e| e.to_string())
+    load_user_packs_cached(&srcs, PathStyle::host(), profile)
+        .map_err(|e| crate::text::for_agent(&e.to_string()))
 }
 
 fn from_decision(input: String, tool: Option<String>, d: Decision) -> EvalAnswer {

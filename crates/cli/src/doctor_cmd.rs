@@ -88,7 +88,7 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
                     doctor::Status::Info
                 },
                 "system config",
-                p.text,
+                p.for_person,
             ));
         }
     }
