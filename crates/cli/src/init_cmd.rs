@@ -341,31 +341,33 @@ pub fn run_with(
                                 skip.why()
                             ));
                         }
-                        Ok(dir) => match claude::install_after_run(&root, &dir) {
-                            Ok(after) => {
-                                claude_after_run = Some(claude::after_run_expected());
-                                if dir == root
-                                    || std::fs::canonicalize(&root).is_ok_and(|r| r == dir)
-                                {
-                                    note_created(&mut created, &after, LOCAL_REL);
+                        Ok(dir) => {
+                            match claude::install_after_run(&root, &dir, knows_failure_event()) {
+                                Ok(after) => {
+                                    claude_after_run = Some(claude::after_run_expected());
+                                    if dir == root
+                                        || std::fs::canonicalize(&root).is_ok_and(|r| r == dir)
+                                    {
+                                        note_created(&mut created, &after, LOCAL_REL);
+                                    }
+                                    changed |= after != Change::Unchanged;
+                                    if after != Change::Unchanged {
+                                        after_line = Some(format!(
+                                            "  {:<7} {LOCAL_REL} (check after each run: {})",
+                                            agent.name(),
+                                            describe(&after, "added", "already set up")
+                                        ));
+                                    }
                                 }
-                                changed |= after != Change::Unchanged;
-                                if after != Change::Unchanged {
-                                    after_line = Some(format!(
-                                        "  {:<7} {LOCAL_REL} (check after each run: {})",
-                                        agent.name(),
-                                        describe(&after, "added", "already set up")
-                                    ));
-                                }
-                            }
-                            Err(e) => {
-                                failed = true;
-                                no_after_run = Some(format!(
+                                Err(e) => {
+                                    failed = true;
+                                    no_after_run = Some(format!(
                                     "  {:<7} FAILED: the guard is on, but the check after each run could not be added: {e}",
                                     agent.name()
                                 ));
+                                }
                             }
-                        },
+                        }
                     }
                 }
                 changed |= change != Change::Unchanged;
@@ -763,6 +765,16 @@ pub fn off(system_root: Option<PathBuf>) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Whether the Claude Code that `PATH` finds knows `PostToolUseFailure`. Not
+/// found or no readable version: no (an older one would ignore the whole
+/// personal settings file, blocking entry and all).
+fn knows_failure_event() -> bool {
+    saiife_agents::detect::which("claude")
+        .and_then(|p| crate::status_cmd::version_line(&p))
+        .and_then(|l| saiife_agents::claude_blocking::parse_version_output(&l))
+        .is_some_and(|v| v >= claude::FAILURE_MIN_VERSION)
 }
 
 /// Remember what a write created: its new directories, then the file.

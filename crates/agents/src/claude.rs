@@ -414,6 +414,22 @@ const AFTER_RUN: JsonHooks = JsonHooks {
     ours: is_ours,
 };
 
+/// The same check after a call that failed (a changed command that fails ran
+/// all the same). Only for a Claude Code that knows the event
+/// ([`FAILURE_MIN_VERSION`]): one before 2.1.101 ignores a whole settings
+/// file with an event it does not know, and with it the blocking entry.
+const AFTER_FAILURE: JsonHooks = JsonHooks {
+    rel: crate::claude_blocking::LOCAL_REL,
+    event: "PostToolUseFailure",
+    group: after_run_group,
+    ours: is_ours,
+};
+
+/// The first Claude Code with `PostToolUseFailure` (its binary names the
+/// event from 2.0.56; 2.0.55 ignores a settings file that has it).
+pub const FAILURE_MIN_VERSION: crate::claude_blocking::Version =
+    crate::claude_blocking::Version(2, 0, 56);
+
 /// Where saiife 0.2 previews wrote the check after the run: the shared file.
 /// [`install_after_run`] takes it out of there.
 const SHARED_AFTER_RUN: JsonHooks = JsonHooks {
@@ -434,7 +450,9 @@ pub fn install(project: &Path) -> Result<Change, AgentError> {
 /// [`crate::claude_blocking::place`]), then takes any such entry out of
 /// `project`'s shared settings file. Idempotent; other hooks in both files
 /// stay as they are. A link is refused: what it points to may be tracked.
-pub fn install_after_run(project: &Path, dir: &Path) -> Result<Change, AgentError> {
+/// With `failure` the check after a failed call is written too; without, one
+/// written before is taken out (Claude Code is older, or its version unknown).
+pub fn install_after_run(project: &Path, dir: &Path, failure: bool) -> Result<Change, AgentError> {
     for rel in [".claude", crate::claude_blocking::LOCAL_REL] {
         let path = dir.join(rel);
         if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -446,12 +464,16 @@ pub fn install_after_run(project: &Path, dir: &Path) -> Result<Change, AgentErro
         }
     }
     let local = AFTER_RUN.install(dir)?;
-    let shared = remove_shared_after_run(project)?;
-    Ok(if local == Change::Unchanged {
-        shared
+    let failed = if failure {
+        AFTER_FAILURE.install(dir)?
     } else {
-        local
-    })
+        AFTER_FAILURE.remove(dir, false)?
+    };
+    let shared = remove_shared_after_run(project)?;
+    Ok([local, failed, shared]
+        .into_iter()
+        .find(|c| *c != Change::Unchanged)
+        .unwrap_or(Change::Unchanged))
 }
 
 /// Takes the check after the run out of `project`'s shared settings file.
@@ -477,14 +499,24 @@ pub fn shared_after_run_entries(project: &Path) -> Result<Vec<String>, AgentErro
     SHARED_AFTER_RUN.entries(project)
 }
 
+/// Fingerprints of saiife's `PostToolUseFailure` entries in `dir`'s personal
+/// settings file.
+pub fn after_failure_entries(dir: &Path) -> Result<Vec<String>, AgentError> {
+    AFTER_FAILURE.entries(dir)
+}
+
 pub fn after_run_expected() -> String {
     AFTER_RUN.expected()
 }
 
 /// Takes the check after the run out of `dir`'s personal settings file.
 pub fn remove_after_run(dir: &Path, delete_if_empty: bool) -> Result<Change, AgentError> {
+    let failed = match AFTER_FAILURE.remove(dir, delete_if_empty) {
+        Err(AgentError::Layout { .. }) => Change::Unchanged,
+        other => other?,
+    };
     match AFTER_RUN.remove(dir, delete_if_empty) {
-        Err(AgentError::Layout { .. }) => Ok(Change::Unchanged),
+        Err(AgentError::Layout { .. }) | Ok(Change::Unchanged) => Ok(failed),
         other => other,
     }
 }
