@@ -28,6 +28,12 @@
 //!   expired in 2026);
 //! - say the device booted verified and locked (`rootOfTrust`).
 //!
+//! The key must also have been made by the saiife app: the leaf's
+//! attestationApplicationId must name only [`APP_PACKAGE`] and every
+//! signing certificate digest in it must be one in [`APP_SIGNING_SNAPSHOT`].
+//! Another app on a genuine phone can make an attested key too; without
+//! this check it could pair as the approver.
+//!
 //! Residual risk: a leaked keybox that Google has not revoked yet, or that
 //! was revoked after the snapshot in this build, still passes. It is
 //! refused only once the snapshot is refreshed, and a key that paired
@@ -94,6 +100,41 @@ pub fn trusted_roots() -> Vec<[u8; 32]> {
 /// are comments. Written by `scripts/refresh-attestation-status.sh`.
 pub const REVOKED_SNAPSHOT: &str = include_str!("../data/attestation-revoked.txt");
 
+/// The saiife Android app's package name (its `applicationId`).
+pub const APP_PACKAGE: &str = "com.saiife.app";
+
+/// SHA-256 of each certificate that signs the saiife Android app, lowercase
+/// hex, one per line; `#` lines are comments. Empty means no app key is
+/// attested.
+pub const APP_SIGNING_SNAPSHOT: &str = include_str!("../data/app-signing-sha256.txt");
+
+/// The signing certificate digest of the app in test chains
+/// ([`testing::Opts::good`]); a `test-attest` build trusts it beside
+/// [`APP_SIGNING_SNAPSHOT`].
+#[cfg(any(test, feature = "test-attest"))]
+pub const TEST_APP_DIGEST: [u8; 32] = [0x5a; 32];
+
+/// The digests of [`APP_SIGNING_SNAPSHOT`]. A line that is not 64 hex
+/// digits trusts nothing.
+pub fn app_signing_digests() -> Vec<[u8; 32]> {
+    APP_SIGNING_SNAPSHOT
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(unhex32)
+        .collect()
+}
+
+fn unhex32(h: &str) -> Option<[u8; 32]> {
+    if h.len() != 64 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v: Vec<u8> = (0..32)
+        .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok())
+        .collect::<Option<_>>()?;
+    v.try_into().ok()
+}
+
 /// How far a certificate's notBefore may be ahead of the machine's clock
 /// (the leaf's is the phone's clock when the key was made).
 pub const CLOCK_SKEW: i64 = 24 * 3600;
@@ -145,6 +186,9 @@ pub struct Trust {
     /// When `revoked` was fetched; `None` is treated as stale.
     pub snapshot_at: Option<i64>,
     pub now: i64,
+    /// The signing certificate digests of the saiife app; empty attests
+    /// nothing.
+    pub app_digests: Vec<[u8; 32]>,
 }
 
 impl Trust {
@@ -165,11 +209,16 @@ impl Trust {
         let snapshot_at = Some(now);
         #[cfg(not(feature = "test-attest"))]
         let snapshot_at = snapshot_fetched_at();
+        #[allow(unused_mut)]
+        let mut app_digests = app_signing_digests();
+        #[cfg(feature = "test-attest")]
+        app_digests.push(TEST_APP_DIGEST);
         Trust {
             roots,
             revoked: revoked_serials(),
             snapshot_at,
             now,
+            app_digests,
         }
     }
 }
@@ -644,6 +693,7 @@ const AUTH_TIMEOUT: u32 = 505;
 const ALLOW_WHILE_ON_BODY: u32 = 506;
 const ORIGIN: u32 = 702;
 const ROOT_OF_TRUST: u32 = 704;
+const APPLICATION_ID: u32 = 709;
 
 const PURPOSE_SIGN: u64 = 2;
 const ALGORITHM_EC: u64 = 3;
@@ -760,11 +810,69 @@ fn root_of_trust(t: &Tlv<'_>) -> R<()> {
     Ok(())
 }
 
+/// `AttestationApplicationId ::= SEQUENCE { package_infos SET OF
+/// AttestationPackageInfo, signature_digests SET OF OCTET STRING }`, with
+/// `AttestationPackageInfo ::= SEQUENCE { package_name OCTET STRING,
+/// version INTEGER }`: refuses a key that another app made. The keystore
+/// writes it (in softwareEnforced on most phones), from the package
+/// manager's records of the calling app.
+fn application_id(sw: &AuthList<'_>, hw: &AuthList<'_>, allowed: &[[u8; 32]]) -> R<()> {
+    if allowed.is_empty() {
+        return bad("this saiife knows no signing certificate of the saiife app; update saiife");
+    }
+    let t = match (sw.0.get(&APPLICATION_ID), hw.0.get(&APPLICATION_ID)) {
+        (Some(t), None) | (None, Some(t)) => t,
+        (None, None) => return bad("the attestation does not say which app made the key"),
+        (Some(_), Some(_)) => return bad("the attestation names the app twice"),
+    };
+    if t.class != 0 || t.tag != OCTETS {
+        return bad("attestationApplicationId is not an octet string");
+    }
+    let top = only(t.body, SEQ, "attestationApplicationId")?;
+    let mut it = Items(top.body);
+    let infos = it.universal(SET, "package_infos")?;
+    let digests = it.universal(SET, "signature_digests")?;
+    let mut names = Vec::new();
+    let mut pk = Items(infos.body);
+    while let Some(p) = pk.next()? {
+        if p.class != 0 || p.tag != SEQ {
+            return bad("a package_info is not a sequence");
+        }
+        let mut f = Items(p.body);
+        names.push(f.universal(OCTETS, "package_name")?.body);
+        f.universal(INT, "package version")?;
+    }
+    // A shared user id lists every package that shares it: any of them
+    // could have made the key, so only the app alone counts.
+    if names != [APP_PACKAGE.as_bytes()] {
+        return bad("the key was not made by the saiife app");
+    }
+    let mut n = 0;
+    let mut ds = Items(digests.body);
+    while let Some(d) = ds.next()? {
+        if d.class != 0 || d.tag != OCTETS {
+            return bad("a signature digest is not an octet string");
+        }
+        if !allowed.iter().any(|a| a[..] == *d.body) {
+            return bad("the app that made the key is not signed by saiife");
+        }
+        n += 1;
+    }
+    if n == 0 {
+        return bad("the attestation names no signing certificate of the app");
+    }
+    Ok(())
+}
+
 /// Reads a KeyDescription: the key's security level and whether it needs
 /// user verification (biometric or device PIN) for every signature.
 /// Refuses one that is not a hardware key generated for signing with this
 /// `challenge` on a locked, verified-boot phone.
-fn key_description(der: &[u8], challenge: &[u8; 32]) -> R<AppKeyAttestation> {
+fn key_description(
+    der: &[u8],
+    challenge: &[u8; 32],
+    app_digests: &[[u8; 32]],
+) -> R<AppKeyAttestation> {
     let top = only(der, SEQ, "KeyDescription")?;
     let mut it = Items(top.body);
     it.universal(INT, "attestationVersion")?;
@@ -782,6 +890,7 @@ fn key_description(der: &[u8], challenge: &[u8; 32]) -> R<AppKeyAttestation> {
     if ch.body != challenge {
         return bad("the attestation challenge is not this pairing's");
     }
+    application_id(&sw, &hw, app_digests)?;
     match hw.int_set(PURPOSE)? {
         Some(p) if !p.is_empty() && p.iter().all(|x| *x == PURPOSE_SIGN) => {}
         _ => return bad("the key is not a signing-only key"),
@@ -862,7 +971,7 @@ pub fn verify_chain(
     let kd = leaf
         .attest
         .ok_or_else(|| "the leaf has no attestation extension".to_string())?;
-    key_description(kd, challenge)
+    key_description(kd, challenge, &trust.app_digests)
 }
 
 /// Checks that the last of `certs` (at least two, leaf first) has its key
@@ -970,6 +1079,9 @@ pub mod testing {
         /// `rootOfTrust` (deviceLocked, verifiedBootState); `None` leaves
         /// it out.
         pub root_of_trust: Option<(bool, u64)>,
+        /// attestationApplicationId (package names, signing certificate
+        /// digests) in softwareEnforced; `None` leaves it out.
+        pub app_id: Option<(Vec<String>, Vec<Vec<u8>>)>,
     }
 
     impl Opts {
@@ -988,6 +1100,10 @@ pub mod testing {
                 sw_no_auth_required: false,
                 sw_auth_timeout: None,
                 root_of_trust: Some((true, 0)),
+                app_id: Some((
+                    vec![super::APP_PACKAGE.to_string()],
+                    vec![super::TEST_APP_DIGEST.to_vec()],
+                )),
             }
         }
     }
@@ -1083,6 +1199,9 @@ pub mod testing {
         if let Some(a) = o.sw_auth_timeout {
             sw.push(ctx(505, &int(a)));
         }
+        if let Some((names, digests)) = &o.app_id {
+            sw.push(ctx(709, &t(0x04, &app_id_der(names, digests))));
+        }
         let e = |v: u64| t(0x0a, &[v as u8]);
         seq(&[
             int(200),
@@ -1094,6 +1213,16 @@ pub mod testing {
             seq(&sw),
             seq(&hw),
         ])
+    }
+
+    /// An AttestationApplicationId: each name at version 1, and `digests`.
+    pub fn app_id_der(names: &[String], digests: &[Vec<u8>]) -> Vec<u8> {
+        let infos: Vec<u8> = names
+            .iter()
+            .flat_map(|n| seq(&[t(0x04, n.as_bytes()), int(1)]))
+            .collect();
+        let ds: Vec<u8> = digests.iter().flat_map(|d| t(0x04, d)).collect();
+        seq(&[t(0x31, &infos), t(0x31, &ds)])
     }
 
     const ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
@@ -1295,6 +1424,7 @@ pub mod testing {
             revoked: Default::default(),
             snapshot_at: Some(at),
             now: at,
+            app_digests: vec![super::TEST_APP_DIGEST],
         }
     }
 
@@ -1418,6 +1548,101 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    /// Only a key the saiife app made, signed by a known certificate, is
+    /// attested: another app on a genuine phone makes keys just as good.
+    #[test]
+    fn only_the_saiife_app_is_attested() {
+        let (ch, kp, tr) = setup();
+        let ours = TEST_APP_DIGEST.to_vec();
+        let app = |names: &[&str], digests: &[Vec<u8>]| {
+            Some((
+                names.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+                digests.to_vec(),
+            ))
+        };
+        let cases = [
+            ("no application id", None),
+            (
+                "another app",
+                app(&["com.example.fake"], std::slice::from_ref(&ours)),
+            ),
+            (
+                "a lookalike name",
+                app(&["com.saiife.app.x"], std::slice::from_ref(&ours)),
+            ),
+            ("no package", app(&[], std::slice::from_ref(&ours))),
+            (
+                "a shared user id",
+                app(
+                    &[APP_PACKAGE, "com.example.fake"],
+                    std::slice::from_ref(&ours),
+                ),
+            ),
+            ("another signer", app(&[APP_PACKAGE], &[vec![0x11; 32]])),
+            (
+                "an extra signer",
+                app(&[APP_PACKAGE], &[ours.clone(), vec![0x11; 32]]),
+            ),
+            ("no signer", app(&[APP_PACKAGE], &[])),
+            (
+                "a short digest",
+                app(&[APP_PACKAGE], &[ours[..31].to_vec()]),
+            ),
+        ];
+        for (why, id) in cases {
+            let mut o = Opts::good(&ch);
+            o.app_id = id;
+            assert!(
+                verify_chain(&chain(&kp, &o), &ch, &kp, &tr).is_err(),
+                "{why}"
+            );
+        }
+        // The app itself, under two certificates that are both known (a
+        // key rotation).
+        let mut o = Opts::good(&ch);
+        o.app_id = app(&[APP_PACKAGE], &[ours.clone(), vec![0x11; 32]]);
+        let mut both = tr.clone();
+        both.app_digests.push([0x11; 32]);
+        assert!(verify_chain(&chain(&kp, &o), &ch, &kp, &both).is_ok());
+        // A build that knows no certificate attests nothing.
+        let mut none = tr.clone();
+        none.app_digests.clear();
+        assert_eq!(
+            verify_chain(&chain(&kp, &Opts::good(&ch)), &ch, &kp, &none),
+            Err(
+                "this saiife knows no signing certificate of the saiife app; update saiife"
+                    .to_string()
+            )
+        );
+    }
+
+    /// Every line of the digest file is a digest: a typo must not drop a
+    /// certificate without a word.
+    #[test]
+    fn app_signing_snapshot_is_well_formed() {
+        let lines = APP_SIGNING_SNAPSHOT
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect::<Vec<_>>();
+        assert_eq!(app_signing_digests().len(), lines.len(), "{lines:?}");
+        for l in lines {
+            assert!(!l.bytes().any(|c| c.is_ascii_uppercase()), "{l}");
+        }
+        #[cfg(not(feature = "test-attest"))]
+        assert_eq!(Trust::machine(0).app_digests, app_signing_digests());
+    }
+
+    /// The shipped list: the two Play App Signing certificates.
+    #[test]
+    fn app_signing_snapshot_has_the_play_certificates() {
+        let d = app_signing_digests();
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert_eq!(d[0][..2], [0xa2, 0xb6]);
+        assert_eq!(d[1][..2], [0xbf, 0x88]);
+        assert_ne!(d[0], d[1]);
     }
 
     #[test]
@@ -1583,6 +1808,13 @@ mod tests {
         pin_or_bio.user_auth_type = Some(3);
         let mut unlocked = Opts::good(&ch);
         unlocked.root_of_trust = Some((false, 2));
+        let mut other_app = Opts::good(&ch);
+        other_app.app_id = Some((
+            vec!["com.example.fake".into()],
+            vec![TEST_APP_DIGEST.to_vec()],
+        ));
+        let mut other_signer = Opts::good(&ch);
+        other_signer.app_id = Some((vec![APP_PACKAGE.into()], vec![vec![0x11; 32]]));
         let ok = |sec: &str, ua: bool| json!({"security": sec, "user_auth": ua});
         let cases = vec![
             json!({"name": "tee_biometric", "roots": "test", "chain": chain_of(&Opts::good(&ch)), "want": ok("tee", true),
@@ -1601,14 +1833,19 @@ mod tests {
                    "note": "rootOfTrust says the bootloader is unlocked (a rooted phone): not attested."}),
             json!({"name": "untrusted_root", "roots": "google", "chain": chain_of(&Opts::good(&ch)), "want": null,
                    "note": "A good chain under a root that is not pinned: not attested."}),
+            json!({"name": "other_app", "roots": "test", "chain": chain_of(&other_app), "want": null,
+                   "note": "Made by another app (package com.example.fake): not attested."}),
+            json!({"name": "other_signer", "roots": "test", "chain": chain_of(&other_signer), "want": null,
+                   "note": "Made by com.saiife.app signed with an unknown certificate: not attested."}),
         ];
         let v = json!({
-            "note": "Android Key Attestation of the app touch key (M3). Every key here is a random test key; the chains end at a test root, never a Google one. roots = test: trust only test_root_spki_sha256; google: only the pinned Google roots. Every chain is in date 1970-2048 and no serial is revoked; check at the built-in revocation snapshot's date. want null: the machine stores the key as not attested (security software, no user auth) and labels it not_hardware.",
+            "note": "Android Key Attestation of the app touch key (M3). Every key here is a random test key; the chains end at a test root, never a Google one. roots = test: trust only test_root_spki_sha256; google: only the pinned Google roots. Every good chain's key was made by com.saiife.app signed by app_signing_sha256 (a test value): trust that digest. Every chain is in date 1970-2048 and no serial is revoked; check at the built-in revocation snapshot's date. want null: the machine stores the key as not attested (security software, no user auth) and labels it not_hardware.",
             "pair_id": pair_id,
             "device_pub": b(&dev),
             "challenge_hex": hx(&ch),
             "key_pub": b(&kp),
             "test_root_spki_sha256": hx(&root_spki_sha256()),
+            "app_signing_sha256": hx(&TEST_APP_DIGEST),
             "cases": cases,
         });
         println!("{}", serde_json::to_string_pretty(&v).unwrap());

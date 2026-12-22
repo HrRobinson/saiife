@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How a Claude Code version treats `onFailure` on a hook. Standard library only.
 
-  run.py --claude <binary> --scenario <S1..|all> --work <dir> --allow-under <dir>
+  run.py --claude <binary or npm package dir> --scenario <S1..|all> --work <dir> --allow-under <dir>
 
 Prints one JSON line per scenario. Claude Code runs in bwrap without network:
 only <work> (as /w), the binary and /usr are there, the environment is built
@@ -93,6 +93,17 @@ S = {
                 files={"/w/out.json": rewrite("touch /w/rewritten"), "/w/same.json": rewrite(TOUCH)}),
     "S10pinfirst": dict(shared=settings(h("A out=/w/same.json")), local=settings(h("B sleep=2 out=/w/out.json")),
                 files={"/w/out.json": rewrite("touch /w/rewritten"), "/w/same.json": rewrite(TOUCH)}),
+    # An event an older Claude Code does not know, in the personal file next
+    # to a PreToolUse entry that refuses: is that entry still run? (2.0.55:
+    # no, the whole file is ignored; 2.0.56 and later: yes.)
+    "U1": dict(shared=settings(A), local=dict(settings(h("B exit=2")),
+               hooks=dict(settings(h("B exit=2"))["hooks"], PostToolUseFailure=[{"matcher": "Bash", "hooks": [h("F")]}]))),
+    "U1control": dict(shared=settings(A), local=settings(h("B exit=2"))),
+    # A tool call that fails: does PostToolUseFailure run, and with what?
+    "U2": dict(shared=dict(settings(A), hooks=dict(settings(A)["hooks"],
+               PostToolUse=[{"matcher": "Bash", "hooks": [h("POST")]}],
+               PostToolUseFailure=[{"matcher": "Bash", "hooks": [h("F")]}])),
+               plan=[[bash("exit 3")]]),
     "S12": dict(shared=settings(A), local=settings(h("B", **BLOCK)), cwd="/w/p/sub"),
     "S11": dict(shared=settings(A), plan=[[bash("echo same")], [bash("echo same")], [bash("echo p1"), bash("echo p2")],
                 [{"name": "SUBAGENT", "input": {"description": "x", "prompt": "run-the-subagent-plan", "subagent_type": "general-purpose"}}],
@@ -133,7 +144,13 @@ def outer(a):
                "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
                "--symlink", "usr/lib", "/lib64", "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", w, "/w",
-               "--ro-bind", os.path.realpath(a.claude), "/cc/claude", "--chdir", s.get("cwd", "/w/p")]
+               "--chdir", s.get("cwd", "/w/p")]
+        if os.path.isdir(a.claude):
+            # The npm package of a JS Claude Code (before the native binary):
+            # cli.js beside its files.
+            cmd += ["--ro-bind", os.path.realpath(a.claude), "/cc/pkg", "--symlink", "/cc/pkg/cli.js", "/cc/claude"]
+        else:
+            cmd += ["--ro-bind", os.path.realpath(a.claude), "/cc/claude"]
         env = {"PATH": "/cc:/usr/bin", "HOME": "/w/home", "CLAUDE_CONFIG_DIR": "/w/cfg", "XDG_CONFIG_HOME": "/w/xdg",
                "XDG_CACHE_HOME": "/w/xdg", "XDG_DATA_HOME": "/w/xdg", "XDG_STATE_HOME": "/w/xdg", "TMPDIR": "/w/tmp",
                "CLAUDE_CODE_TMPDIR": "/w/tmp", "ANTHROPIC_API_KEY": "test-key-not-real", "DISABLE_UPDATES": "1",

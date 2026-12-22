@@ -15,14 +15,16 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_else(|| panic!("{k}"))
 }
 
-/// `roots` and the built-in revocation snapshot, at the snapshot's date.
-fn trust(roots: Vec<[u8; 32]>) -> Trust {
+/// `roots`, the built-in revocation snapshot and the vectors' app signing
+/// digest `app`, at the snapshot's date.
+fn trust(roots: Vec<[u8; 32]>, app: [u8; 32]) -> Trust {
     let at = snapshot_fetched_at().expect("a dated snapshot");
     Trust {
         roots,
         revoked: revoked_serials(),
         snapshot_at: Some(at),
         now: at,
+        app_digests: vec![app],
     }
 }
 
@@ -41,9 +43,10 @@ fn app_key_attest_vectors() {
     assert_eq!(s(&v, "challenge_hex"), b64::hex(&ch));
     let kp = b64::dec_n::<65>(s(&v, "key_pub")).unwrap();
     let test_root = unhex32(s(&v, "test_root_spki_sha256"));
+    let app = unhex32(s(&v, "app_signing_sha256"));
     assert!(!GOOGLE_ROOTS.contains(&test_root));
     let cases = v["cases"].as_array().unwrap();
-    assert!(cases.len() >= 8);
+    assert!(cases.len() >= 10);
     for c in cases {
         let name = s(c, "name");
         let chain: Vec<Vec<u8>> = c["chain"]
@@ -57,7 +60,12 @@ fn app_key_attest_vectors() {
             "google" => GOOGLE_ROOTS.to_vec(),
             r => panic!("{name}: roots {r}"),
         };
-        let got = verify_chain(&chain, &ch, &kp, &trust(roots));
+        let got = verify_chain(&chain, &ch, &kp, &trust(roots.clone(), app));
+        // Without its signing certificate no key is the saiife app's.
+        assert!(
+            verify_chain(&chain, &ch, &kp, &trust(roots, [0x22; 32])).is_err(),
+            "{name}"
+        );
         if c["want"].is_null() {
             assert!(got.is_err(), "{name}: {got:?}");
         } else {
@@ -68,7 +76,7 @@ fn app_key_attest_vectors() {
         let mut other = ch;
         other[31] ^= 1;
         assert!(
-            verify_chain(&chain, &other, &kp, &trust(vec![test_root])).is_err(),
+            verify_chain(&chain, &other, &kp, &trust(vec![test_root], app)).is_err(),
             "{name}"
         );
     }
@@ -141,6 +149,7 @@ fn real_android_tee_chain_verifies_to_google_root() {
         revoked: revoked_serials(),
         snapshot_at: Some(now),
         now,
+        app_digests: vec![[0x11; 32]],
     };
     let dec_2026 = 1_796_256_000;
     let got = verify_chain(&chain, &[0u8; 32], &kp, &at(dec_2026));

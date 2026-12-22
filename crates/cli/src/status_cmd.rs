@@ -411,15 +411,89 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
     }
 }
 
-/// Claude Code's second entry, the check after the run. One that `init` never
-/// wrote (an older saiife's project) is a note, not a failed check.
+/// The check after a failed call (`PostToolUseFailure`) in the personal file,
+/// and a Claude Code on `PATH` older than the event (a downgrade since
+/// `init`): it ignores that whole file, the blocking entry with it. A failed
+/// check; an unknown version says nothing.
+fn failure_entry_too_new(root: &Path, problems: &mut Vec<Problem>) {
+    use saiife_agents::claude::{after_failure_entries, FAILURE_MIN_VERSION};
+    use saiife_agents::claude_blocking::LOCAL_REL;
+    if !after_failure_entries(root).is_ok_and(|f| !f.is_empty()) {
+        return;
+    }
+    let Some(v) = claude_version() else {
+        return;
+    };
+    if v < FAILURE_MIN_VERSION {
+        problems.push(Problem {
+            what: format!(
+                "Claude Code {v} does not know the PostToolUseFailure hook in {LOCAL_REL}, so it ignores every hook in that file, saiife's blocking entry too (it needs {FAILURE_MIN_VERSION} or later)."
+            ),
+            fix: format!("run `saiife init` again in {}", shown(root)),
+        });
+    }
+}
+
+/// The version of the Claude Code on `PATH`, when it says one.
+fn claude_version() -> Option<saiife_agents::claude_blocking::Version> {
+    saiife_agents::detect::which("claude")
+        .and_then(|p| version_line(&p))
+        .and_then(|l| saiife_agents::claude_blocking::parse_version_output(&l))
+}
+
+/// The check after a failed call, in the personal settings file. Once `init`
+/// wrote it (the record has its fingerprint), missing, changed or unreadable
+/// is a failed check, as for the check after the run. A record from before
+/// this entry, with a Claude Code that knows the event: a note.
+fn check_after_failure(
+    root: &Path,
+    record: &Integrity,
+    problems: &mut Vec<Problem>,
+    notes: &mut Vec<String>,
+) {
+    use saiife_agents::claude::{after_failure_entries, FAILURE_MIN_VERSION};
+    use saiife_agents::claude_blocking::LOCAL_REL;
+    let Some(want) = &record.claude_after_failure else {
+        if record.claude_after_run.is_some()
+            && claude_version().is_some_and(|v| v >= FAILURE_MIN_VERSION)
+        {
+            notes.push(format!(
+                "saiife can also check a Claude Code call that failed. To switch it on, run `saiife init` in {}",
+                shown(root)
+            ));
+        }
+        return;
+    };
+    let word = match after_failure_entries(root) {
+        Ok(f) if f.contains(want) => return,
+        Ok(f) if f.is_empty() => "was removed from",
+        Ok(_) => "was changed in",
+        Err(_) => "cannot be read in",
+    };
+    problems.push(Problem {
+        what: format!(
+            "The saiife hook that checks what Claude Code ran in a call that failed {word} {LOCAL_REL}."
+        ),
+        fix: format!("run `saiife init` again in {}", shown(root)),
+    });
+}
+
+/// Claude Code's second entry, the check after the run, in the personal
+/// settings file. Once `init` wrote it (the record says so), missing or
+/// changed is a failed check, as for the guard hook. Never written here (an
+/// older saiife's project, a teammate who has not run `init`): a note.
 fn check_after_run(
     root: &Path,
     record: &Integrity,
     problems: &mut Vec<Problem>,
     notes: &mut Vec<String>,
 ) {
-    use saiife_agents::claude::{after_run_entries, after_run_expected, SETTINGS_REL};
+    use saiife_agents::claude::{
+        after_run_entries, after_run_expected, shared_after_run_entries, SETTINGS_REL,
+    };
+    use saiife_agents::claude_blocking::LOCAL_REL;
+    failure_entry_too_new(root, problems);
+    check_after_failure(root, record, problems, notes);
     let found = after_run_entries(root);
     if found
         .as_ref()
@@ -431,17 +505,19 @@ fn check_after_run(
         );
         return;
     }
-    let same = |f: &Vec<String>| {
-        record
-            .claude_after_run
-            .as_ref()
-            .is_some_and(|r| f.contains(r))
-    };
-    if record.claude_after_run.is_none() || found.as_ref().is_ok_and(same) {
-        notes.push(format!(
-            "saiife can now also check after each run that Claude Code ran the command saiife checked. To switch it on, run `saiife init` in {}",
-            shown(root)
-        ));
+    if record.claude_after_run.is_none() {
+        let note = if shared_after_run_entries(root).is_ok_and(|f| !f.is_empty()) {
+            format!(
+                "The check after each run is in {SETTINGS_REL}, where a teammate's older saiife runs it too. To move it to {LOCAL_REL}, run `saiife init` in {}",
+                shown(root)
+            )
+        } else {
+            format!(
+                "saiife can also check after each run that Claude Code ran the command saiife checked. To switch it on, run `saiife init` in {}",
+                shown(root)
+            )
+        };
+        notes.push(note);
         return;
     }
     let word = match found {
@@ -449,7 +525,7 @@ fn check_after_run(
         _ => "was changed in",
     };
     problems.push(Problem {
-        what: format!("The saiife hook that checks what Claude Code ran {word} {SETTINGS_REL}."),
+        what: format!("The saiife hook that checks what Claude Code ran {word} {LOCAL_REL}."),
         fix: restore(root),
     });
 }
