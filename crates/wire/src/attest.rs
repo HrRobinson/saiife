@@ -80,7 +80,12 @@ pub fn trusted_roots() -> Vec<[u8; 32]> {
     #[allow(unused_mut)]
     let mut v = GOOGLE_ROOTS.to_vec();
     #[cfg(feature = "test-attest")]
-    v.push(testing::root_spki_sha256());
+    {
+        // Kept in the binary on purpose: the release workflow refuses a
+        // binary that contains it (scripts/release/check-no-test-attest.sh).
+        std::hint::black_box(testing::TEST_ROOT_MARKER);
+        v.push(testing::root_spki_sha256());
+    }
     v
 }
 
@@ -1204,6 +1209,10 @@ pub mod testing {
         let p = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).expect("key");
         EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, p.as_ref(), &rng).expect("key")
     }
+
+    /// A string that a build trusting the test root carries, so a release
+    /// workflow can refuse such a binary.
+    pub const TEST_ROOT_MARKER: &str = "saiife-test-attest-root-never-in-a-release";
 
     /// This process's test root key.
     pub fn root() -> &'static EcdsaKeyPair {

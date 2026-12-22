@@ -822,6 +822,14 @@ mod imp {
                 Some("hardware_no_uv") => {
                     "  touch key: hardware-backed, no user verification (cannot approve what needs it)"
                 }
+                Some("app_attested_uv") => {
+                    "  touch key: iPhone app verified by Apple App Attest; reports a Secure Enclave \
+                     key with Face ID or passcode (not proven by Apple)"
+                }
+                Some("app_attested_no_uv") => {
+                    "  touch key: iPhone app verified by Apple App Attest, no user verification \
+                     (cannot approve what needs it)"
+                }
                 Some(_) => {
                     "  touch key: not hardware-backed (cannot approve what needs user verification)"
                 }

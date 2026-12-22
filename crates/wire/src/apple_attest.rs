@@ -22,10 +22,17 @@
 //!   `apple_validation_category_01` (4 bytes) and `apple_bundle_version_01`
 //!   (text). Their values are returned, not judged yet.
 //!
-//! App Attest proves that a genuine saiife app on genuine Apple hardware
-//! bound these keys to this pairing; that the touch key itself is a Secure
-//! Enclave key with user verification rests on that app's code (the
-//! `se-uv-1` policy). A failure is never a refusal: the key is labelled
+//! What this proves, and what it does not: Apple attests the **app**, not
+//! the touch key. A verified object shows that a genuine saiife app on
+//! genuine Apple hardware bound these keys to this pairing. That the touch
+//! key is a Secure Enclave key needing Face ID or the passcode per use is
+//! what that app reports (the `se-uv-1` policy); Apple does not prove it,
+//! and a hooked app on a jailbroken phone passes. So such a key gets its
+//! own class, [`KeySecurity::AppAttested`] (label `app_attested_uv`): it
+//! approves what a `hardware_uv` key approves, and stays distinguishable
+//! from one in the devices list, the audit and on the wire.
+//!
+//! A failure is never a refusal: the key is labelled
 //! [`AppKeyAttestation::NONE`] with the reason, as on Android.
 //!
 //! The CBOR reader is `saiife_touch::cbor` (definite lengths, bounded); the
@@ -146,6 +153,8 @@ impl AppleTrust {
         let mut ids: Vec<[u8; 32]> = app_ids().iter().map(|a| app_id_hash(a)).collect();
         #[cfg(feature = "test-attest")]
         {
+            // Refused in a release binary (scripts/release/check-no-test-attest.sh).
+            std::hint::black_box(crate::attest::testing::TEST_ROOT_MARKER);
             anchors.push(testing::root_cert().to_vec());
             pins.push(crate::attest::testing::root_spki_sha256());
             ids.push(app_id_hash(testing::TEST_APP_ID));
@@ -163,7 +172,8 @@ impl AppleTrust {
 /// What a verified attestation says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppleVerified {
-    /// Always a Secure Enclave key with user verification (`se-uv-1`).
+    /// Always [`KeySecurity::AppAttested`] with user verification, as the
+    /// attested app reports (`se-uv-1`).
     pub attestation: AppKeyAttestation,
     /// The key is from the development environment.
     pub develop: bool,
@@ -420,7 +430,7 @@ pub fn verify_apple_attest(
     };
     Ok(AppleVerified {
         attestation: AppKeyAttestation {
-            security: KeySecurity::SecureEnclave,
+            security: KeySecurity::AppAttested,
             user_auth: true,
         },
         develop,
@@ -768,9 +778,9 @@ mod tests {
     }
 
     #[test]
-    fn good_object_is_a_secure_enclave_key() {
+    fn good_object_is_an_app_attested_key() {
         let v = check(&ObjOpts::good(&cdh())).unwrap();
-        assert_eq!(v.attestation.security, KeySecurity::SecureEnclave);
+        assert_eq!(v.attestation.security, KeySecurity::AppAttested);
         assert!(v.attestation.uv_bound());
         assert!(!v.develop);
         assert_eq!(v.validation_category, Some(1));
