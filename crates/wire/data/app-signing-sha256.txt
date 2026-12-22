@@ -1,0 +1,12 @@
+# SHA-256 of each certificate that signs the saiife Android app
+# (com.saiife.app), lowercase hex, one per line; `#` lines are comments.
+# With Play App Signing this is the app signing key's certificate (Play
+# Console, App integrity, App signing), not the upload key's. Add the
+# certificate of any other build that should approve (an internal test
+# build), and the new one before a key rotation.
+# Empty: no app key is attested, so a phone cannot approve what needs
+# user verification.
+# Play App Signing certificate, classic key:
+a2b6aa56d5b7448cd103cd9120c6910d69dc17e2702654c0fe153f06facd0c26
+# Play App Signing certificate, post-quantum key:
+bf889c98f2fdda10b8c66ce6e37f1c01716cd5f08af787d73a46003400a7e209
