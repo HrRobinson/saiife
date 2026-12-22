@@ -5,4 +5,8 @@
 # certificate of any other build that should approve (an internal test
 # build), and the new one before a key rotation.
 # Empty: no app key is attested, so a phone cannot approve what needs
-# user verification. Fill it before a release.
+# user verification.
+# Play App Signing certificate, classic key:
+a2b6aa56d5b7448cd103cd9120c6910d69dc17e2702654c0fe153f06facd0c26
+# Play App Signing certificate, post-quantum key:
+bf889c98f2fdda10b8c66ce6e37f1c01716cd5f08af787d73a46003400a7e209

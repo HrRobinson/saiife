@@ -1556,6 +1556,16 @@ mod tests {
         assert_eq!(Trust::machine(0).app_digests, app_signing_digests());
     }
 
+    /// The shipped list: the two Play App Signing certificates.
+    #[test]
+    fn app_signing_snapshot_has_the_play_certificates() {
+        let d = app_signing_digests();
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert_eq!(d[0][..2], [0xa2, 0xb6]);
+        assert_eq!(d[1][..2], [0xbf, 0x88]);
+        assert_ne!(d[0], d[1]);
+    }
+
     #[test]
     fn hardware_key_without_user_auth_has_no_uv() {
         let (ch, kp, tr) = setup();
