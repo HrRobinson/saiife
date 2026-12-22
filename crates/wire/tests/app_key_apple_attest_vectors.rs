@@ -118,7 +118,7 @@ fn app_key_apple_attest_vectors() {
     }
     let good = cases.iter().find(|c| c["name"] == "good").unwrap();
     let a: AppKeyAttestation = serde_json::from_value(good["want"].clone()).unwrap();
-    assert_eq!(a.security, KeySecurity::SecureEnclave);
+    assert_eq!(a.security, KeySecurity::AppAttested);
     assert!(a.uv_bound());
 }
 

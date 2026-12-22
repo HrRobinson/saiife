@@ -415,6 +415,7 @@ async fn confirm(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
         device_id,
         kind,
         can_approve_commands,
+        ..
     } = ctx.workspace.pair_status(&pair_id, now)
     else {
         return err(

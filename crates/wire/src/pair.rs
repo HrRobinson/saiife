@@ -380,7 +380,13 @@ struct Requested {
     short_code: String,
     kind: DeviceKind,
     can_approve_commands: bool,
+    /// Why the machine could not attest the phone's touch key, if it could
+    /// not ([`Offers::note_attest`]).
+    attest_note: Option<String>,
 }
+
+/// The longest attestation note a pairing status carries, in characters.
+pub const MAX_ATTEST_NOTE: usize = 200;
 
 /// What answered a pairing offer, from the keys the machine verified in the
 /// request, never from the device's own label.
@@ -542,6 +548,7 @@ impl Offers {
             short_code: short_code(&entry.offer.machine_pub, &pubkey, &entry.offer.secret),
             kind,
             can_approve_commands,
+            attest_note: None,
         });
         Ok(device)
     }
@@ -560,7 +567,23 @@ impl Offers {
                 device_id: r.device.id.clone(),
                 kind: r.kind,
                 can_approve_commands: r.can_approve_commands,
+                attest_note: r.attest_note.clone(),
             },
+        }
+    }
+
+    /// Records why the machine could not attest the touch key of the device
+    /// that answered `pair_id` (cut to [`MAX_ATTEST_NOTE`] characters), so
+    /// the owner sees it in the status they are asked with. Nothing happens
+    /// without a live answered offer.
+    pub fn note_attest(&mut self, pair_id: &str, note: &str, now: u64) {
+        if let Some(r) = self
+            .by_id
+            .get_mut(pair_id)
+            .filter(|e| now < e.offer.expires_at)
+            .and_then(|e| e.requested.as_mut())
+        {
+            r.attest_note = Some(note.chars().take(MAX_ATTEST_NOTE).collect());
         }
     }
 
@@ -584,6 +607,9 @@ pub enum PairStatus {
         device_id: String,
         kind: DeviceKind,
         can_approve_commands: bool,
+        /// Why the phone's touch key is not attested, when it is not.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attest_note: Option<String>,
     },
     Expired,
 }
@@ -1254,12 +1280,12 @@ mod tests {
     }
 
     #[test]
-    fn apple_attested_key_is_a_secure_enclave_key() {
+    fn apple_attested_key_is_app_attested() {
         let d = TestDevice::generate();
         let t = DerKey::generate();
         let k = apple_key_for("AQIDBAUGBwg", &d, &t);
         let (a, why) = attest_of("AQIDBAUGBwg", &d, &k);
-        assert_eq!(a.security, KeySecurity::SecureEnclave, "{why:?}");
+        assert_eq!(a.security, KeySecurity::AppAttested, "{why:?}");
         assert!(a.uv_bound());
         // Made for another pairing: labelled, not refused.
         let other = apple_key_for("CQkJCQkJCQk", &d, &t);

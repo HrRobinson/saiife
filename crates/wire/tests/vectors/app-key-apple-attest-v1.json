@@ -10,10 +10,10 @@
     {
       "key_id": "9cvbQR_NQjWdTQzGenvR5xZyWKMZRDtKVnc741krFHs",
       "name": "good",
-      "note": "A production App Attest key of the test App ID over this pairing: a Secure Enclave key with user verification.",
+      "note": "A production App Attest key of the test App ID over this pairing: an app-attested key (the app reports a Secure Enclave key with user verification).",
       "object": "o2NmbXRvYXBwbGUtYXBwYXR0ZXN0Z2F0dFN0bXSiY3g1Y4JZAWgwggFkMIIBCaADAgECAgEBMAoGCCqGSM49BAMCMB0xGzAZBgNVBAMMEnRlc3QgYXBwIGF0dGVzdCBjYTAgFw03MDAxMDEwMDAwMDBaGA8yMDQ4MDEwMTAwMDAwMFowHjEcMBoGA1UEAwwTdGVzdCBhcHAgYXR0ZXN0IGtleTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDGik7x3rDRe2pYXyngxtaTRxkkh3ZO-gZ2YKY-kR0pcQB1N6LRke7qDkPOZh89toe0FWakYuayMILs4e7ixUfKjNzA1MDMGCSqGSIb3Y2QIAgQmMCShIgQg88MpkpQAGhjDbLwIgGCGA33sCI7hO-RD0Gt8uMc1mJkwCgYIKoZIzj0EAwIDSQAwRgIhAITaFANFCdfekBmMVTCeGZu9l3s8tTASqgSu8hDpMTwPAiEAutV9HSFjBA_GTr8rGGzLPwFEPlhiSKpviTqF8Y5ByLZZAUcwggFDMIHroAMCAQICAQIwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJdGVzdCByb290MCAXDTcwMDEwMTAwMDAwMFoYDzIwNDgwMTAxMDAwMDAwWjAdMRswGQYDVQQDDBJ0ZXN0IGFwcCBhdHRlc3QgY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASoZ7VtF4hlIBV-0BVHFyniQgEWAlZIUroHCbH2WIXQAOqnfSiEiL0DQcTYDoW4X8S0MbG4lZpabCrZd7IJil32oyMwITAPBgNVHRMBAf8EBTADAQH_MA4GA1UdDwEB_wQEAwICBDAKBggqhkjOPQQDAgNHADBEAiAZloWDsCMmgchW-r3RdUn2KpE67KAQLreE0VwyxZP9RQIgd5hVl0PxltBtTPde-zLBSik0vzskfNkd_eFeg7tksgZncmVjZWlwdEx0ZXN0IHJlY2VpcHRoYXV0aERhdGFY4kdQuk9qMmXItSngueFjqQ6Q9qrONkh6JNGGChk3LHG6QAAAAABhcHBhdHRlc3QAAAAAAAAAACD1y9tBH81CNZ1NDMZ6e9HnFnJYoxlEO0pWdzvjWSsUe6UBAgMmIAEhWCAxopO8d6w0XtqWF8p4MbWk0cZJId2TvoGdmCmPpEdKXCJYIEAdTei0ZHu6g5DzmYfPbaHtBVmpGLmsjCC7OHu4sVHyondhcHBsZV9idW5kbGVfdmVyc2lvbl8wMWExeBxhcHBsZV92YWxpZGF0aW9uX2NhdGVnb3J5XzAxRAEAAAA",
       "want": {
-        "security": "secure_enclave",
+        "security": "app_attested",
         "user_auth": true
       }
     },

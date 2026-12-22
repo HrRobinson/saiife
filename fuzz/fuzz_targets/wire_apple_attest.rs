@@ -7,7 +7,7 @@ use saiife_wire::apple_attest::{
 // The input is an App Attest attestation object, checked as the machine
 // checks an iPhone's at pairing: against the pinned Apple root and the App
 // ID of Apple's published sample (seeded in the corpus), at its date. It
-// must never panic, and anything it accepts is a Secure Enclave key whose
+// must never panic, and anything it accepts is an app-attested key whose
 // key id is in the object (the authData credentialId).
 
 const SAMPLE_KEY_ID: [u8; 32] = [

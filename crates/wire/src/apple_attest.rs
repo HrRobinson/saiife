@@ -1076,7 +1076,7 @@ mod tests {
             f(&mut o);
             o
         };
-        let ok = json!({"security": "secure_enclave", "user_auth": true});
+        let ok = json!({"security": "app_attested", "user_auth": true});
         let case = |name: &str, o: &ObjOpts, want: &serde_json::Value, note: &str| {
             let x = object(o);
             json!({"name": name, "key_id": b(&x.key_id), "object": b(&x.object), "want": want, "note": note})
@@ -1102,7 +1102,7 @@ mod tests {
         };
         let null = serde_json::Value::Null;
         let cases = vec![
-            case("good", &good, &ok, "A production App Attest key of the test App ID over this pairing: a Secure Enclave key with user verification."),
+            case("good", &good, &ok, "A production App Attest key of the test App ID over this pairing: an app-attested key (the app reports a Secure Enclave key with user verification)."),
             case("develop_aaguid", &with(&|o| o.aaguid = AAGUID_DEVELOPMENT), &null, "A development-environment key: not attested by a release machine."),
             case("counter_1", &with(&|o| o.counter = 1), &null, "Counter 1: not a fresh attestation."),
             case("other_app_id", &with(&|o| o.app_id = "TEST000002.com.saiife.app".into()), &null, "Another App ID."),

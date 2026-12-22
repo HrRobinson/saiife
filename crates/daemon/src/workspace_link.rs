@@ -363,6 +363,9 @@ async fn pair_finish(ctx: &Arc<Ctx>, conn: &Conn, req: Request) -> Value {
                 return Refused::new(code, e.rule(), e.to_string()).answer(id);
             }
         };
+    if let Some(why) = &attest_error {
+        ctx.workspace.note_pair_attest(&pr.pair_id, why, now);
+    }
     let mut rec = base_record(ctx, Some(conn), "pair_request").await;
     rec.extra.insert("device".into(), device.id.clone().into());
     rec.extra

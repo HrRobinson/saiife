@@ -604,6 +604,12 @@ impl Workspace {
         self.inner().offers.status(pair_id, now)
     }
 
+    /// Records why the phone that answered `pair_id` has a touch key the
+    /// machine could not attest; `workspace.pair.status` then says it.
+    pub fn note_pair_attest(&self, pair_id: &str, why: &str, now: u64) {
+        self.inner().offers.note_attest(pair_id, why, now);
+    }
+
     /// The owner's decision on a requested device. Accept: the device becomes
     /// Active and `devices.json` is saved (on a failed save the list does not
     /// change and the offer is spent). Reject: the offer is dropped. `Ok(None)` when

@@ -3896,9 +3896,10 @@ async fn pair_with_attested_app_key_records_hardware() {
 
 /// An iPhone's touch key with an App Attest of the saiife app (under the
 /// test root and test App ID a `test-attest` build trusts) is stored as a
-/// Secure Enclave key; the device and the record say "hardware_uv".
+/// app-attested key; the device says "app_attested_uv", the record
+/// "app_attested".
 #[tokio::test]
-async fn pair_with_apple_attested_app_key_records_secure_enclave() {
+async fn pair_with_apple_attested_app_key_records_app_attested() {
     use saiife_wire::apple_attest::{apple_client_data_hash, testing as aa};
     let w = world().await;
     let mut link = Link::open(&w).await;
@@ -3926,19 +3927,75 @@ async fn pair_with_apple_attested_app_key_records_secure_enclave() {
     assert_eq!(c["ok"], true, "{c}");
     let creds = w.ctx.touch.credentials_of(me());
     let a = creds[0].app_attest.expect("attested");
-    assert_eq!(a.security, saiife_touch::KeySecurity::SecureEnclave);
+    assert_eq!(a.security, saiife_touch::KeySecurity::AppAttested);
     assert!(a.user_auth);
+    assert!(a.uv_bound());
     assert_eq!(
         w.ctx.workspace.devices()[0].touch_key.as_deref(),
-        Some("hardware_uv")
+        Some("app_attested_uv")
     );
     let recs = records(&w);
     let r = recs
         .iter()
         .find(|r| field(r, "action") == "pair_request")
         .unwrap();
-    assert_eq!(field(r, "app_key_security"), "secure_enclave", "{r}");
+    assert_eq!(field(r, "app_key_security"), "app_attested", "{r}");
     assert_eq!(field(r, "app_key_user_auth"), &json!(true), "{r}");
+}
+
+/// An App Attest the machine refuses (here an unknown authData extension)
+/// still pairs, labelled "not_hardware"; the reason reaches the pairing
+/// status the owner is asked with and the `pair_request` record.
+#[tokio::test]
+async fn apple_attest_refusal_reason_reaches_status_and_audit() {
+    use saiife_wire::apple_attest::{apple_client_data_hash, testing as aa};
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    approvals_on(&w);
+    let (b, args, _d) = app_pair_args(&w, |pid, d| {
+        let (mut k, tp, _) = app_key_for(pid, d);
+        k.attestation.clear();
+        let h = apple_client_data_hash(pid, &d.public_raw(), &tp);
+        let mut o = aa::ObjOpts::good(&h);
+        o.extensions = Some(aa::cb_map(&[(aa::cb_text("other"), aa::cb_text("x"))]));
+        let o = aa::object(&o);
+        k.apple_attest = Some(pair::AppleAttest {
+            key_id: b64::enc(&o.key_id),
+            object: b64::enc(&o.object),
+        });
+        json!({"app_key": k})
+    })
+    .await;
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+    assert_eq!(f["ok"], true, "{f}");
+    let why = "the authData extensions hold an unknown or repeated entry";
+    let st = control(
+        &w,
+        saiife_ipc::msg::OP_WORKSPACE_PAIR_STATUS,
+        json!({"pair_id": b["pair_id"]}),
+    )
+    .await;
+    assert_eq!(st["ok"], true, "{st}");
+    assert_eq!(st["can_approve_commands"], false, "{st}");
+    assert_eq!(st["attest_note"], why, "{st}");
+    let recs = records(&w);
+    let r = recs
+        .iter()
+        .find(|r| field(r, "action") == "pair_request")
+        .unwrap();
+    assert_eq!(field(r, "app_key_security"), "software", "{r}");
+    assert_eq!(field(r, "app_key_attest_error"), why, "{r}");
+    let c = control(
+        &w,
+        OP_WORKSPACE_PAIR_CONFIRM,
+        json!({"pair_id": b["pair_id"], "accept": true, "accept_phone": true}),
+    )
+    .await;
+    assert_eq!(c["ok"], true, "{c}");
+    assert_eq!(
+        w.ctx.workspace.devices()[0].touch_key.as_deref(),
+        Some("not_hardware")
+    );
 }
 
 /// An iPhone pairing whose App Attest was made for another pairing still
