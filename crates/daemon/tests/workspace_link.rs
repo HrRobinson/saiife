@@ -3894,6 +3894,93 @@ async fn pair_with_attested_app_key_records_hardware() {
     assert_eq!(d["devices"][0]["touch_key"], "hardware_uv", "{d}");
 }
 
+/// An iPhone's touch key with an App Attest of the saiife app (under the
+/// test root and test App ID a `test-attest` build trusts) is stored as a
+/// Secure Enclave key; the device and the record say "hardware_uv".
+#[tokio::test]
+async fn pair_with_apple_attested_app_key_records_secure_enclave() {
+    use saiife_wire::apple_attest::{apple_client_data_hash, testing as aa};
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    approvals_on(&w);
+    let (b, args, _d) = app_pair_args(&w, |pid, d| {
+        let (mut k, tp, _) = app_key_for(pid, d);
+        k.attestation.clear();
+        let h = apple_client_data_hash(pid, &d.public_raw(), &tp);
+        let o = aa::object(&aa::ObjOpts::good(&h));
+        k.apple_attest = Some(pair::AppleAttest {
+            key_id: b64::enc(&o.key_id),
+            object: b64::enc(&o.object),
+        });
+        json!({"app_key": k})
+    })
+    .await;
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+    assert_eq!(f["ok"], true, "{f}");
+    let c = control(
+        &w,
+        OP_WORKSPACE_PAIR_CONFIRM,
+        json!({"pair_id": b["pair_id"], "accept": true, "accept_phone": true}),
+    )
+    .await;
+    assert_eq!(c["ok"], true, "{c}");
+    let creds = w.ctx.touch.credentials_of(me());
+    let a = creds[0].app_attest.expect("attested");
+    assert_eq!(a.security, saiife_touch::KeySecurity::SecureEnclave);
+    assert!(a.user_auth);
+    assert_eq!(
+        w.ctx.workspace.devices()[0].touch_key.as_deref(),
+        Some("hardware_uv")
+    );
+    let recs = records(&w);
+    let r = recs
+        .iter()
+        .find(|r| field(r, "action") == "pair_request")
+        .unwrap();
+    assert_eq!(field(r, "app_key_security"), "secure_enclave", "{r}");
+    assert_eq!(field(r, "app_key_user_auth"), &json!(true), "{r}");
+}
+
+/// An iPhone pairing whose App Attest was made for another pairing still
+/// pairs, labelled "not_hardware".
+#[tokio::test]
+async fn apple_attest_for_another_pairing_is_not_hardware() {
+    use saiife_wire::apple_attest::{apple_client_data_hash, testing as aa};
+    let w = world().await;
+    let mut link = Link::open(&w).await;
+    approvals_on(&w);
+    let (b, args, _d) = app_pair_args(&w, |pid, d| {
+        let (mut k, tp, _) = app_key_for(pid, d);
+        k.attestation.clear();
+        let h = apple_client_data_hash("another-pairing", &d.public_raw(), &tp);
+        let o = aa::object(&aa::ObjOpts::good(&h));
+        k.apple_attest = Some(pair::AppleAttest {
+            key_id: b64::enc(&o.key_id),
+            object: b64::enc(&o.object),
+        });
+        json!({"app_key": k})
+    })
+    .await;
+    let f = link.call(OP_WORKSPACE_PAIR_FINISH, args).await;
+    assert_eq!(f["ok"], true, "{f}");
+    let c = control(
+        &w,
+        OP_WORKSPACE_PAIR_CONFIRM,
+        json!({"pair_id": b["pair_id"], "accept": true, "accept_phone": true}),
+    )
+    .await;
+    assert_eq!(c["ok"], true, "{c}");
+    let creds = w.ctx.touch.credentials_of(me());
+    assert_eq!(
+        creds[0].app_attest,
+        Some(saiife_touch::AppKeyAttestation::NONE)
+    );
+    assert_eq!(
+        w.ctx.workspace.devices()[0].touch_key.as_deref(),
+        Some("not_hardware")
+    );
+}
+
 /// M3: an app key without a chain that verifies (an emulator, a software
 /// keystore) still pairs, labelled "not_hardware", and its touches cannot
 /// approve a class that needs UV, whatever its authData says.

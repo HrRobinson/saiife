@@ -18,3 +18,4 @@ broker_masker    a
 guard_eval       b
 shield_sql       a
 org_statement    b
+wire_apple_attest b

@@ -58,6 +58,7 @@ pub(crate) async fn app_key_credential(
         k,
         &touch_pub,
         &saiife_wire::attest::Trust::machine(now),
+        &saiife_wire::apple_attest::AppleTrust::machine(now),
     );
     cred.app_attest = Some(att);
     Ok((cred, why))

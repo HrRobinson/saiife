@@ -40,6 +40,7 @@ pub fn app_key_with(pair_id: &str, d: &TestDevice, kp: &EcdsaKeyPair) -> (pair::
         // A TEE key that needs the biometric per use, under the test root
         // the `test-attest` build trusts (M3).
         attestation: attest::chain_b64(&touch_pub, &attest::Opts::good(&ch)),
+        apple_attest: None,
     };
     (key, touch_pub)
 }

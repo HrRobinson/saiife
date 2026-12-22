@@ -17,7 +17,7 @@ permissions:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
-    # ~9 targets x 20 min plus the build.
+    # ~10 targets x 20 min plus the build.
     timeout-minutes: 240
     env:
       # Beats rust-toolchain.toml (stable).
@@ -56,7 +56,7 @@ jobs:
           fi
           case "$group" in
             a|b) secs=1200 ;;
-            # 18 targets: 10 min each keeps it inside the job timeout.
+            # 19 targets: 10 min each keeps it inside the job timeout.
             all) secs=600 ;;
             *) echo "bad group: $group" >&2; exit 1 ;;
           esac
