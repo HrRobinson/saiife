@@ -145,7 +145,21 @@ fn fast_approval_allows() {
     let s = Session::new(&p);
     for n in 0..20 {
         let o = answered(&w, "approve", || s.bash(&w, &p, CMD, &format!("t{n}")));
-        assert!(o.ran, "round {n}: {}", o.text());
+        // On failure, what each run did: a base record without `call`
+        // missed the blocking entry on disk; the broker's records say
+        // whether the blocking run announced itself.
+        assert!(
+            o.ran,
+            "round {n}: {}\nhook records: {:#?}\nbroker records: {:#?}",
+            o.text(),
+            hook_records(&w).iter().rev().take(2).collect::<Vec<_>>(),
+            w.b.records()
+                .iter()
+                .filter(|r| r["kind"] == "approval")
+                .rev()
+                .take(6)
+                .collect::<Vec<_>>()
+        );
     }
 }
 
