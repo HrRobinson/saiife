@@ -1221,6 +1221,11 @@ async fn refresh_prewarms() {
             .all(|s| s.state == "running")
     })
     .await;
+    // The box shows "running" before its start record is written.
+    wait_until("B's start record", Duration::from_secs(5), || {
+        w.actions("start").len() >= 2
+    })
+    .await;
     let starts = w.actions("start");
     assert_eq!(starts.len(), 2, "{starts:?}");
     assert_eq!(

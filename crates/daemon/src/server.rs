@@ -734,10 +734,26 @@ mod tests {
         // The paused clock may run ahead while the socket is idle, so the
         // overrun's exact time is the hook table's test; here: closed, and
         // recorded, no earlier than the overrun.
-        // Then EOF from the daemon's side.
+        // Then EOF from the daemon's side. The bound is in real time: a
+        // paused-clock timeout could be advanced past before the runtime
+        // polls the socket's EOF, which failed on loaded runners. Virtual
+        // time still runs on in 1 s steps, through the overrun.
         let mut got = Vec::new();
-        let read = timeout(Duration::from_secs(60), ours.read_to_end(&mut got)).await;
-        assert!(read.is_ok(), "the hook connection was not closed");
+        let real = std::time::Instant::now();
+        let closed = loop {
+            tokio::select! {
+                biased;
+                r = ours.read_buf(&mut got) => match r {
+                    Ok(0) | Err(_) => break true,
+                    Ok(_) => {}
+                },
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            if real.elapsed() > Duration::from_secs(60) {
+                break false;
+            }
+        };
+        assert!(closed, "the hook connection was not closed");
         assert!(got.is_empty(), "{got:?}");
         assert!(start.elapsed() >= crate::hooks::HOOK_OVERRUN);
         let _ = task.await;

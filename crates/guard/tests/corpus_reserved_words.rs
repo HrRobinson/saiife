@@ -507,8 +507,16 @@ fn nested_empties_do_not_exhaust_the_budget() {
     let f = Fixture::new();
     // About 12 ms in a debug build. An optimized build gets the budget the
     // hook runs with; the exact work is pinned by a count in `engine.rs`.
+    // A debug build scales its budget like the hook tests' deadlines
+    // (`SAIIFE_TEST_DEADLINE_SCALE`, 1 to 100; 10, as they use, when unset):
+    // a loaded runner must not fail it, and a quadratic scan still does.
     let budget = if cfg!(debug_assertions) {
-        std::time::Duration::from_millis(200)
+        let scale = std::env::var("SAIIFE_TEST_DEADLINE_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|n| (1..=100).contains(n))
+            .unwrap_or(10);
+        std::time::Duration::from_millis(200) * scale
     } else {
         saiifeguard::engine::DEFAULT_BUDGET
     };
