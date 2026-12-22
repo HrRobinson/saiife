@@ -1291,7 +1291,8 @@ fn plan_wait(
     // Scaled in a debug build only, like the look and the twin's grace: a
     // base run that misses it does not wait, and blocks a call its twin has
     // had approved. The watchdog is armed already.
-    if !within(crate::deadline_scale::scaled(VERIFY_LIMIT), move || verify(n)) {
+    let limit = crate::deadline_scale::scaled(VERIFY_LIMIT);
+    if !within(limit, move || verify(n)) {
         late.disarm();
         return None;
     }
