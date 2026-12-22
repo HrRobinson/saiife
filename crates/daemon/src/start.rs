@@ -2345,16 +2345,16 @@ async fn start_tcp(
     task
 }
 
-/// Every `[guard] ask` entry names a rule of an active pack; otherwise the
-/// policy is invalid (named by its file).
+/// Every `[guard] packs` id names a pack, and every `[guard] ask` entry a
+/// rule of an active pack; otherwise the policy is invalid (named by its
+/// file).
 fn check_ask(
     l: &saiife_policy::LoadedPolicy,
     catalog: &[saiife_policy::PackInfo],
 ) -> Result<(), String> {
-    saiife_policy::check_guard_ask(&l.config, catalog).map_err(|e| {
-        let file = l.files.first().map(|f| f.0.as_str()).unwrap_or("config");
-        format!("{file}: {e}")
-    })
+    let file = l.files.first().map(|f| f.0.as_str()).unwrap_or("config");
+    saiife_policy::check_guard_packs(&l.config, catalog).map_err(|e| format!("{file}: {e}"))?;
+    saiife_policy::check_guard_ask(&l.config, catalog).map_err(|e| format!("{file}: {e}"))
 }
 
 /// Whether the account bundle `b` at `seq` would load and compile (the

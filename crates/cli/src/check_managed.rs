@@ -1105,6 +1105,15 @@ mod imp {
         for w in &warnings {
             warn(w);
         }
+        // A pack the policy names that does not exist: the policy would be
+        // in force with fewer packs than it says (the daemon refuses such a
+        // policy; a scope environment's packs are first met here).
+        if !warnings.is_empty() {
+            return Err(
+                "[guard] packs names a pack that saiife does not know; `saiife policy check` says which"
+                    .to_string(),
+            );
+        }
         let hash = policy_hash(&effective_policy(
             cfg,
             &packs,
@@ -1966,6 +1975,23 @@ mod imp {
                  [environments.e]\nguard.packs = [\"db.postgres\"]\n"
             ))
             .unwrap()
+        }
+
+        /// A pack id no pack has (a typo in the system config or a scope
+        /// environment) leaves the call unjudged: it would be judged with
+        /// fewer packs than the policy says. The reason names no id.
+        #[test]
+        fn an_unknown_pack_is_not_judged() {
+            let cfg: SystemConfig =
+                toml::from_str("version = 2\n[guard]\npacks = [\"db.postgress\"]\n").unwrap();
+            let why = policy_with(&cfg, None, &OwnEnv).unwrap_err();
+            assert!(
+                why.contains("[guard] packs") && !why.contains("postgress"),
+                "{why}"
+            );
+            let cfg: SystemConfig =
+                toml::from_str("version = 2\n[guard]\npacks = [\"db.postgres\"]\n").unwrap();
+            assert!(policy_with(&cfg, None, &OwnEnv).is_ok());
         }
 
         /// A directory that fails every group lookup and knows no one.

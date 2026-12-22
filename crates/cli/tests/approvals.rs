@@ -2122,6 +2122,29 @@ fn unknown_guard_ask_rule_is_config_error() {
     assert_eq!(d.status()["policy_ok"], true, "{}", d.stderr_text());
 }
 
+/// `[guard] packs` naming a pack that does not exist (a typo) makes the
+/// policy invalid: it would guard less than it says.
+#[test]
+fn unknown_guard_pack_is_config_error() {
+    use common::daemon::{Opts, TestDaemon};
+    let d = TestDaemon::start(Opts {
+        extra: "[guard]\npacks = [\"db.postgress\"]\n".into(),
+        ..Default::default()
+    });
+    assert_eq!(d.status()["policy_ok"], false, "{}", d.stderr_text());
+    let log = d.stderr_text();
+    assert!(
+        log.contains("[guard] packs names a pack that saiife does not know")
+            && !log.contains("postgress"),
+        "{log}"
+    );
+    let d = TestDaemon::start(Opts {
+        extra: "[guard]\npacks = [\"db.postgres\"]\n".into(),
+        ..Default::default()
+    });
+    assert_eq!(d.status()["policy_ok"], true, "{}", d.stderr_text());
+}
+
 /// Hook latency with `[guard] ask` set (run with `--release --ignored`):
 /// an allowed call, a deny not under ask (no extra round trip) and an ask
 /// (two extra round trips). Prints the median and p95 in ms.

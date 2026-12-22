@@ -580,6 +580,28 @@ pub fn split_ask(entry: &str) -> Option<(&str, &str)> {
     (!pack.is_empty() && !rule.is_empty() && !rule.contains('/')).then_some((pack, rule))
 }
 
+/// Every `[guard] packs` id names a pack: a built-in of `catalog` or a user
+/// or account pack of `cfg`. A typo would guard less than the file says, so
+/// `Err` (naming the id for a person only): the policy is invalid.
+pub fn check_guard_packs(cfg: &SystemConfig, catalog: &[PackInfo]) -> Result<(), FileError> {
+    let unknown: Vec<&str> = cfg
+        .guard
+        .packs
+        .iter()
+        .filter(|id| {
+            !catalog.iter().any(|p| &p.id == *id) && !cfg.user_packs.iter().any(|u| &u.id == *id)
+        })
+        .map(String::as_str)
+        .collect();
+    match unknown.first() {
+        None => Ok(()),
+        Some(id) => Err(FileError::new(
+            "[guard] packs names a pack that saiife does not know (`saiife packs` lists them)",
+            format!("[guard] packs: unknown pack {id:?} (`saiife packs` lists them)"),
+        )),
+    }
+}
+
 /// Every `[guard] ask` entry names a `[[deny]]` rule id ([`PackInfo`]
 /// `rules`) of a pack active under `cfg` (a default-on pack, `core.lock`
 /// when locked, or one in `[guard] packs`; project packs never count).
@@ -1369,6 +1391,33 @@ fn check_config_dir(config_file: &Path, account_dir: &Path) -> Result<(), Policy
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// `[guard] packs` naming a pack that does not exist (a typo) makes the
+    /// policy invalid: it would guard less than it says. Its safe text names
+    /// no id; the person's does.
+    #[test]
+    fn an_unknown_guard_pack_is_an_error() {
+        let pack = |id: &str| PackInfo {
+            id: id.into(),
+            version: 1,
+            default_on: false,
+            rules: Vec::new(),
+            sha256: None,
+        };
+        let catalog = vec![pack("core.git"), pack("db.postgres")];
+        let c: SystemConfig =
+            toml::from_str("version = 2\n[guard]\npacks = [\"db.postgress\"]\n").unwrap();
+        let e = check_guard_packs(&c, &catalog).unwrap_err();
+        assert!(!e.to_string().contains("postgress"), "{e}");
+        assert!(
+            e.for_person().contains("db.postgress"),
+            "{}",
+            e.for_person()
+        );
+        let c: SystemConfig =
+            toml::from_str("version = 2\n[guard]\npacks = [\"db.postgres\"]\n").unwrap();
+        assert_eq!(check_guard_packs(&c, &catalog), Ok(()));
+    }
 
     fn problem(list: &[&str], macos: bool) -> Option<String> {
         let list: Vec<PathBuf> = list.iter().map(PathBuf::from).collect();

@@ -2632,13 +2632,19 @@ impl Engine {
         // and an operand names a target when the rule asks
         // for one.
         let over_budget = || self.over_budget(start);
-        let matches = |rule: &crate::pack::Rule| -> Hit {
-            if !line(rule).is_some_and(|l| {
-                #[cfg(test)]
-                crate::work::add(1 + l.len());
-                rule.is_match(l)
-            }) {
+        // `deny`: a rule whose pattern does not compile denies (fails safe)
+        // instead of never matching; an allow rule then allows nothing.
+        let matches = |rule: &crate::pack::Rule, deny: bool| -> Hit {
+            let Some(l) = line(rule) else {
                 return Hit::No;
+            };
+            #[cfg(test)]
+            crate::work::add(1 + l.len());
+            match rule.matches(l) {
+                Some(true) => {}
+                Some(false) => return Hit::No,
+                None if deny => return Hit::Yes,
+                None => return Hit::No,
             }
             if rule
                 .when_option
@@ -2678,7 +2684,7 @@ impl Engine {
             // `allow_path` does); later packs still judge the command.
             let mut allow_rule = None;
             for r in pack.allow_rules() {
-                match matches(r) {
+                match matches(r, false) {
                     Hit::Yes => {
                         allow_rule = Some(r);
                         break;
@@ -2697,15 +2703,19 @@ impl Engine {
             }
             // Deny rules — first match wins.
             for rule in pack.deny_rules() {
-                let hit = matches(rule);
+                let hit = matches(rule, true);
                 if hit == Hit::OutOfBudget {
                     return JudgeOutcome::TimedOut;
                 }
                 if hit == Hit::Yes {
+                    let reason = match rule.regex() {
+                        Some(_) => rule.reason.clone(),
+                        None => BROKEN_RULE.to_string(),
+                    };
                     return JudgeOutcome::Decided(Decision::Deny {
                         pack: pack.id.clone(),
                         pattern: rule.pattern.clone(),
-                        reason: rule.reason.clone(),
+                        reason,
                         via_inline: None,
                     });
                 }
@@ -2717,6 +2727,10 @@ impl Engine {
         JudgeOutcome::Clean
     }
 }
+
+/// Why a deny rule whose pattern does not compile denies.
+const BROKEN_RULE: &str =
+    "a rule of this pack does not compile, so the guard cannot read what it guards; it fails safe and blocks";
 
 /// Directories a command line's paths are judged against at most, in each of the
 /// two tiers of `ShellState::plain_cwds` (the plain one holds the starting one).
@@ -4434,6 +4448,37 @@ mod tests {
     /// latency fail-open; `budget_overrun_fails_open_visibly` and
     /// `evaluate_path_fails_open_over_budget` inject a zero budget instead.
     const TEST_BUDGET: Duration = Duration::from_secs(5);
+
+    /// A built-in rule is compiled when a command first reaches it. One that
+    /// does not compile must not leave its pack's command unguarded: a deny
+    /// rule then denies (as the guard does with what it cannot read), and an
+    /// allow rule carves nothing out.
+    #[test]
+    fn a_first_use_rule_that_does_not_compile_fails_safe() {
+        use crate::pack::{load_raw, parse_pack, Compile};
+        let toml = "[pack]\nid = \"t.broken\"\ntriggers = [\"zz\"]\n\
+                    [[allow]]\npattern = '(zz-x'\nreason = \"a\"\n\
+                    [[deny]]\npattern = '^zz-x'\nreason = \"x\"\n\
+                    [[deny]]\npattern = '(zz'\nreason = \"broken\"\n";
+        let mut w = Vec::new();
+        let pack = load_raw(
+            "t",
+            &parse_pack(toml).unwrap(),
+            PathStyle::Posix,
+            crate::profile::Profile::Host,
+            true,
+            Compile::OnFirstUse,
+            &mut w,
+        )
+        .unwrap();
+        let e = Engine::new(vec![pack]);
+        let d = e.evaluate("zz-x now");
+        assert!(d.is_deny(), "{d:?}");
+        let d = e.evaluate("zz-other");
+        assert!(d.is_deny(), "{d:?}");
+        assert!(format!("{d:?}").contains(BROKEN_RULE), "{d:?}");
+        assert!(!e.evaluate("ls -l").is_deny());
+    }
 
     fn test_engine() -> Engine {
         let toml = r#"
