@@ -1288,7 +1288,10 @@ fn plan_wait(
     if !late.arm(watchdog, hard_stop) {
         return None;
     }
-    if !within(VERIFY_LIMIT, move || verify(n)) {
+    // Scaled in a debug build only, like the look and the twin's grace: a
+    // base run that misses it does not wait, and blocks a call its twin has
+    // had approved. The watchdog is armed already.
+    if !within(crate::deadline_scale::scaled(VERIFY_LIMIT), move || verify(n)) {
         late.disarm();
         return None;
     }
