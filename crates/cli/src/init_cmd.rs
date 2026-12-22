@@ -274,6 +274,9 @@ pub fn run_with(
         .unwrap_or_default();
     let claude_blocking = previous.as_ref().and_then(|p| p.claude_blocking.clone());
     let mut claude_after_run = previous.as_ref().and_then(|p| p.claude_after_run.clone());
+    let mut claude_after_failure = previous
+        .as_ref()
+        .and_then(|p| p.claude_after_failure.clone());
     let mut hooks = previous.map(|p| p.hooks).unwrap_or_default();
 
     // Was the config still exactly what saiife wrote, before this run?
@@ -328,6 +331,7 @@ pub fn run_with(
                 let mut after_line = None;
                 if *agent == Agent::Claude {
                     claude_after_run = None;
+                    claude_after_failure = None;
                     // Into the personal settings file only, never the shared
                     // one (a teammate's older saiife would run it).
                     let home = saiife_win::profile::home_dir();
@@ -342,9 +346,12 @@ pub fn run_with(
                             ));
                         }
                         Ok(dir) => {
-                            match claude::install_after_run(&root, &dir, knows_failure_event()) {
+                            let failure = knows_failure_event();
+                            match claude::install_after_run(&root, &dir, failure) {
                                 Ok(after) => {
                                     claude_after_run = Some(claude::after_run_expected());
+                                    claude_after_failure =
+                                        failure.then(claude::after_failure_expected);
                                     if dir == root
                                         || std::fs::canonicalize(&root).is_ok_and(|r| r == dir)
                                     {
@@ -459,6 +466,7 @@ pub fn run_with(
         created,
         claude_blocking,
         claude_after_run,
+        claude_after_failure,
     };
     if let Err(e) = record.save(&record_path) {
         failed = true;

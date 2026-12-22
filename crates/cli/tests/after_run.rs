@@ -765,6 +765,62 @@ fn the_check_after_a_failed_call_needs_a_claude_code_that_knows_it() {
 
 /// Once `init` wrote the entry, a removed or changed one fails `status`, as
 /// the guard hook does; so does one found only in the shared file.
+/// Once `init` wrote the check after a failed call (the record has its
+/// fingerprint), a removed, changed or unreadable entry fails `status`, with
+/// "run `saiife init` again". A record from before it, with a Claude Code
+/// that knows the event: a note.
+#[cfg(unix)]
+#[test]
+fn a_removed_or_changed_failure_entry_fails_status() {
+    let env = Env::new(&["claude"]);
+    common::fake_exe(env.bin.path(), "claude", "echo '2.0.56 (Claude Code)'");
+    assert_eq!(code(&env.saiife(&["init"])), 0);
+    assert_eq!(status(&env).0, 0);
+    let good = local(&env);
+    let mut gone = good.clone();
+    gone["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PostToolUseFailure");
+    let mut other = good.clone();
+    other["hooks"]["PostToolUseFailure"][0]["matcher"] = "Read".into();
+    for (text, word) in [
+        (gone.to_string(), "was removed from"),
+        (other.to_string(), "was changed in"),
+        ("{not json".to_string(), "cannot be read in"),
+    ] {
+        env.write(LOCAL, &text);
+        let (c, out) = status(&env);
+        assert_eq!(c, 1, "{word}: {out}");
+        assert!(
+            out.contains(&format!(
+                "The saiife hook that checks what Claude Code ran in a call that failed {word} .claude/settings.local.json."
+            )) && out.contains("run `saiife init` again in"),
+            "{word}: {out}"
+        );
+        if word == "cannot be read in" {
+            // init does not overwrite a file it cannot read.
+            env.write(LOCAL, &good.to_string());
+        }
+        assert_eq!(code(&env.saiife(&["init"])), 0, "{word}");
+        assert_eq!(status(&env).0, 0, "{word}: {}", status(&env).1);
+    }
+    // A record from before the entry: a note, not a failure.
+    for e in std::fs::read_dir(env.data.path().join("projects")).unwrap() {
+        let p = e.unwrap().path();
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("claude_after_failure");
+        std::fs::write(&p, v.to_string()).unwrap();
+    }
+    env.write(LOCAL, &gone.to_string());
+    let (c, out) = status(&env);
+    assert_eq!(c, 0, "{out}");
+    assert!(
+        out.contains("saiife can also check a Claude Code call that failed. To switch it on, run `saiife init` in"),
+        "{out}"
+    );
+}
+
 #[test]
 fn a_removed_or_changed_entry_fails_status() {
     let env = Env::new(&["claude"]);

@@ -417,14 +417,11 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
 /// check; an unknown version says nothing.
 fn failure_entry_too_new(root: &Path, problems: &mut Vec<Problem>) {
     use saiife_agents::claude::{after_failure_entries, FAILURE_MIN_VERSION};
-    use saiife_agents::claude_blocking::{parse_version_output, LOCAL_REL};
+    use saiife_agents::claude_blocking::LOCAL_REL;
     if !after_failure_entries(root).is_ok_and(|f| !f.is_empty()) {
         return;
     }
-    let Some(v) = saiife_agents::detect::which("claude")
-        .and_then(|p| version_line(&p))
-        .and_then(|l| parse_version_output(&l))
-    else {
+    let Some(v) = claude_version() else {
         return;
     };
     if v < FAILURE_MIN_VERSION {
@@ -435,6 +432,50 @@ fn failure_entry_too_new(root: &Path, problems: &mut Vec<Problem>) {
             fix: format!("run `saiife init` again in {}", shown(root)),
         });
     }
+}
+
+/// The version of the Claude Code on `PATH`, when it says one.
+fn claude_version() -> Option<saiife_agents::claude_blocking::Version> {
+    saiife_agents::detect::which("claude")
+        .and_then(|p| version_line(&p))
+        .and_then(|l| saiife_agents::claude_blocking::parse_version_output(&l))
+}
+
+/// The check after a failed call, in the personal settings file. Once `init`
+/// wrote it (the record has its fingerprint), missing, changed or unreadable
+/// is a failed check, as for the check after the run. A record from before
+/// this entry, with a Claude Code that knows the event: a note.
+fn check_after_failure(
+    root: &Path,
+    record: &Integrity,
+    problems: &mut Vec<Problem>,
+    notes: &mut Vec<String>,
+) {
+    use saiife_agents::claude::{after_failure_entries, FAILURE_MIN_VERSION};
+    use saiife_agents::claude_blocking::LOCAL_REL;
+    let Some(want) = &record.claude_after_failure else {
+        if record.claude_after_run.is_some()
+            && claude_version().is_some_and(|v| v >= FAILURE_MIN_VERSION)
+        {
+            notes.push(format!(
+                "saiife can also check a Claude Code call that failed. To switch it on, run `saiife init` in {}",
+                shown(root)
+            ));
+        }
+        return;
+    };
+    let word = match after_failure_entries(root) {
+        Ok(f) if f.contains(want) => return,
+        Ok(f) if f.is_empty() => "was removed from",
+        Ok(_) => "was changed in",
+        Err(_) => "cannot be read in",
+    };
+    problems.push(Problem {
+        what: format!(
+            "The saiife hook that checks what Claude Code ran in a call that failed {word} {LOCAL_REL}."
+        ),
+        fix: format!("run `saiife init` again in {}", shown(root)),
+    });
 }
 
 /// Claude Code's second entry, the check after the run, in the personal
@@ -452,6 +493,7 @@ fn check_after_run(
     };
     use saiife_agents::claude_blocking::LOCAL_REL;
     failure_entry_too_new(root, problems);
+    check_after_failure(root, record, problems, notes);
     let found = after_run_entries(root);
     if found
         .as_ref()

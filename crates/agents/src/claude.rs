@@ -509,6 +509,11 @@ pub fn after_run_expected() -> String {
     AFTER_RUN.expected()
 }
 
+/// The fingerprint `init` records for the check after a failed call.
+pub fn after_failure_expected() -> String {
+    AFTER_FAILURE.expected()
+}
+
 /// Takes the check after the run out of `dir`'s personal settings file.
 pub fn remove_after_run(dir: &Path, delete_if_empty: bool) -> Result<Change, AgentError> {
     let failed = match AFTER_FAILURE.remove(dir, delete_if_empty) {
