@@ -36,6 +36,9 @@ pub enum KeySecurity {
     /// A StrongBox (secure element) key.
     #[serde(rename = "strongbox")]
     StrongBox,
+    /// An iPhone Secure Enclave key, vouched for by an Apple App Attest of
+    /// the saiife app at pairing.
+    SecureEnclave,
 }
 
 /// What the machine verified about an app key at pairing (M3): its
@@ -57,7 +60,7 @@ impl AppKeyAttestation {
         user_auth: false,
     };
 
-    /// A hardware key (TEE or StrongBox) that needs user authentication for
+    /// A hardware key (TEE, StrongBox or Secure Enclave) that needs user authentication for
     /// every signature: its authData UV bit is the keystore's, not the app's.
     pub fn uv_bound(&self) -> bool {
         self.security != KeySecurity::Software && self.user_auth
@@ -159,6 +162,8 @@ pub(crate) mod tests {
             (KeySecurity::StrongBox, true, "hardware_uv", true),
             (KeySecurity::Tee, false, "hardware_no_uv", false),
             (KeySecurity::StrongBox, false, "hardware_no_uv", false),
+            (KeySecurity::SecureEnclave, true, "hardware_uv", true),
+            (KeySecurity::SecureEnclave, false, "hardware_no_uv", false),
             (KeySecurity::Software, true, "not_hardware", false),
             (KeySecurity::Software, false, "not_hardware", false),
         ] {
@@ -166,6 +171,10 @@ pub(crate) mod tests {
             assert_eq!(a(sec, ua).uv_bound(), uv, "{sec:?} {ua}");
         }
         assert_eq!(AppKeyAttestation::NONE.label(), "not_hardware");
+        assert_eq!(
+            serde_json::to_value(KeySecurity::SecureEnclave).unwrap(),
+            "secure_enclave"
+        );
     }
 
     #[test]

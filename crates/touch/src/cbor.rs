@@ -1,4 +1,5 @@
 //! A bounded, strict CBOR reader (RFC 8949 subset: definite lengths, no tags, no floats).
+//! Public for saiife-wire's App Attest reader only.
 
 use crate::TouchError;
 
@@ -7,7 +8,7 @@ const MAX_ITEMS: u64 = 64;
 
 /// One decoded CBOR item, borrowing from the input.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Item<'a> {
+pub enum Item<'a> {
     Uint(u64),
     Nint(i128),
     Bytes(&'a [u8]),
@@ -19,7 +20,7 @@ pub(crate) enum Item<'a> {
 }
 
 /// Reads one item and returns it with the rest of the input.
-pub(crate) fn read(input: &[u8]) -> Result<(Item<'_>, &[u8]), TouchError> {
+pub fn read(input: &[u8]) -> Result<(Item<'_>, &[u8]), TouchError> {
     read_at(input, 0)
 }
 
