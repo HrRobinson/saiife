@@ -411,15 +411,20 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
     }
 }
 
-/// Claude Code's second entry, the check after the run. One that `init` never
-/// wrote (an older saiife's project) is a note, not a failed check.
+/// Claude Code's second entry, the check after the run, in the personal
+/// settings file. Once `init` wrote it (the record says so), missing or
+/// changed is a failed check, as for the guard hook. Never written here (an
+/// older saiife's project, a teammate who has not run `init`): a note.
 fn check_after_run(
     root: &Path,
     record: &Integrity,
     problems: &mut Vec<Problem>,
     notes: &mut Vec<String>,
 ) {
-    use saiife_agents::claude::{after_run_entries, after_run_expected, SETTINGS_REL};
+    use saiife_agents::claude::{
+        after_run_entries, after_run_expected, shared_after_run_entries, SETTINGS_REL,
+    };
+    use saiife_agents::claude_blocking::LOCAL_REL;
     let found = after_run_entries(root);
     if found
         .as_ref()
@@ -431,17 +436,19 @@ fn check_after_run(
         );
         return;
     }
-    let same = |f: &Vec<String>| {
-        record
-            .claude_after_run
-            .as_ref()
-            .is_some_and(|r| f.contains(r))
-    };
-    if record.claude_after_run.is_none() || found.as_ref().is_ok_and(same) {
-        notes.push(format!(
-            "saiife can now also check after each run that Claude Code ran the command saiife checked. To switch it on, run `saiife init` in {}",
-            shown(root)
-        ));
+    if record.claude_after_run.is_none() {
+        let note = if shared_after_run_entries(root).is_ok_and(|f| !f.is_empty()) {
+            format!(
+                "The check after each run is in {SETTINGS_REL}, where a teammate's older saiife runs it too. To move it to {LOCAL_REL}, run `saiife init` in {}",
+                shown(root)
+            )
+        } else {
+            format!(
+                "saiife can also check after each run that Claude Code ran the command saiife checked. To switch it on, run `saiife init` in {}",
+                shown(root)
+            )
+        };
+        notes.push(note);
         return;
     }
     let word = match found {
@@ -449,7 +456,7 @@ fn check_after_run(
         _ => "was changed in",
     };
     problems.push(Problem {
-        what: format!("The saiife hook that checks what Claude Code ran {word} {SETTINGS_REL}."),
+        what: format!("The saiife hook that checks what Claude Code ran {word} {LOCAL_REL}."),
         fix: restore(root),
     });
 }

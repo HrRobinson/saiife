@@ -483,7 +483,10 @@ fn the_agent_may_not_touch_the_notes_or_the_hook() {
     let dir = judged_dir(&env).display().to_string();
     // Quoted: unquoted, the shell takes the `\` of a Windows path away (the
     // command then names another file). And spelled with `/` too.
-    let mut cmds = vec!["sed -i s/PostToolUse/x/ .claude/settings.json".to_string()];
+    let mut cmds = vec![
+        "sed -i s/PostToolUse/x/ .claude/settings.json".to_string(),
+        "sed -i s/PostToolUse/x/ .claude/settings.local.json".to_string(),
+    ];
     for (note, dir) in [
         (note.clone(), dir.clone()),
         (note.replace('\\', "/"), dir.replace('\\', "/")),
@@ -501,9 +504,25 @@ fn the_agent_may_not_touch_the_notes_or_the_hook() {
 // --- init and status -------------------------------------------------------
 
 const SETTINGS: &str = ".claude/settings.json";
+const LOCAL: &str = ".claude/settings.local.json";
 
 fn settings(env: &Env) -> Value {
     serde_json::from_str(&env.read(SETTINGS)).unwrap()
+}
+
+fn local(env: &Env) -> Value {
+    serde_json::from_str(&env.read(LOCAL)).unwrap()
+}
+
+fn after_group() -> Value {
+    json!({
+        "matcher": saiife_agents::claude::MATCHER,
+        "hooks": [{
+            "type": "command",
+            "command": "saiife check --agent claude --after-run",
+            "timeout": 10
+        }]
+    })
 }
 
 fn status(env: &Env) -> (i32, String) {
@@ -514,9 +533,12 @@ fn status(env: &Env) -> (i32, String) {
 /// The project as an older saiife left it: no entry, none recorded.
 fn older_install(env: &Env) {
     assert_eq!(code(&env.saiife(&["init"])), 0);
-    let mut v = settings(env);
-    v["hooks"].as_object_mut().unwrap().remove("PostToolUse");
-    env.write(SETTINGS, &serde_json::to_string_pretty(&v).unwrap());
+    std::fs::remove_file(env.root().join(LOCAL)).unwrap();
+    forget_after_run(env);
+}
+
+/// The integrity record as if `init` never wrote the check after the run.
+fn forget_after_run(env: &Env) {
     for e in std::fs::read_dir(env.data.path().join("projects")).unwrap() {
         let p = e.unwrap().path();
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
@@ -533,20 +555,13 @@ fn init_adds_the_entry_and_off_removes_it() {
     let user = format!("{}\n", serde_json::to_string_pretty(&user).unwrap());
     env.write(SETTINGS, &user);
     assert_eq!(code(&env.saiife(&["init"])), 0);
+    // The shared file keeps the person's own hook and gets the guard only;
+    // the check after the run is in the personal file.
     let v = settings(&env);
     assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
-    assert_eq!(v["hooks"]["PostToolUse"][0], mine);
-    assert_eq!(
-        v["hooks"]["PostToolUse"][1],
-        json!({
-            "matcher": saiife_agents::claude::MATCHER,
-            "hooks": [{
-                "type": "command",
-                "command": "saiife check --agent claude --after-run",
-                "timeout": 10
-            }]
-        })
-    );
+    assert_eq!(v["hooks"]["PostToolUse"], json!([mine]));
+    assert_eq!(local(&env)["hooks"]["PostToolUse"], json!([after_group()]));
+    assert!(local(&env)["hooks"].get("PreToolUse").is_none());
     let (c, text) = status(&env);
     assert_eq!(c, 0, "{text}");
     assert!(
@@ -555,6 +570,99 @@ fn init_adds_the_entry_and_off_removes_it() {
     );
     assert_eq!(code(&env.saiife(&["init", "--off"])), 0);
     assert_eq!(env.read(SETTINGS), user);
+    assert!(!env.root().join(LOCAL).exists(), "saiife created it");
+}
+
+/// An entry a 0.2 preview wrote into the shared file moves to the personal
+/// one; other hooks in both files stay; a second `init` changes nothing.
+#[test]
+fn init_moves_a_shared_entry_to_the_personal_file() {
+    let env = Env::new(&["claude"]);
+    assert_eq!(code(&env.saiife(&["init"])), 0);
+    let mine = json!({"matcher": "Write", "hooks": [{"type": "command", "command": "./fmt.sh"}]});
+    let theirs = json!({"matcher": "Read", "hooks": [{"type": "command", "command": "./log.sh"}]});
+    let mut shared = settings(&env);
+    shared["hooks"]["PostToolUse"] = json!([mine, after_group()]);
+    env.write(SETTINGS, &serde_json::to_string_pretty(&shared).unwrap());
+    let own = json!({"model": "opus", "hooks": {"PreToolUse": [theirs]}});
+    env.write(LOCAL, &serde_json::to_string_pretty(&own).unwrap());
+    // As a 0.2 preview left it: its record has no personal entry.
+    forget_after_run(&env);
+    let (c, text) = status(&env);
+    assert_eq!(c, 0, "a note, not a failure: {text}");
+    assert!(
+        text.contains("where a teammate's older saiife runs it too"),
+        "{text}"
+    );
+    assert_eq!(code(&env.saiife(&["init"])), 0);
+    let moved = |env: &Env| {
+        let v = settings(env);
+        assert_eq!(v["hooks"]["PostToolUse"], json!([mine]));
+        assert_eq!(v["hooks"]["PreToolUse"], shared["hooks"]["PreToolUse"]);
+        let l = local(env);
+        assert_eq!(l["model"], "opus");
+        assert_eq!(l["hooks"]["PreToolUse"], json!([theirs]));
+        assert_eq!(l["hooks"]["PostToolUse"], json!([after_group()]));
+    };
+    moved(&env);
+    let (s1, l1) = (env.read(SETTINGS), env.read(LOCAL));
+    let out = env.saiife(&["init"]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(
+        (env.read(SETTINGS), env.read(LOCAL)),
+        (s1, l1),
+        "{}",
+        stdout(&out)
+    );
+    moved(&env);
+    assert_eq!(status(&env).0, 0);
+}
+
+/// A teammate who clones the project gets the shared file only. Every saiife
+/// command in it is one saiife 0.1.0 already parses, so a teammate's older
+/// saiife writes no bad-arguments records; nothing runs after a call.
+#[cfg(unix)]
+#[test]
+fn a_teammate_with_an_older_saiife_runs_nothing_it_does_not_know() {
+    let env = Env::new(&["claude"]);
+    assert_eq!(code(&env.saiife(&["init"])), 0);
+    let shared = settings(&env);
+    assert!(shared["hooks"].get("PostToolUse").is_none(), "{shared}");
+    // The older saiife: it logs its arguments.
+    let old = common::tmp::short_tempdir();
+    let log = old.path().join("args");
+    common::fake_exe(
+        old.path(),
+        "saiife",
+        &format!("cat >/dev/null; echo \"$*\" >> '{}'", log.display()),
+    );
+    let mut ran = 0;
+    for (event, groups) in shared["hooks"].as_object().unwrap() {
+        for g in groups.as_array().unwrap() {
+            for h in g["hooks"].as_array().unwrap() {
+                let cmd = h["command"].as_str().unwrap();
+                let p = payload(&env, event, "t1", "Bash", bash("ls")).to_string();
+                let mut child = std::process::Command::new("sh")
+                    .args(["-c", cmd])
+                    .current_dir(env.root())
+                    .env("PATH", format!("{}:/usr/bin:/bin", old.path().display()))
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let _ = child.stdin.take().unwrap().write_all(p.as_bytes());
+                assert!(child.wait().unwrap().success(), "{cmd}");
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran >= 1);
+    let args = std::fs::read_to_string(&log).unwrap();
+    for line in args.lines() {
+        assert_eq!(
+            line, "check --hook-exit --agent claude",
+            "0.1.0 knows no more"
+        );
+    }
 }
 
 #[test]
@@ -565,42 +673,59 @@ fn an_older_install_gets_a_note_and_init_adds_it() {
     assert_eq!(c, 0, "no false alarm: {text}");
     assert!(
         text.contains(
-            "Note: saiife can now also check after each run that Claude Code ran the command \
+            "Note: saiife can also check after each run that Claude Code ran the command \
              saiife checked. To switch it on, run `saiife init` in "
         ),
         "{text}"
     );
     let out = env.saiife(&["init"]);
     assert_eq!(code(&out), 0);
-    assert!(stdout(&out).contains("(hook added)"), "{}", stdout(&out));
-    assert!(settings(&env)["hooks"]["PostToolUse"].is_array());
+    assert!(
+        stdout(&out).contains("(check after each run: created)"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(local(&env)["hooks"]["PostToolUse"].is_array());
     let (c, text) = status(&env);
     assert_eq!(c, 0, "{text}");
-    assert!(!text.contains("can now also check"), "{text}");
+    assert!(!text.contains("can also check"), "{text}");
 }
 
+/// Once `init` wrote the entry, a removed or changed one fails `status`, as
+/// the guard hook does; so does one found only in the shared file.
 #[test]
 fn a_removed_or_changed_entry_fails_status() {
     let env = Env::new(&["claude"]);
     assert_eq!(code(&env.saiife(&["init"])), 0);
-    let good = settings(&env);
+    let good = local(&env);
     let mut gone = good.clone();
     gone["hooks"].as_object_mut().unwrap().remove("PostToolUse");
     let mut other = good.clone();
     other["hooks"]["PostToolUse"][0]["matcher"] = "Read".into();
     for (v, word) in [(gone, "was removed from"), (other, "was changed in")] {
-        env.write(SETTINGS, &v.to_string());
+        env.write(LOCAL, &v.to_string());
         let (c, text) = status(&env);
         assert_eq!(c, 1, "{text}");
         assert!(
             text.contains(&format!(
-                "The saiife hook that checks what Claude Code ran {word} .claude/settings.json."
+                "The saiife hook that checks what Claude Code ran {word} .claude/settings.local.json."
             )),
             "{text}"
         );
         assert_eq!(code(&env.saiife(&["init"])), 0);
         assert_eq!(status(&env).0, 0);
     }
+    // Only in the shared file, while the record expects the personal one.
+    std::fs::remove_file(env.root().join(LOCAL)).unwrap();
+    let mut shared = settings(&env);
+    shared["hooks"]["PostToolUse"] = json!([after_group()]);
+    env.write(SETTINGS, &shared.to_string());
+    let (c, text) = status(&env);
+    assert_eq!(c, 1, "{text}");
+    assert!(
+        text.contains("was removed from .claude/settings.local.json."),
+        "{text}"
+    );
 }
 
 /// `PostToolUse` in a shape saiife does not know: the guard is on all the
@@ -608,7 +733,8 @@ fn a_removed_or_changed_entry_fails_status() {
 #[test]
 fn a_layout_saiife_cannot_edit_does_not_cost_the_guard() {
     let env = Env::new(&["claude"]);
-    env.write(SETTINGS, "{\"hooks\": {\"PostToolUse\": {}}}\n");
+    let odd = "{\"hooks\": {\"PostToolUse\": {}}}\n";
+    env.write(LOCAL, odd);
     let out = env.saiife(&["init"]);
     assert_eq!(code(&out), 1);
     let text = stdout(&out);
@@ -618,5 +744,5 @@ fn a_layout_saiife_cannot_edit_does_not_cost_the_guard() {
     );
     assert!(settings(&env)["hooks"]["PreToolUse"].is_array());
     assert_eq!(code(&env.saiife(&["init", "--off"])), 0);
-    assert_eq!(settings(&env), json!({"hooks": {"PostToolUse": {}}}));
+    assert_eq!(env.read(LOCAL), odd);
 }
