@@ -14,6 +14,7 @@ fn run_check_in(audit: &std::path::Path, args: &[&str], stdin: &str) -> (i32, St
     common::assert_no_host_config(&std::env::temp_dir());
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_saiife"));
     let _sandbox = common::hermetic(&mut cmd, audit);
+    common::judge_fully(&mut cmd);
     let mut child = cmd
         .args(args)
         .current_dir(audit)
