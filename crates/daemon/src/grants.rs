@@ -275,17 +275,25 @@ impl Grants {
     /// the removal could not be saved (a restart could load them again);
     /// they are gone from memory all the same, with the ids.
     pub fn revoke_device(&self, device: &str) -> (Vec<u64>, io::Result<()>) {
+        self.drop_devices(&|d| d == device)
+    }
+
+    /// Drop every grant whose approving device `revoked` says is revoked
+    /// (at start: a revoke whose drop could not be saved holds across the
+    /// restart). As [`Grants::revoke_device`].
+    pub fn drop_devices(&self, revoked: &dyn Fn(&str) -> bool) -> (Vec<u64>, io::Result<()>) {
+        let gone_one = |g: &Grant| g.device.as_deref().is_some_and(revoked);
         let mut cur = lock(&self.cur);
         let mut gone: Vec<u64> = cur
             .values()
-            .filter(|g| g.device.as_deref() == Some(device))
+            .filter(|g| gone_one(g))
             .map(|g| g.approval)
             .collect();
         if gone.is_empty() {
             return (gone, Ok(()));
         }
         gone.sort_unstable();
-        cur.retain(|_, g| g.device.as_deref() != Some(device));
+        cur.retain(|_, g| !gone_one(g));
         let saved = self.save(&cur);
         (gone, saved)
     }

@@ -59,6 +59,11 @@ pub struct Integrity {
     /// run), when `init` wrote one. Not in records from older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_after_run: Option<String>,
+    /// Fingerprint of Claude Code's `PostToolUseFailure` entry (the check
+    /// after a failed call), when `init` wrote one (Claude Code 2.0.56 or
+    /// later). Not in records from older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_after_failure: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +217,7 @@ mod tests {
             created: vec![".saiife".into(), ".saiife/config.toml".into()],
             claude_blocking: None,
             claude_after_run: None,
+            claude_after_failure: None,
         }
     }
 

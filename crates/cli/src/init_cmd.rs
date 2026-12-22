@@ -1,5 +1,6 @@
 //! `saiife init` and `saiife init --off` (spec §5, §5.1, §5.2, §7.5).
 
+use saiife_agents::claude_blocking::LOCAL_REL;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -273,6 +274,9 @@ pub fn run_with(
         .unwrap_or_default();
     let claude_blocking = previous.as_ref().and_then(|p| p.claude_blocking.clone());
     let mut claude_after_run = previous.as_ref().and_then(|p| p.claude_after_run.clone());
+    let mut claude_after_failure = previous
+        .as_ref()
+        .and_then(|p| p.claude_after_failure.clone());
     let mut hooks = previous.map(|p| p.hooks).unwrap_or_default();
 
     // Was the config still exactly what saiife wrote, before this run?
@@ -322,23 +326,54 @@ pub fn run_with(
             continue;
         }
         match agent.install(&root) {
-            Ok(mut change) => {
+            Ok(change) => {
                 let mut no_after_run = None;
+                let mut after_line = None;
                 if *agent == Agent::Claude {
                     claude_after_run = None;
-                    match claude::install_after_run(&root) {
-                        Ok(after) => {
-                            claude_after_run = Some(claude::after_run_expected());
-                            if change == Change::Unchanged {
-                                change = after;
-                            }
-                        }
-                        Err(e) => {
-                            failed = true;
+                    claude_after_failure = None;
+                    // Into the personal settings file only, never the shared
+                    // one (a teammate's older saiife would run it).
+                    let home = saiife_win::profile::home_dir();
+                    let dir = saiife_agents::claude_blocking::place(&root, home.as_deref())
+                        .and_then(|d| saiife_agents::claude_blocking::make_ignored(&d).map(|()| d));
+                    match dir {
+                        Err(skip) => {
                             no_after_run = Some(format!(
-                                "  {:<7} FAILED: the guard is on, but the check after each run could not be added: {e}",
-                                agent.name()
+                                "  {:<7} note: no check after each run here: {}",
+                                agent.name(),
+                                skip.why()
                             ));
+                        }
+                        Ok(dir) => {
+                            let failure = knows_failure_event();
+                            match claude::install_after_run(&root, &dir, failure) {
+                                Ok(after) => {
+                                    claude_after_run = Some(claude::after_run_expected());
+                                    claude_after_failure =
+                                        failure.then(claude::after_failure_expected);
+                                    if dir == root
+                                        || std::fs::canonicalize(&root).is_ok_and(|r| r == dir)
+                                    {
+                                        note_created(&mut created, &after, LOCAL_REL);
+                                    }
+                                    changed |= after != Change::Unchanged;
+                                    if after != Change::Unchanged {
+                                        after_line = Some(format!(
+                                            "  {:<7} {LOCAL_REL} (check after each run: {})",
+                                            agent.name(),
+                                            describe(&after, "added", "already set up")
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    failed = true;
+                                    no_after_run = Some(format!(
+                                    "  {:<7} FAILED: the guard is on, but the check after each run could not be added: {e}",
+                                    agent.name()
+                                ));
+                                }
+                            }
                         }
                     }
                 }
@@ -362,6 +397,7 @@ pub fn run_with(
                     agent.config_rel(),
                     describe(&change, "hook added", "already set up")
                 ));
+                lines.extend(after_line);
                 lines.extend(no_after_run);
             }
             Err(e) => {
@@ -430,6 +466,7 @@ pub fn run_with(
         created,
         claude_blocking,
         claude_after_run,
+        claude_after_failure,
     };
     if let Err(e) = record.save(&record_path) {
         failed = true;
@@ -566,6 +603,25 @@ pub fn off(system_root: Option<PathBuf>) -> ExitCode {
         }
     }
 
+    // The check after the run, in the personal settings file. The file goes
+    // when saiife created it and nothing else is left in it.
+    let local_ours = created.iter().any(|c| c == LOCAL_REL)
+        || record
+            .as_ref()
+            .and_then(|r| r.claude_blocking.as_ref())
+            .is_some_and(|b| b.created_file);
+    match claude::remove_after_run(&root, local_ours) {
+        Ok(Change::Unchanged) => {}
+        Ok(_) => lines.push(format!(
+            "  {:<7} check after each run removed from {LOCAL_REL}",
+            "claude"
+        )),
+        Err(e) => {
+            failed = true;
+            lines.push(format!("  {:<7} FAILED: {e}", "claude"));
+        }
+    }
+
     for agent in Agent::ALL {
         // Only agents saiife hooked (recorded, or a saiife entry in the
         // config). The config of any other agent is not ours: leave it
@@ -575,7 +631,7 @@ pub fn off(system_root: Option<PathBuf>) -> ExitCode {
             .is_some_and(|r| r.hooks.contains_key(agent.name()));
         let found = agent.entries(&root).is_ok_and(|e| !e.is_empty())
             || (agent == Agent::Claude
-                && claude::after_run_entries(&root).is_ok_and(|e| !e.is_empty()));
+                && claude::shared_after_run_entries(&root).is_ok_and(|e| !e.is_empty()));
         if !recorded && !found {
             continue;
         }
@@ -717,6 +773,16 @@ pub fn off(system_root: Option<PathBuf>) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Whether the Claude Code that `PATH` finds knows `PostToolUseFailure`. Not
+/// found or no readable version: no (an older one would ignore the whole
+/// personal settings file, blocking entry and all).
+fn knows_failure_event() -> bool {
+    saiife_agents::detect::which("claude")
+        .and_then(|p| crate::status_cmd::version_line(&p))
+        .and_then(|l| saiife_agents::claude_blocking::parse_version_output(&l))
+        .is_some_and(|v| v >= claude::FAILURE_MIN_VERSION)
 }
 
 /// Remember what a write created: its new directories, then the file.
