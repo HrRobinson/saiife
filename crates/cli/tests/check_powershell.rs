@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 fn check(dir: &Path, stdin: &[u8]) -> (i32, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_saiife"));
     let _sandbox = common::hermetic(&mut cmd, dir);
+    common::judge_fully(&mut cmd);
     let mut child = cmd
         .args(["check", "--hook-exit", "--agent", "claude"])
         .current_dir(dir)
@@ -32,6 +33,7 @@ fn check(dir: &Path, stdin: &[u8]) -> (i32, String) {
 fn check_as(dir: &Path, audit: &Path, stdin: &[u8], config: &Path) -> (i32, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_saiife"));
     let _sandbox = common::hermetic(&mut cmd, audit);
+    common::judge_fully(&mut cmd);
     let mut child = cmd
         .args([
             "check",
