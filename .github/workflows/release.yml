@@ -232,6 +232,15 @@ jobs:
         shell: bash
         # $FEATURES is unquoted on purpose: empty, or two words.
         run: cargo build --release --locked --target "$TARGET" -p saiife $FEATURES
+      # A build that trusts the test attestation root or test iPhone App ID
+      # (the test-attest feature) must never ship.
+      - name: no test attestation trust in the binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/$TARGET/release/saiife"
+          if [ -f "$bin.exe" ]; then bin="$bin.exe"; fi
+          bash scripts/release/check-no-test-attest.sh "$bin"
       - name: verify architecture (Linux)
         if: runner.os == 'Linux'
         shell: bash

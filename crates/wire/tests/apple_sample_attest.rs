@@ -32,7 +32,7 @@ fn apple_sample_verifies_to_the_apple_root() {
     let cdh = s(&v, "client_data_hash_ascii").as_bytes();
     let now = v["now"].as_i64().unwrap();
     let got = verify_apple_attest(&key_id, &object, cdh, &apple(&v, now)).unwrap();
-    assert_eq!(got.attestation.security, KeySecurity::SecureEnclave);
+    assert_eq!(got.attestation.security, KeySecurity::AppAttested);
     assert!(got.attestation.uv_bound());
     assert!(!got.develop);
     assert_eq!(
