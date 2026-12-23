@@ -63,8 +63,9 @@ missing="$(comm -23 <(grep -v '^#' "$work/before" | sort) <(body | sort))"
 body | grep -qx beef || check "union: SUSPENDED beef not added"
 grep -q "2 serial(s) no longer in Google's list, kept as revoked" <<<"$err" \
   || check "union: no note on dropped serials: $err"
-grep -qx "  ${base[0]}" <<<"$err" && grep -qx "  ${base[1]}" <<<"$err" \
-  || check "union: note does not name the dropped serials: $err"
+for d in "${base[0]}" "${base[1]}"; do
+  grep -qx "  $d" <<<"$err" || check "union: note does not name dropped $d: $err"
+done
 [ "$(body | sort)" = "$(body)" ] || check "union: snapshot not sorted"
 
 # 3. Dropped serials alone do not make the snapshot stale.
