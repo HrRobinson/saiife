@@ -128,7 +128,7 @@ saiife-wire = { path = "../wire", features = ["fake"] }
 
 [target.'cfg(windows)'.dependencies]
 # A console prompt without echo, for `secret add` and `connect` (never for approvals: W16).
-rpassword = "=7.4.0"
+rpassword = "=7.5.0"
 
 [target.'cfg(windows)'.dev-dependencies]
 # A squatter on the control pipe, in `windows_locked`; the version saiife-daemon uses.
