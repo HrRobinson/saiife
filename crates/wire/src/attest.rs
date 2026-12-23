@@ -60,7 +60,7 @@ pub const GOOGLE_ROOTS: [[u8; 32]; 2] = [
     hex32("3ee44512a1af2beb39c889490c60ea3f82e43f5d5a5532f5ab9419f676cd07ec"),
 ];
 
-const fn hex32(s: &str) -> [u8; 32] {
+pub(crate) const fn hex32(s: &str) -> [u8; 32] {
     const fn nib(c: u8) -> u8 {
         match c {
             b'0'..=b'9' => c - b'0',
@@ -86,7 +86,12 @@ pub fn trusted_roots() -> Vec<[u8; 32]> {
     #[allow(unused_mut)]
     let mut v = GOOGLE_ROOTS.to_vec();
     #[cfg(feature = "test-attest")]
-    v.push(testing::root_spki_sha256());
+    {
+        // Kept in the binary on purpose: the release workflow refuses a
+        // binary that contains it (scripts/release/check-no-test-attest.sh).
+        std::hint::black_box(testing::TEST_ROOT_MARKER);
+        v.push(testing::root_spki_sha256());
+    }
     v
 }
 
@@ -254,7 +259,7 @@ struct Tlv<'a> {
     raw: &'a [u8],
 }
 
-type R<T> = Result<T, String>;
+pub(crate) type R<T> = Result<T, String>;
 
 fn bad<T>(m: &str) -> R<T> {
     Err(m.to_string())
@@ -394,6 +399,8 @@ fn bits<'a>(t: &Tlv<'a>, what: &str) -> R<&'a [u8]> {
 // ---- OIDs (DER content bytes)
 
 const OID_ATTEST: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x01, 0x11];
+/// Apple App Attest's nonce extension, 1.2.840.113635.100.8.2.
+const OID_APPLE_NONCE: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x08, 0x02];
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
@@ -408,7 +415,7 @@ const OID_RSA_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 
 
 // ---- certificates
 
-struct Cert<'a> {
+pub(crate) struct Cert<'a> {
     tbs: &'a [u8],
     sig_alg: &'a [u8],
     sig: &'a [u8],
@@ -419,6 +426,8 @@ struct Cert<'a> {
     key: &'a [u8],
     /// The attestation extension's value (a KeyDescription), if present.
     attest: Option<&'a [u8]>,
+    /// The App Attest nonce extension's value, if present.
+    apple_nonce: Option<&'a [u8]>,
     /// The serial INTEGER's content bytes.
     serial: &'a [u8],
     /// basicConstraints says cA TRUE.
@@ -428,6 +437,33 @@ struct Cert<'a> {
     /// Validity, Unix seconds.
     not_before: i64,
     not_after: i64,
+}
+
+impl<'a> Cert<'a> {
+    /// The 65-byte uncompressed point of a P-256 key; `None` for any other
+    /// key.
+    pub(crate) fn p256_point(&self) -> Option<&'a [u8]> {
+        (self.key_alg == OID_EC_PUBLIC_KEY
+            && self.key_param == Some(OID_P256)
+            && self.key.len() == 65)
+            .then_some(self.key)
+    }
+
+    /// The App Attest nonce: the single OCTET STRING of the nonce
+    /// extension, `SEQUENCE { [1] EXPLICIT OCTET STRING }`; `None` if the
+    /// certificate has no such extension.
+    pub(crate) fn apple_nonce(&self) -> R<Option<&'a [u8]>> {
+        let Some(v) = self.apple_nonce else {
+            return Ok(None);
+        };
+        let top = only(v, SEQ, "the App Attest nonce extension")?;
+        let mut it = Items(top.body);
+        let inner = it.need("the App Attest nonce")?;
+        if inner.class != 2 || inner.tag != 1 || !inner.constructed || it.next()?.is_some() {
+            return bad("the App Attest nonce extension is malformed");
+        }
+        Ok(Some(only(inner.body, OCTETS, "the App Attest nonce")?.body))
+    }
 }
 
 const UTC_TIME: u32 = 23;
@@ -494,7 +530,7 @@ fn alg_id<'a>(t: &Tlv<'a>, what: &str) -> R<(&'a [u8], Option<&'a [u8]>)> {
     Ok((oid, param))
 }
 
-fn parse_cert(der: &[u8]) -> R<Cert<'_>> {
+pub(crate) fn parse_cert(der: &[u8]) -> R<Cert<'_>> {
     let top = only(der, SEQ, "certificate")?;
     let mut it = Items(top.body);
     let tbs = it.universal(SEQ, "tbsCertificate")?;
@@ -529,6 +565,7 @@ fn parse_cert(der: &[u8]) -> R<Cert<'_>> {
     t.context(1)?;
     t.context(2)?;
     let mut attest = None;
+    let mut apple_nonce = None;
     let mut ca = None;
     let mut cert_sign = None;
     if let Some(ext) = t.context(3)? {
@@ -552,6 +589,11 @@ fn parse_cert(der: &[u8]) -> R<Cert<'_>> {
                     return bad("two attestation extensions");
                 }
                 attest = Some(v.body);
+            } else if oid == OID_APPLE_NONCE {
+                if apple_nonce.is_some() {
+                    return bad("two App Attest nonce extensions");
+                }
+                apple_nonce = Some(v.body);
             } else if oid == OID_BASIC_CONSTRAINTS {
                 if ca.is_some() {
                     return bad("two basicConstraints extensions");
@@ -577,6 +619,7 @@ fn parse_cert(der: &[u8]) -> R<Cert<'_>> {
         key_param,
         key,
         attest,
+        apple_nonce,
         serial,
         not_before,
         not_after,
@@ -907,19 +950,7 @@ pub fn verify_chain(
         return bad("a certificate is too large");
     }
     let certs = chain.iter().map(|c| parse_cert(c)).collect::<R<Vec<_>>>()?;
-    let root = certs.last().expect("at least two");
-    let pin: [u8; 32] = Sha256::digest(root.spki).into();
-    if !trust.roots.contains(&pin) {
-        return bad("the chain does not end at a trusted attestation root");
-    }
-    for w in certs.windows(2) {
-        if !signed_by(&w[0], &w[1]) {
-            return bad("a certificate is not signed by the next one");
-        }
-        if !w[1].ca || !w[1].cert_sign {
-            return bad("an issuing certificate is not a CA with keyCertSign");
-        }
-    }
+    walk_chain(&certs, &trust.roots)?;
     if certs
         .iter()
         .any(|c| trust.revoked.contains(&serial_hex(c.serial)))
@@ -928,12 +959,7 @@ pub fn verify_chain(
     }
     // The pinned root is a trust anchor: its key is what is trusted, and
     // old keyboxes carry a copy of it that expired in 2026.
-    let n = certs.len();
-    for c in &certs[..n - 1] {
-        if c.not_before > trust.now.saturating_add(CLOCK_SKEW) || c.not_after < trust.now {
-            return bad("a certificate in the chain is not in date");
-        }
-    }
+    in_date(&certs, trust.now)?;
     let leaf = &certs[0];
     if leaf.key_alg != OID_EC_PUBLIC_KEY || leaf.key_param != Some(OID_P256) || leaf.key != key_pub
     {
@@ -946,6 +972,40 @@ pub fn verify_chain(
         .attest
         .ok_or_else(|| "the leaf has no attestation extension".to_string())?;
     key_description(kd, challenge, &trust.app_digests)
+}
+
+/// Checks that the last of `certs` (at least two, leaf first) has its key
+/// pinned in `roots`, that every certificate is signed by the next one, and
+/// that every issuing one is a CA with keyCertSign.
+pub(crate) fn walk_chain(certs: &[Cert<'_>], roots: &[[u8; 32]]) -> R<()> {
+    let Some(root) = certs.last().filter(|_| certs.len() >= 2) else {
+        return bad("the chain has fewer than two certificates");
+    };
+    let pin: [u8; 32] = Sha256::digest(root.spki).into();
+    if !roots.contains(&pin) {
+        return bad("the chain does not end at a trusted attestation root");
+    }
+    for w in certs.windows(2) {
+        if !signed_by(&w[0], &w[1]) {
+            return bad("a certificate is not signed by the next one");
+        }
+        if !w[1].ca || !w[1].cert_sign {
+            return bad("an issuing certificate is not a CA with keyCertSign");
+        }
+    }
+    Ok(())
+}
+
+/// Checks that every certificate of `certs` but the last (the pinned trust
+/// anchor) is in date at `now`, allowing [`CLOCK_SKEW`] for notBefore.
+pub(crate) fn in_date(certs: &[Cert<'_>], now: i64) -> R<()> {
+    let n = certs.len().saturating_sub(1);
+    for c in &certs[..n] {
+        if c.not_before > now.saturating_add(CLOCK_SKEW) || c.not_after < now {
+            return bad("a certificate in the chain is not in date");
+        }
+    }
+    Ok(())
 }
 
 /// SHA-256 of a DER certificate's SubjectPublicKeyInfo: what
@@ -1279,10 +1339,29 @@ pub mod testing {
         EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, p.as_ref(), &rng).expect("key")
     }
 
+    /// A string that a build trusting the test root carries, so a release
+    /// workflow can refuse such a binary.
+    pub const TEST_ROOT_MARKER: &str = "saiife-test-attest-root-never-in-a-release";
+
     /// This process's test root key.
     pub fn root() -> &'static EcdsaKeyPair {
         static ROOT: OnceLock<EcdsaKeyPair> = OnceLock::new();
         ROOT.get_or_init(key)
+    }
+
+    /// This process's self-signed test root certificate (made once).
+    pub fn root_cert() -> &'static [u8] {
+        static CERT: OnceLock<Vec<u8>> = OnceLock::new();
+        CERT.get_or_init(|| {
+            let rp = root().public_key().as_ref();
+            cert_with(
+                "test root",
+                "test root",
+                rp,
+                root(),
+                &CertOpts::new(3, &ca_exts()),
+            )
+        })
     }
 
     /// SHA-256 of the test root's SubjectPublicKeyInfo.

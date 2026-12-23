@@ -6,7 +6,8 @@
 pub mod action;
 pub mod app;
 pub mod authdata;
-pub(crate) mod cbor;
+#[doc(hidden)]
+pub mod cbor;
 pub mod client;
 pub(crate) mod codec;
 pub mod cose;

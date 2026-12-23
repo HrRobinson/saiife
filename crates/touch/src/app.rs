@@ -36,6 +36,12 @@ pub enum KeySecurity {
     /// A StrongBox (secure element) key.
     #[serde(rename = "strongbox")]
     StrongBox,
+    /// An iPhone key reported by an app that Apple App Attest showed to be
+    /// the genuine saiife app on genuine Apple hardware. The app makes the
+    /// key in the Secure Enclave with Face ID or the passcode per use, but
+    /// Apple attests the app, not the key: a hooked app on a jailbroken
+    /// phone passes. Its own class and label, so it stays distinguishable.
+    AppAttested,
 }
 
 /// What the machine verified about an app key at pairing (M3): its
@@ -57,8 +63,10 @@ impl AppKeyAttestation {
         user_auth: false,
     };
 
-    /// A hardware key (TEE or StrongBox) that needs user authentication for
-    /// every signature: its authData UV bit is the keystore's, not the app's.
+    /// A key whose user verification the machine accepts: a hardware key
+    /// (TEE or StrongBox) that needs user authentication for every
+    /// signature, so its authData UV bit is the keystore's, not the app's;
+    /// or an [`KeySecurity::AppAttested`] key whose app says so.
     pub fn uv_bound(&self) -> bool {
         self.security != KeySecurity::Software && self.user_auth
     }
@@ -66,16 +74,18 @@ impl AppKeyAttestation {
     /// The label the machine shows for a paired phone's touch key:
     /// `hardware_uv` when [`uv_bound`](Self::uv_bound) (a hardware key that
     /// needs user verification, biometric or device PIN, for every
-    /// signature), `hardware_no_uv` for a hardware key that does not, and
-    /// `not_hardware` for a key the machine could not attest. Only
-    /// `hardware_uv` approves a class that needs user verification.
+    /// signature), `hardware_no_uv` for a hardware key that does not,
+    /// `app_attested_uv` / `app_attested_no_uv` for an
+    /// [`KeySecurity::AppAttested`] key, and `not_hardware` for a key the
+    /// machine could not attest. Only `hardware_uv` and `app_attested_uv`
+    /// approve a class that needs user verification.
     pub fn label(&self) -> &'static str {
-        if self.uv_bound() {
-            "hardware_uv"
-        } else if self.security != KeySecurity::Software {
-            "hardware_no_uv"
-        } else {
-            "not_hardware"
+        match (self.security, self.uv_bound()) {
+            (KeySecurity::AppAttested, true) => "app_attested_uv",
+            (KeySecurity::AppAttested, false) => "app_attested_no_uv",
+            (_, true) => "hardware_uv",
+            (KeySecurity::Software, false) => "not_hardware",
+            (_, false) => "hardware_no_uv",
         }
     }
 }
@@ -147,7 +157,7 @@ pub(crate) mod tests {
         p
     }
 
-    /// Three labels: only `hardware_uv` is a key whose UV is believed.
+    /// The labels: only `hardware_uv` and `app_attested_uv` are keys whose UV is believed.
     #[test]
     fn attestation_labels() {
         let a = |security, user_auth| AppKeyAttestation {
@@ -159,6 +169,8 @@ pub(crate) mod tests {
             (KeySecurity::StrongBox, true, "hardware_uv", true),
             (KeySecurity::Tee, false, "hardware_no_uv", false),
             (KeySecurity::StrongBox, false, "hardware_no_uv", false),
+            (KeySecurity::AppAttested, true, "app_attested_uv", true),
+            (KeySecurity::AppAttested, false, "app_attested_no_uv", false),
             (KeySecurity::Software, true, "not_hardware", false),
             (KeySecurity::Software, false, "not_hardware", false),
         ] {
@@ -166,6 +178,10 @@ pub(crate) mod tests {
             assert_eq!(a(sec, ua).uv_bound(), uv, "{sec:?} {ua}");
         }
         assert_eq!(AppKeyAttestation::NONE.label(), "not_hardware");
+        assert_eq!(
+            serde_json::to_value(KeySecurity::AppAttested).unwrap(),
+            "app_attested"
+        );
     }
 
     #[test]
