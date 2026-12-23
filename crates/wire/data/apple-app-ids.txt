@@ -1,0 +1,5 @@
+# The App IDs of the saiife iOS app whose App Attest attestations this
+# machine trusts: `TEAMID.com.saiife.app` (the 10-character Apple team id,
+# a period, the bundle id), one per line; `#` lines are comments.
+# Empty: no iPhone touch key is attested, so an iPhone cannot approve what
+# needs user verification. Fill it before a release.
