@@ -139,6 +139,9 @@ jobs:
       - name: Windows signing mode (offline)
         if: matrix.os == 'ubuntu-latest'
         run: bash scripts/release/test-windows-sign-mode.sh
+      - name: attestation snapshot refresh (offline)
+        if: matrix.os == 'ubuntu-latest'
+        run: bash scripts/test-refresh-attestation-status.sh
       # The Windows steps below run after a failed step too, so one run reports
       # them all; a failed step still fails the job.
       # install.ps1 against a fake file:// release (parses both scripts first).
