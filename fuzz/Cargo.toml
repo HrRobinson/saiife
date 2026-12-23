@@ -85,6 +85,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "wire_apple_attest"
+path = "fuzz_targets/wire_apple_attest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "json_strict"
 path = "fuzz_targets/json_strict.rs"
 test = false

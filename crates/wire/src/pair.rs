@@ -125,6 +125,20 @@ pub struct AppKey {
     /// attested.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attestation: Vec<String>,
+    /// The touch key's Apple App Attest (iPhone), made over
+    /// [`crate::apple_attest::apple_client_data_hash`]. Never together
+    /// with `attestation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple_attest: Option<AppleAttest>,
+}
+
+/// An App Attest of the iPhone app's touch key: the App Attest key id (32
+/// bytes) and the attestation object (CBOR), both base64url.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppleAttest {
+    pub key_id: String,
+    pub object: String,
 }
 
 /// The app's read key; both signatures raw 64 under the `READ_KEY_*` domains.
@@ -189,6 +203,23 @@ pub fn verify_app_key(
         &k.device_sig,
         APP_KEY_SIG_DOMAIN,
     )?;
+    if let Some(a) = &k.apple_attest {
+        if !k.attestation.is_empty() {
+            return Err(bad_key(
+                "app_key carries both an Android and an Apple attestation",
+            ));
+        }
+        let id_ok =
+            b64::dec(&a.key_id).is_ok_and(|b| b.len() == crate::apple_attest::APPLE_ATTEST_KEY_ID);
+        if !id_ok {
+            return Err(bad_key("app_key App Attest key id is not 32 bytes"));
+        }
+        let obj_ok = b64::dec(&a.object)
+            .is_ok_and(|b| (1..=crate::apple_attest::MAX_APPLE_ATTEST_OBJECT).contains(&b.len()));
+        if !obj_ok {
+            return Err(bad_key("app_key App Attest object is not 1 to 32768 bytes"));
+        }
+    }
     let cid =
         b64::dec(&k.credential_id).map_err(|_| bad_key("app_key credential id is malformed"))?;
     if cid != saiife_touch::app_credential_id(&kp) {
@@ -206,14 +237,28 @@ pub fn verify_app_key(
 /// [`verify_app_key`]) for this pairing, against `trust`
 /// ([`crate::attest::Trust::machine`] outside tests): an
 /// [`AppKeyAttestation`](saiife_touch::AppKeyAttestation), and why it is
-/// [`NONE`](saiife_touch::AppKeyAttestation::NONE) when it is.
+/// [`NONE`](saiife_touch::AppKeyAttestation::NONE) when it is. An iPhone's
+/// App Attest is checked against `apple`
+/// ([`crate::apple_attest::AppleTrust::machine`] outside tests), an
+/// Android chain against `trust`.
 pub fn attest_app_key(
     pair_id: &str,
     device_pub: &[u8; 65],
     k: &AppKey,
     key_pub: &[u8; 65],
     trust: &crate::attest::Trust,
+    apple: &crate::apple_attest::AppleTrust,
 ) -> (saiife_touch::AppKeyAttestation, Option<String>) {
+    if let Some(a) = &k.apple_attest {
+        if !k.attestation.is_empty() {
+            return (
+                saiife_touch::AppKeyAttestation::NONE,
+                Some("both an Android and an Apple attestation".into()),
+            );
+        }
+        let h = crate::apple_attest::apple_client_data_hash(pair_id, device_pub, key_pub);
+        return crate::apple_attest::apple_attest_or_none(&a.key_id, &a.object, &h, apple);
+    }
     let ch = crate::attest::attestation_challenge(pair_id, device_pub);
     crate::attest::attest_or_none(&k.attestation, &ch, key_pub, trust)
 }
@@ -335,7 +380,13 @@ struct Requested {
     short_code: String,
     kind: DeviceKind,
     can_approve_commands: bool,
+    /// Why the machine could not attest the phone's touch key, if it could
+    /// not ([`Offers::note_attest`]).
+    attest_note: Option<String>,
 }
+
+/// The longest attestation note a pairing status carries, in characters.
+pub const MAX_ATTEST_NOTE: usize = 200;
 
 /// What answered a pairing offer, from the keys the machine verified in the
 /// request, never from the device's own label.
@@ -497,6 +548,7 @@ impl Offers {
             short_code: short_code(&entry.offer.machine_pub, &pubkey, &entry.offer.secret),
             kind,
             can_approve_commands,
+            attest_note: None,
         });
         Ok(device)
     }
@@ -515,7 +567,23 @@ impl Offers {
                 device_id: r.device.id.clone(),
                 kind: r.kind,
                 can_approve_commands: r.can_approve_commands,
+                attest_note: r.attest_note.clone(),
             },
+        }
+    }
+
+    /// Records why the machine could not attest the touch key of the device
+    /// that answered `pair_id` (cut to [`MAX_ATTEST_NOTE`] characters), so
+    /// the owner sees it in the status they are asked with. Nothing happens
+    /// without a live answered offer.
+    pub fn note_attest(&mut self, pair_id: &str, note: &str, now: u64) {
+        if let Some(r) = self
+            .by_id
+            .get_mut(pair_id)
+            .filter(|e| now < e.offer.expires_at)
+            .and_then(|e| e.requested.as_mut())
+        {
+            r.attest_note = Some(note.chars().take(MAX_ATTEST_NOTE).collect());
         }
     }
 
@@ -539,6 +607,9 @@ pub enum PairStatus {
         device_id: String,
         kind: DeviceKind,
         can_approve_commands: bool,
+        /// Why the phone's touch key is not attested, when it is not.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attest_note: Option<String>,
     },
     Expired,
 }
@@ -944,6 +1015,7 @@ mod tests {
             pop_sig: b64::enc(&t.sign(APP_KEY_POP_DOMAIN, &msg)),
             device_sig: b64::enc(&d.sign_domain(APP_KEY_SIG_DOMAIN, &msg)),
             attestation: vec![],
+            apple_attest: None,
         }
     }
 
@@ -1173,5 +1245,101 @@ mod tests {
         let j =
             r#"{"public_key":"a","credential_id":"d","pop_sig":"b","device_sig":"c","extra":1}"#;
         assert!(serde_json::from_str::<AppKey>(j).is_err());
+        let j = r#"{"public_key":"a","credential_id":"d","pop_sig":"b","device_sig":"c","apple_attest":{"key_id":"k","object":"o","extra":1}}"#;
+        assert!(serde_json::from_str::<AppKey>(j).is_err());
+        let j = r#"{"public_key":"a","credential_id":"d","pop_sig":"b","device_sig":"c","apple_attest":{"key_id":"k","object":"o"}}"#;
+        assert!(serde_json::from_str::<AppKey>(j).is_ok());
+    }
+
+    // ---- apple_attest (iPhone)
+
+    use saiife_touch::{AppKeyAttestation, KeySecurity};
+
+    fn apple_key_for(pair_id: &str, d: &TestDevice, t: &DerKey) -> AppKey {
+        use crate::apple_attest::{apple_client_data_hash, testing as aa};
+        let h = apple_client_data_hash(pair_id, &d.public_raw(), &t.public());
+        let o = aa::object(&aa::ObjOpts::good(&h));
+        let mut k = app_key_for(pair_id, d, t);
+        k.apple_attest = Some(AppleAttest {
+            key_id: b64::enc(&o.key_id),
+            object: b64::enc(&o.object),
+        });
+        k
+    }
+
+    fn attest_of(pair_id: &str, d: &TestDevice, k: &AppKey) -> (AppKeyAttestation, Option<String>) {
+        let kp = verify_app_key(pair_id, &d.public_raw(), k).unwrap();
+        attest_app_key(
+            pair_id,
+            &d.public_raw(),
+            k,
+            &kp,
+            &crate::attest::testing::trust(vec![]),
+            &crate::apple_attest::testing::trust(),
+        )
+    }
+
+    #[test]
+    fn apple_attested_key_is_app_attested() {
+        let d = TestDevice::generate();
+        let t = DerKey::generate();
+        let k = apple_key_for("AQIDBAUGBwg", &d, &t);
+        let (a, why) = attest_of("AQIDBAUGBwg", &d, &k);
+        assert_eq!(a.security, KeySecurity::AppAttested, "{why:?}");
+        assert!(a.uv_bound());
+        // Made for another pairing: labelled, not refused.
+        let other = apple_key_for("CQkJCQkJCQk", &d, &t);
+        let mut k2 = app_key_for("AQIDBAUGBwg", &d, &t);
+        k2.apple_attest = other.apple_attest;
+        let (a, why) = attest_of("AQIDBAUGBwg", &d, &k2);
+        assert_eq!(a, AppKeyAttestation::NONE);
+        assert!(why.is_some());
+        // The same object for another touch key: not attested.
+        let mut k3 = app_key_for("AQIDBAUGBwg", &d, &DerKey::generate());
+        k3.apple_attest = k.apple_attest.clone();
+        assert_eq!(attest_of("AQIDBAUGBwg", &d, &k3).0, AppKeyAttestation::NONE);
+        // No App ID known: not attested.
+        let kp = verify_app_key("AQIDBAUGBwg", &d.public_raw(), &k).unwrap();
+        let mut apple = crate::apple_attest::testing::trust();
+        apple.app_ids.clear();
+        let (a, why) = attest_app_key(
+            "AQIDBAUGBwg",
+            &d.public_raw(),
+            &k,
+            &kp,
+            &crate::attest::testing::trust(vec![]),
+            &apple,
+        );
+        assert_eq!(a, AppKeyAttestation::NONE);
+        assert!(why.unwrap().contains("does not know the iOS app"));
+    }
+
+    #[test]
+    fn apple_attest_shape_is_checked() {
+        let d = TestDevice::generate();
+        let t = DerKey::generate();
+        let good = apple_key_for("AQIDBAUGBwg", &d, &t);
+        let refused = |k: &AppKey| {
+            matches!(
+                verify_app_key("AQIDBAUGBwg", &d.public_raw(), k),
+                Err(WireError::Malformed(_))
+            )
+        };
+        assert!(!refused(&good));
+        let mut both = good.clone();
+        both.attestation = vec![b64::enc(b"cert")];
+        assert!(refused(&both));
+        let edit = |f: &dyn Fn(&mut AppleAttest)| {
+            let mut k = good.clone();
+            f(k.apple_attest.as_mut().unwrap());
+            k
+        };
+        assert!(refused(&edit(&|a| a.key_id = b64::enc(&[1; 31]))));
+        assert!(refused(&edit(&|a| a.key_id = "!".into())));
+        assert!(refused(&edit(&|a| a.object = String::new())));
+        assert!(refused(&edit(&|a| a.object = "!".into())));
+        assert!(refused(&edit(&|a| {
+            a.object = b64::enc(&vec![0; crate::apple_attest::MAX_APPLE_ATTEST_OBJECT + 1])
+        })));
     }
 }

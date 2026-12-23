@@ -505,6 +505,7 @@ fn generate() {
         pop_sig: sign_raw(&touch, APP_KEY_POP_DOMAIN, &mt),
         device_sig: sign_raw(&device, APP_KEY_SIG_DOMAIN, &mt),
         attestation: vec![],
+        apple_attest: None,
     };
     let read_key = ReadKey {
         public_key: b64::enc(&rp),

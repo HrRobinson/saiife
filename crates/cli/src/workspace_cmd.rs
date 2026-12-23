@@ -604,12 +604,22 @@ mod imp {
     /// The prompt shown when a phone asks to pair: what it is, what it will
     /// be able to do, its own label (sanitized) and the code. Only the word
     /// `phone` accepts it.
-    pub fn phone_prompt(label: &str, short_code: &str, can_approve_commands: bool) -> String {
+    pub fn phone_prompt(
+        label: &str,
+        short_code: &str,
+        can_approve_commands: bool,
+        attest_note: Option<&str>,
+    ) -> String {
         let power = if can_approve_commands {
-            "It will be able to approve commands on this machine."
+            "It will be able to approve commands on this machine.".to_string()
         } else {
-            "It cannot approve commands on this machine (its key is not verified as \
-             hardware-backed), but it may approve other requests."
+            let why = attest_note
+                .map(|n| format!(" Why: {}.", sanitize(n)))
+                .unwrap_or_default();
+            format!(
+                "It cannot approve commands on this machine (its key is not verified as \
+                 hardware-backed), but it may approve other requests.{why}"
+            )
         };
         format!(
             "A PHONE wants to pair. {power}\n\
@@ -674,14 +684,18 @@ mod imp {
         let awaited = if expect_phone { "phone" } else { "browser" };
         let _ = writeln!(io.out, "Waiting for the {awaited} (5 min)…");
         let _ = io.out.flush();
-        let (label, code, wants) = loop {
+        let (label, code, wants, note) = loop {
             let mut a = Map::new();
             a.insert("pair_id".into(), json!(pair_id));
             let st = call(OP_WORKSPACE_PAIR_STATUS, a)?;
             match st.get("state").and_then(Value::as_str) {
                 Some("requested") => {
                     let s = |k: &str| st.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                    break (s("label"), s("short_code"), wants(&st));
+                    let note = st
+                        .get("attest_note")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    break (s("label"), s("short_code"), wants(&st), note);
                 }
                 Some("expired") => {
                     return Err(Stop::Refused(
@@ -714,7 +728,7 @@ mod imp {
                 can_approve_commands,
             } => (
                 (!expect_phone).then_some(EXPECTED_NO_PHONE),
-                phone_prompt(&label, &code, can_approve_commands),
+                phone_prompt(&label, &code, can_approve_commands, note.as_deref()),
             ),
         };
         if let Some(u) = unexpected {
@@ -1433,6 +1447,22 @@ mod imp {
                 "{text}"
             );
             assert!(answered(&st, "phone\n", true).0.is_ok());
+        }
+
+        /// The machine's reason for not attesting the key is shown,
+        /// sanitized.
+        #[test]
+        fn a_phone_prompt_says_why_its_key_is_not_attested() {
+            let st = json!({"kind": "phone", "can_approve_commands": false,
+                            "attest_note": "the authData extensions hold an unknown entry\u{1b}[31m"});
+            let (_, text, _) = answered(&st, "\n", true);
+            assert!(
+                text.contains("Why: the authData extensions hold an unknown entry"),
+                "{text}"
+            );
+            assert!(!text.contains('\u{1b}'), "{text}");
+            let p = phone_prompt("p", "123", true, Some("ignored"));
+            assert!(!p.contains("Why:"), "{p}");
         }
 
         /// A browser keeps its prompt; --phone only adds that it is not
