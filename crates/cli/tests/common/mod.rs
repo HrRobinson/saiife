@@ -242,6 +242,15 @@ pub fn hermetic(cmd: &mut Command, audit: &Path) -> TempDir {
     sandbox
 }
 
+/// For a test about what the hook decides, not how fast: scales the
+/// engine's 50 ms latency budget 100 times (the debug-build seam
+/// `deadline_scale`; a release build reads no variable). Without it a loaded
+/// runner can run out of budget, and developer mode then allows unjudged
+/// (`error_allowed`), so a test that expects a block would see an allow.
+pub fn judge_fully(cmd: &mut Command) -> &mut Command {
+    cmd.env("SAIIFE_TEST_DEADLINE_SCALE", "100")
+}
+
 /// A system config path that does not exist, under `dir`: `saiife audit`,
 /// `audit verify` and `--report` given it are in developer mode whatever
 /// the host has in /etc/saiife.

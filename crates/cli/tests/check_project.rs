@@ -24,6 +24,7 @@ fn check(audit: &Path, cwd: &Path, cmd: &str) -> (i32, String) {
     common::assert_no_host_config(&std::env::temp_dir());
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_saiife"));
     let _sandbox = common::hermetic(&mut cmd, audit);
+    common::judge_fully(&mut cmd);
     let mut child = cmd
         .args(["check", "--hook-exit", "--agent", "claude"])
         .stdin(Stdio::piped())
