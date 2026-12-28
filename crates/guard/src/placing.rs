@@ -117,7 +117,7 @@ mod tests {
             ("cp a b > log", Some((vec!["b"], false))),
             ("git mv a b", Some((vec!["b"], false))),
             ("git -C x mv a b", Some((vec!["b"], true))),
-            ("cp -t dir a", Some((vec!["a", "."], true))),
+            ("cp -t dir a", Some((vec!["a"], true))),
             ("ln --targ=dir a b", Some((vec!["b"], true))),
             ("cp a dir -S x", Some((vec!["x"], true))),
             ("cp a $D", Some((vec!["$D"], true))),
