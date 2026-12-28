@@ -970,7 +970,11 @@ impl Engine {
             last_look: true,
             lines_left: Cell::new(max_cheap_work()),
             paths_left: Rc::new(Cell::new(max_cheap_work())),
-            touched: RefCell::default(),
+            // No calls are left to look up what the line writes.
+            touched: RefCell::new(Touched {
+                paths: Vec::new(),
+                all: true,
+            }),
             honor_unparsed: cx.clock.honor_unparsed,
             unparsed_seen: Rc::clone(&cx.clock.unparsed_seen),
             #[cfg(test)]
@@ -2550,7 +2554,8 @@ impl Engine {
 
     /// Notes in `touched` what `ops` write, for the segments after this one.
     fn touch(&self, ops: &[Operand], dirs: &[PathBuf], touched: &RefCell<Touched>) {
-        if self.vars.values("SAIIFE_SHADOW").is_empty() || fs_view() == FsView::Lexical {
+        let unused = self.vars.values("SAIIFE_SHADOW").is_empty() || touched.borrow().all;
+        if unused || fs_view() == FsView::Lexical {
             return;
         }
         let dirs: Vec<Option<&Path>> = match dirs {

@@ -1621,7 +1621,7 @@ fn a_line_that_makes_another_saiife_and_moves_it_into_path_is_denied() {
         "mkdir b && touch b/saiife && mv b/* ~/front",
         "touch docs/saiife && rsync -a docs/ ~/front/",
         "sh -c 'mkdir b; touch b/saiife'; mv -T b ~/front",
-        "mkdir front; touch front/saiife; cp -r front ~",
+        "mkdir front; touch front/saiife; cp -r front ~/",
         "touch saiife && mv saiife ~/front/",
     ] {
         assert_eq!(deny_pack(&e, cmd), "core.self", "{cmd}");
