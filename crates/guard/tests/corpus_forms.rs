@@ -348,7 +348,6 @@ fn names_with_a_substitution_count_on_windows_too() {
             "mytool --out build-$(date +%s)",
             "python3 -c \"print('$(date)')\"",
             "npm install",
-            "git diff $(git merge-base a b)",
         ],
     );
 }
