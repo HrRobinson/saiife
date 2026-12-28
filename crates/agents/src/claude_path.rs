@@ -105,7 +105,7 @@ pub fn this_saiife() -> Option<PathBuf> {
     let linked = std::env::var_os("PATH").and_then(|path| {
         std::env::split_paths(&path)
             .filter(|d| d.is_absolute())
-            .flat_map(|d| all_in(&d))
+            .flat_map(|d| all_in(&d).0)
             .find(|p| fs::canonicalize(p).is_ok_and(|p| p == real) && command(p).is_some())
     });
     linked.or(Some(me))
@@ -171,16 +171,26 @@ fn names_on(windows: bool, pathext: Option<&str>) -> Vec<String> {
     names
 }
 
-/// Every `saiife` a shell may run from folder `dir`.
-fn all_in(dir: &Path) -> Vec<PathBuf> {
-    // A folder that cannot stand in a `PATH` holds none.
-    let Ok(dir) = std::env::join_paths([dir]) else {
-        return Vec::new();
-    };
-    names()
+/// Every `saiife` a shell may run from folder `dir`, and a name there that cannot be
+/// looked at. Asked for each path itself: a folder with the `PATH` separator in its
+/// name (`bin` in a project called `a:b`) cannot be put in a list.
+fn all_in(dir: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let mut unseen = None;
+    let found = names()
         .iter()
-        .filter_map(|n| detect::find_in_path(n, &dir))
-        .collect()
+        .map(|n| dir.join(n))
+        .filter(|p| match fs::metadata(p) {
+            Ok(_) => detect::is_executable_file(p),
+            Err(e) => {
+                if !matches!(e.kind(), NotFound | NotADirectory) {
+                    unseen.get_or_insert_with(|| p.clone());
+                }
+                false
+            }
+        })
+        .collect();
+    (found, unseen)
 }
 
 /// What a hook command `saiife …` runs.
@@ -190,6 +200,8 @@ pub enum Runs {
     This,
     Other(PathBuf),
     Nothing,
+    /// A name searched before this program cannot be looked at.
+    Unknown(PathBuf),
 }
 
 /// What `saiife` means to a shell that has `path` as its `PATH` and works in
@@ -199,10 +211,17 @@ pub fn runs(path: &OsStr, cwd: &Path) -> Runs {
     let me = std::env::current_exe()
         .and_then(fs::canonicalize)
         .unwrap_or_default();
-    let found = std::env::split_paths(path)
-        .map(|dir| all_in(&cwd.join(dir)))
-        .find(|found| !found.is_empty())
-        .unwrap_or_default();
+    let mut found = Vec::new();
+    for dir in std::env::split_paths(path) {
+        let (here, unseen) = all_in(&cwd.join(dir));
+        if let Some(p) = unseen {
+            return Runs::Unknown(p);
+        }
+        if !here.is_empty() {
+            found = here;
+            break;
+        }
+    }
     if found.is_empty() {
         return Runs::Nothing;
     }
@@ -223,7 +242,7 @@ fn sure_to_run_this(path: &OsStr, project: &Path) -> bool {
         if !dir.is_absolute() || real(&dir).starts_with(&root) {
             return false;
         }
-        if !all_in(&dir).is_empty() {
+        if !all_in(&dir).0.is_empty() {
             break;
         }
     }
@@ -397,6 +416,33 @@ mod tests {
     use super::*;
 
     const UNIX: &str = "/usr/local/bin/saiife";
+
+    /// The project's name may hold the character that separates `PATH` folders.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_no_list_can_name_is_looked_at() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        let project = d.path().join("a:b");
+        let ours = d.path().join("ours");
+        for dir in [project.join("bin"), project.join("loop"), ours.clone()] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        symlink(std::env::current_exe().unwrap(), ours.join("saiife")).unwrap();
+        let other = project.join("bin/saiife");
+        fs::write(&other, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        let at = |first: &str| {
+            let path = format!("{first}:{}", ours.display());
+            runs(OsStr::new(&path), &project)
+        };
+        assert_eq!(at("bin"), Runs::Other(other));
+        assert_eq!(at("missing"), Runs::This);
+        // A name that cannot be looked at is not taken for none.
+        let looped = project.join("loop/saiife");
+        symlink(&looped, &looped).unwrap();
+        assert_eq!(at("loop"), Runs::Unknown(looped));
+    }
 
     #[test]
     fn the_command_names_a_whole_plain_path() {

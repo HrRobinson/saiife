@@ -520,6 +520,10 @@ pub fn run_with(
         }
     }
     if installed.contains(&Agent::Claude) {
+        if let Some(p) = crate::status_cmd::data_in_project(&root) {
+            failed = true;
+            warnings.push(format!("WARNING: {}\n  Fix: {}", p.what, p.fix));
+        }
         for f in crate::status_cmd::env_findings(&root) {
             failed = true;
             warnings.push(format!(

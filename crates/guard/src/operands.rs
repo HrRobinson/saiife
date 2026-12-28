@@ -54,6 +54,9 @@ pub struct Source {
     /// people copy a project, so an entry that is new there counts only in the
     /// project, the working directory or the home.
     pub dotted: bool,
+    /// It may be a folder: not for `cp` without `-r` or for `install`, which leave
+    /// folders out.
+    pub folder: bool,
 }
 
 /// Every operand is read.
@@ -470,6 +473,7 @@ fn sources_of(sources: &[Tok], contents: impl Fn(&Tok) -> bool, dir: Option<&str
             dots: s.dots,
             contents: contents(s),
             dotted: false,
+            folder: true,
         })
         .collect()
 }
@@ -580,7 +584,26 @@ fn copier(cmd: &str, words: &[Option<Tok>], out: &mut Out) {
         |s| contents || (cmd == "rsync" && s.s.ends_with('/')),
         None,
     );
+    let recursive = [
+        Name::Short('r'),
+        Name::Short('R'),
+        Name::Short('a'),
+        Name::Long("recursive"),
+        Name::Long("archive"),
+    ];
+    let folders = match cmd {
+        "install" => false,
+        // A shortened long option (`--rec`) may be one of them.
+        "cp" => {
+            has_opt(&args, &recursive)
+                || args.iter().any(|a| {
+                    matches!(a, Arg::Opt(Name::Long(l), _) if l.starts_with('r') || l.starts_with('a'))
+                })
+        }
+        _ => true,
+    };
     for (src, tok) in into.iter_mut().zip(sources) {
+        src.folder = folders;
         src.dotted = !src.contents && dots(tok);
         src.contents |= src.dotted;
     }
@@ -2086,7 +2109,9 @@ mod tests {
             dots: false,
             contents,
             dotted: false,
+            folder: false,
         };
+        let folder = |s: Source| Source { folder: true, ..s };
         assert_eq!(
             o[0].into,
             vec![
@@ -2100,7 +2125,7 @@ mod tests {
         assert_eq!(target.len(), 2);
         assert!(target
             .iter()
-            .all(|x| x.into == vec![src("x", false, false)]));
+            .all(|x| x.into == vec![folder(src("x", false, false))]));
         assert!(full("rm -rf .claude/").iter().all(|x| x.into.is_empty()));
         assert_eq!(
             full("cp backup/*.json .claude/")[0].into,
@@ -2114,7 +2139,7 @@ mod tests {
         ] {
             let o = full(cmd);
             let t = o.iter().find(|x| x.path == "conf").unwrap();
-            assert_eq!(t.into, vec![src("backup", false, true)], "{cmd}");
+            assert_eq!(t.into, vec![folder(src("backup", false, true))], "{cmd}");
         }
         // So do those of a source that ends in `.` or `..`.
         for (source, contents) in [
@@ -2138,8 +2163,23 @@ mod tests {
         // rsync: a source ending in `/` is its contents.
         assert_eq!(
             full("rsync -a backup/ x conf")[0].into,
-            vec![src("backup/", false, true), src("x", false, false)]
+            vec![
+                folder(src("backup/", false, true)),
+                folder(src("x", false, false))
+            ]
         );
+        // Without `-r`, `cp` leaves folders out; `install` always does.
+        for (cmd, folders) in [
+            ("cp a b", false),
+            ("cp -p a b", false),
+            ("install -m755 a b", false),
+            ("cp -pR a b", true),
+            ("cp --archive a b", true),
+            ("cp --rec a b", true),
+            ("ln -s a b", true),
+        ] {
+            assert_eq!(full(cmd)[0].into[0].folder, folders, "{cmd}");
+        }
     }
 
     #[test]

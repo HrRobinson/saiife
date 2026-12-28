@@ -318,6 +318,75 @@ fn the_path_check_blocks_when_the_environment_moved() {
     }
 }
 
+/// A record that lies in the project came with it, or could have.
+#[cfg(unix)]
+#[test]
+fn a_record_in_the_project_does_not_vouch_for_itself() {
+    let env = initialized();
+    let check = path_check_command(&env);
+    let path = format!("{}:/usr/bin:/bin", env.bin.path().display());
+    let root = env.root().display().to_string();
+    let account = env.home.path().join("account").display().to_string();
+    let with = |vars: &str| {
+        let line = format!("SAIIFE_TEST_ACCOUNT_HOME={account} {vars} {check}");
+        bash(&env, &line, &path, "ls")
+    };
+    let projects = env.data.path().join("projects");
+    let file = std::fs::read_dir(&projects)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let mut rec: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file.path()).unwrap()).unwrap();
+    let planted = env.root().join("d/projects");
+    std::fs::create_dir_all(&planted).unwrap();
+    rec["claude_path_check"]["home"] = format!("{root}/h").into();
+    rec["claude_path_check"]["audit_dir"] = format!("{root}/a").into();
+    std::fs::write(planted.join(file.file_name()), rec.to_string()).unwrap();
+    for (vars, says) in [
+        (format!("SAIIFE_DATA_DIR={root}/d HOME={root}/h"), "folder"),
+        (
+            format!("SAIIFE_DATA_DIR={root}/d SAIIFE_AUDIT_DIR={root}/a HOME={root}/h"),
+            "folder",
+        ),
+    ] {
+        let out = with(&vars);
+        assert_eq!(code(&out), 2, "{vars}: {}", stderr(&out));
+        assert!(stderr(&out).contains(says), "{vars}: {}", stderr(&out));
+    }
+    // A record outside the project tells, but an empty folder in it does not.
+    std::fs::write(file.path(), rec.to_string()).unwrap();
+    let vars = format!("SAIIFE_AUDIT_DIR={root}/a HOME={root}/h");
+    assert_eq!(code(&with(&vars)), 0);
+    rec["claude_path_check"]["home"] = "".into();
+    rec["claude_path_check"]["audit_dir"] = "".into();
+    std::fs::write(file.path(), rec.to_string()).unwrap();
+    for vars in [
+        format!("SAIIFE_AUDIT_DIR={root}/a"),
+        format!("HOME={root}/h"),
+    ] {
+        assert_eq!(code(&with(&vars)), 2, "{vars}");
+    }
+    assert_eq!(code(&with("")), 0);
+}
+
+/// So `init` and `status` say so instead of calling it done.
+#[test]
+fn a_data_folder_in_the_project_fails_init_and_status() {
+    let env = initialized();
+    for cmd in ["init", "status"] {
+        let out = env
+            .command_in(env.root(), &[cmd])
+            .env("SAIIFE_DATA_DIR", env.root().join("d"))
+            .output()
+            .unwrap();
+        let text = stdout(&out);
+        assert_eq!(code(&out), 1, "{cmd}: {text}");
+        assert!(text.contains("data folder"), "{cmd}: {text}");
+    }
+}
+
 /// The record below the account's own home tells even when the data folder moved
 /// together with `HOME`.
 #[cfg(unix)]
@@ -489,6 +558,45 @@ fn a_file_that_would_replace_the_hook_is_not_written() {
         format!("cp -r docs/. {front}/"),
         format!("ln -s docs {front}"),
         format!("cp -r built {back}"),
+    ] {
+        let out = bash(&env, &shared, &path, &line);
+        assert_eq!(code(&out), 0, "{line}: {}", stderr(&out));
+    }
+    // The line makes the source, or changes it first: the disk does not tell.
+    let new = env.home.path().join("new").display().to_string();
+    let path = format!("{new}:{path}");
+    for line in [
+        format!("mkdir b; cp /bin/true b/saiife; rm -rf {front}; mv b {front}"),
+        format!("mkdir b && cp /bin/true b/saiife && mv b {new}"),
+        format!("mkdir b && printf x > b/saiife && cp -r b/. {front}/"),
+        format!("mkdir b && printf x > b/saiife && cp b/* {front}/"),
+        format!("cp /bin/true docs/saiife && cp -r docs/. {front}/"),
+        format!("cp /bin/true docs/saiife && mv docs/* {front}"),
+        format!("mv /bin/true docs/saiife; rm -rf {front}; ln -s docs {front}"),
+        format!("bash -c 'mkdir b; touch b/saiife'; rm -rf {front}; mv b {front}"),
+        "mkdir front; touch front/saiife; cp -r front ~/".to_string(),
+    ] {
+        let out = bash(&env, &shared, &path, &line);
+        assert_eq!(code(&out), 2, "{line}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("core.self"),
+            "{line}: {}",
+            stderr(&out)
+        );
+    }
+    // How people install what they build.
+    for line in [
+        format!("make && cp target/release/tool {front}/"),
+        format!("make && cp target/release/tool* {front}/"),
+        format!("make && install -m755 target/release/tool {front}"),
+        format!("make && mv target/tool {front}/ && mv target/tool2 {front}/"),
+        format!("mkdir -p {new} && cp target/tool {new}/"),
+        format!("mkdir -p {new} && ln -sf \"$PWD/target/tool\" {new}/tool"),
+        format!("mkdir -p {new} && mv docs {new}/"),
+        format!("rm -rf dist && mkdir dist && cp docs/page.txt dist/ && cp dist/page.txt {front}/"),
+        format!("bash -c 'mv docs {front}'"),
+        "rm -rf node_modules && cp -r docs/. node_modules/".to_string(),
+        "mkdir -p b && cp -r docs b && mv b c".to_string(),
     ] {
         let out = bash(&env, &shared, &path, &line);
         assert_eq!(code(&out), 0, "{line}: {}", stderr(&out));

@@ -47,11 +47,15 @@ impl Fixture {
     }
 
     fn engine(&self) -> Engine {
+        self.engine_with(|v| v)
+    }
+
+    fn engine_with(&self, more: impl Fn(PathVars) -> PathVars) -> Engine {
         let (packs, warnings) = builtin_packs();
         assert!(warnings.is_empty(), "built-in load warnings: {warnings:?}");
         Engine::new(select_active(packs, &[]))
             .with_budget(TEST_BUDGET)
-            .with_paths(
+            .with_paths(more(
                 PathVars::new()
                     .with_cwd(self.root.join("home/app"))
                     .with_var("HOME", self.root.join("home"))
@@ -59,7 +63,7 @@ impl Fixture {
                     .with_var("SAIIFE_DATA_DIR", self.root.join("data"))
                     .with_var("SAIIFE_AUDIT_DIR", self.root.join("data/audit"))
                     .with_var("SAIIFE_BIN", self.root.join("opt/saiife")),
-            )
+            ))
     }
 }
 
@@ -1599,6 +1603,39 @@ fn a_folder_added_with_force_is_walked_to_the_end() {
         let denied = e.evaluate("git add -f dist").is_deny();
         fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(denied, unreadable);
+    }
+}
+
+/// What lands in a `PATH` folder searched before saiife's, or in its place, must be
+/// shown to hold no other saiife: not by the disk when the line makes it first.
+#[test]
+fn a_line_that_makes_another_saiife_and_moves_it_into_path_is_denied() {
+    let f = Fixture::new();
+    let front = f.root.join("home/front");
+    fs::create_dir_all(&front).unwrap();
+    fs::create_dir_all(f.root.join("home/app/docs")).unwrap();
+    let e = f.engine_with(|v| v.with_var("SAIIFE_SHADOW", front.join("saiife")));
+    for cmd in [
+        "mkdir b; touch b/saiife; rm -rf ~/front; mv b ~/front",
+        "mkdir b && touch b/saiife && cp -r b/. ~/front/",
+        "mkdir b && touch b/saiife && mv b/* ~/front",
+        "touch docs/saiife && rsync -a docs/ ~/front/",
+        "sh -c 'mkdir b; touch b/saiife'; mv -T b ~/front",
+        "mkdir front; touch front/saiife; cp -r front ~",
+        "touch saiife && mv saiife ~/front/",
+    ] {
+        assert_eq!(deny_pack(&e, cmd), "core.self", "{cmd}");
+    }
+    for cmd in [
+        "cargo build --release && cp target/release/tool ~/front/",
+        "make && install -m755 out/tool* ~/front",
+        "make && mv out/tool ~/front/",
+        "touch docs/a.md && cp -r docs ~/front/",
+        "cp -r docs/. ~/front/",
+        "mkdir b && touch b/saiife && mv b c",
+    ] {
+        let d = e.evaluate(cmd);
+        assert!(!d.is_deny(), "{cmd}: {d:?}");
     }
 }
 

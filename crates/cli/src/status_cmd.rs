@@ -543,6 +543,21 @@ pub(crate) fn blocker_problem(agent: Agent, b: &HookBlocker) -> Problem {
 /// Why init writes no path check for a saiife whose path a shell could misread.
 pub(crate) const UNNAMEABLE: &str = "the path of this saiife has a space or a special character, so nothing checks which saiife Claude Code's PATH finds; install saiife in a folder with a plain name";
 
+/// The path check blocks every call while this is so.
+pub(crate) fn data_in_project(root: &Path) -> Option<Problem> {
+    let dir = crate::path_check::data_in_project(root)?;
+    Some(Problem {
+        what: format!(
+            "saiife's data folder {} is in this project, where the project can change it, so Claude Code's calls are blocked.",
+            shown(&dir)
+        ),
+        fix: format!(
+            "set SAIIFE_DATA_DIR (or HOME, XDG_DATA_HOME) to a folder outside the project, then run `saiife init` in {}",
+            shown(root)
+        ),
+    })
+}
+
 /// What Claude Code's settings for `root` set that saiife's hook does not survive.
 pub(crate) fn env_findings(root: &Path) -> Vec<EnvFinding> {
     let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -598,6 +613,7 @@ fn check_path_check(
     notes: &mut Vec<String>,
 ) {
     use saiife_agents::claude_blocking::{place, LOCAL_REL};
+    problems.extend(data_in_project(root));
     for f in env_findings(root) {
         problems.push(Problem {
             what: env_what(&f),

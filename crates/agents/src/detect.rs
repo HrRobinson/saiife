@@ -114,7 +114,7 @@ pub fn detect_agents() -> Vec<Agent> {
         .collect()
 }
 
-fn is_executable_file(p: &std::path::Path) -> bool {
+pub(crate) fn is_executable_file(p: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::metadata(p) else {
         return false;
     };
