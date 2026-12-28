@@ -1606,110 +1606,76 @@ fn a_folder_added_with_force_is_walked_to_the_end() {
     }
 }
 
-/// What lands in a `PATH` folder searched before saiife's, or in its place, must be
-/// shown to hold no other saiife: not by the disk when the line makes it first.
+/// `cp`, `mv`, `ln` and the like put nothing at, above or inside a `PATH` folder that
+/// is searched before saiife's, whatever the options, the source and the disk say.
 #[test]
-fn a_line_that_makes_another_saiife_and_moves_it_into_path_is_denied() {
-    let f = Fixture::new();
-    let front = f.root.join("home/front");
-    fs::create_dir_all(&front).unwrap();
-    fs::create_dir_all(f.root.join("home/app/docs")).unwrap();
-    let e = f.engine_with(|v| v.with_var("SAIIFE_SHADOW", front.join("saiife")));
-    for cmd in [
-        "mkdir b; touch b/saiife; rm -rf ~/front; mv b ~/front",
-        "mkdir b && touch b/saiife && cp -r b/. ~/front/",
-        "mkdir b && touch b/saiife && mv b/* ~/front",
-        "touch docs/saiife && rsync -a docs/ ~/front/",
-        "sh -c 'mkdir b; touch b/saiife'; mv -T b ~/front",
-        "mkdir front; touch front/saiife; cp -r front ~/",
-        "touch saiife && mv saiife ~/front/",
-    ] {
-        assert_eq!(deny_pack(&e, cmd), "core.self", "{cmd}");
-    }
-    for cmd in [
-        "cargo build --release && cp target/release/tool ~/front/",
-        "make && install -m755 out/tool* ~/front",
-        "make && mv out/tool ~/front/",
-        "touch docs/a.md && cp -r docs ~/front/",
-        "cp -r docs/. ~/front/",
-        "mkdir b && touch b/saiife && mv b c",
-    ] {
-        let d = e.evaluate(cmd);
-        assert!(!d.is_deny(), "{cmd}: {d:?}");
-    }
-}
-
-/// `ln` and `mv` put nothing in place of a folder on `PATH` that is searched before
-/// saiife's, or of one above it, whatever the source holds now. A copy is judged by
-/// what is in the source, looked up from the working directory.
-#[cfg(unix)]
-#[test]
-fn a_folder_on_path_is_not_replaced_by_a_link_or_a_move() {
-    use std::os::unix::fs::symlink;
+fn what_is_placed_in_a_path_folder_before_saiifes_is_for_a_person() {
     let f = Fixture::new();
     let home = f.root.join("home");
-    for d in [
-        "front",
-        "real",
-        "kit",
-        "app/docs",
-        "app/named/later",
-        "app/links",
-    ] {
-        fs::create_dir_all(home.join(d)).unwrap();
-    }
-    fs::write(home.join("app/docs/tool"), "").unwrap();
-    symlink("real", home.join("linked")).unwrap();
-    symlink("docs", home.join("app/alias")).unwrap();
-    symlink("../docs", home.join("app/links/later")).unwrap();
-    // `later` is not there yet, `linked` is a link.
+    fs::create_dir_all(home.join("tools/front")).unwrap();
+    fs::create_dir_all(home.join("app/docs")).unwrap();
     let e = f.engine_with(|v| {
-        ["front", "linked", "later", "node/bin"]
-            .iter()
-            .fold(v, |v, d| {
-                v.with_var("SAIIFE_SHADOW", home.join(d).join("saiife"))
-            })
+        ["tools/front", "tools/later"].iter().fold(v, |v, d| {
+            v.with_var("SAIIFE_SHADOW", home.join(d).join("saiife"))
+        })
     });
     for cmd in [
-        "ln -s docs ~/later",
-        "ln -s ~/app/docs ~/later",
-        "ln -s ~/app/docs ~/node",
-        "ln -s $(pwd)/docs ~/later",
-        "ln -s ~/app/named/later ~/",
-        "ln -s -t ~ ~/app/named/later",
-        "cd ~ && ln -s app/named/later",
-        "ln -sfn ~/app/docs ~/linked",
-        "ln -sf --no-dereference ~/app/docs ~/linked",
-        "ln -shf ~/app/docs ~/linked",
-        "ln -sfT ~/app/docs ~/linked",
-        "mv docs ~/later",
-        "mv alias ~/later",
-        "mv named/* ~/",
-        "mv -T docs ~/linked",
-        "mkdir kit; touch kit/saiife; cp -r kit ~/later",
-        "cp -r alias ~/later",
-        "cp -r links/. ~/",
+        "cp docs/tool ~/tools/front/",
+        "make && install -m755 out/tool ~/tools/front",
+        "cp -r docs ~/tools/later",
+        "cp docs/tool ~/tools/front/sub/tool",
+        "mv docs ~/tools",
+        "mv docs/* ~/tools/front",
+        "rsync -a docs/ ~/tools/",
+        "scp host:tool ~/tools/front/tool",
+        "ln -s ~/app/docs ~/tools/later",
+        "ln -sfn docs ../tools/front",
+        "ln --symb --no-targ docs ~/tools/later",
+        "ln --targ=$HOME/tools docs",
+        "ln --targ ~/tools docs",
+        "cp -t ~/tools/front docs/tool",
+        "cp docs/tool ~/tools/front -S .bak",
+        "ln -s $(pwd)/docs ~/tools/later",
+        "D=~/tools/front; cp docs/tool $D/",
+        "D=~/tools; mv docs \"$D\"",
+        "cd ~/tools && ln -s ~/app/docs/later",
+        "cd ~/tools/front && cp ~/app/docs/tool .",
+        "ln -s ~/tools t && cp docs/tool t/front/",
+        "mkdir -p ~/tools/later && mv docs ~/tools/later/",
+        "mkdir b; touch b/x; mv -T b ~/tools/front",
+        "sh -c 'cp docs/tool ~/tools/front'",
+        "cp docs/tool ~/tools/fro*/",
+        "git mv docs ~/tools/front",
     ] {
         assert_eq!(deny_pack(&e, cmd), "core.self", "{cmd}");
     }
     for cmd in [
-        "ln -sf ~/app/docs/tool ~/front/tool",
-        "ln -s ~/app/docs/tool ~/front/",
-        "ln -s ~/app/docs ~/linked",
-        "ln -s ~/app/docs ~/docs",
-        "ln -sfn node-v22 ~/current",
-        "mv docs/tool ~/front/",
-        "mv docs/* ~/front/",
-        "mv docs ~/",
-        "mv docs docs.old",
-        "mkdir -p ~/later && mv docs/tool ~/later/",
-        "mkdir -p ~/later && cp docs/tool ~/later/",
-        "mkdir -p ~/later && install -m755 docs/tool ~/later/tool",
-        "cp -r docs ~/later",
-        "npm ci && npm link",
-        "npm install -g typescript",
+        // Within the project and elsewhere in the home.
+        "cp README.md docs/",
+        "cp -r docs site && mv site public",
+        "mv docs/a.md docs/b.md",
+        "ln -s ../docs site/docs",
+        "ln -sfn node-22 ~/node",
+        "cp docs/a.md ~/notes/",
+        "rsync -avt docs/ ../copy/",
+        "mkdir -p dist && cp docs/a.md dist/ && mv dist out",
+        "for f in docs/*.txt; do mv \"$f\" \"${f%.txt}.md\"; done",
+        "find . -name '*.bak' -exec mv {} old/ \\;",
+        "git mv docs/a.md docs/b.md",
+        "cp \"$SRC\" docs/",
+        // From such a folder.
+        "cp ~/tools/front/tool docs/",
+        // Programs that install by themselves.
         "cargo install --path .",
+        "cargo install --root ~/tools/front ripgrep",
+        "npm install -g typescript",
+        "npm ci && npm link",
+        "pnpm add -g typescript",
         "pip install --user -e .",
+        "pipx install ruff",
+        "uv tool install ruff",
+        "make install PREFIX=$HOME/tools",
+        "./configure --prefix=$HOME/tools && make && make install",
         "rm -rf .venv && python3 -m venv .venv && . .venv/bin/activate",
         "nvm install 22 && nvm use 22",
     ] {

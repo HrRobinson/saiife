@@ -29,6 +29,7 @@ pub mod pack;
 mod pack_raw;
 pub mod pathrule;
 pub mod payload;
+mod placing;
 pub mod prefilter;
 pub mod profile;
 pub mod pwsh;

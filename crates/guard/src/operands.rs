@@ -37,13 +37,6 @@ pub struct Operand {
     /// DIR`): judged by what is on disk. With `glob`: the line does not say
     /// clearly what it takes.
     pub taken_along: bool,
-    /// `ln` and `mv`: the source itself comes to the target, not a copy of it. With
-    /// an empty `into` the line does not show the source.
-    pub places: bool,
-    /// `mv`.
-    pub moves: bool,
-    /// `ln -n`: the target is meant to be replaced, also one that is a link to a folder.
-    pub no_follow: bool,
 }
 
 /// A copy/move source, as written.
@@ -61,9 +54,6 @@ pub struct Source {
     /// people copy a project, so an entry that is new there counts only in the
     /// project, the working directory or the home.
     pub dotted: bool,
-    /// It may be a folder: not for `cp` without `-r` or for `install`, which leave
-    /// folders out.
-    pub folder: bool,
 }
 
 /// Every operand is read.
@@ -184,12 +174,7 @@ pub fn operands_in(
     } else if PATTERN_FIRST.contains(&cmd) {
         pattern_first(cmd, rest, &mut out);
     } else if COPIERS.contains(&cmd) {
-        let from = out.0.len();
         copier(cmd, rest, &mut out);
-        // `mklink` and `New-Item` name the link itself, never a folder for it.
-        for o in &mut out.0[from..] {
-            o.no_follow |= windows && o.places;
-        }
     } else if cmd == "mv" {
         mv_like(rest, &mut out, None);
     } else if WRITERS.contains(&cmd) {
@@ -264,9 +249,6 @@ impl Out {
                 dots: t.dots,
                 target_dir: dir && !into.is_empty(),
                 taken_along: false,
-                places: false,
-                moves: false,
-                no_follow: false,
                 into,
             });
         }
@@ -415,9 +397,6 @@ fn rm_like(words: &[Option<Tok>], out: &mut Out, dir: Option<&str>) {
             into: Vec::new(),
             target_dir: false,
             taken_along: false,
-            places: false,
-            moves: false,
-            no_follow: false,
         });
     }
 }
@@ -438,9 +417,6 @@ fn mv_like(words: &[Option<Tok>], out: &mut Out, dir: Option<&str>) {
             dots: t.dots,
             target_dir: target_dir && !into.is_empty(),
             taken_along: false,
-            places: false,
-            moves: false,
-            no_follow: false,
             into,
         });
     };
@@ -448,21 +424,10 @@ fn mv_like(words: &[Option<Tok>], out: &mut Out, dir: Option<&str>) {
         push(*s, Access::Read, Vec::new());
         push(*s, Access::Write, Vec::new());
     }
-    // `mv $(f) t`: the one word that is shown is the target.
-    let hidden = words.iter().any(Option::is_none);
-    if let Some(t) = target.or(ops.first().copied().filter(|_| hidden)) {
-        let into = match target {
-            Some(_) => sources_of(sources, |_| contents, dir),
-            None => Vec::new(),
-        };
+    if let Some(t) = target {
+        let into = sources_of(sources, |_| contents, dir);
         push(t, Access::Read, into.clone());
         push(t, Access::Write, into);
-        if let Some(op) = out.0.last_mut() {
-            op.places = true;
-            op.moves = true;
-            // BSD's `-h`.
-            op.no_follow = contents || has_opt(&args, &[Name::Short('h')]);
-        }
     }
 }
 
@@ -505,7 +470,6 @@ fn sources_of(sources: &[Tok], contents: impl Fn(&Tok) -> bool, dir: Option<&str
             dots: s.dots,
             contents: contents(s),
             dotted: false,
-            folder: true,
         })
         .collect()
 }
@@ -616,26 +580,7 @@ fn copier(cmd: &str, words: &[Option<Tok>], out: &mut Out) {
         |s| contents || (cmd == "rsync" && s.s.ends_with('/')),
         None,
     );
-    let recursive = [
-        Name::Short('r'),
-        Name::Short('R'),
-        Name::Short('a'),
-        Name::Long("recursive"),
-        Name::Long("archive"),
-    ];
-    let folders = match cmd {
-        "install" => false,
-        // A shortened long option (`--rec`) may be one of them.
-        "cp" => {
-            has_opt(&args, &recursive)
-                || args.iter().any(|a| {
-                    matches!(a, Arg::Opt(Name::Long(l), _) if l.starts_with('r') || l.starts_with('a'))
-                })
-        }
-        _ => true,
-    };
     for (src, tok) in into.iter_mut().zip(sources) {
-        src.folder = folders;
         src.dotted = !src.contents && dots(tok);
         src.contents |= src.dotted;
     }
@@ -644,32 +589,6 @@ fn copier(cmd: &str, words: &[Option<Tok>], out: &mut Out) {
         None => {
             if let Some(only) = ops.first() {
                 out.write(*only);
-            }
-        }
-    }
-    if let Some(op) = out.0.last_mut().filter(|_| cmd == "ln" && !ops.is_empty()) {
-        op.places = true;
-        op.no_follow = contents
-            || has_opt(
-                &args,
-                &[
-                    Name::Short('n'),
-                    Name::Short('h'),
-                    Name::Long("no-dereference"),
-                ],
-            );
-        // `ln -s DIR/x` makes `./x`.
-        let hidden = words.iter().any(Option::is_none);
-        if let ([only], None, false) = (&ops[..], target, hidden) {
-            let here = Tok {
-                s: ".",
-                glob: false,
-                dots: false,
-            };
-            let into = sources_of(&[*only], |_| false, None);
-            out.push_target(here, Access::Write, into, true);
-            if let Some(op) = out.0.last_mut() {
-                op.places = true;
             }
         }
     }
@@ -1097,9 +1016,6 @@ fn index_files(
             into: Vec::new(),
             target_dir: false,
             taken_along: true,
-            places: false,
-            moves: false,
-            no_follow: false,
         });
     };
     let mut named = Vec::new();
@@ -1300,9 +1216,6 @@ fn tar(words: &[Option<Tok>], out: &mut Out, windows: bool) {
             into: Vec::new(),
             target_dir: false,
             taken_along: false,
-            places: false,
-            moves: false,
-            no_follow: false,
         });
     }
 }
@@ -1790,34 +1703,6 @@ mod tests {
             .collect()
     }
 
-    /// Which targets a link or a move takes the place of.
-    #[test]
-    fn links_and_moves_come_to_the_target_themselves() {
-        let flags = |cmd: &str, windows: bool| {
-            let seg = split_segments(cmd).remove(0);
-            let argv = build_argv(&seg);
-            let ops = operands_in(&seg, &seg, &argv, windows);
-            let to = ops.iter().rfind(|o| o.access == Access::Write).unwrap();
-            (to.places, to.moves, to.no_follow)
-        };
-        for (cmd, windows, want) in [
-            ("ln -s a b", false, (true, false, false)),
-            ("ln -s a b", true, (true, false, true)),
-            ("ln -sfn a b", false, (true, false, true)),
-            ("ln -shf a b", false, (true, false, true)),
-            ("ln -s --no-dereference a b", false, (true, false, true)),
-            ("ln -sT a b", false, (true, false, true)),
-            ("ln -s $(pwd)/a b", false, (true, false, false)),
-            ("mv a b", false, (true, true, false)),
-            ("mv -T a b", false, (true, true, true)),
-            ("mv $(pwd)/a b", false, (true, true, false)),
-            ("cp -r a b", false, (false, false, false)),
-            ("install a b", false, (false, false, false)),
-        ] {
-            assert_eq!(flags(cmd, windows), want, "{cmd} {windows}");
-        }
-    }
-
     /// Like `ops`, in a Windows dialect when `windows`.
     fn ops_in(cmd: &str, windows: bool) -> Vec<(String, &'static str)> {
         let seg = split_segments(cmd).remove(0);
@@ -1917,8 +1802,7 @@ mod tests {
             ops("ln -sf /tmp/fake /usr/local/bin/saiife"),
             vec![w("/usr/local/bin/saiife"), r("/tmp/fake")]
         );
-        // The link it makes is `./x`.
-        assert_eq!(ops("ln -s x"), vec![w("x"), w("."), r("x")]);
+        assert_eq!(ops("ln -s x"), vec![w("x"), r("x")]);
     }
 
     #[test]
@@ -2202,9 +2086,7 @@ mod tests {
             dots: false,
             contents,
             dotted: false,
-            folder: false,
         };
-        let folder = |s: Source| Source { folder: true, ..s };
         assert_eq!(
             o[0].into,
             vec![
@@ -2218,7 +2100,7 @@ mod tests {
         assert_eq!(target.len(), 2);
         assert!(target
             .iter()
-            .all(|x| x.into == vec![folder(src("x", false, false))]));
+            .all(|x| x.into == vec![src("x", false, false)]));
         assert!(full("rm -rf .claude/").iter().all(|x| x.into.is_empty()));
         assert_eq!(
             full("cp backup/*.json .claude/")[0].into,
@@ -2232,7 +2114,7 @@ mod tests {
         ] {
             let o = full(cmd);
             let t = o.iter().find(|x| x.path == "conf").unwrap();
-            assert_eq!(t.into, vec![folder(src("backup", false, true))], "{cmd}");
+            assert_eq!(t.into, vec![src("backup", false, true)], "{cmd}");
         }
         // So do those of a source that ends in `.` or `..`.
         for (source, contents) in [
@@ -2256,23 +2138,8 @@ mod tests {
         // rsync: a source ending in `/` is its contents.
         assert_eq!(
             full("rsync -a backup/ x conf")[0].into,
-            vec![
-                folder(src("backup/", false, true)),
-                folder(src("x", false, false))
-            ]
+            vec![src("backup/", false, true), src("x", false, false)]
         );
-        // Without `-r`, `cp` leaves folders out; `install` always does.
-        for (cmd, folders) in [
-            ("cp a b", false),
-            ("cp -p a b", false),
-            ("install -m755 a b", false),
-            ("cp -pR a b", true),
-            ("cp --archive a b", true),
-            ("cp --rec a b", true),
-            ("ln -s a b", true),
-        ] {
-            assert_eq!(full(cmd)[0].into[0].folder, folders, "{cmd}");
-        }
     }
 
     #[test]

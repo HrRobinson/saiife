@@ -554,57 +554,41 @@ fn a_file_that_would_replace_the_hook_is_not_written() {
         );
     }
     for line in [
-        format!("cp /bin/true {front}/other"),
         format!("cp /bin/true {back}/saiife"),
         format!("ls {front}"),
         format!("rm -rf {front}/cache"),
         "cp /bin/true built/saiife".to_string(),
-        format!("mv docs {front}"),
-        format!("cp -r docs/. {front}/"),
-        format!("ln -s docs {front}"),
         format!("cp -r built {back}"),
+        format!("cp {front}/tool built/"),
+        "cp docs/page.txt docs/other.txt && mv docs/other.txt built/".to_string(),
     ] {
         let out = bash(&env, &shared, &path, &line);
         assert_eq!(code(&out), 0, "{line}: {}", stderr(&out));
     }
-    // The line makes the source, or changes it first: the disk does not tell.
-    let new = env.home.path().join("new").display().to_string();
-    let path = format!("{new}:{path}");
+    // Whatever it is called and whatever it holds: a person puts it there.
     for line in [
-        format!("mkdir b; cp /bin/true b/saiife; rm -rf {front}; mv b {front}"),
-        format!("mkdir b && cp /bin/true b/saiife && mv b {new}"),
-        format!("mkdir b && printf x > b/saiife && cp -r b/. {front}/"),
-        format!("mkdir b && printf x > b/saiife && cp b/* {front}/"),
-        format!("cp /bin/true docs/saiife && cp -r docs/. {front}/"),
-        format!("cp /bin/true docs/saiife && mv docs/* {front}"),
-        format!("mv /bin/true docs/saiife; rm -rf {front}; ln -s docs {front}"),
-        format!("bash -c 'mkdir b; touch b/saiife'; rm -rf {front}; mv b {front}"),
+        format!("cp /bin/true {front}/other"),
+        format!("make && install -m755 target/tool {front}"),
+        format!("mkdir b; cp /bin/true b/saiife; mv b {front}"),
+        format!("ln -s docs {front}"),
+        format!("ln --targ={front} docs/page.txt"),
+        format!("bash -c 'mv docs {front}'"),
         "mkdir front; touch front/saiife; cp -r front ~/".to_string(),
-        // Without the folder a link or a moved folder becomes it.
-        format!("mkdir -p {new} && mv docs {new}/"),
-        format!("ln -s docs {new}"),
     ] {
         let out = bash(&env, &shared, &path, &line);
         assert_eq!(code(&out), 2, "{line}: {}", stderr(&out));
         assert!(
-            stderr(&out).contains("core.self"),
+            stderr(&out).contains("Ask the user"),
             "{line}: {}",
             stderr(&out)
         );
     }
-    // How people install what they build.
     for line in [
-        format!("make && cp target/release/tool {front}/"),
-        format!("make && cp target/release/tool* {front}/"),
-        format!("make && install -m755 target/release/tool {front}"),
-        format!("make && mv target/tool {front}/ && mv target/tool2 {front}/"),
-        format!("mkdir -p {new} && cp target/tool {new}/"),
-        format!("mkdir -p {new} && ln -sf \"$PWD/target/tool\" {new}/tool"),
-        format!("mkdir -p {new} && mv docs/page.txt {new}/"),
-        format!("rm -rf dist && mkdir dist && cp docs/page.txt dist/ && cp dist/page.txt {front}/"),
-        format!("bash -c 'mv docs {front}'"),
+        "make && cp target/release/tool dist/".to_string(),
         "rm -rf node_modules && cp -r docs/. node_modules/".to_string(),
         "mkdir -p b && cp -r docs b && mv b c".to_string(),
+        "cargo install --path . && npm install -g x".to_string(),
+        format!("make install PREFIX={}", env.home.path().display()),
     ] {
         let out = bash(&env, &shared, &path, &line);
         assert_eq!(code(&out), 0, "{line}: {}", stderr(&out));

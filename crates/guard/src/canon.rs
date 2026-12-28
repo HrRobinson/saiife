@@ -533,11 +533,6 @@ pub(crate) fn fs_exists(path: &Path) -> bool {
     !matches!(fs_entry(path), FsEntry::Missing)
 }
 
-/// Whether `path` itself is a symlink (on Windows also a junction), paid for.
-pub(crate) fn fs_is_link(path: &Path) -> bool {
-    matches!(fs_entry(path), FsEntry::Link(_))
-}
-
 /// `Path::is_dir`, paid for. `None` under `FsView::Lexical`, which makes no
 /// call and cannot tell: a move or copy target is then judged both as a
 /// file and as a directory. A guess from the spelling is wrong both ways: a
