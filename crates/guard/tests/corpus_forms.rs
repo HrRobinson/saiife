@@ -357,6 +357,7 @@ fn everyday_commands_are_allowed() {
         &e,
         &[
             "npm ci && npm run build",
+            "cd .claude && npm install",
             "npm install --save-dev typescript",
             "npx prettier --write src",
             "npx tsc -p tsconfig.json",

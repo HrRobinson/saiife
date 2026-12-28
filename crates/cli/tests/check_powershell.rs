@@ -84,8 +84,11 @@ fn a_backtick_means_what_it_means_to_powershell() {
         let (code, stderr) = call(dir.path(), "Bash", cmd);
         assert_eq!(code, 2, "{cmd}: {stderr}");
         assert!(stderr.contains("BLOCKED by "), "{cmd}: {stderr}");
+        // The other rule may also be about `.env`, named to a command `m`.
         assert!(
-            cfg!(windows) || stderr.contains("BLOCKED by saiifeguard.globalopts"),
+            cfg!(windows)
+                || stderr.contains("BLOCKED by saiifeguard.globalopts")
+                || (cmd.starts_with("R`m") && stderr.contains("(inline: m -Recurse")),
             "{cmd}: {stderr}"
         );
     }

@@ -2507,6 +2507,17 @@ impl Engine {
                 }
                 continue;
             }
+            // A plain first word that is no file (`npm install`) is a subcommand, which
+            // is not written.
+            let plain = |w: &&String| w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            let sub = argv.get(1).filter(plain).filter(|w| {
+                fs_view() == FsView::Host
+                    && !dirs.is_empty()
+                    && !dirs.iter().any(|d| fs_exists(&d.join(w)))
+            });
+            if let Some(sub) = sub {
+                ops.retain(|op| op.access != Access::Write || op.path != *sub);
+            }
             for op in ops {
                 // Each file once, however often the line names it.
                 let dirs: Vec<PathBuf> = {
