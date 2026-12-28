@@ -11,8 +11,10 @@ certificate, using a snapshot of Google's status list built into the binary
 attests nothing: every new app key then pairs without user verification.
 
 1. Run `scripts/refresh-attestation-status.sh`.
-2. Review the diff. Serials should only be added. If many disappear, stop
-   and find out why before you commit.
+2. Review the diff. Serials are only ever added: the new snapshot is the
+   union of the old one and Google's list, so a serial once revoked stays
+   revoked. Serials Google no longer lists are kept and named on stderr; if
+   many are named, find out why before you commit.
 3. Commit the new snapshot with the release.
 
 Cadence: refresh at every release, and at least every 60 days even without
