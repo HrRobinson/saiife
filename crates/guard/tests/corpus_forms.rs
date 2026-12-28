@@ -5,8 +5,8 @@
 use std::fs;
 use std::path::PathBuf;
 
-use saiifeguard::builtins::builtin_packs;
-use saiifeguard::canon::PathVars;
+use saiifeguard::builtins::{builtin_packs, Catalog};
+use saiifeguard::canon::{PathStyle, PathVars};
 use saiifeguard::engine::{Decision, Engine};
 use saiifeguard::profile::select_active;
 
@@ -317,6 +317,40 @@ fn a_pattern_in_a_file_url_and_too_many_names_are_denied() {
     let long = format!("mytool {long}");
     assert_denies(&e, "saiifeguard.core", &[&long]);
     assert_allows(&e, &["mytool .", "mytool README.md", "mytool src/*.rs"]);
+}
+
+/// The Windows engine prepares the words in its own way.
+#[test]
+fn names_with_a_substitution_count_on_windows_too() {
+    let (packs, warnings) = Catalog::builtin_for(PathStyle::Windows).load_active(&[]);
+    assert!(warnings.is_empty(), "built-in load warnings: {warnings:?}");
+    let e = Engine::new(packs)
+        .with_budget(std::time::Duration::from_secs(20))
+        .with_paths(
+            PathVars::new()
+                .with_style(PathStyle::Windows)
+                .with_var("USERPROFILE", r"C:\Users\a")
+                .with_cwd(r"C:\p"),
+        );
+    assert_denies(
+        &e,
+        "core.secrets",
+        &[
+            "mytool .env",
+            "mytool \"$(pwd)/.env\"",
+            "mytool \"`pwd`/.env\"",
+            "python3 -c \"d = '$(date)'; print(open('.env').read())\"",
+        ],
+    );
+    assert_allows(
+        &e,
+        &[
+            "mytool --out build-$(date +%s)",
+            "python3 -c \"print('$(date)')\"",
+            "npm install",
+            "git diff $(git merge-base a b)",
+        ],
+    );
 }
 
 /// Ordinary commands that load or look at such a file: the guard cannot tell them from

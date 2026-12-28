@@ -2495,7 +2495,8 @@ impl Engine {
                 continue;
             }
             let words = winpath::path_words(effective, &self.vars);
-            let Some(mut ops) = named::operands(&words, &self.path_argv(&argv, &words)) else {
+            // `path_words` drops the mark of a substitution, which counts here.
+            let Some(mut ops) = named::operands(effective, &self.path_argv(&argv, &words)) else {
                 return Some(too_costly(NAMES_PAST_LIMIT));
             };
             if state.globs_wide {
