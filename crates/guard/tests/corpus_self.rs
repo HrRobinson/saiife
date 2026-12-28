@@ -1659,11 +1659,12 @@ fn what_is_placed_in_a_path_folder_before_saiifes_is_for_a_person() {
         "cp docs/a.md ~/notes/",
         "rsync -avt docs/ ../copy/",
         "mkdir -p dist && cp docs/a.md dist/ && mv dist out",
-        // The Windows reader takes no loop variable, whatever the command.
+        // The Windows reader takes no unknown variable, whatever the command.
         #[cfg(unix)]
         "for f in docs/*.txt; do mv \"$f\" \"${f%.txt}.md\"; done",
         "find . -name '*.bak' -exec mv {} old/ \\;",
         "git mv docs/a.md docs/b.md",
+        #[cfg(unix)]
         "cp \"$SRC\" docs/",
         // From such a folder.
         "cp ~/tools/front/tool docs/",
