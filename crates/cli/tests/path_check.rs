@@ -2,12 +2,17 @@
 //! path check do when that is another program, or when the project's settings
 //! change the environment of every hook.
 
+// Windows runs only some of these tests.
+#[cfg_attr(windows, allow(dead_code))]
 mod common;
 
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Output, Stdio};
 
-use common::{code, fake_exe, stderr, stdout, Env};
+#[cfg(unix)]
+use common::fake_exe;
+use common::{code, stderr, stdout, Env};
 
 const LOCAL: &str = ".claude/settings.local.json";
 const SHARED: &str = ".claude/settings.json";
@@ -575,6 +580,9 @@ fn a_file_that_would_replace_the_hook_is_not_written() {
         format!("mv /bin/true docs/saiife; rm -rf {front}; ln -s docs {front}"),
         format!("bash -c 'mkdir b; touch b/saiife'; rm -rf {front}; mv b {front}"),
         "mkdir front; touch front/saiife; cp -r front ~/".to_string(),
+        // Without the folder a link or a moved folder becomes it.
+        format!("mkdir -p {new} && mv docs {new}/"),
+        format!("ln -s docs {new}"),
     ] {
         let out = bash(&env, &shared, &path, &line);
         assert_eq!(code(&out), 2, "{line}: {}", stderr(&out));
@@ -592,7 +600,7 @@ fn a_file_that_would_replace_the_hook_is_not_written() {
         format!("make && mv target/tool {front}/ && mv target/tool2 {front}/"),
         format!("mkdir -p {new} && cp target/tool {new}/"),
         format!("mkdir -p {new} && ln -sf \"$PWD/target/tool\" {new}/tool"),
-        format!("mkdir -p {new} && mv docs {new}/"),
+        format!("mkdir -p {new} && mv docs/page.txt {new}/"),
         format!("rm -rf dist && mkdir dist && cp docs/page.txt dist/ && cp dist/page.txt {front}/"),
         format!("bash -c 'mv docs {front}'"),
         "rm -rf node_modules && cp -r docs/. node_modules/".to_string(),

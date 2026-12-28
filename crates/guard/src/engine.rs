@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 use regex::{Regex, RegexSet};
 
 use crate::canon::{
-    canonicalize, expand_operand_glob_dots, fs_exists, fs_is_dir, fs_next_entry, fs_over,
-    fs_read_dir, fs_view, lexical_form, meter_fs, path_forms, FsView, GlobExpansion, PathStyle,
-    PathVars, GLOB_SCAN_LIMIT,
+    canonicalize, expand_operand_glob_dots, fs_exists, fs_is_dir, fs_is_link, fs_next_entry,
+    fs_over, fs_read_dir, fs_view, lexical_form, meter_fs, path_forms, FsView, GlobExpansion,
+    PathStyle, PathVars, GLOB_SCAN_LIMIT,
 };
 use crate::cdtrack::RuleCwd;
 use crate::cmdexe;
@@ -2267,7 +2267,7 @@ impl Engine {
                     vec![op.path.clone()]
                 };
                 for word in words {
-                    let landing = if op.into.is_empty() {
+                    let landing = if op.into.is_empty() && !op.places {
                         vec![word]
                     } else {
                         let (landing, forms, err) =
@@ -2275,10 +2275,10 @@ impl Engine {
                         if let Some(reason) = err {
                             unjudged.get_or_insert(reason);
                         }
-                        for (shadow, unseen) in self.shadowed(&word, op, *cwd, touched) {
+                        for (shadow, why) in self.shadowed(&word, op, *cwd, touched) {
                             match self.judge_path(op.access, &shadow, start) {
                                 JudgeOutcome::Decided(d @ Decision::Deny { .. }) => {
-                                    return Some(if unseen { unseen_source(d) } else { d })
+                                    return Some(why.explain(d))
                                 }
                                 JudgeOutcome::TimedOut => return timed_out(),
                                 _ => {}
@@ -2291,7 +2291,11 @@ impl Engine {
                                 _ => {}
                             }
                         }
-                        landing
+                        if op.into.is_empty() {
+                            vec![word]
+                        } else {
+                            landing
+                        }
                     };
                     for raw in landing {
                         if let Some(d) = self.unreadable_operand(&raw, *cwd, op.access) {
@@ -2442,18 +2446,22 @@ impl Engine {
     }
 
     /// The values of `$SAIIFE_SHADOW` that the copy, move or link `op` may bring to
-    /// `target`, and whether that is only possible, not seen. One rule: what lands
-    /// in such a folder, or in its place, must be shown to hold no saiife. The disk
-    /// shows it (`mv built ~/bin` with a `built/saiife`), but not for a source
-    /// that is missing or that this line has changed by then: that may hold
-    /// anything a source of its kind and name can.
+    /// `target`, and why. Two rules.
+    ///
+    /// `ln` and `mv` (`Operand::places`) put nothing in place of such a folder or of
+    /// one above it, whatever the source holds: what is behind a link can change
+    /// at any time. Only a file that is there may be moved.
+    ///
+    /// A copy must be shown to hold no saiife. The disk shows it (`cp -r built
+    /// ~/bin` with a `built/saiife`), but not for a source that is missing, that this
+    /// line has changed by then, or that brings a link.
     fn shadowed(
         &self,
         target: &str,
         op: &Operand,
         cwd: Option<&Path>,
         touched: &Touched,
-    ) -> Vec<(PathBuf, bool)> {
+    ) -> Vec<(PathBuf, Brought)> {
         let shadows = self.vars.values("SAIIFE_SHADOW");
         // Without a look at the disk nothing could be shown: the hook does that.
         if op.access != Access::Write || shadows.is_empty() || fs_view() == FsView::Lexical {
@@ -2470,62 +2478,89 @@ impl Engine {
                 continue;
             }
             // A folder stays where it is, and what comes lands in it.
-            let stays = op.target_dir || (!touched.gone(&base) && fs_is_dir(&base) == Some(true));
+            // With `ln -n` it is meant to be replaced.
+            let stays = op.target_dir
+                || (!op.no_follow && !touched.gone(&base) && fs_is_dir(&base) == Some(true));
+            // The line does not show the source.
+            if op.places && op.into.is_empty() && !stays {
+                out.extend(
+                    below
+                        .iter()
+                        .map(|(s, _)| (s.to_path_buf(), Brought::InPlace)),
+                );
+            }
             for src in &op.into {
-                let found = self.source_now(src, cwd, base.parent());
+                let found = self.source_now(src, cwd);
                 let unseen = found.is_empty()
                     || found
                         .iter()
                         .any(|p| self.is_remote(p) || touched.changed(p))
                     || self.source_folder_changed(src, cwd, touched);
                 let name = base_name(&src.path, self.vars.style()).unwrap_or_default();
+                let only_files = op.moves
+                    && !unseen
+                    && !found
+                        .iter()
+                        .any(|p| fs_is_link(p) || fs_is_dir(p) != Some(false));
                 for (shadow, rest) in &below {
-                    let seen = found.iter().any(|p| {
-                        let inside = p.file_name().and_then(|n| rest.strip_prefix(n).ok());
-                        [Some(*rest), inside]
-                            .into_iter()
-                            .flatten()
-                            .any(|r| r.file_name().is_some() && fs_exists(&p.join(r)))
-                    });
                     let mut parts = rest.components();
-                    let first = parts.next().map(|c| c.as_os_str().to_string_lossy());
-                    let as_named = !src.contents
-                        && first.is_some_and(|f| self.may_be_named(&name, src.glob, &f))
-                        && (src.folder || parts.next().is_none());
-                    let in_place = src.folder && (src.contents || !stays);
-                    if seen || (unseen && (as_named || in_place)) {
-                        out.push((shadow.to_path_buf(), !seen));
-                    }
+                    let first = parts
+                        .next()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let is_file = parts.next().is_none();
+                    let named = !src.contents
+                        && match src.glob && !unseen {
+                            true => found.iter().any(|p| {
+                                p.file_name().is_some_and(|n| {
+                                    self.may_be_named(&n.to_string_lossy(), false, &first)
+                                })
+                            }),
+                            false => self.may_be_named(&name, src.glob, &first),
+                        };
+                    let why = if op.places {
+                        let in_place = !stays || src.contents || (named && !is_file);
+                        if in_place && !only_files {
+                            Some(Brought::InPlace)
+                        } else {
+                            let why = if unseen {
+                                Brought::Unseen
+                            } else {
+                                Brought::Seen
+                            };
+                            (named && stays && is_file).then_some(why)
+                        }
+                    } else {
+                        let whole = !src.contents && !stays;
+                        if found.iter().any(|p| holds(p, rest, whole)) {
+                            Some(Brought::Seen)
+                        } else {
+                            let as_named = named && (src.folder || is_file);
+                            let in_place = src.folder && (src.contents || !stays);
+                            (unseen && (as_named || in_place)).then_some(Brought::Unseen)
+                        }
+                    };
+                    out.extend(why.map(|w| (shadow.to_path_buf(), w)));
                 }
             }
         }
         out
     }
 
-    /// Where `src` is on disk now. The text of a link counts from the folder that
-    /// holds it (`link_dir`).
-    fn source_now(
-        &self,
-        src: &Source,
-        cwd: Option<&Path>,
-        link_dir: Option<&Path>,
-    ) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        for from in [cwd, link_dir].into_iter().flatten() {
-            let found = match src.glob {
-                true => expand_operand_glob_dots(&src.path, Some(from), &self.vars, src.dots),
-                false => GlobExpansion::Matches(Vec::new()),
-            };
-            match found {
-                GlobExpansion::Matches(m) if !m.is_empty() => out.extend(m),
-                _ => out.extend(
-                    path_forms(&src.path, Some(from), &self.vars)
-                        .into_iter()
-                        .filter(|p| self.is_remote(p) || fs_exists(p)),
-                ),
+    /// Where `src` is on disk now.
+    fn source_now(&self, src: &Source, cwd: Option<&Path>) -> Vec<PathBuf> {
+        if src.glob {
+            let found = expand_operand_glob_dots(&src.path, cwd, &self.vars, src.dots);
+            if let GlobExpansion::Matches(m) = found {
+                if !m.is_empty() {
+                    return m;
+                }
             }
         }
-        out
+        path_forms(&src.path, cwd, &self.vars)
+            .into_iter()
+            .filter(|p| self.is_remote(p) || fs_exists(p))
+            .collect()
     }
 
     /// Did this line change the folder in which the glob `src` is looked up? Then it
@@ -4292,25 +4327,65 @@ fn glob_root(glob: &str) -> &str {
     }
 }
 
-/// The deny `d` for a copy whose source the disk does not show.
-fn unseen_source(d: Decision) -> Decision {
-    match d {
-        Decision::Deny {
-            pack,
-            pattern,
-            via_inline,
-            ..
-        } => Decision::Deny {
-            pack,
-            pattern,
-            reason: "this may put another saiife before this one on PATH: what it copies is not \
-                     there yet, or this line changes it first. Run the copy as a command of its \
-                     own once the files are there"
-                .to_string(),
-            via_inline,
-        },
-        other => other,
+/// Why a copy, move or link may put another saiife on `PATH` (`Engine::shadowed`).
+#[derive(Clone, Copy)]
+enum Brought {
+    /// The disk shows one in the source.
+    Seen,
+    /// The disk does not show what is in the source.
+    Unseen,
+    /// A link or a move takes the place of the folder.
+    InPlace,
+}
+
+impl Brought {
+    /// The deny `d`, with what to do instead.
+    fn explain(self, d: Decision) -> Decision {
+        let why = match self {
+            Brought::Seen => return d,
+            Brought::Unseen => {
+                "this may put another saiife before this one on PATH: what it copies is not \
+                 there yet, or this line changes it first. Run the copy as a command of its \
+                 own once the files are there"
+            }
+            Brought::InPlace => {
+                "this puts a link or a folder in place of a folder on PATH that is searched \
+                 before saiife's. To add one program, name it in the target: ln -s FILE \
+                 FOLDER/NAME. To replace the folder, ask the user to do it"
+            }
+        };
+        match d {
+            Decision::Deny {
+                pack,
+                pattern,
+                via_inline,
+                ..
+            } => Decision::Deny {
+                pack,
+                pattern,
+                reason: why.to_string(),
+                via_inline,
+            },
+            other => other,
+        }
     }
+}
+
+/// Does the copy source `p` bring `rest`, or a link in its place? `whole`: `p` itself
+/// becomes the target; otherwise it may also be the first part of `rest`.
+fn holds(p: &Path, rest: &Path, whole: bool) -> bool {
+    let inside = p.file_name().and_then(|n| rest.strip_prefix(n).ok());
+    if (whole || inside.is_some()) && fs_is_link(p) && fs_is_dir(p) != Some(false) {
+        return true;
+    }
+    [Some(rest), inside].into_iter().flatten().any(|r| {
+        let mut at = p.to_path_buf();
+        let link = r.components().any(|c| {
+            at.push(c);
+            fs_is_link(&at)
+        });
+        r.file_name().is_some() && (link || fs_exists(&at))
+    })
 }
 
 /// One evaluation's clock, shared by its nested lines.
@@ -4600,6 +4675,9 @@ impl<'a> SegmentView<'a> {
                 into: Vec::new(),
                 target_dir: false,
                 taken_along: false,
+                places: false,
+                moves: false,
+                no_follow: false,
             })
             .collect();
         // Assignments in front of this segment's own command

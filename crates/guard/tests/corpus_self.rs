@@ -1639,6 +1639,85 @@ fn a_line_that_makes_another_saiife_and_moves_it_into_path_is_denied() {
     }
 }
 
+/// `ln` and `mv` put nothing in place of a folder on `PATH` that is searched before
+/// saiife's, or of one above it, whatever the source holds now. A copy is judged by
+/// what is in the source, looked up from the working directory.
+#[cfg(unix)]
+#[test]
+fn a_folder_on_path_is_not_replaced_by_a_link_or_a_move() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let home = f.root.join("home");
+    for d in [
+        "front",
+        "real",
+        "kit",
+        "app/docs",
+        "app/named/later",
+        "app/links",
+    ] {
+        fs::create_dir_all(home.join(d)).unwrap();
+    }
+    fs::write(home.join("app/docs/tool"), "").unwrap();
+    symlink("real", home.join("linked")).unwrap();
+    symlink("docs", home.join("app/alias")).unwrap();
+    symlink("../docs", home.join("app/links/later")).unwrap();
+    // `later` is not there yet, `linked` is a link.
+    let e = f.engine_with(|v| {
+        ["front", "linked", "later", "node/bin"]
+            .iter()
+            .fold(v, |v, d| {
+                v.with_var("SAIIFE_SHADOW", home.join(d).join("saiife"))
+            })
+    });
+    for cmd in [
+        "ln -s docs ~/later",
+        "ln -s ~/app/docs ~/later",
+        "ln -s ~/app/docs ~/node",
+        "ln -s $(pwd)/docs ~/later",
+        "ln -s ~/app/named/later ~/",
+        "ln -s -t ~ ~/app/named/later",
+        "cd ~ && ln -s app/named/later",
+        "ln -sfn ~/app/docs ~/linked",
+        "ln -sf --no-dereference ~/app/docs ~/linked",
+        "ln -shf ~/app/docs ~/linked",
+        "ln -sfT ~/app/docs ~/linked",
+        "mv docs ~/later",
+        "mv alias ~/later",
+        "mv named/* ~/",
+        "mv -T docs ~/linked",
+        "mkdir kit; touch kit/saiife; cp -r kit ~/later",
+        "cp -r alias ~/later",
+        "cp -r links/. ~/",
+    ] {
+        assert_eq!(deny_pack(&e, cmd), "core.self", "{cmd}");
+    }
+    for cmd in [
+        "ln -sf ~/app/docs/tool ~/front/tool",
+        "ln -s ~/app/docs/tool ~/front/",
+        "ln -s ~/app/docs ~/linked",
+        "ln -s ~/app/docs ~/docs",
+        "ln -sfn node-v22 ~/current",
+        "mv docs/tool ~/front/",
+        "mv docs/* ~/front/",
+        "mv docs ~/",
+        "mv docs docs.old",
+        "mkdir -p ~/later && mv docs/tool ~/later/",
+        "mkdir -p ~/later && cp docs/tool ~/later/",
+        "mkdir -p ~/later && install -m755 docs/tool ~/later/tool",
+        "cp -r docs ~/later",
+        "npm ci && npm link",
+        "npm install -g typescript",
+        "cargo install --path .",
+        "pip install --user -e .",
+        "rm -rf .venv && python3 -m venv .venv && . .venv/bin/activate",
+        "nvm install 22 && nvm use 22",
+    ] {
+        let d = e.evaluate(cmd);
+        assert!(!d.is_deny(), "{cmd}: {d:?}");
+    }
+}
+
 /// What is in a folder lands in the target when the source ends in `/.`, as with
 /// `-T`: a folder that holds agent settings replaces the project's.
 #[test]
