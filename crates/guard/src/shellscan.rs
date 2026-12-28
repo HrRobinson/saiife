@@ -49,7 +49,7 @@ const LOWER_GIT_ENV: &[&str] = &[
 ];
 
 /// Words a command may follow in a simple command.
-const RESERVED: &[&str] = &[
+pub(crate) const RESERVED: &[&str] = &[
     "!", "if", "then", "elif", "else", "while", "until", "do", "{", "}", "time",
 ];
 
