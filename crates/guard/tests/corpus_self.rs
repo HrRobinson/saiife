@@ -1601,3 +1601,40 @@ fn a_folder_added_with_force_is_walked_to_the_end() {
         assert_eq!(denied, unreadable);
     }
 }
+
+/// What is in a folder lands in the target when the source ends in `/.`, as with
+/// `-T`: a folder that holds agent settings replaces the project's.
+#[test]
+fn a_copy_of_what_a_folder_holds_is_judged_by_what_it_holds() {
+    let f = Fixture::new();
+    let app = f.root.join("home/app");
+    for p in ["got/.claude/settings.json", "docs/page.md", "docs/sub/x.md"] {
+        let p = app.join(p);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "{}").unwrap();
+    }
+    let e = f.engine();
+    for cmd in [
+        "cp -r got/. .",
+        "cp -R got/. ./",
+        "cp -a got/./ .",
+        "cp -rT got .",
+        "cd got && cp -r . ..",
+        "rsync -a got/. .",
+    ] {
+        assert_eq!(deny_pack(&e, cmd), "core.self", "{cmd}");
+    }
+    fs::create_dir_all(app.join("other/.claude")).unwrap();
+    assert!(e.evaluate("cp -r got/. other").is_deny());
+    for cmd in [
+        "cp -r got/. ../copy",
+        "cp -r docs/. .",
+        "cp -r docs/. site/",
+        "cp -r got/. backup/",
+        "cp -r . ../copy",
+        "cp docs/page.md .",
+    ] {
+        let d = e.evaluate(cmd);
+        assert!(!d.is_deny(), "{cmd}: {d:?}");
+    }
+}

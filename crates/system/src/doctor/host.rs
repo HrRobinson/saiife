@@ -1854,6 +1854,7 @@ mod tests {
             claude_blocking: None,
             claude_after_run: None,
             claude_after_failure: None,
+            claude_path_check: None,
         };
         let dir = home.join(".local/share/saiife/projects");
         fs::create_dir_all(&dir).unwrap();

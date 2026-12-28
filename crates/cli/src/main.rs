@@ -84,6 +84,7 @@ mod mcp_pins_cmd;
 mod mcp_spawn;
 mod next_step;
 mod packs_cmd;
+mod path_check;
 mod paths;
 mod policy_cmd;
 mod project;
@@ -193,6 +194,14 @@ enum Cmd {
             conflicts_with_all = ["managed", "blocking_entry", "event"]
         )]
         after_run: bool,
+        /// Claude Code's personal entry with this saiife's whole path: judges
+        /// the call when the shared entry would run another saiife, or none.
+        #[arg(
+            long = "path-check",
+            hide = true,
+            conflicts_with_all = ["managed", "blocking_entry", "event", "after_run"]
+        )]
+        path_check: bool,
     },
     /// Turn saiife on for this project: write the guard hook into each
     /// agent's project config and create .saiife/config.toml.
@@ -693,6 +702,7 @@ fn main() -> ExitCode {
         profile,
         blocking_entry,
         after_run,
+        path_check,
     } = &cli.command
     {
         if *managed {
@@ -707,6 +717,9 @@ fn main() -> ExitCode {
         }
         if *after_run {
             return after_run::run(agent, system_config.as_deref());
+        }
+        if *path_check {
+            return path_check::run(&cli.packs, agent, system_config.as_deref());
         }
         return check::run(
             &cli.packs,

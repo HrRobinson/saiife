@@ -30,6 +30,24 @@ pub fn data_base_dir() -> Option<PathBuf> {
     dirs::data_dir()
 }
 
+/// The home directory as Windows itself knows it, whatever `USERPROFILE` says.
+#[cfg(windows)]
+pub fn known_home_dir() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
+/// Where [`data_base_dir`] is for a user whose home is `home`, when no variable
+/// moves it.
+pub fn data_base_below(home: &Path) -> Option<PathBuf> {
+    Some(home.join(if cfg!(windows) {
+        r"AppData\Local"
+    } else if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".local/share"
+    }))
+}
+
 /// `value` when it is an absolute path, else what `known` finds. An empty or
 /// relative value is ignored: it would resolve against the caller's working
 /// directory, usually the project.

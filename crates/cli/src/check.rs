@@ -143,6 +143,26 @@ pub fn run(
     code
 }
 
+/// Allows a call that another run judges: nothing is recorded or said.
+pub(crate) fn let_pass() -> ExitCode {
+    drain_stdin();
+    allow()
+}
+
+/// Blocks a call (exit 2) without judging it, for `reason`, and records that.
+pub(crate) fn block_unjudged(agent: &str, reason: &str) -> ExitCode {
+    let ctx = match eval::read_payload(&mut std::io::stdin().lock()) {
+        eval::Stdin::Whole(buf) => context_from_hook_json_bounded(&buf, PARSE_MAX_BYTES),
+        _ => HookContext::default(),
+    };
+    let fail = Fail {
+        closed: true,
+        blocking: false,
+        hook_exit: true,
+    };
+    fail.unjudged(&Audit::new(agent, ctx, &[]), "", reason, None)
+}
+
 /// Whether the managed hook stands in for `agent`'s project hooks.
 pub(crate) fn is_managed(agent: &str, system_config: Option<&Path>) -> bool {
     system_view(system_config).is_managed(agent)

@@ -20,7 +20,7 @@ id = "core.self"
 name = "Core: self-protection"
 description = "Guards saiife itself: turning it off, editing its config, agent hook settings, binary, audit log and integrity records."
 default_on = true
-version = 7
+version = 8
 # `claude -p "$(cat prompt.md)"` is normal use; a substitution argument must
 # not block every agent or saiife command.
 substitution_failsafe = false
@@ -228,6 +228,13 @@ reason = "saiife's data directory holds the audit trail and the integrity record
 glob = "$SAIIFE_BIN"
 access = "write"
 reason = "replacing or removing the saiife binary switches the guard off"
+
+[[deny_path]]
+# A file of that name in a PATH folder searched before the real one: the hook
+# would run it instead. Only the file; the folders stay writable.
+glob = "$SAIIFE_SHADOW"
+access = "write"
+reason = "a program named saiife in a PATH folder before the real one would replace the guard"
 
 # --- ancestors: removing or moving a parent removes what is inside -----------
 [[deny_path]]

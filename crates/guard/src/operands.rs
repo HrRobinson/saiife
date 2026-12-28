@@ -48,8 +48,12 @@ pub struct Source {
     /// Its wildcards also match dotfiles (`Word::glob_dots`).
     pub dots: bool,
     /// Its entries land in the target, not itself: `cp -T dir t`,
-    /// `rsync dir/ t`.
+    /// `cp -r dir/. t`, `rsync dir/ t`.
     pub contents: bool,
+    /// Its entries only because it ends in `.` or `..`. `cp -r . ../copy` is how
+    /// people copy a project, so an entry that is new there counts only in the
+    /// project, the working directory or the home.
+    pub dotted: bool,
 }
 
 /// Every operand is read.
@@ -465,6 +469,7 @@ fn sources_of(sources: &[Tok], contents: impl Fn(&Tok) -> bool, dir: Option<&str
             glob: s.glob,
             dots: s.dots,
             contents: contents(s),
+            dotted: false,
         })
         .collect()
 }
@@ -494,6 +499,12 @@ const RSYNC_VALUES: [&str; 22] = [
     "only-write-batch",
     "read-batch",
 ];
+
+/// Does `path` end in a `.` or `..` part?
+fn ends_in_dots(path: &str) -> bool {
+    let last = path.trim_end_matches('/').rsplit('/').next();
+    matches!(last, Some("." | ".."))
+}
 
 /// `cp`, `scp`, `rsync`, `install`, `ln`: the target is written, the
 /// sources read. A single operand (`ln -s x`) is both.
@@ -562,11 +573,17 @@ fn copier(cmd: &str, words: &[Option<Tok>], out: &mut Out) {
         split_target(&args, &ops)
     };
     let contents = cmd != "scp" && cmd != "rsync" && no_target_directory(&args);
-    let into = sources_of(
+    // `cp -r dir/. t` copies what is in `dir`, as `-T` does.
+    let dots = |s: &Tok| matches!(cmd, "cp" | "rsync" | "scp") && ends_in_dots(s.s);
+    let mut into = sources_of(
         sources,
         |s| contents || (cmd == "rsync" && s.s.ends_with('/')),
         None,
     );
+    for (src, tok) in into.iter_mut().zip(sources) {
+        src.dotted = !src.contents && dots(tok);
+        src.contents |= src.dotted;
+    }
     match target {
         Some(t) => out.push_target(t, Access::Write, into, target_dir),
         None => {
@@ -2068,6 +2085,7 @@ mod tests {
             glob,
             dots: false,
             contents,
+            dotted: false,
         };
         assert_eq!(
             o[0].into,
@@ -2097,6 +2115,25 @@ mod tests {
             let o = full(cmd);
             let t = o.iter().find(|x| x.path == "conf").unwrap();
             assert_eq!(t.into, vec![src("backup", false, true)], "{cmd}");
+        }
+        // So do those of a source that ends in `.` or `..`.
+        for (source, contents) in [
+            ("backup/.", true),
+            ("backup/./", true),
+            (".", true),
+            ("..", true),
+            ("backup/..", true),
+            ("backup", false),
+            ("backup/", false),
+            ("backup/.x", false),
+        ] {
+            let o = full(&format!("cp -r {source} conf"));
+            let into = &o[0].into[0];
+            assert_eq!(
+                (into.contents, into.dotted),
+                (contents, contents),
+                "{source}"
+            );
         }
         // rsync: a source ending in `/` is its contents.
         assert_eq!(

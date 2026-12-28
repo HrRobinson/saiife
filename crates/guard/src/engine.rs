@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 use regex::{Regex, RegexSet};
 
 use crate::canon::{
-    canonicalize, expand_operand_glob_dots, fs_is_dir, fs_next_entry, fs_over, fs_read_dir,
-    fs_view, lexical_form, meter_fs, path_forms, FsView, GlobExpansion, PathStyle, PathVars,
-    GLOB_SCAN_LIMIT,
+    canonicalize, expand_operand_glob_dots, fs_exists, fs_is_dir, fs_next_entry, fs_over,
+    fs_read_dir, fs_view, lexical_form, meter_fs, path_forms, FsView, GlobExpansion, PathStyle,
+    PathVars, GLOB_SCAN_LIMIT,
 };
 use crate::cdtrack::RuleCwd;
 use crate::cmdexe;
@@ -2244,7 +2244,7 @@ impl Engine {
                         if let Some(reason) = err {
                             unjudged.get_or_insert(reason);
                         }
-                        for form in &forms {
+                        for form in forms.iter().chain(&self.shadowed(&word, op, *cwd)) {
                             match self.judge_path(op.access, form, start) {
                                 JudgeOutcome::Decided(d @ Decision::Deny { .. }) => return Some(d),
                                 JudgeOutcome::TimedOut => return timed_out(),
@@ -2401,6 +2401,52 @@ impl Engine {
         ops
     }
 
+    /// The values of `$SAIIFE_SHADOW` that a folder copied, moved or linked to
+    /// `target` brings along: `mv built ~/bin` with a `built/saiife`, where
+    /// `~/bin` may be gone by then. Each source counts as put in place of
+    /// `target` and as put into it.
+    fn shadowed(&self, target: &str, op: &Operand, cwd: Option<&Path>) -> Vec<PathBuf> {
+        let shadows = self.vars.values("SAIIFE_SHADOW");
+        if op.access != Access::Write || shadows.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for base in path_forms(target, cwd, &self.vars) {
+            for shadow in &shadows {
+                let Ok(rest) = shadow.strip_prefix(&base) else {
+                    continue;
+                };
+                let brings = |src: &Path| {
+                    let inside = src.file_name().and_then(|n| rest.strip_prefix(n).ok());
+                    [Some(rest), inside]
+                        .into_iter()
+                        .flatten()
+                        .any(|r| r.file_name().is_some() && fs_exists(&src.join(r)))
+                };
+                // The text of a link counts from the folder that holds it.
+                let anchors = [cwd, base.parent()];
+                let hit = op.into.iter().any(|src| {
+                    anchors.into_iter().flatten().any(|from| {
+                        let found = if src.glob {
+                            expand_operand_glob_dots(&src.path, Some(from), &self.vars, src.dots)
+                        } else {
+                            GlobExpansion::Matches(Vec::new())
+                        };
+                        let paths = match found {
+                            GlobExpansion::Matches(m) if !m.is_empty() => m,
+                            _ => path_forms(&src.path, Some(from), &self.vars),
+                        };
+                        paths.iter().any(|p| !self.is_remote(p) && brings(p))
+                    })
+                });
+                if hit {
+                    out.push(shadow.to_path_buf());
+                }
+            }
+        }
+        out
+    }
+
     /// What a copy/move into `target` writes. Paths to judge in full:
     /// `target/<name>` for each source when `target` is a directory (glob
     /// sources expanded first), `target` itself otherwise or when a source
@@ -2459,7 +2505,7 @@ impl Engine {
                     if !fs_next_entry() {
                         break;
                     }
-                    entries.push(e.file_name());
+                    entries.push((e.file_name(), src.dotted));
                 }
             }
         }
@@ -2482,7 +2528,14 @@ impl Engine {
         let mut forms = Vec::new();
         if !entries.is_empty() {
             for base in path_forms(target, cwd, &self.vars) {
-                forms.extend(entries.iter().map(|e| base.join(e)));
+                let ours = cwd == Some(base.as_path())
+                    || ["PROJECT", "HOME"]
+                        .iter()
+                        .any(|v| self.vars.values(v).contains(&base.as_path()));
+                forms.extend(entries.iter().filter_map(|(e, dotted)| {
+                    let form = base.join(e);
+                    (ours || !dotted || fs_exists(&form)).then_some(form)
+                }));
             }
         }
         (full, forms, err)
