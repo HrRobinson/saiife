@@ -5,7 +5,10 @@
 0.2.0 adds locked mode on Linux (v2.0) and macOS (v2.1), and Windows (v2.2):
 developer mode, and locked mode. Windows locked mode is a preview for Codex and
 Gemini CLI, and not for Claude Code. It also adds the connector broker, the MCP
-server and gateway, the personal broker and fleet packages.
+server and gateway, the personal broker and fleet packages, and: never-rules,
+touch approvals, the Workspace, phone app approvals, `saiife setup`, Data Shield
+(Linux), account rules, MCP tool pinning and `saiife dev`. Boxes are not in the
+release builds.
 
 ### Developer mode and the guard
 
@@ -198,6 +201,68 @@ server and gateway, the personal broker and fleet packages.
 - The app signs a command approval only when the command is printable ASCII. Others are approved on the machine or in the web Workspace.
 - A land summary cuts each flagged path to 80 characters (keeping both ends) and counts flags that do not fit as `+N more`. Such a land is shown in part, so the app does not sign it.
 - An older saiife can read a devices file a newer one wrote; unknown device fields are ignored.
+
+### Never-rules: your own packs
+
+- User packs: your own `deny`, `ask` and path rules in TOML, enforced by the hooks like the built-in packs, on Linux, macOS and Windows. A user pack can never loosen a built-in pack. See `docs/never-rules.md`.
+- `saiife rules import` turns the rules in `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` and similar files into a user pack, and shows it for a yes before it writes. `saiife rules sync` and `saiife rules list` keep packs and files in step and show what is in force.
+- On Windows, the self-check and the broad-rule warnings judge paths the Windows way (drive letters, backslashes, case).
+
+### Touch approvals
+
+- A FIDO2 security key can approve requests: `saiife touch enrol|ls|rm|test`, and `saiife approve` with a touch. Policy names the touch class each request needs. See `docs/touch.md`.
+- The macOS release builds and the Linux deb and rpm (through a helper) carry key support. The static Linux tarball and the Windows builds do not, and say so.
+- In developer mode, a shell command that a `[guard] ask` rule denies is parked with the personal broker (`saiife daemon --user`). `saiife approve <id>` lets the same command run once; the next try is parked again. With a key enrolled, approving needs a touch. Without a broker, it is the plain deny, as before.
+
+### Workspace
+
+- `saiife workspace serve` serves the Workspace web page on `http://localhost:47810`, where paired browsers and phones see and decide approvals. Linux and macOS. See `docs/workspace.md`.
+- `saiife workspace pair --local` pairs a browser with that page. `saiife workspace pair --hosted` pairs one with `https://workspace.saiife.com` over the hub relay, end-to-end sealed. A plain `saiife workspace pair` asks you to choose.
+- Pairing shows a code to compare and needs your yes on the machine. A hosted machine is claimed for your account only after the device's proof and that yes. `saiife workspace hub release` (admin) releases it again.
+- `saiife workspace devices` and `saiife workspace revoke` list and remove paired devices.
+- `[workspace] push` (off by default) sends a content-free wake to the hub, at most one every 30 s.
+- With a hub link, the machine can send content-free activity counts to your account (`[audit.forward.<name>] type = "hub"`): counts and fixed labels, never commands, paths or names. `saiife workspace activity status` shows where it stands.
+- Accessibility fixes in the Workspace page (WCAG 2.2 AA), and a Danish translation.
+- Remote approval of a command needs user verification: only an attested phone-app key with user verification may approve one. In personal mode, pairing a device needs a touch of an enrolled key once you have, or had, a key or a paired device. No approval goes through under lockdown, and turning lockdown on drops every command grant.
+
+### First run
+
+- New `saiife setup`: checks the platform, finds the agents, installs the hooks, offers opt-in packs for the tools it finds and an import of your rules files, then shows saiife blocking a real risky command in a scratch folder. It ends with one next step. `--yes`, `--no-demo` and `--json` are there for scripts.
+- Interactively, `setup` can also walk you through one real approval with the personal broker.
+
+### Data Shield (Linux)
+
+- New `saiife blind`: exact answers about a sensitive dataset (CSV, xlsx, SQLite or a local Postgres) while the cloud model that plans the work sees only its structure. Names are resolved on the machine, the planner gets typed parameters and synthetic rows, and the method is shown before it runs. See `docs/data-shield.md`.
+- A question that would print a personal identifier is answered with labels (`[hidden A]`). `saiife blind reveal` shows one hidden value of your own answer, on this machine only, with one touch per value.
+- The calculator runs as a sandboxed process (Landlock, seccomp, no network). The Linux deb and rpm carry the `saiife-ner` name-finding helper.
+- `.xlsx` workbooks that are not in the standard form are refused, with the file, sheet and row but never a cell's value.
+- On macOS and Windows, `saiife blind` says that Data Shield runs on Linux and exits 5.
+
+### Account rules
+
+- New `saiife account-rules`: an account can deliver a signed, versioned rule set to its machines over the hub. A machine pins the chain by a fingerprint the admin types, applies stricter changes at once, and holds looser ones for a local yes. On a locked host, turning it on or accepting a change needs root.
+
+### MCP tool pinning
+
+- The daemon pins each MCP server's tools (a hash of name, description and schemas) the first time it sees them. A new or changed tool is withheld until an approver approves it, and the audit records the change. Only approvers see the withheld text.
+
+### Dev environments (preview)
+
+- New `saiife dev up|ls|down|gc|ca`: any Docker Compose repo behind one local HTTPS proxy, at `https://<service>.<project>.localhost`. It never edits the repo, and removes only what it made. See `docs/dev.md`.
+
+### Boxes (not in the release builds)
+
+- `saiife box` runs an agent in a VM on a copy of a repo, and changes come back only with a touch. Boxes need a build with the `boxes` feature, which the release builds do not have. See `docs/boxes-models.md`.
+
+### Other fixes
+
+- Audit masking: a GitHub token glued to another token is masked, and masking runs until nothing changes.
+- `saiife run` output masking: fixed two cases where a vault value split across reads could pass unmasked, and a crash on a tiny read.
+- The guard fails closed on shell constructs that can change git's environment unseen (`read`, `printf -v`, `eval`, named descriptors, `wait -p`, `coproc`, unknown builtins) on a line that runs git.
+- `saiife audit --kind hook` works. `[audit] retention_months` is refused with a plain message, because deleting old months would break `saiife audit verify`.
+- `[workspace]` is allowed only in `config.toml`, not in a drop-in.
+- `ed25519-dalek` 3.0 and `calamine` 0.39 for security advisories. Signatures and key files from the older version still verify.
+- `examples/direct-api`: recipes for programs that call an AI API themselves.
 
 ### Known limits
 
