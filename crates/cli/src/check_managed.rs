@@ -2169,7 +2169,9 @@ mod imp {
             let req = EvalRequest {
                 payload: payload.clone(),
                 packs,
-                budget_ms: cfg.guard.budget_ms,
+                // A verdict, not a speed: the 50 ms default can time out on
+                // a loaded host.
+                budget_ms: 10_000,
                 locked: None,
                 event: None,
                 ask: Vec::new(),
