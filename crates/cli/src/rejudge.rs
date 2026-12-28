@@ -848,8 +848,16 @@ mod tests {
         fn new(extra: &str) -> Setup {
             let dir = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+            // What is judged here is a verdict, not a speed: the guard's 50 ms
+            // default answers `Unjudged` on a loaded host. 10 s keeps every
+            // evaluation inside its budget, unless a test sets its own.
+            let guard = if extra.contains("[guard]\n") {
+                ""
+            } else {
+                "[guard]\nbudget_ms = 10000\n\n"
+            };
             let text = format!(
-                "version = 2\nlocked = true\n\n[daemon]\nuser = \"me\"\nsocket_dir = {:?}\n\n[audit]\ndir = {:?}\n\n{extra}",
+                "version = 2\nlocked = true\n\n[daemon]\nuser = \"me\"\nsocket_dir = {:?}\n\n[audit]\ndir = {:?}\n\n{guard}{extra}",
                 dir.path().join("run").display().to_string(),
                 dir.path().join("audit").display().to_string(),
             );
@@ -1284,10 +1292,7 @@ mod tests {
         assert_eq!(ask(&pool, 4242, &payload), RejudgeAnswer::Allow);
         let text = std::fs::read_to_string(s.config()).unwrap();
         // A longer file: the stamp changes even within one mtime tick.
-        let text = text.replace(
-            "[daemon]",
-            "[guard]\npacks = [\"container.docker\"]\n\n[daemon]",
-        );
+        let text = text.replace("[guard]\n", "[guard]\npacks = [\"container.docker\"]\n");
         std::fs::write(s.config(), text).unwrap();
         assert!(matches!(
             ask(&pool, 4242, &payload),
