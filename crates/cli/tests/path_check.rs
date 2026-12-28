@@ -219,9 +219,12 @@ fn an_ordinary_project_env_is_fine() {
 fn only_the_personal_file_names_this_saiife() {
     let env = initialized();
     let cmd = path_check_command(&env);
-    let bin = env.bin.path().display().to_string().replace('\\', "/");
-    assert!(cmd.starts_with(&bin), "{cmd}");
-    assert!(!env.read(SHARED).contains(&bin), "{}", env.read(SHARED));
+    // One folder has more than one spelling on Windows.
+    let ours = cmd.split(" check ").next().unwrap();
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap();
+    assert!(Path::new(ours).is_absolute(), "{cmd}");
+    assert_eq!(real(Path::new(ours)), real(&env.exe()), "{cmd}");
+    assert!(!env.read(SHARED).contains(ours), "{}", env.read(SHARED));
 }
 
 /// Another `saiife` in front on `PATH`, one named by a relative folder, or none
