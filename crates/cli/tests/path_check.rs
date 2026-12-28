@@ -2,8 +2,6 @@
 //! path check do when that is another program, or when the project's settings
 //! change the environment of every hook.
 
-// Windows runs only some of these tests.
-#[cfg_attr(windows, allow(dead_code))]
 mod common;
 
 use std::path::Path;
@@ -87,6 +85,7 @@ fn bash(env: &Env, command: &str, path: &str, line: &str) -> Output {
     )
 }
 
+#[cfg(unix)]
 fn all_records(env: &Env) -> String {
     std::fs::read_dir(env.audit.path())
         .into_iter()
@@ -97,6 +96,7 @@ fn all_records(env: &Env) -> String {
         .collect()
 }
 
+#[cfg(unix)]
 fn records(env: &Env) -> usize {
     let all = all_records(env);
     let judged = |l: &&str| !l.contains(r#""kind":"genesis""#);
