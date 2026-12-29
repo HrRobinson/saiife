@@ -103,6 +103,8 @@ fn shell_component(comp: &str) -> Vec<El> {
     let s: Vec<char> = comp.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
+    // One `[` without an end: no later one has an end either.
+    let mut unclosed = false;
     while i < s.len() {
         match s[i] {
             '*' => {
@@ -115,12 +117,13 @@ fn shell_component(comp: &str) -> Vec<El> {
                 out.push(El::One);
                 i += 1;
             }
-            '[' => match class(&s[i..]) {
+            '[' => match (!unclosed).then(|| class(&s[i..])).flatten() {
                 Some((el, len)) => {
                     out.push(el);
                     i += len;
                 }
                 None => {
+                    unclosed = true;
                     out.push(El::Lit('['));
                     i += 1;
                 }
@@ -318,7 +321,46 @@ fn component(
         Some(El::Star) | None => star_dot,
         Some(_) => dots,
     };
+    if rule == [El::Star] {
+        return any_name(glob, dot_ok, nocase, rot);
+    }
+    search(glob, rule, dot_ok, nocase, rot)
+}
+
+/// `component` where the rule takes any name: the shortest one `glob` matches, each
+/// star empty but where the name needs a character before a `.` or has none.
+fn any_name(glob: &[El], dot_ok: bool, nocase: bool, rot: usize) -> Option<String> {
+    let mut name = String::new();
+    let mut star = false;
+    let free = |no_dot| common(&El::Star, &El::Star, no_dot, nocase, rot);
+    for e in glob {
+        if *e == El::Star {
+            star = true;
+            continue;
+        }
+        let no_dot = name.is_empty() && !dot_ok;
+        match common(e, &El::Star, no_dot, nocase, rot) {
+            Some(c) => name.push(c),
+            None if no_dot && star => {
+                name.push(free(true)?);
+                name.push(common(e, &El::Star, false, nocase, rot)?);
+            }
+            None => return None,
+        }
+    }
+    if name.is_empty() && star {
+        name.push(free(!dot_ok)?);
+    }
+    (!name.is_empty()).then_some(name)
+}
+
+fn search(glob: &[El], rule: &[El], dot_ok: bool, nocase: bool, rot: usize) -> Option<String> {
     let (gl, rl) = (glob.len(), rule.len());
+    // Each element but a star takes one character: a name longer than all the rule
+    // has is none of its names.
+    if !rule.contains(&El::Star) && glob.iter().filter(|e| **e != El::Star).nth(rl).is_some() {
+        return None;
+    }
     // States (glob element, rule element, started); a star stays put when it
     // takes a character.
     let idx = |g: usize, r: usize, s: bool| (g * (rl + 1) + r) * 2 + usize::from(s);
@@ -417,6 +459,35 @@ mod tests {
         let g = shell_pattern(glob, false).expect("a glob");
         witness(&g, &rule_pattern(rule, false), false, false, 0)
             .map(|c| format!("/{}", c.join("/")))
+    }
+
+    /// The direct answer for `**` and `*` is the one the search gives.
+    #[test]
+    fn any_name_is_what_the_search_finds() {
+        let parts = ["*", ".", "a", "?", "[.]", "[!a]", "[b-d]", "Z"];
+        let mut globs = vec![String::new()];
+        for _ in 0..4 {
+            let longer = |g: &String| parts.map(|p| format!("{g}{p}"));
+            let next: Vec<String> = globs.iter().flat_map(longer).collect();
+            globs.extend(next);
+            globs.sort();
+            globs.dedup();
+        }
+        for g in &globs {
+            let els = shell_component(g);
+            for (dot_ok, nocase, rot) in [
+                (false, false, 0),
+                (true, false, 0),
+                (false, true, 1),
+                (true, true, 2),
+            ] {
+                assert_eq!(
+                    any_name(&els, dot_ok, nocase, rot),
+                    search(&els, &[El::Star], dot_ok, nocase, rot),
+                    "{g} {dot_ok} {nocase} {rot}"
+                );
+            }
+        }
     }
 
     #[test]

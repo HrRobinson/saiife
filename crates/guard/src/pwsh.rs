@@ -1194,10 +1194,12 @@ impl Reader {
         }
     }
 
+    /// The redirections go after the words, as in every segment (`lexer::words_first`).
     /// `> $null` and the like name no file; a target that cannot be read is
     /// not judged by the path rules, so it is noted.
     fn clean_redirects(&mut self, words: &mut Vec<Raw>) {
         let mut kept = Vec::with_capacity(words.len());
+        let mut redirections = Vec::new();
         let mut it = std::mem::take(words).into_iter().peekable();
         while let Some(raw) = it.next() {
             if !raw.w.redirect {
@@ -1212,9 +1214,10 @@ impl Reader {
                 Some(t) if !t.w.has_substitution => {}
                 _ => self.noted(NOTE_REDIRECT),
             }
-            kept.push(raw);
-            kept.extend(it.next());
+            redirections.push(raw);
+            redirections.extend(it.next());
         }
+        kept.append(&mut redirections);
         *words = kept;
     }
 

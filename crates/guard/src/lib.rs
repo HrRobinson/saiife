@@ -23,6 +23,7 @@ pub mod getopt;
 pub mod globalopts;
 mod globlap;
 mod globopts;
+mod launchers;
 pub mod lexer;
 mod named;
 pub mod normalize;

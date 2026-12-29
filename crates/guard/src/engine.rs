@@ -32,10 +32,11 @@ use crate::cdtrack::RuleCwd;
 use crate::cmdexe;
 use crate::globalopts::{self, Parsed};
 use crate::globlap;
+use crate::launchers;
 use crate::lexer::{
     fed_script_in, fed_script_may_be_stdin, find_all_substitution_kinds, literal_word, readable,
-    shell_reads_stdin, split_segments_noted, split_substitution_noted, FedScript, PathKind, Word,
-    BRACES_PAST_LINE_LIMIT, HIDDEN_PAST_LINE_LIMIT, UNREAD_SCRIPT,
+    shell_reads_stdin, split_noted, split_segments_noted, words_end, words_first, FedScript,
+    PathKind, Procs, Word, BRACES_PAST_LINE_LIMIT, HIDDEN_PAST_LINE_LIMIT, UNREAD_SCRIPT,
 };
 use crate::normalize::{build_argv, windows_program_names};
 use crate::operands::{operands, operands_in, Operand, Source};
@@ -50,7 +51,7 @@ use crate::subst::{command_position_substitution_kind, may_expand_to_nothing};
 use crate::winpath;
 use crate::wintable::{self, Dialect};
 use crate::wrappers::{
-    effective_command, env_split_payloads, is_env_assignment, peeled_wrappers,
+    command_of, effective_command, env_split_payloads, is_env_assignment, peeled_wrappers,
     unknown_wrapper_options, unwrap_transparent_prefix, wrapper_reads,
 };
 use crate::{globopts, named};
@@ -584,6 +585,11 @@ impl Engine {
                     return JudgeOutcome::TimedOut;
                 }
                 let Some(comps) = globlap::witness(g, rule, dots, nocase, rot) else {
+                    // The first is the widest: without a common path there, the
+                    // others have none.
+                    if std::ptr::eq(g, &glob) {
+                        break;
+                    }
                     continue;
                 };
                 let path = if windows {
@@ -765,17 +771,52 @@ impl Engine {
     /// One reading, with a budget of its own. `undecided`: this is one of
     /// several readings, because the shell is not known.
     fn reading_as(&self, raw_cmd: &str, dialect: Dialect, undecided: bool) -> Decision {
+        let procs = Rc::new(Cell::new(false));
+        let apart = self.reading_apart(raw_cmd, dialect, undecided, &procs);
+        if apart.is_deny() || !procs.get() {
+            return apart;
+        }
+        // The line has process substitutions: once more, with each as the word it is
+        // to the command around it. Only the stricter of the two counts.
+        let look = Look {
+            procs: Procs::Words,
+            ..Look::default()
+        };
+        #[cfg(test)]
+        let runs = LAST_RUNS.with(Cell::get);
+        let words = self.reading_pass(raw_cmd, dialect, undecided, look, &Rc::default(), &procs);
+        #[cfg(test)]
+        LAST_RUNS.with(|last| last.set(runs));
+        stricter(apart, words)
+    }
+
+    /// `reading_as` with process substitutions apart (`Procs::Apart`); `procs` is set
+    /// when there is one.
+    fn reading_apart(
+        &self,
+        raw_cmd: &str,
+        dialect: Dialect,
+        undecided: bool,
+        procs: &Rc<Cell<bool>>,
+    ) -> Decision {
         let seen = Rc::new(Cell::new(false));
         // A second look at a line that may change how globs expand.
         let wide = (dialect == Dialect::Posix && self.has_path_rules)
             .then(|| globopts::wide_reading(raw_cmd))
             .flatten();
-        let first = self.reading_pass(raw_cmd, dialect, undecided, false, &seen, false);
+        let pass = |line: &str, look, seen: &Rc<Cell<bool>>| {
+            self.reading_pass(line, dialect, undecided, look, seen, procs)
+        };
+        let first = pass(raw_cmd, Look::default(), &seen);
         if let Some(line) = wide.filter(|_| !first.is_deny()) {
             #[cfg(test)]
             let runs = LAST_RUNS.with(Cell::get);
             let unseen = Rc::new(Cell::new(false));
-            let wide = self.reading_pass(&line, dialect, undecided, false, &unseen, true);
+            let look = Look {
+                globs_wide: true,
+                ..Look::default()
+            };
+            let wide = pass(&line, look, &unseen);
             #[cfg(test)]
             LAST_RUNS.with(|last| last.set(runs));
             if wide.is_deny() {
@@ -796,7 +837,11 @@ impl Engine {
         }
         #[cfg(test)]
         let runs = LAST_RUNS.with(Cell::get);
-        let second = self.reading_pass(raw_cmd, dialect, undecided, true, &seen, false);
+        let look = Look {
+            honor_unparsed: true,
+            ..Look::default()
+        };
+        let second = pass(raw_cmd, look, &seen);
         #[cfg(test)]
         LAST_RUNS.with(|last| last.set(runs));
         if second.is_deny() || is_timed_out(&second) {
@@ -806,16 +851,16 @@ impl Engine {
         }
     }
 
-    /// One pass of `reading_as`. `honor_unparsed`: what `shellscan` finds
-    /// makes git's environment unknown; `seen` is set when it finds any.
+    /// One pass of `reading_as`. `seen` is set when `shellscan` finds any,
+    /// `procs_seen` when the line has a process substitution.
     fn reading_pass(
         &self,
         raw_cmd: &str,
         dialect: Dialect,
         undecided: bool,
-        honor_unparsed: bool,
+        look: Look,
         seen: &Rc<Cell<bool>>,
-        globs_wide: bool,
+        procs_seen: &Rc<Cell<bool>>,
     ) -> Decision {
         self.path_rules();
         let start = Instant::now();
@@ -830,7 +875,7 @@ impl Engine {
             env_changed: false,
             ifs_named: false,
             null_redirect_discards: undecided && !names_null(raw_cmd),
-            globs_wide,
+            globs_wide: look.globs_wide,
             saiife_vars: SaiifeVars::default(),
             git_env: GitEnv::default(),
         };
@@ -843,8 +888,10 @@ impl Engine {
             seen: RefCell::default(),
             named_left: Cell::new(0),
             named_seen: RefCell::default(),
-            honor_unparsed,
+            honor_unparsed: look.honor_unparsed,
             unparsed_seen: Rc::clone(seen),
+            procs: look.procs,
+            procs_seen: Rc::clone(procs_seen),
             #[cfg(test)]
             runs: Cell::default(),
         };
@@ -885,8 +932,7 @@ impl Engine {
                 pwsh::split_for_host(raw_cmd, self.vars.style() == PathStyle::Windows)
             }
             Dialect::Cmd => cmdexe::split_segments_noted(raw_cmd),
-            Dialect::Posix if sub_body => split_substitution_noted(raw_cmd),
-            Dialect::Posix => split_segments_noted(raw_cmd),
+            Dialect::Posix => split_noted(raw_cmd, sub_body, clock.procs, &clock.procs_seen),
         };
         if let Some(limit @ (BRACES_PAST_LINE_LIMIT | HIDDEN_PAST_LINE_LIMIT)) = lex_note {
             return too_costly(limit);
@@ -925,6 +971,9 @@ impl Engine {
                     state.git_env.unparsed = true;
                 }
             }
+        }
+        if reader {
+            segments = segments.into_iter().map(words_first).collect();
         }
         null_device_words(&mut segments, dialect, state.null_redirect_discards);
         if self.vars.style() == PathStyle::Windows {
@@ -1027,6 +1076,8 @@ impl Engine {
             named_seen: RefCell::default(),
             honor_unparsed: cx.clock.honor_unparsed,
             unparsed_seen: Rc::clone(&cx.clock.unparsed_seen),
+            procs: cx.clock.procs,
+            procs_seen: Rc::clone(&cx.clock.procs_seen),
             #[cfg(test)]
             runs: Cell::default(),
         };
@@ -1104,7 +1155,7 @@ impl Engine {
             if let Some(d) = self.embedded_substitutions_phase(seg, cx, state, found) {
                 return Some(d);
             }
-            if let Some(fed) = seg.first().and_then(|w| w.fed_script.as_deref()) {
+            for fed in seg.first().map_or(&[][..], |w| &w.fed_scripts) {
                 let prefix = &seg[..seg.len() - effective.len()];
                 let inner = state.inside(prefix_changes_environment(prefix, cx.literal_path));
                 if let Some(d) = self.fed_script_phase(fed, cx, &inner, found) {
@@ -1113,6 +1164,21 @@ impl Engine {
             }
         }
         state.git_env = git_env_after;
+        self.judge_segment(seg, cx, state, found, &Cell::new(launchers::MAX_READINGS))
+    }
+
+    /// Judge the command of a segment, in each way the shell may read it. The
+    /// substitutions in it are judged before. `readings`: how many more it may get
+    /// without a program in front (`launched_phase`).
+    fn judge_segment(
+        &self,
+        seg: &[Word],
+        cx: &Ctx,
+        state: &mut ShellState,
+        found: &mut Findings,
+        readings: &Cell<usize>,
+    ) -> Option<Decision> {
+        let effective = unwrap_transparent_prefix(seg);
         // `$x rm -rf /`, `$(true) rm -rf /`: if a word in command position
         // comes out empty, the shell runs the next one. Judged that way as
         // well as the way it is written, with no second look at substitutions
@@ -1142,31 +1208,11 @@ impl Engine {
                 "unknown or ambiguous wrapper option `{opt}`: the command after it may not be judged"
             ));
         }
-        // `env -S 'sudo ls'`: the split string is a command line of its own.
-        for split in env_split_payloads(full) {
-            // env has its own escapes (`\_` is a space, `\c` ends the
-            // string), `${NAME}` expansion and `#` comments, which the
-            // shell lexer does not model: fail closed.
-            if split.string.contains(['\\', '#']) || split.string.contains("${") {
-                return Some(Decision::Deny {
-                    pack: SUBSTITUTION_GUARD_PACK.to_string(),
-                    pattern: "env-split-string-escape".to_string(),
-                    reason: "env -S escapes are not judged".to_string(),
-                    via_inline: None,
-                });
-            }
-            let nested = self.recurse_in(
-                Dialect::Posix,
-                &split.line,
-                cx,
-                state,
-                false,
-                "env -S command",
-                None,
-            );
-            if let Some(d) = found.nested(nested) {
-                return Some(d);
-            }
+        if let Some(d) = self.env_split_phase(full, cx, state, found) {
+            return Some(d);
+        }
+        if let Some(d) = self.launched_phase(full, cx, state, found, readings) {
+            return Some(d);
         }
         // `$(which saiife) init --off`, `"$SAIIFE_BIN" init --off`,
         // `x=$(which saiife); $x init --off`: the command word may expand to
@@ -1225,6 +1271,69 @@ impl Engine {
             (_, Some(alt)) => Some(alt),
             (verdict, None) => verdict,
         }
+    }
+
+    /// `env -S 'sudo ls'`: the split string is a command line of its own.
+    fn env_split_phase(
+        &self,
+        full: &[Word],
+        cx: &Ctx,
+        state: &ShellState,
+        found: &mut Findings,
+    ) -> Option<Decision> {
+        for split in env_split_payloads(full) {
+            // env has its own escapes (`\_` is a space, `\c` ends the
+            // string), `${NAME}` expansion and `#` comments, which the
+            // shell lexer does not model: fail closed.
+            if split.string.contains(['\\', '#']) || split.string.contains("${") {
+                return Some(Decision::Deny {
+                    pack: SUBSTITUTION_GUARD_PACK.to_string(),
+                    pattern: "env-split-string-escape".to_string(),
+                    reason: "env -S escapes are not judged".to_string(),
+                    via_inline: None,
+                });
+            }
+            let nested = self.recurse_in(
+                Dialect::Posix,
+                &split.line,
+                cx,
+                state,
+                false,
+                "env -S command",
+                None,
+            );
+            if let Some(d) = found.nested(nested) {
+                return Some(d);
+            }
+        }
+        None
+    }
+
+    /// The command behind `strace`, `doas`, `busybox` and the like (`launchers`), judged
+    /// as any segment is. Only a deny (or the budget running out) comes of it, and what
+    /// could not be judged is noted; the segment is judged as written as well.
+    /// Each reading is one launcher shorter and takes one of `readings`, so this ends.
+    fn launched_phase(
+        &self,
+        full: &[Word],
+        cx: &Ctx,
+        state: &ShellState,
+        found: &mut Findings,
+        readings: &Cell<usize>,
+    ) -> Option<Decision> {
+        for mut words in launchers::readings(full) {
+            if !spend(readings, 1) {
+                return Some(too_costly("too many programs that start another one"));
+            }
+            if self.vars.style() == PathStyle::Windows {
+                windows_program_names(&mut words);
+            }
+            let judged = self.judge_segment(&words, cx, &mut state.clone(), found, readings);
+            if let Some(d) = judged.filter(|d| d.is_deny() || is_timed_out(d)) {
+                return Some(d);
+            }
+        }
+        None
     }
 
     /// The phases that judge a segment's command, its arguments and its
@@ -1884,15 +1993,9 @@ impl Engine {
             found.unjudged(UNREAD_SCRIPT);
         }
         // `eval -- ARGS`: the `--` ends eval's (empty) options.
-        let args = match effective.get(1) {
-            Some(w) if w.text == "--" => &effective[2..],
-            _ => effective.get(1..).unwrap_or(&[]),
-        };
-        let inner = args
-            .iter()
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut args = view.words().iter().skip(1).peekable();
+        args.next_if(|w| w.text == "--");
+        let inner = args.map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
         if inner.trim().is_empty() {
             return None;
         }
@@ -1928,14 +2031,14 @@ impl Engine {
         }
         state
             .rule_cwd
-            .command(&view.argv, &view.resolved, self.vars.home());
+            .command(view.argv_words(), view.words(), self.vars.home());
         if view.argv[0] == "cd" || view.argv[0] == "pushd" {
             // Read and resolved from each directory there is.
             if !cx.clock.afford_paths(state.weight()) {
                 return Some(too_costly(PATHS_PAST_LIMIT));
             }
-            let words = winpath::path_words(&view.resolved, &self.vars);
-            let argv = self.path_argv(&view.argv, &words);
+            let words = winpath::path_words(view.words(), &self.vars);
+            let argv = self.path_argv(view.argv_words(), &words);
             let target = argv
                 .iter()
                 .zip(words.iter())
@@ -2022,7 +2125,8 @@ impl Engine {
                 return Some(d);
             }
         }
-        let inner = inline_payload(&view.argv).or_else(|| watch_payload(&view.argv))?;
+        let argv = view.argv_words();
+        let inner = inline_payload(argv).or_else(|| watch_payload(argv))?;
         if shell_payload_unread(view) {
             found.unjudged(UNREAD_SCRIPT);
         }
@@ -3871,12 +3975,13 @@ fn without_leading_empty_expansions(seg: &[Word]) -> Option<Vec<Word>> {
     {
         return None;
     }
+    let (seg, redirections) = seg.split_at(words_end(seg));
     let mut kept: Vec<Word> = Vec::new();
     let mut last_command: Option<Option<usize>> = None;
     let mut removed = false;
     let mut cursor = seg;
     loop {
-        let rest = effective_command(cursor);
+        let rest = command_of(cursor);
         kept.extend_from_slice(&cursor[..cursor.len() - rest.len()]);
         let empty = rest.iter().take_while(|w| may_expand_to_nothing(w)).count();
         let after = seg.len() - (rest.len() - empty);
@@ -3891,6 +3996,7 @@ fn without_leading_empty_expansions(seg: &[Word]) -> Option<Vec<Word>> {
         removed = true;
         cursor = &rest[empty..];
     }
+    kept.extend_from_slice(redirections);
     removed.then_some(kept)
 }
 
@@ -3921,12 +4027,13 @@ fn command_named_as(
     name: &str,
     named: impl Fn(&Word) -> bool,
 ) -> Option<Vec<Word>> {
+    let (words, redirections) = seg.split_at(words_end(seg));
     let mut kept: Vec<Word> = Vec::new();
-    let mut cursor = seg;
+    let mut cursor = words;
     loop {
         #[cfg(test)]
         crate::work::add(1);
-        let rest = effective_command(cursor);
+        let rest = command_of(cursor);
         kept.extend_from_slice(&cursor[..cursor.len() - rest.len()]);
         let (first, after) = rest.split_first()?;
         if named(first) {
@@ -3936,6 +4043,7 @@ fn command_named_as(
                 ..Word::default()
             });
             kept.extend_from_slice(after);
+            kept.extend_from_slice(redirections);
             return Some(kept);
         }
         if !posix || !may_expand_to_nothing(first) {
@@ -4048,29 +4156,30 @@ fn changes_environment(argv: &[String], effective: &[Word], literal_path: bool) 
 /// reads from a pipe is (`echo "$x" | sh`), the line is not fully judged.
 /// What the guard can read in it is still judged.
 fn shell_payload_unread(view: &SegmentView) -> bool {
-    let words = &view.resolved;
-    let Some(prog) = view.argv.first().map(String::as_str) else {
+    let (words, argv) = (view.words(), view.argv_words());
+    let Some(prog) = argv.first().map(String::as_str) else {
         return false;
     };
     if !matches!(
         prog,
-        "bash" | "sh" | "zsh" | "dash" | "ksh" | "su" | "watch"
+        "bash" | "sh" | "zsh" | "dash" | "ksh" | "su" | "runuser" | "script" | "sg" | "watch"
     ) {
         return false;
     }
     // Where the words and argv do not line up, any word may be the line.
-    if prog == "watch" || words.len() != view.argv.len() {
+    if prog == "watch" || words.len() != argv.len() {
         return words.iter().skip(1).any(|w| !readable(w));
     }
-    let mut texts: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
-    texts[0] = prog.to_string();
+    let arguments = words.iter().skip(1).map(|w| w.text.clone());
+    let texts: Vec<String> = std::iter::once(prog.to_string()).chain(arguments).collect();
     let Some(line) = inline_payload(&texts) else {
         return false;
     };
     // su's `--command=LINE` holds it.
     let attached = format!("={line}");
-    words[1..]
+    words
         .iter()
+        .skip(1)
         .any(|w| (w.text == line || w.text.ends_with(&attached)) && !readable(w))
 }
 
@@ -4501,6 +4610,26 @@ const PLACED_IN_PATH: &str = "this puts files, a link or a folder at, above or i
                               PATH that is searched before saiife's, or may do so. Ask the user \
                               to run it, or choose another folder and name it in the command";
 
+/// How one pass looks at a line (`Engine::reading_as`).
+#[derive(Clone, Copy)]
+struct Look {
+    /// What `shellscan` finds makes git's environment unknown.
+    honor_unparsed: bool,
+    /// Globs match as the line may set them to.
+    globs_wide: bool,
+    procs: Procs,
+}
+
+impl Default for Look {
+    fn default() -> Look {
+        Look {
+            honor_unparsed: false,
+            globs_wide: false,
+            procs: Procs::Apart,
+        }
+    }
+}
+
 /// One evaluation's clock, shared by its nested lines.
 struct Clock {
     start: Instant,
@@ -4509,6 +4638,9 @@ struct Clock {
     honor_unparsed: bool,
     /// `shellscan` found a construct on some line of this evaluation.
     unparsed_seen: Rc<Cell<bool>>,
+    /// How its lines' process substitutions are read, and whether there was one.
+    procs: Procs,
+    procs_seen: Rc<Cell<bool>>,
     /// Time spent compiling operand patterns so far
     /// (`pack::MAX_PATTERN_COMPILE`).
     spent: Cell<Duration>,
@@ -4742,6 +4874,18 @@ struct SegmentView<'a> {
 }
 
 impl<'a> SegmentView<'a> {
+    /// The command's words without its redirections (`lexer::words_first`).
+    fn words(&self) -> &[Word] {
+        let end = words_end(&self.resolved);
+        self.resolved.get(..end).unwrap_or(&self.resolved)
+    }
+
+    /// `argv` without the redirections: it is `resolved`, word for word.
+    fn argv_words(&self) -> &[String] {
+        let end = words_end(&self.resolved);
+        self.argv.get(..end).unwrap_or(&self.argv)
+    }
+
     fn new(
         seg: &'a [Word],
         effective: &'a [Word],

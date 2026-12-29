@@ -82,6 +82,8 @@
 //! `for`/`while`/`case` compound-command grammar. See the design doc's
 //! "known limitations" for the honest scope.
 
+use std::cell::Cell;
+
 /// One resolved argv token (a word): the fully concatenated, quote/escape
 /// resolved text, plus whether it contains an opaque command-substitution
 /// region (`$(...)` or `` `...` ``) that the guard could not look inside.
@@ -124,7 +126,7 @@ pub struct Word {
     /// On a segment's first word: the segment is a POSIX shell fed by a pipe
     /// or a here-string, whose script is a relative path. Whether that path
     /// is its stdin depends on the directory, which the engine knows.
-    pub fed_script: Option<Box<FedScript>>,
+    pub fed_scripts: Vec<FedScript>,
 }
 
 /// A relative script path a fed shell runs, and what it would read there.
@@ -165,21 +167,43 @@ pub fn split_segments(cmd: &str) -> Vec<Segment> {
 /// or here-documents nested too deeply). The caller records it as a
 /// fail-open unless something else denies.
 pub fn split_segments_noted(cmd: &str) -> (Vec<Segment>, Option<&'static str>) {
-    split_noted(cmd, false)
+    split_noted(cmd, false, Procs::Apart, &Cell::default())
 }
 
 /// `split_segments_noted` for the body of a `$(…)` (the text between its
 /// parentheses): here-documents end as bash ends them inside one.
 pub fn split_substitution_noted(cmd: &str) -> (Vec<Segment>, Option<&'static str>) {
-    split_noted(cmd, true)
+    split_noted(cmd, true, Procs::Apart, &Cell::default())
 }
 
-fn split_noted(cmd: &str, body_top: bool) -> (Vec<Segment>, Option<&'static str>) {
-    let mut ctx = Ctx::new();
+/// How a line's process substitutions (`<(…)`, `>(…)`) are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Procs {
+    /// As a group that ends the command before it: what runs inside it, and what a
+    /// shell reads from it (`bash <(…)`).
+    Apart,
+    /// As the shell reads the command around it: a piece of a word, with a file name
+    /// in its place. What runs inside is a line of its own, after this one.
+    Words,
+}
+
+/// `split_segments_noted` or, for `body_top`, `split_substitution_noted`, with the
+/// process substitutions read as `procs`. `seen` is set when there is one.
+pub(crate) fn split_noted(
+    cmd: &str,
+    body_top: bool,
+    procs: Procs,
+    seen: &Cell<bool>,
+) -> (Vec<Segment>, Option<&'static str>) {
+    let mut ctx = Ctx {
+        procs,
+        ..Ctx::new()
+    };
     let toks = lex_in(&mut Chars::new(cmd), &mut ctx, 0, false, false, body_top).toks;
     // Segments, and after each one the command lines it runs that are not
     // where a command starts (`hidden`).
     let segments = hidden::segments(toks, &mut ctx);
+    seen.set(seen.get() || ctx.procs_seen);
     (
         segments,
         if ctx.braces_spent {
@@ -272,11 +296,37 @@ fn strip_leading_keywords(mut seg: Segment) -> Segment {
             .iter()
             .any(|w| !LEADING_KEYWORDS.contains(&w.text.as_str()));
         seg.drain(0..i);
+        seg = words_first(seg);
         if let (true, Some(first)) = (behind, seg.first_mut()) {
             first.behind_reserved = true;
         }
+        return seg;
     }
-    seg
+    words_first(seg)
+}
+
+/// `seg` with its redirections, each with its target, after its words. A shell takes
+/// them out wherever they stand (`sudo 2>f -u root cmd`), so what counts words must not
+/// meet one. Every segment is made this way; both keep their order.
+pub(crate) fn words_first(seg: Segment) -> Segment {
+    let mut words = Vec::with_capacity(seg.len());
+    let mut redirections = Vec::new();
+    let mut it = seg.into_iter();
+    while let Some(w) = it.next() {
+        if w.redirect {
+            redirections.push(w);
+            redirections.extend(it.next());
+        } else {
+            words.push(w);
+        }
+    }
+    words.append(&mut redirections);
+    words
+}
+
+/// Where the words of a segment end and its redirections start (`words_first`).
+pub(crate) fn words_end(seg: &[Word]) -> usize {
+    seg.iter().position(|w| w.redirect).unwrap_or(seg.len())
 }
 
 /// A chaining operator (or grouping boundary) that ends a segment. All
@@ -323,6 +373,11 @@ struct Ctx {
     /// and whether the line went past them.
     hidden_bytes: usize,
     hidden_spent: bool,
+    /// How process substitutions are read, whether there was one, and for
+    /// `Procs::Words` what runs inside each, with its depth.
+    procs: Procs,
+    procs_seen: bool,
+    proc_lines: Vec<(Vec<LexTok>, usize)>,
 }
 
 /// The most words brace expansion makes on one line, far past any command a person
@@ -347,6 +402,9 @@ impl Ctx {
             braces_spent: false,
             hidden_bytes: hidden::LINE_BYTES,
             hidden_spent: false,
+            procs: Procs::Apart,
+            procs_seen: false,
+            proc_lines: Vec::new(),
         }
     }
 
@@ -559,7 +617,7 @@ impl Lexer<'_, '_> {
             dq_substitution,
             literal_dollars: !w.live_dollar && !w.has_sub && text_has_dollar,
             behind_reserved: false,
-            fed_script: None,
+            fed_scripts: Vec::new(),
         };
         // Brace expansion happens before anything else looks at
         // the words: `{rm,-rf,/}` runs `rm -rf /`. Past the limits
@@ -776,7 +834,10 @@ impl Lexer<'_, '_> {
             // `[[ a < b ]]` compares strings.
             self.word.in_word = true;
             self.word.text.push(c);
+        } else if self.chars.peek() == Some('(') && self.ctx.procs == Procs::Words {
+            self.proc_word();
         } else if self.chars.peek() == Some('(') {
+            self.ctx.procs_seen = true;
             // Process substitution `<(cmd)` / `>(cmd)`: not a file; its
             // `(` opens its own segment (never arithmetic: `<((x))`).
             self.flush_word();
@@ -822,6 +883,23 @@ impl Lexer<'_, '_> {
             self.toks.push(redirect_tok(op));
         }
         true
+    }
+
+    /// `<(…)` or `>(…)` as a piece of the word it stands in (`Procs::Words`). The
+    /// name for it is one that no rule minds in any path style.
+    fn proc_word(&mut self) {
+        self.chars.next();
+        self.word.in_word = true;
+        self.word.text.push_str("/dev/null");
+        let depth = self.depth + 1;
+        if depth >= MAX_FRAME_DEPTH {
+            self.ctx.note(TOO_DEEP);
+            scan_paren_flat(self.chars);
+            return;
+        }
+        let frame = lex_in(self.chars, self.ctx, depth, true, false, false);
+        self.pending_docs.extend(frame.pending);
+        self.ctx.proc_lines.push((frame.toks, depth));
     }
 
     /// `(`, `)`, `{`, `}` as grouping operators, `((…))` arithmetic, and
@@ -1332,7 +1410,13 @@ fn runs_stdin(words: &[Word]) -> bool {
     {
         return true;
     }
-    let mut rest = crate::wrappers::effective_command(words);
+    crate::launchers::commands(&words_first(words.to_vec()))
+        .into_iter()
+        .any(command_runs_stdin)
+}
+
+fn command_runs_stdin(command: &[Word]) -> bool {
+    let mut rest = command.get(..words_end(command)).unwrap_or(command);
     // `exec [-cl] [-a NAME] cmd`.
     while rest.first().is_some_and(|w| w.text == "exec") {
         rest = &rest[1..];
@@ -1434,7 +1518,7 @@ fn redirect_tok(text: String) -> LexTok {
         dq_substitution: false,
         literal_dollars: false,
         behind_reserved: false,
-        fed_script: None,
+        fed_scripts: Vec::new(),
     })
 }
 
@@ -1605,6 +1689,8 @@ fn scan_substitution<'a>(
     docs: &mut Vec<PendingDoc>,
 ) -> &'a str {
     let start = chars.pos;
+    // The body is lexed again where it is judged.
+    let proc_lines = ctx.proc_lines.len();
     if depth + 1 >= MAX_FRAME_DEPTH {
         ctx.note(TOO_DEEP);
         let closed = scan_paren_flat(chars);
@@ -1623,6 +1709,7 @@ fn scan_substitution<'a>(
             Arith::TooLong => {
                 ctx.note(ARITH_TOO_LONG);
                 let frame = lex_in(chars, ctx, depth + 1, true, true, false);
+                ctx.proc_lines.truncate(proc_lines);
                 docs.extend(frame.pending);
                 return &chars.s[start..chars.pos - usize::from(frame.closed)];
             }
@@ -1630,6 +1717,7 @@ fn scan_substitution<'a>(
         }
     }
     let frame = lex_in(chars, ctx, depth + 1, true, false, false);
+    ctx.proc_lines.truncate(proc_lines);
     docs.extend(frame.pending);
     &chars.s[start..chars.pos - usize::from(frame.closed)]
 }
@@ -2263,6 +2351,20 @@ mod tests {
     // ---- quoting ------------------------------------------------------
 
     #[test]
+    fn redirections_come_after_the_words() {
+        let texts = |cmd: &str| -> Vec<String> {
+            let seg = split_segments(cmd).remove(0);
+            seg.into_iter().map(|w| w.text).collect()
+        };
+        assert_eq!(
+            texts("2>e sudo <i -u >o root ls a >>p b"),
+            ["sudo", "-u", "root", "ls", "a", "b", "2>", "e", "<", "i", ">", "o", ">>", "p"]
+        );
+        assert_eq!(texts(">a >b"), [">", "a", ">", "b"]);
+        assert!(split_segments("! 2>e cd x")[0][0].behind_reserved);
+    }
+
+    #[test]
     fn single_quotes_are_fully_literal() {
         assert_eq!(words("echo 'a && b; c'"), vec!["echo", "a && b; c"]);
     }
@@ -2652,7 +2754,7 @@ mod tests {
     fn a_named_descriptor_is_part_of_its_redirection() {
         // `{NAME}>f` (bash): the shell opens a descriptor of 10 or above and
         // assigns NAME its number; NAME is no word of the command.
-        assert_eq!(words("{fd}>x git push"), vec!["10>", "x", "git", "push"]);
+        assert_eq!(words("{fd}>x git push"), vec!["git", "push", "10>", "x"]);
         assert_eq!(words("exec {GIT_DIR}>&-"), vec!["exec", "10>&", "-"]);
         assert_eq!(words("x {a[1]}<f"), vec!["x", "10<", "f"]);
         assert_eq!(words("x {_v2}>>f"), vec!["x", "10>>", "f"]);
@@ -2662,7 +2764,7 @@ mod tests {
         assert_eq!(words("x \"{a}\">f"), vec!["x", "{a}", ">", "f"]);
         assert_eq!(words("x {a} >f"), vec!["x", "{a}", ">", "f"]);
         assert_eq!(words("x {$a}>f"), vec!["x", "{$a}", ">", "f"]);
-        assert!(flagged("{fd}>x git push")[0].1);
+        assert!(flagged("{fd}>x git push")[2].1);
     }
 
     #[test]
