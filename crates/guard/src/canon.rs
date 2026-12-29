@@ -527,6 +527,12 @@ pub(crate) fn fs_next_entry() -> bool {
     true
 }
 
+/// Whether something is at `path` (a last symlink not followed), paid for. Under
+/// `FsView::Lexical` nothing is.
+pub(crate) fn fs_exists(path: &Path) -> bool {
+    !matches!(fs_entry(path), FsEntry::Missing)
+}
+
 /// `Path::is_dir`, paid for. `None` under `FsView::Lexical`, which makes no
 /// call and cannot tell: a move or copy target is then judged both as a
 /// file and as a directory. A guess from the spelling is wrong both ways: a

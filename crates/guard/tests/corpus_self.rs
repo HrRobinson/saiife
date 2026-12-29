@@ -47,11 +47,15 @@ impl Fixture {
     }
 
     fn engine(&self) -> Engine {
+        self.engine_with(|v| v)
+    }
+
+    fn engine_with(&self, more: impl Fn(PathVars) -> PathVars) -> Engine {
         let (packs, warnings) = builtin_packs();
         assert!(warnings.is_empty(), "built-in load warnings: {warnings:?}");
         Engine::new(select_active(packs, &[]))
             .with_budget(TEST_BUDGET)
-            .with_paths(
+            .with_paths(more(
                 PathVars::new()
                     .with_cwd(self.root.join("home/app"))
                     .with_var("HOME", self.root.join("home"))
@@ -59,7 +63,7 @@ impl Fixture {
                     .with_var("SAIIFE_DATA_DIR", self.root.join("data"))
                     .with_var("SAIIFE_AUDIT_DIR", self.root.join("data/audit"))
                     .with_var("SAIIFE_BIN", self.root.join("opt/saiife")),
-            )
+            ))
     }
 }
 
@@ -1599,5 +1603,123 @@ fn a_folder_added_with_force_is_walked_to_the_end() {
         let denied = e.evaluate("git add -f dist").is_deny();
         fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(denied, unreadable);
+    }
+}
+
+/// `cp`, `mv`, `ln` and the like put nothing at, above or inside a `PATH` folder that
+/// is searched before saiife's, whatever the options, the source and the disk say.
+#[test]
+fn what_is_placed_in_a_path_folder_before_saiifes_is_for_a_person() {
+    let f = Fixture::new();
+    let home = f.root.join("home");
+    fs::create_dir_all(home.join("tools/front")).unwrap();
+    fs::create_dir_all(home.join("app/docs")).unwrap();
+    let e = f.engine_with(|v| {
+        ["tools/front", "tools/later"].iter().fold(v, |v, d| {
+            v.with_var("SAIIFE_SHADOW", home.join(d).join("saiife"))
+        })
+    });
+    for cmd in [
+        "cp docs/tool ~/tools/front/",
+        "make && install -m755 out/tool ~/tools/front",
+        "cp -r docs ~/tools/later",
+        "cp docs/tool ~/tools/front/sub/tool",
+        "mv docs ~/tools",
+        "mv docs/* ~/tools/front",
+        "rsync -a docs/ ~/tools/",
+        "scp host:tool ~/tools/front/tool",
+        "ln -s ~/app/docs ~/tools/later",
+        "ln -sfn docs ../tools/front",
+        "ln --symb --no-targ docs ~/tools/later",
+        "ln --targ=$HOME/tools docs",
+        "ln --targ ~/tools docs",
+        "cp -t ~/tools/front docs/tool",
+        "cp docs/tool ~/tools/front -S .bak",
+        "ln -s $(pwd)/docs ~/tools/later",
+        "D=~/tools/front; cp docs/tool $D/",
+        "D=~/tools; mv docs \"$D\"",
+        "cd ~/tools && ln -s ~/app/docs/later",
+        "cd ~/tools/front && cp ~/app/docs/tool .",
+        "ln -s ~/tools t && cp docs/tool t/front/",
+        "mkdir -p ~/tools/later && mv docs ~/tools/later/",
+        "mkdir b; touch b/x; mv -T b ~/tools/front",
+        "sh -c 'cp docs/tool ~/tools/front'",
+        "cp docs/tool ~/tools/fro*/",
+        "git mv docs ~/tools/front",
+    ] {
+        assert_eq!(deny_pack(&e, cmd), "core.self", "{cmd}");
+    }
+    for cmd in [
+        // Within the project and elsewhere in the home.
+        "cp README.md docs/",
+        "cp -r docs site && mv site public",
+        "mv docs/a.md docs/b.md",
+        "ln -s ../docs site/docs",
+        "ln -sfn node-22 ~/node",
+        "cp docs/a.md ~/notes/",
+        "rsync -avt docs/ ../copy/",
+        "mkdir -p dist && cp docs/a.md dist/ && mv dist out",
+        // The Windows reader takes no unknown variable, whatever the command.
+        #[cfg(unix)]
+        "for f in docs/*.txt; do mv \"$f\" \"${f%.txt}.md\"; done",
+        "find . -name '*.bak' -exec mv {} old/ \\;",
+        "git mv docs/a.md docs/b.md",
+        #[cfg(unix)]
+        "cp \"$SRC\" docs/",
+        // From such a folder.
+        "cp ~/tools/front/tool docs/",
+        // Programs that install by themselves.
+        "cargo install --path .",
+        "cargo install --root ~/tools/front ripgrep",
+        "npm install -g typescript",
+        "npm ci && npm link",
+        "pnpm add -g typescript",
+        "pip install --user -e .",
+        "pipx install ruff",
+        "uv tool install ruff",
+        "make install PREFIX=$HOME/tools",
+        "./configure --prefix=$HOME/tools && make && make install",
+        "rm -rf .venv && python3 -m venv .venv && . .venv/bin/activate",
+        "nvm install 22 && nvm use 22",
+    ] {
+        let d = e.evaluate(cmd);
+        assert!(!d.is_deny(), "{cmd}: {d:?}");
+    }
+}
+
+/// What is in a folder lands in the target when the source ends in `/.`, as with
+/// `-T`: a folder that holds agent settings replaces the project's.
+#[test]
+fn a_copy_of_what_a_folder_holds_is_judged_by_what_it_holds() {
+    let f = Fixture::new();
+    let app = f.root.join("home/app");
+    for p in ["got/.claude/settings.json", "docs/page.md", "docs/sub/x.md"] {
+        let p = app.join(p);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "{}").unwrap();
+    }
+    let e = f.engine();
+    for cmd in [
+        "cp -r got/. .",
+        "cp -R got/. ./",
+        "cp -a got/./ .",
+        "cp -rT got .",
+        "cd got && cp -r . ..",
+        "rsync -a got/. .",
+    ] {
+        assert_eq!(deny_pack(&e, cmd), "core.self", "{cmd}");
+    }
+    fs::create_dir_all(app.join("other/.claude")).unwrap();
+    assert!(e.evaluate("cp -r got/. other").is_deny());
+    for cmd in [
+        "cp -r got/. ../copy",
+        "cp -r docs/. .",
+        "cp -r docs/. site/",
+        "cp -r got/. backup/",
+        "cp -r . ../copy",
+        "cp docs/page.md .",
+    ] {
+        let d = e.evaluate(cmd);
+        assert!(!d.is_deny(), "{cmd}: {d:?}");
     }
 }

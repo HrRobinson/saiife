@@ -1,11 +1,11 @@
 //! Gemini CLI: `BeforeTool` hook in `.gemini/settings.json`
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
 use crate::json_hooks::{is_ours, JsonHooks};
-use crate::{fingerprint, Agent, AgentError, Change};
+use crate::{fingerprint, Agent, AgentError, Change, HookBlocker};
 
 pub const SETTINGS_REL: &str = ".gemini/settings.json";
 
@@ -51,6 +51,140 @@ pub fn entries(project: &Path) -> Result<Vec<String>, AgentError> {
 
 pub fn expected_entry() -> String {
     HOOKS.expected()
+}
+
+/// Gemini CLI's machine-wide settings file.
+const SYSTEM_SETTINGS: &str = if cfg!(windows) {
+    r"C:\ProgramData\gemini-cli\settings.json"
+} else if cfg!(target_os = "macos") {
+    "/Library/Application Support/GeminiCli/settings.json"
+} else {
+    "/etc/gemini-cli/settings.json"
+};
+
+/// `hooksConfig` values that stop the project hook: `enabled` that is not
+/// `true`, or `disabled` naming saiife's hook.
+pub fn blockers(project: &Path, home: Option<&Path>) -> Vec<HookBlocker> {
+    let env = |k| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let system =
+        env("GEMINI_CLI_SYSTEM_SETTINGS_PATH").unwrap_or_else(|| PathBuf::from(SYSTEM_SETTINGS));
+    let defaults = env("GEMINI_CLI_SYSTEM_DEFAULTS_PATH")
+        .unwrap_or_else(|| system.with_file_name("system-defaults.json"));
+    let user = env("GEMINI_CLI_HOME").or_else(|| home.map(Path::to_path_buf));
+    blockers_in(project, user.as_deref(), &system, &defaults)
+}
+
+/// [`blockers`] with the user's home and the machine's files given.
+fn blockers_in(
+    project: &Path,
+    home: Option<&Path>,
+    system: &Path,
+    defaults: &Path,
+) -> Vec<HookBlocker> {
+    // The strongest first: for `enabled` only the first file that sets it counts;
+    // the `disabled` lists of all files add up.
+    let mut files = vec![
+        (system.to_path_buf(), true),
+        (project.join(SETTINGS_REL), false),
+    ];
+    files.extend(home.map(|h| (h.join(SETTINGS_REL), false)));
+    files.push((defaults.to_path_buf(), true));
+    let mut out = Vec::new();
+    let mut enabled_known = false;
+    for (path, managed) in files {
+        let mut found = |setting, error| {
+            out.push(HookBlocker {
+                path: path.clone(),
+                setting,
+                error,
+                managed,
+            })
+        };
+        let v = match read_settings(&path) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(e) => {
+                found("", Some(e));
+                continue;
+            }
+        };
+        let Some(config) = v.get("hooksConfig") else {
+            continue;
+        };
+        if let Some(on) = config.get("enabled") {
+            if !enabled_known && on != &Value::Bool(true) {
+                found("hooksConfig.enabled = false", None);
+            }
+            enabled_known = true;
+        }
+        if config.get("disabled").is_some_and(names_saiife) {
+            found(r#"hooksConfig.disabled = ["saiife"]"#, None);
+        }
+    }
+    out
+}
+
+/// Whether a `hooksConfig.disabled` value names saiife's hook, by its name or
+/// its command. Gemini CLI puts environment variables into settings, so an entry
+/// with a `$` may name anything.
+fn names_saiife(disabled: &Value) -> bool {
+    let names = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| s == "saiife" || s == Agent::Gemini.hook_command() || s.contains('$'))
+    };
+    match disabled {
+        Value::Array(a) => a.iter().any(names),
+        v => names(v),
+    }
+}
+
+/// The JSON object in `path` (comments allowed, as in Gemini CLI); `None` when
+/// there is no such file.
+fn read_settings(path: &Path) -> Result<Option<Value>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let v: Value = serde_json::from_str(&without_comments(&text))
+        .map_err(|e| format!("not valid JSON: {e}"))?;
+    if !v.is_object() {
+        return Err("not a JSON object".into());
+    }
+    Ok(Some(v))
+}
+
+/// `text` with `//` and `/* */` comments outside strings blanked out.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let len = if c == '"' {
+            let mut escaped = false;
+            let end = rest[1..].find(|c| {
+                let ends = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                ends
+            });
+            end.map_or(rest.len(), |i| i + 2)
+        } else if rest.starts_with("//") {
+            rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+            continue;
+        } else if rest.starts_with("/*") {
+            rest = rest[2..].find("*/").map_or("", |i| &rest[i + 4..]);
+            out.push(' ');
+            continue;
+        } else {
+            c.len_utf8()
+        };
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    out
 }
 
 /// The managed group (locked mode, spec §8.3): no matcher, which means
@@ -151,6 +285,59 @@ mod tests {
 
     fn read(p: &Path) -> String {
         fs::read_to_string(p.join(SETTINGS_REL)).unwrap()
+    }
+
+    #[test]
+    fn hooks_config_that_stops_the_hook_is_found_in_every_layer() {
+        const OFF: &str = "hooksConfig.enabled = false";
+        const NAMED: &str = r#"hooksConfig.disabled = ["saiife"]"#;
+        let found = |project: &str, user: &str, system: &str, defaults: &str| {
+            let p = project_with(project);
+            let home = project_with(user);
+            let etc = tempfile::tempdir().unwrap();
+            let (s, d) = (etc.path().join("s.json"), etc.path().join("d.json"));
+            fs::write(&s, system).unwrap();
+            fs::write(&d, defaults).unwrap();
+            blockers_in(p.path(), Some(home.path()), &s, &d)
+                .into_iter()
+                .map(|b| (b.setting, b.managed))
+                .collect::<Vec<_>>()
+        };
+        let off = r#"{"hooksConfig":{"enabled":false}}"#;
+        let on = r#"{"hooksConfig":{"enabled":true}}"#;
+        let named = r#"{"hooksConfig":{"disabled":["fmt","saiife"]}}"#;
+        assert_eq!(found(off, "{}", "{}", "{}"), [(OFF, false)]);
+        assert_eq!(found("{}", off, "{}", "{}"), [(OFF, false)]);
+        assert_eq!(found("{}", "{}", off, "{}"), [(OFF, true)]);
+        assert_eq!(found("{}", "{}", "{}", off), [(OFF, true)]);
+        // The stronger file decides.
+        assert_eq!(found(on, off, "{}", off), []);
+        assert_eq!(found(on, "{}", off, "{}"), [(OFF, true)]);
+        // The lists add up.
+        assert_eq!(found(named, on, on, "{}"), [(NAMED, false)]);
+        assert_eq!(found("{}", named, "{}", "{}"), [(NAMED, false)]);
+        for entry in ["saiife check --hook-exit --agent gemini", "${HOOK}"] {
+            let v = json!({"hooksConfig": {"disabled": [entry]}}).to_string();
+            assert_eq!(found(&v, "{}", "{}", "{}"), [(NAMED, false)], "{entry}");
+        }
+        let other = r#"{"hooksConfig":{"disabled":["fmt"],"notifications":false}}"#;
+        assert_eq!(found(other, other, "{}", "{}"), []);
+    }
+
+    #[test]
+    fn settings_with_comments_are_read_and_broken_ones_reported() {
+        let p = project_with(
+            "{ // a \"quote\n \"url\": \"http://x/*\", /* \"hooksConfig\": 1 */\n\"q\": \"\\\"//\", \"hooksConfig\": {\"enabled\": false}}",
+        );
+        let none = Path::new("/nonexistent/none.json");
+        let found = blockers_in(p.path(), None, none, none);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].setting, "hooksConfig.enabled = false");
+        for bad in ["{", "[]", "{} /* open"] {
+            let found = blockers_in(project_with(bad).path(), None, none, none);
+            let expected = usize::from(!bad.starts_with("{}"));
+            assert_eq!(found.len(), expected, "{bad}: {found:?}");
+        }
     }
 
     /// Spec §5.2: shell, read (incl. list/search) and write tools.

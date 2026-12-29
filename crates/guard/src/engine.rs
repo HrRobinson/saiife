@@ -14,7 +14,7 @@
 //! never manufactured.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 use regex::{Regex, RegexSet};
 
 use crate::canon::{
-    canonicalize, expand_operand_glob_dots, fs_is_dir, fs_next_entry, fs_over, fs_read_dir,
-    fs_view, lexical_form, meter_fs, path_forms, FsView, GlobExpansion, PathStyle, PathVars,
-    GLOB_SCAN_LIMIT,
+    canonicalize, expand_operand_glob_dots, fs_exists, fs_is_dir, fs_next_entry, fs_over,
+    fs_read_dir, fs_view, lexical_form, meter_fs, path_forms, FsView, GlobExpansion, PathStyle,
+    PathVars, GLOB_SCAN_LIMIT,
 };
 use crate::cdtrack::RuleCwd;
 use crate::cmdexe;
@@ -42,6 +42,7 @@ use crate::operands::{operands, operands_in, Operand, Source};
 use crate::pack::{Hit, Pack};
 use crate::pathrule::{ancestors_source, glob_source, Access, RuleAccess};
 use crate::payload::{fish_input, inline_payload, watch_payload, Dialects};
+use crate::placing;
 use crate::prefilter::Prefilter;
 use crate::pwsh;
 use crate::shellscan;
@@ -795,6 +796,7 @@ impl Engine {
             last_look: false,
             lines_left: Cell::new(0),
             paths_left: Rc::default(),
+            seen: RefCell::default(),
             honor_unparsed,
             unparsed_seen: Rc::clone(seen),
             #[cfg(test)]
@@ -969,6 +971,12 @@ impl Engine {
             last_look: true,
             lines_left: Cell::new(max_cheap_work()),
             paths_left: Rc::new(Cell::new(max_cheap_work())),
+            // No calls are left to look up what the line writes.
+            seen: RefCell::new(Seen {
+                near_path: cx.clock.seen.borrow().near_path,
+                all: true,
+                ..Seen::default()
+            }),
             honor_unparsed: cx.clock.honor_unparsed,
             unparsed_seen: Rc::clone(&cx.clock.unparsed_seen),
             #[cfg(test)]
@@ -1184,10 +1192,14 @@ impl Engine {
         #[cfg(test)]
         cx.clock.runs.set(cx.clock.runs.get() + 1);
         let view = SegmentView::new(seg, effective, state, cx, &self.vars, found);
+        self.note_words(&view, cx, state);
         if view.argv.is_empty() || view.argv[0].is_empty() {
             return self.bare_segment_phase(&view, cx, state, found);
         }
         if let Some(d) = self.command_rules_phase(&view, cx, state, found) {
+            return Some(d);
+        }
+        if let Some(d) = self.placing_phase(&view, cx, state) {
             return Some(d);
         }
         if let Some(d) = self.operands_phase(&view, cx, state, found) {
@@ -1464,11 +1476,13 @@ impl Engine {
             let Some(dirs) = Self::dirs_to_judge(&ops, state, cx) else {
                 return Some(too_costly(PATHS_PAST_LIMIT));
             };
+            let written = ops.clone();
             let judged =
                 self.judge_operands(ops, dirs, state.cwd_unknown, cx.start, cx.clock.last_look);
             if let Some(d) = found.operands(judged) {
                 return Some(d);
             }
+            self.note_written(&written, dirs, cx);
         }
         None
     }
@@ -1734,11 +1748,17 @@ impl Engine {
             &view.argv,
             view.reads.clone(),
         );
-        let Some(dirs) = Self::dirs_to_judge(&ops, state, cx) else {
+        let Some(own_dirs) = Self::dirs_to_judge(&ops, state, cx) else {
             return Some(too_costly(PATHS_PAST_LIMIT));
         };
-        let judged =
-            self.judge_operands(ops, dirs, state.cwd_unknown, cx.start, cx.clock.last_look);
+        let own = ops.clone();
+        let judged = self.judge_operands(
+            ops,
+            own_dirs,
+            state.cwd_unknown,
+            cx.start,
+            cx.clock.last_look,
+        );
         if let Some(d) = found.operands(judged) {
             return Some(d);
         }
@@ -1775,12 +1795,15 @@ impl Engine {
             let Some(dirs) = Self::dirs_to_judge(&ops, state, cx) else {
                 return Some(too_costly(PATHS_PAST_LIMIT));
             };
+            let written = ops.clone();
             let judged =
                 self.judge_operands(ops, dirs, state.cwd_unknown, cx.start, cx.clock.last_look);
             if let Some(d) = found.operands(judged) {
                 return Some(d);
             }
+            self.note_written(&written, dirs, cx);
         }
+        self.note_written(&own, own_dirs, cx);
         None
     }
 
@@ -2401,6 +2424,135 @@ impl Engine {
         ops
     }
 
+    /// The `PATH` folders searched before saiife's, and its own.
+    fn path_folders(&self) -> Vec<(&Path, &Path)> {
+        let shadows = self.vars.values("SAIIFE_SHADOW");
+        shadows
+            .into_iter()
+            .filter_map(|s| Some((s.parent()?, s)))
+            .collect()
+    }
+
+    /// Notes whether a word of this segment points at, above or into one of
+    /// `path_folders`, by its spelling.
+    fn note_words(&self, view: &SegmentView, cx: &Ctx, state: &ShellState) {
+        let folders = self.path_folders();
+        let mut seen = cx.clock.seen.borrow_mut();
+        if folders.is_empty() || seen.near_path {
+            return;
+        }
+        // From elsewhere a relative word leads there only over `..`.
+        let near: Vec<&PathBuf> = state
+            .cwds
+            .iter()
+            .filter(|c| folders.iter().any(|(f, _)| related(f, c)))
+            .collect();
+        let others = view.alternatives.iter();
+        let others = others.flat_map(|(e, s)| [e.as_slice(), s.as_slice()]);
+        for words in [view.resolved.as_slice(), view.seg]
+            .into_iter()
+            .chain(others)
+        {
+            for word in winpath::path_words(words, &self.vars).iter() {
+                seen.words += 1;
+                seen.near_path |= seen.words > MAX_WORDS
+                    || placing::pointed_to(&word.text).any(|text| {
+                        let from: Vec<Option<&Path>> = match () {
+                            () if placing::rooted(text) || state.cwds.is_empty() => vec![None],
+                            () if text.contains("..") => {
+                                state.cwds.iter().map(|c| Some(c.as_path())).collect()
+                            }
+                            () => near.iter().map(|c| Some(c.as_path())).collect(),
+                        };
+                        from.into_iter()
+                            .filter_map(|cwd| lexical_form(text, cwd, &self.vars))
+                            .any(|p| folders.iter().any(|(f, _)| related(f, &p)))
+                    });
+                if seen.near_path {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `cp`, `mv`, `ln` and the like put nothing at, above or inside a `PATH` folder
+    /// that is searched before saiife's, or saiife's own (`placing`): the hook would
+    /// run what is there. When the line does not clearly show the target, or wrote
+    /// to it before, a word that points there is enough.
+    fn placing_phase(&self, view: &SegmentView, cx: &Ctx, state: &ShellState) -> Option<Decision> {
+        let folders = self.path_folders();
+        if folders.is_empty() {
+            return None;
+        }
+        let seen = cx.clock.seen.borrow();
+        let main = std::iter::once((&view.resolved, view.argv.clone()));
+        let others = view.alternatives.iter().map(|(e, _)| (e, build_argv(e)));
+        for (effective, argv) in main.chain(others) {
+            let words = winpath::path_words(effective, &self.vars);
+            let argv = self.path_argv(&argv, &words);
+            let Some(placing) = placing::placing(&argv, &words) else {
+                continue;
+            };
+            let dirs: Vec<Option<&Path>> = match state.cwds.as_slice() {
+                [] => vec![None],
+                dirs => dirs.iter().map(|d| Some(d.as_path())).collect(),
+            };
+            let targets: Vec<PathBuf> = placing
+                .targets
+                .iter()
+                .flat_map(|t| dirs.iter().map(move |d| (t, *d)))
+                .flat_map(|(t, d)| path_forms(t, d, &self.vars))
+                .collect();
+            let unclear =
+                placing.unclear || state.cwd_unknown || targets.iter().any(|t| seen.wrote(t));
+            let hit = folders
+                .iter()
+                .find(|(f, _)| targets.iter().any(|t| related(f, t)))
+                .or(folders.first().filter(|_| unclear && seen.near_path));
+            let Some((_, saiife)) = hit else { continue };
+            match self.judge_path(Access::Write, saiife, cx.start) {
+                JudgeOutcome::Decided(Decision::Deny {
+                    pack,
+                    pattern,
+                    via_inline,
+                    ..
+                }) => {
+                    return Some(Decision::Deny {
+                        pack,
+                        pattern,
+                        reason: PLACED_IN_PATH.to_string(),
+                        via_inline,
+                    })
+                }
+                JudgeOutcome::TimedOut => return Some(timed_out()),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Notes what `ops` write, for the segments after this one.
+    fn note_written(&self, ops: &[Operand], dirs: &[PathBuf], cx: &Ctx) {
+        let mut seen = cx.clock.seen.borrow_mut();
+        if self.vars.values("SAIIFE_SHADOW").is_empty() {
+            return;
+        }
+        let dirs: Vec<Option<&Path>> = match dirs {
+            [] => vec![None],
+            dirs => dirs.iter().map(|d| Some(d.as_path())).collect(),
+        };
+        for op in ops.iter().filter(|op| op.access == Access::Write) {
+            for cwd in &dirs {
+                if seen.all {
+                    return;
+                }
+                let forms = path_forms(placing::root(&op.path), *cwd, &self.vars);
+                seen.written.extend(forms);
+                seen.all = seen.written.len() > MAX_WRITTEN;
+            }
+        }
+    }
+
     /// What a copy/move into `target` writes. Paths to judge in full:
     /// `target/<name>` for each source when `target` is a directory (glob
     /// sources expanded first), `target` itself otherwise or when a source
@@ -2459,7 +2611,7 @@ impl Engine {
                     if !fs_next_entry() {
                         break;
                     }
-                    entries.push(e.file_name());
+                    entries.push((e.file_name(), src.dotted));
                 }
             }
         }
@@ -2482,7 +2634,14 @@ impl Engine {
         let mut forms = Vec::new();
         if !entries.is_empty() {
             for base in path_forms(target, cwd, &self.vars) {
-                forms.extend(entries.iter().map(|e| base.join(e)));
+                let ours = cwd == Some(base.as_path())
+                    || ["PROJECT", "HOME"]
+                        .iter()
+                        .any(|v| self.vars.values(v).contains(&base.as_path()));
+                forms.extend(entries.iter().filter_map(|(e, dotted)| {
+                    let form = base.join(e);
+                    (ours || !dotted || fs_exists(&form)).then_some(form)
+                }));
             }
         }
         (full, forms, err)
@@ -4041,6 +4200,45 @@ struct Ctx<'a> {
     dialect: Dialect,
 }
 
+/// Is one of the two the other, or a folder above it?
+fn related(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// What the line has said and written so far, nested lines included
+/// (`Engine::placing_phase`).
+#[derive(Default)]
+struct Seen {
+    /// A word pointed at, above or into a `PATH` folder that is searched before
+    /// saiife's.
+    near_path: bool,
+    /// The paths written. More than `MAX_WRITTEN`: everything counts as written.
+    written: Vec<PathBuf>,
+    all: bool,
+    /// The words looked at, up to `MAX_WORDS`. After those `near_path` holds.
+    words: usize,
+}
+
+/// Padding must not make either long.
+const MAX_WRITTEN: usize = 128;
+const MAX_WORDS: usize = 20_000;
+
+impl Seen {
+    /// Was something at `path`, above it or below it written?
+    fn wrote(&self, path: &Path) -> bool {
+        self.all
+            || self
+                .written
+                .iter()
+                .any(|p| p.starts_with(path) || path.starts_with(p))
+    }
+}
+
+/// For what `cp`, `mv`, `ln` and the like put into such a `PATH` folder.
+const PLACED_IN_PATH: &str = "this puts files, a link or a folder at, above or inside a folder on \
+                              PATH that is searched before saiife's, or may do so. Ask the user \
+                              to run it, or choose another folder and name it in the command";
+
 /// One evaluation's clock, shared by its nested lines.
 struct Clock {
     start: Instant,
@@ -4061,6 +4259,7 @@ struct Clock {
     /// (`canon::FS_CALL_COST`, paid by `canon` itself). Apart from `lines_left`, so
     /// paths cannot use up what nested lines need.
     paths_left: Rc<Cell<usize>>,
+    seen: RefCell<Seen>,
     /// Lines evaluated and segment views judged, so a test can bound the
     /// work without reading a clock.
     #[cfg(test)]

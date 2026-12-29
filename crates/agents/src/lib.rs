@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub mod claude;
 pub mod claude_blocking;
+pub mod claude_path;
 pub mod claude_wait;
 pub mod codex;
 pub mod config;
@@ -141,7 +142,7 @@ impl Agent {
         match self {
             Agent::Claude => claude::blockers(project, home),
             Agent::Codex => codex::blockers(project, home),
-            Agent::Gemini => Vec::new(),
+            Agent::Gemini => gemini::blockers(project, home),
         }
     }
 

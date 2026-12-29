@@ -354,9 +354,12 @@ fn an_ordinary_decision_is_the_same_in_both_runs() {
     let s = Session::new(&p);
     let o = s.bash(&w, &p, "echo zz-plain x", "t1");
     assert!(!o.ran);
-    assert_eq!(o.texts[0], o.texts[1]);
+    // The path check finds this saiife and leaves the call to them.
+    let said: Vec<_> = o.texts.iter().filter(|t| !t.is_empty()).collect();
+    assert_eq!((said.len(), o.texts.len()), (2, 3), "{}", o.text());
+    assert_eq!(said[0], said[1]);
     assert!(
-        o.texts[0].contains("BLOCKED by user.park: plain"),
+        said[0].contains("BLOCKED by user.park: plain"),
         "{}",
         o.text()
     );
@@ -438,10 +441,13 @@ fn without_a_phone_nothing_changes() {
     let s = soon(&Session::new(&p));
     let o = s.bash(&w, &p, CMD, "t1");
     not_waited(&o);
-    assert_eq!(o.texts.len(), 1);
+    // Beside it only the path check, which says nothing.
+    let mut said = o.texts.clone();
+    said.retain(|t| !t.is_empty());
+    assert_eq!((said.len(), o.texts.len()), (1, 2), "{}", o.text());
     let n = requests(&w, "created")[0];
     assert_eq!(
-        o.texts[0],
+        said[0],
         format!("saiife: Needs approval: request #{n}. Run the same command again after it is approved.\n")
     );
     let recs = hook_records(&w);

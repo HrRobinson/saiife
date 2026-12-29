@@ -5,7 +5,7 @@
 //! Glob syntax (deliberately small):
 //!
 //! - a glob starts with `/`, `~/`, `**/` or a variable (`$HOME`, `$PROJECT`,
-//!   `$SAIIFE_DATA_DIR`, `$SAIIFE_AUDIT_DIR`, `$SAIIFE_BIN`,
+//!   `$SAIIFE_DATA_DIR`, `$SAIIFE_AUDIT_DIR`, `$SAIIFE_BIN`, `$SAIIFE_SHADOW`,
 //!   `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`, `$XDG_CONFIG_HOME`, and locked mode's `$SAIIFE_ETC`,
 //!   `$SAIIFE_STATE`, `$SAIIFE_LOG`, `$SAIIFE_RUN`, `$SAIIFE_OPT`,
 //!   `$SAIIFE_UNIT`), which stands alone or is followed by `/`;
@@ -90,6 +90,8 @@ pub const VARIABLES: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "SAIIFE_BIN",
+    // Where another `saiife` would be found before that one.
+    "SAIIFE_SHADOW",
     // `$XDG_CONFIG_HOME`, else `~/.config` (user services, autostart).
     "XDG_CONFIG_HOME",
     // Locked mode's system paths (spec §5.2), always bound to their

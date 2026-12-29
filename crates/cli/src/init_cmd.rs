@@ -7,8 +7,8 @@ use std::process::ExitCode;
 use saiife_agents::config::{self, CONFIG_REL};
 use saiife_agents::detect::{detect_agents, which};
 use saiife_agents::fingerprint::sha256_hex;
-use saiife_agents::integrity::{self, HookRecord, Integrity, INTEGRITY_VERSION};
-use saiife_agents::{claude, Agent, Change};
+use saiife_agents::integrity::{self, HookRecord, Integrity, PathCheckRecord, INTEGRITY_VERSION};
+use saiife_agents::{claude, claude_path, Agent, Change};
 use saiifeguard::Pack;
 
 use saiife_policy::installed::read_installed;
@@ -277,6 +277,7 @@ pub fn run_with(
     let mut claude_after_failure = previous
         .as_ref()
         .and_then(|p| p.claude_after_failure.clone());
+    let mut claude_path_check = previous.as_ref().and_then(|p| p.claude_path_check.clone());
     let mut hooks = previous.map(|p| p.hooks).unwrap_or_default();
 
     // Was the config still exactly what saiife wrote, before this run?
@@ -328,10 +329,12 @@ pub fn run_with(
         match agent.install(&root) {
             Ok(change) => {
                 let mut no_after_run = None;
+                let mut path_line = None;
                 let mut after_line = None;
                 if *agent == Agent::Claude {
                     claude_after_run = None;
                     claude_after_failure = None;
+                    claude_path_check = None;
                     // Into the personal settings file only, never the shared
                     // one (a teammate's older saiife would run it).
                     let home = saiife_win::profile::home_dir();
@@ -340,12 +343,34 @@ pub fn run_with(
                     match dir {
                         Err(skip) => {
                             no_after_run = Some(format!(
-                                "  {:<7} note: no check after each run here: {}",
+                                "  {:<7} note: no check after each run here, and none of which saiife PATH finds: {}",
                                 agent.name(),
                                 skip.why()
                             ));
                         }
                         Ok(dir) => {
+                            match write_path_check(&dir) {
+                                Ok((rec, after)) => {
+                                    if dir == root
+                                        || std::fs::canonicalize(&root).is_ok_and(|r| r == dir)
+                                    {
+                                        note_created(&mut created, &after, LOCAL_REL);
+                                    }
+                                    changed |= after != Change::Unchanged;
+                                    if after != Change::Unchanged {
+                                        path_line = Some(format!(
+                                            "  {:<7} {LOCAL_REL} (check of which saiife PATH finds: {})",
+                                            agent.name(),
+                                            describe(&after, "added", "already set up")
+                                        ));
+                                    }
+                                    claude_path_check = Some(rec);
+                                }
+                                Err(e) => {
+                                    failed |= e.failed;
+                                    path_line = Some(format!("  {:<7} {}", agent.name(), e.text));
+                                }
+                            }
                             let failure = knows_failure_event();
                             match claude::install_after_run(&root, &dir, failure) {
                                 Ok(after) => {
@@ -397,6 +422,7 @@ pub fn run_with(
                     agent.config_rel(),
                     describe(&change, "hook added", "already set up")
                 ));
+                lines.extend(path_line);
                 lines.extend(after_line);
                 lines.extend(no_after_run);
             }
@@ -467,6 +493,7 @@ pub fn run_with(
         claude_blocking,
         claude_after_run,
         claude_after_failure,
+        claude_path_check,
     };
     if let Err(e) = record.save(&record_path) {
         failed = true;
@@ -480,6 +507,31 @@ pub fn run_with(
         changed |= blocking.changed();
         failed |= blocking.failed();
         lines.extend(blocking.line());
+    }
+
+    // Settings that stop the hook or change what it runs. The hook is written
+    // all the same (it may still guard), but this is no success.
+    let home = saiife_win::profile::home_dir();
+    for agent in &installed {
+        for b in agent.blockers(&root, home.as_deref()) {
+            failed = true;
+            let p = crate::status_cmd::blocker_problem(*agent, &b);
+            warnings.push(format!("WARNING: {}\n  Fix: {}", p.what, p.fix));
+        }
+    }
+    if installed.contains(&Agent::Claude) {
+        if let Some(p) = crate::status_cmd::data_in_project(&root) {
+            failed = true;
+            warnings.push(format!("WARNING: {}\n  Fix: {}", p.what, p.fix));
+        }
+        for f in crate::status_cmd::env_findings(&root) {
+            failed = true;
+            warnings.push(format!(
+                "WARNING: {}\n  Fix: {}",
+                crate::status_cmd::env_what(&f),
+                crate::status_cmd::env_fix(&f)
+            ));
+        }
     }
 
     say!(out, "saiife is on for {}", root.display());
@@ -610,6 +662,17 @@ pub fn off(system_root: Option<PathBuf>) -> ExitCode {
             .as_ref()
             .and_then(|r| r.claude_blocking.as_ref())
             .is_some_and(|b| b.created_file);
+    match claude_path::remove(&root, local_ours) {
+        Ok(Change::Unchanged) => {}
+        Ok(_) => lines.push(format!(
+            "  {:<7} check of which saiife PATH finds removed from {LOCAL_REL}",
+            "claude"
+        )),
+        Err(e) => {
+            failed = true;
+            lines.push(format!("  {:<7} FAILED: {e}", "claude"));
+        }
+    }
     match claude::remove_after_run(&root, local_ours) {
         Ok(Change::Unchanged) => {}
         Ok(_) => lines.push(format!(
@@ -772,6 +835,44 @@ pub fn off(system_root: Option<PathBuf>) -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Why there is no path check; `failed`: it should be there.
+struct NoPathCheck {
+    failed: bool,
+    text: String,
+}
+
+fn shown_or_empty(p: Option<PathBuf>) -> String {
+    p.map(|p| p.display().to_string()).unwrap_or_default()
+}
+
+/// Writes Claude Code's path check into `dir`'s personal settings file.
+fn write_path_check(dir: &Path) -> Result<(PathCheckRecord, Change), NoPathCheck> {
+    let named = claude_path::this_saiife().filter(|p| claude_path::command(p).is_some());
+    let Some(saiife) = named else {
+        return Err(NoPathCheck {
+            failed: false,
+            text: format!("note: {}", crate::status_cmd::UNNAMEABLE),
+        });
+    };
+    match claude_path::install(dir) {
+        Ok(change) => Ok((
+            PathCheckRecord {
+                sha256: claude_path::expected_entry(),
+                saiife: saiife.display().to_string(),
+                home: shown_or_empty(saiife_win::profile::home_dir()),
+                audit_dir: shown_or_empty(saiife_audit::store::default_dir()),
+            },
+            change,
+        )),
+        Err(e) => Err(NoPathCheck {
+            failed: true,
+            text: format!(
+                "FAILED: the guard is on, but the check of which saiife PATH finds could not be added: {e}"
+            ),
+        }),
     }
 }
 

@@ -554,10 +554,11 @@ fn status(env: &Env) -> (i32, String) {
     (code(&out), stdout(&out))
 }
 
-/// The project as an older saiife left it: no entry, none recorded.
+/// A project without the check after the run: no entry, none recorded.
 fn older_install(env: &Env) {
     assert_eq!(code(&env.saiife(&["init"])), 0);
-    std::fs::remove_file(env.root().join(LOCAL)).unwrap();
+    let only = json!({"hooks": {"PreToolUse": [path_check_group(env)]}});
+    env.write(LOCAL, &only.to_string());
     forget_after_run(env);
 }
 
@@ -569,6 +570,15 @@ fn forget_after_run(env: &Env) {
         v.as_object_mut().unwrap().remove("claude_after_run");
         std::fs::write(&p, v.to_string()).unwrap();
     }
+}
+
+/// The path check, the only `PreToolUse` group `init` writes into the personal file.
+fn path_check_group(env: &Env) -> Value {
+    let groups = local(env)["hooks"]["PreToolUse"].clone();
+    assert_eq!(groups.as_array().unwrap().len(), 1, "{groups}");
+    let command = groups[0]["hooks"][0]["command"].as_str().unwrap();
+    assert!(command.ends_with("--path-check"), "{command}");
+    groups[0].clone()
 }
 
 #[test]
@@ -585,7 +595,8 @@ fn init_adds_the_entry_and_off_removes_it() {
     assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
     assert_eq!(v["hooks"]["PostToolUse"], json!([mine]));
     assert_eq!(local(&env)["hooks"]["PostToolUse"], json!([after_group()]));
-    assert!(local(&env)["hooks"].get("PreToolUse").is_none());
+    // Beside it only the path check.
+    path_check_group(&env);
     let (c, text) = status(&env);
     assert_eq!(c, 0, "{text}");
     assert!(
@@ -605,10 +616,11 @@ fn init_moves_a_shared_entry_to_the_personal_file() {
     assert_eq!(code(&env.saiife(&["init"])), 0);
     let mine = json!({"matcher": "Write", "hooks": [{"type": "command", "command": "./fmt.sh"}]});
     let theirs = json!({"matcher": "Read", "hooks": [{"type": "command", "command": "./log.sh"}]});
+    let path_check = path_check_group(&env);
     let mut shared = settings(&env);
     shared["hooks"]["PostToolUse"] = json!([mine, after_group()]);
     env.write(SETTINGS, &serde_json::to_string_pretty(&shared).unwrap());
-    let own = json!({"model": "opus", "hooks": {"PreToolUse": [theirs]}});
+    let own = json!({"model": "opus", "hooks": {"PreToolUse": [theirs, path_check]}});
     env.write(LOCAL, &serde_json::to_string_pretty(&own).unwrap());
     // As a 0.2 preview left it: its record has no personal entry.
     forget_after_run(&env);
@@ -625,7 +637,7 @@ fn init_moves_a_shared_entry_to_the_personal_file() {
         assert_eq!(v["hooks"]["PreToolUse"], shared["hooks"]["PreToolUse"]);
         let l = local(env);
         assert_eq!(l["model"], "opus");
-        assert_eq!(l["hooks"]["PreToolUse"], json!([theirs]));
+        assert_eq!(l["hooks"]["PreToolUse"], json!([theirs, path_check]));
         assert_eq!(l["hooks"]["PostToolUse"], json!([after_group()]));
     };
     moved(&env);
@@ -705,7 +717,7 @@ fn an_older_install_gets_a_note_and_init_adds_it() {
     let out = env.saiife(&["init"]);
     assert_eq!(code(&out), 0);
     assert!(
-        stdout(&out).contains("(check after each run: created)"),
+        stdout(&out).contains("(check after each run: added)"),
         "{}",
         stdout(&out)
     );
@@ -872,5 +884,6 @@ fn a_layout_saiife_cannot_edit_does_not_cost_the_guard() {
     );
     assert!(settings(&env)["hooks"]["PreToolUse"].is_array());
     assert_eq!(code(&env.saiife(&["init", "--off"])), 0);
-    assert_eq!(env.read(LOCAL), odd);
+    // As it was, but for the spacing: the path check was in it for a while.
+    assert_eq!(local(&env), serde_json::from_str::<Value>(odd).unwrap());
 }

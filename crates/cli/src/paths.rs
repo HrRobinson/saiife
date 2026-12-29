@@ -1,11 +1,12 @@
 //! The directories the guard's path rules are bound to (spec §7.2, §7.4):
 //! the working directory relative paths are resolved against, and the
 //! values of the rule variables (`~`, `$PROJECT`, `$SAIIFE_DATA_DIR`,
-//! `$SAIIFE_AUDIT_DIR`, `$SAIIFE_BIN`, `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`,
+//! `$SAIIFE_AUDIT_DIR`, `$SAIIFE_BIN`, `$SAIIFE_SHADOW` (where another
+//! `saiife` would be found first), `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`,
 //! and locked mode's system paths `$SAIIFE_ETC`, `$SAIIFE_STATE`,
 //! `$SAIIFE_LOG`, `$SAIIFE_RUN`, `$SAIIFE_OPT`, `$SAIIFE_UNIT`).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -158,6 +159,7 @@ pub fn path_vars_locked(
         data_dir: integrity::data_dir(),
         audit_dir: store::default_dir(),
         saiife: which("saiife"),
+        path: std::env::var_os("PATH"),
     };
     bind_vars(
         (cwd, project, locked),
@@ -215,6 +217,7 @@ pub fn path_vars_locked_env(
             }
             false => find_in_path("saiife", &path),
         }),
+        path: get("PATH"),
         home,
     };
     bind_vars((cwd, project, locked), &get, found)
@@ -227,7 +230,39 @@ struct Found {
     data_dir: Option<PathBuf>,
     audit_dir: Option<PathBuf>,
     saiife: Option<PathBuf>,
+    /// `PATH`, for [`shadows`].
+    path: Option<OsString>,
 }
+
+/// Where another `saiife` would run instead of `found`: each of `names` in the
+/// `PATH` folders searched before it (in every one when `found` is `None`) and,
+/// where a program has more than one name, the other names next to it. A relative
+/// folder counts from `cwd`.
+fn shadows(
+    path: Option<&OsStr>,
+    found: Option<&Path>,
+    cwd: Option<&Path>,
+    names: &[String],
+) -> Vec<PathBuf> {
+    let own = found.and_then(Path::parent);
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(path.unwrap_or_default())
+        .take(MAX_SHADOW_DIRS)
+        .take_while(|dir| Some(dir.as_path()) != own)
+        .filter_map(|dir| match dir.is_absolute() {
+            true => Some(dir),
+            false => cwd.map(|c| c.join(dir)),
+        })
+        .collect();
+    dirs.extend(own.map(Path::to_path_buf));
+    dirs.iter()
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .filter(|p| Some(p.as_path()) != found)
+        .collect()
+}
+
+/// More `PATH` folders than this are not looked at: each costs file system calls
+/// in every hook run.
+const MAX_SHADOW_DIRS: usize = 64;
 
 /// The rule variables, with the agents' variables read through `env`.
 fn bind_vars(
@@ -275,6 +310,17 @@ fn bind_vars(
     if let Ok(exe) = std::env::current_exe() {
         v = v.with_var("SAIIFE_BIN", exe);
     }
+    // Bound also when there is none, or its rule would count as inactive.
+    let here = std::env::current_exe().ok();
+    let before = shadows(
+        found.path.as_deref(),
+        found.saiife.as_deref(),
+        cwd,
+        &saiife_agents::claude_path::names(),
+    );
+    for p in before.iter().chain(&found.saiife).chain(&here) {
+        v = v.with_var("SAIIFE_SHADOW", p);
+    }
     if let Some(p) = found.saiife {
         v = v.with_var("SAIIFE_BIN", p);
     }
@@ -294,6 +340,30 @@ fn bind_vars(
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn a_name_beside_the_real_one_or_in_a_folder_before_it_is_a_shadow() {
+        let base = std::env::temp_dir();
+        let dirs = ["a", "b", "c"].map(|d| base.join(d));
+        let path = std::env::join_paths(&dirs).unwrap();
+        let names = ["saiife", "saiife.exe", "saiife.ps1"].map(String::from);
+        let at = |found: Option<&Path>, names: &[String]| shadows(Some(&path), found, None, names);
+        let real = dirs[1].join("saiife.exe");
+        assert_eq!(
+            at(Some(&real), &names),
+            [
+                dirs[0].join("saiife"),
+                dirs[0].join("saiife.exe"),
+                dirs[0].join("saiife.ps1"),
+                dirs[1].join("saiife"),
+                dirs[1].join("saiife.ps1"),
+            ]
+        );
+        // One name only: nothing beside the real one.
+        let real = dirs[1].join("saiife");
+        assert_eq!(at(Some(&real), &names[..1]), [dirs[0].join("saiife")]);
+        assert_eq!(at(None, &names[..1]).len(), 3);
+    }
 
     /// An absolute path on this host.
     fn host_absolute() -> &'static str {

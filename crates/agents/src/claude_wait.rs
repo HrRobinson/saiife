@@ -402,7 +402,8 @@ pub fn managed_present(dirs: &[PathBuf]) -> bool {
 /// - every `PreToolUse` handler that mentions saiife anywhere (case
 ///   ignored) is exactly the entry `saiife init` writes for `n`
 ///   ([`is_canonical`]), or exactly the personal blocking entry, whose own
-///   timeout is long enough. Handlers that do not mention saiife are ignored.
+///   timeout is long enough. Handlers that do not mention saiife are ignored,
+///   and so is the exact path check ([`crate::claude_path`]), which never waits.
 pub fn entries_cover_timeout(n: u64, files: &[SettingsRead]) -> bool {
     let mut found = false;
     for (_, read) in files {
@@ -445,7 +446,9 @@ pub fn entries_cover_timeout(n: u64, files: &[SettingsRead]) -> bool {
                 return false;
             };
             for h in handlers {
-                if !h.to_string().to_ascii_lowercase().contains("saiife") {
+                if !h.to_string().to_ascii_lowercase().contains("saiife")
+                    || crate::claude_path::is_exact(h)
+                {
                     continue;
                 }
                 let blocking = *h == claude_blocking::handler();

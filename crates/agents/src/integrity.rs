@@ -64,6 +64,24 @@ pub struct Integrity {
     /// later). Not in records from older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_after_failure: Option<String>,
+    /// Claude Code's path check ([`crate::claude_path`]), when `init` wrote
+    /// one. Not in records from older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_path_check: Option<PathCheckRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathCheckRecord {
+    /// Fingerprint of the entry.
+    pub sha256: String,
+    /// The `saiife` it names.
+    pub saiife: String,
+    /// The home and audit folders when `init` wrote it: the check compares them
+    /// with those the hook gets.
+    #[serde(default)]
+    pub home: String,
+    #[serde(default)]
+    pub audit_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,9 +142,15 @@ pub fn canonical_project(project: &Path) -> Result<PathBuf, AgentError> {
 /// Where the integrity record of `project` lives. `None` if there is no data
 /// directory.
 pub fn record_path(project: &Path) -> Result<Option<PathBuf>, AgentError> {
+    let name = record_name(project)?;
+    Ok(data_dir().map(|d| d.join("projects").join(name)))
+}
+
+/// The file name of `project`'s record in the `projects` folder.
+pub fn record_name(project: &Path) -> Result<String, AgentError> {
     let canonical = canonical_project(project)?;
     let key = sha256_hex(canonical.as_os_str().as_encoded_bytes());
-    Ok(data_dir().map(|d| d.join("projects").join(format!("{key}.json"))))
+    Ok(format!("{key}.json"))
 }
 
 impl Integrity {
@@ -218,6 +242,7 @@ mod tests {
             claude_blocking: None,
             claude_after_run: None,
             claude_after_failure: None,
+            claude_path_check: None,
         }
     }
 

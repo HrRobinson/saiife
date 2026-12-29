@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
+use saiife_agents::claude_path::{self, EnvFinding};
 use saiife_agents::config::{self, CONFIG_REL};
 use saiife_agents::detect::which;
 use saiife_agents::fingerprint::sha256_hex;
 use saiife_agents::integrity::{self, Integrity};
-use saiife_agents::{lock, Agent};
+use saiife_agents::{lock, Agent, HookBlocker};
 use saiife_audit::store::{self, Filter};
 use saiife_audit::Record;
 use saiife_policy::installed::{read_installed, FileKind, Installed};
@@ -61,9 +62,9 @@ fn load_record(dir: &Path) -> Result<Option<Integrity>, String> {
 }
 
 /// One failed check: what is wrong, and what to do.
-struct Problem {
-    what: String,
-    fix: String,
+pub(crate) struct Problem {
+    pub(crate) what: String,
+    pub(crate) fix: String,
 }
 
 /// One line when the personal broker answers hello on its own socket
@@ -280,6 +281,7 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
                 );
                 if agent == Agent::Claude {
                     check_after_run(&root, &record, &mut problems, &mut notes);
+                    check_path_check(&root, &record, &mut problems, &mut notes);
                 }
             }
             Ok(f) if f.is_empty() => problems.push(Problem {
@@ -298,41 +300,7 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
             }),
         }
         for b in agent.blockers(&root, home.as_deref()) {
-            if let Some(e) = &b.error {
-                problems.push(Problem {
-                    what: format!(
-                        "{} cannot be read, so saiife cannot tell whether it switches off {}'s hooks: {e}",
-                        shown(&b.path),
-                        agent.label()
-                    ),
-                    fix: if b.managed {
-                        format!(
-                            "ask your administrator to make {} (managed settings) a readable JSON object",
-                            shown(&b.path)
-                        )
-                    } else {
-                        "make it readable so saiife can check it".into()
-                    },
-                });
-                continue;
-            }
-            let fix = if b.managed {
-                format!(
-                    "ask your administrator: {} (managed settings) stops hooks on this machine",
-                    b.setting
-                )
-            } else {
-                format!("remove `{}` from {}", b.setting, shown(&b.path))
-            };
-            problems.push(Problem {
-                what: format!(
-                    "{} sets {}, which stops {}'s hooks: saiife does not run there.",
-                    shown(&b.path),
-                    b.setting,
-                    agent.label()
-                ),
-                fix,
-            });
+            problems.push(blocker_problem(agent, &b));
         }
     }
 
@@ -526,6 +494,171 @@ fn check_after_run(
     };
     problems.push(Problem {
         what: format!("The saiife hook that checks what Claude Code ran {word} {LOCAL_REL}."),
+        fix: restore(root),
+    });
+}
+
+/// What a setting that stops `agent`'s hooks means, and what to do.
+pub(crate) fn blocker_problem(agent: Agent, b: &HookBlocker) -> Problem {
+    if let Some(e) = &b.error {
+        return Problem {
+            what: format!(
+                "{} cannot be read, so saiife cannot tell whether it switches off {}'s hooks: {e}",
+                shown(&b.path),
+                agent.label()
+            ),
+            fix: if b.managed {
+                format!(
+                    "ask your administrator to make {} (managed settings) a readable {}",
+                    shown(&b.path),
+                    if agent == Agent::Codex {
+                        "TOML file"
+                    } else {
+                        "JSON object"
+                    }
+                )
+            } else {
+                "make it readable so saiife can check it".into()
+            },
+        };
+    }
+    Problem {
+        what: format!(
+            "{} sets {}, which stops {}'s hooks: saiife does not run there.",
+            shown(&b.path),
+            b.setting,
+            agent.label()
+        ),
+        fix: if b.managed {
+            format!(
+                "ask your administrator: {} (managed settings) stops hooks on this machine",
+                b.setting
+            )
+        } else {
+            format!("remove `{}` from {}", b.setting, shown(&b.path))
+        },
+    }
+}
+
+/// Why init writes no path check for a saiife whose path a shell could misread.
+pub(crate) const UNNAMEABLE: &str = "the path of this saiife has a space or a special character, so nothing checks which saiife Claude Code's PATH finds; install saiife in a folder with a plain name";
+
+/// The path check blocks every call while this is so.
+pub(crate) fn data_in_project(root: &Path) -> Option<Problem> {
+    let dir = crate::path_check::data_in_project(root)?;
+    Some(Problem {
+        what: format!(
+            "saiife's data folder {} is in this project, where the project can change it, so Claude Code's calls are blocked.",
+            shown(&dir)
+        ),
+        fix: format!(
+            "set SAIIFE_DATA_DIR (or HOME, XDG_DATA_HOME) to a folder outside the project, then run `saiife init` in {}",
+            shown(root)
+        ),
+    })
+}
+
+/// What Claude Code's settings for `root` set that saiife's hook does not survive.
+pub(crate) fn env_findings(root: &Path) -> Vec<EnvFinding> {
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home = saiife_win::profile::home_dir();
+    let mut found = claude_path::env_findings(root, home.as_deref(), config_dir.as_deref());
+    // A file that cannot be read is reported once.
+    let reported = Agent::Claude.blockers(root, home.as_deref());
+    found.retain(|f| {
+        f.error.is_none()
+            || !reported
+                .iter()
+                .any(|b| b.error.is_some() && b.path == f.path)
+    });
+    found
+}
+
+pub(crate) fn env_what(f: &EnvFinding) -> String {
+    if let Some(e) = &f.error {
+        return format!(
+            "{} cannot be read, so saiife cannot tell what it sets for Claude Code's hooks: {}",
+            shown(&f.path),
+            sanitize(e)
+        );
+    }
+    format!(
+        "{} sets {} (under \"env\") for every program Claude Code starts, so its hooks may run another program than this saiife, or saiife may not find its files: do not count on the guard here.",
+        shown(&f.path),
+        sanitize(&f.name)
+    )
+}
+
+pub(crate) fn env_fix(f: &EnvFinding) -> String {
+    if f.error.is_some() {
+        return "make it a readable JSON object (no comments), or remove it".into();
+    }
+    format!(
+        "remove {} from \"env\" in {}, unless you know why it is there; then start Claude Code again",
+        sanitize(&f.name),
+        shown(&f.path)
+    )
+}
+
+/// Claude Code's path check ([`saiife_agents::claude_path`]). Missing or changed
+/// is a failed check, also in a project that an older saiife set up: without it
+/// nothing notices another `saiife` in front on `PATH`. Where it cannot be
+/// written, a note says so.
+fn check_path_check(
+    root: &Path,
+    record: &Integrity,
+    problems: &mut Vec<Problem>,
+    notes: &mut Vec<String>,
+) {
+    use saiife_agents::claude_blocking::{place, LOCAL_REL};
+    problems.extend(data_in_project(root));
+    for f in env_findings(root) {
+        problems.push(Problem {
+            what: env_what(&f),
+            fix: env_fix(&f),
+        });
+    }
+    let Some(rec) = &record.claude_path_check else {
+        let home = saiife_win::profile::home_dir();
+        if let Err(skip) = place(root, home.as_deref()) {
+            notes.push(sanitize(&format!(
+                "Claude Code runs the first saiife on its PATH, and nothing checks here that it is this one: {}",
+                skip.why()
+            )));
+        } else if claude_path::this_saiife()
+            .and_then(|p| claude_path::command(&p))
+            .is_none()
+        {
+            notes.push(UNNAMEABLE.to_string());
+        } else {
+            problems.push(Problem {
+                what: "Claude Code runs the first saiife on its PATH, and nothing checks here that it is this one.".into(),
+                fix: format!("run `saiife init` in {} to add the check", shown(root)),
+            });
+        }
+        return;
+    };
+    let word = match claude_path::entries(root) {
+        Ok(f) if f == [rec.sha256.clone()] => {
+            if !Path::new(&rec.saiife).is_file() {
+                problems.push(Problem {
+                    what: format!(
+                        "{} is gone, so nothing checks which saiife Claude Code's PATH finds.",
+                        shown(Path::new(&rec.saiife))
+                    ),
+                    fix: format!("if you moved saiife, run `saiife init` in {}", shown(root)),
+                });
+            }
+            return;
+        }
+        Ok(f) if f.is_empty() => "was removed from",
+        Ok(_) => "was changed in",
+        Err(_) => "cannot be read in",
+    };
+    problems.push(Problem {
+        what: format!("The saiife hook that checks which saiife PATH finds {word} {LOCAL_REL}."),
         fix: restore(root),
     });
 }
@@ -1514,6 +1647,7 @@ mod tests {
             .with_var("CLAUDE_CONFIG_DIR", abs("/home/u/.claude"))
             .with_var("CODEX_HOME", abs("/home/u/.codex"))
             .with_var("SAIIFE_BIN", abs("/usr/bin/saiife"))
+            .with_var("SAIIFE_SHADOW", abs("/usr/local/bin/saiife"))
             .with_var("XDG_CONFIG_HOME", abs("/home/u/.config"));
         let text = inactive_lines(&active, &bound);
         assert!(

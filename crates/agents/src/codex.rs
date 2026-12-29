@@ -363,53 +363,82 @@ fn untag_features_hooks(doc: &mut DocumentMut) -> bool {
     true
 }
 
-/// `[features] hooks = false` in the project or user config turns every
-/// Codex hook off.
+/// `[features] hooks = false` in the project, user or machine config turns every
+/// Codex hook off, and so does its old name `codex_hooks`. Which of the two
+/// wins when both are set is not documented, so either one counts.
+/// `allow_managed_hooks_only` in the requirements file skips project hooks.
 pub fn blockers(project: &Path, home: Option<&Path>) -> Vec<HookBlocker> {
-    let mut files = vec![project.join(CONFIG_REL)];
-    if let Some(home) = home {
-        files.push(home.join(".codex/config.toml"));
+    let user = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".codex")));
+    blockers_in(project, user.as_deref(), Path::new(SYSTEM_DIR))
+}
+
+/// Codex's machine-wide folder.
+const SYSTEM_DIR: &str = if cfg!(windows) {
+    r"C:\ProgramData\OpenAI\Codex"
+} else {
+    "/etc/codex"
+};
+
+/// [`blockers`] with the user's and the machine's Codex folders given.
+fn blockers_in(project: &Path, user: Option<&Path>, system: &Path) -> Vec<HookBlocker> {
+    let mut files = vec![(project.join(CONFIG_REL), false)];
+    files.extend(user.map(|u| (u.join("config.toml"), false)));
+    for name in ["config.toml", "managed_config.toml", "requirements.toml"] {
+        files.push((system.join(name), true));
     }
     let mut out = Vec::new();
-    for path in files {
+    for (path, managed) in files {
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                out.push(unreadable(path, e.to_string()));
+                out.push(unreadable(path, e.to_string(), managed));
                 continue;
             }
         };
         match text.parse::<DocumentMut>() {
             Ok(d) => {
-                if d.get("features")
-                    .and_then(|f| f.get("hooks"))
-                    .and_then(|h| h.as_bool())
-                    == Some(false)
-                {
+                let feature = |k| d.get("features").and_then(|f| f.get(k))?.as_bool();
+                let only_managed = d.get("allow_managed_hooks_only").and_then(Item::as_bool);
+                let found = [
+                    (feature("hooks") == Some(false), "[features] hooks = false"),
+                    (
+                        feature("codex_hooks") == Some(false),
+                        "[features] codex_hooks = false",
+                    ),
+                    (
+                        managed && only_managed == Some(true),
+                        "allow_managed_hooks_only = true",
+                    ),
+                ];
+                for (_, setting) in found.into_iter().filter(|(off, _)| *off) {
                     out.push(HookBlocker {
-                        path,
-                        setting: "[features] hooks = false",
+                        path: path.clone(),
+                        setting,
                         error: None,
-                        managed: false,
+                        managed,
                     });
                 }
             }
             Err(e) => out.push(unreadable(
                 path,
                 format!("not valid TOML: {}", syntax_error(&text, &e)),
+                managed,
             )),
         }
     }
     out
 }
 
-fn unreadable(path: PathBuf, error: String) -> HookBlocker {
+fn unreadable(path: PathBuf, error: String, managed: bool) -> HookBlocker {
     HookBlocker {
         path,
         setting: "",
         error: Some(error),
-        managed: false,
+        managed,
     }
 }
 
@@ -934,6 +963,42 @@ PreToolUse = [
         assert_eq!(found[0].setting, "[features] hooks = false");
         let ok = project_with("[features]\nhooks = true\n");
         assert!(blockers(ok.path(), Some(home.path())).is_empty());
+    }
+
+    #[test]
+    fn the_old_feature_name_is_a_blocker_in_every_layer() {
+        let off = "[features]\ncodex_hooks = false\n";
+        let none = tempfile::tempdir().unwrap();
+        let settings = |p: &Path, user: &Path, system: &Path| -> Vec<(&'static str, bool)> {
+            blockers_in(p, Some(user), system)
+                .into_iter()
+                .map(|b| (b.setting, b.managed))
+                .collect()
+        };
+        let p = project_with(off);
+        let old = "[features] codex_hooks = false";
+        assert_eq!(settings(p.path(), none.path(), none.path()), [(old, false)]);
+
+        let p = project_with("[features]\ncodex_hooks = true\n");
+        assert!(settings(p.path(), none.path(), none.path()).is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("config.toml"), off).unwrap();
+        assert_eq!(settings(p.path(), dir.path(), none.path()), [(old, false)]);
+        assert_eq!(settings(p.path(), none.path(), dir.path()), [(old, true)]);
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("requirements.toml"),
+            "allow_managed_hooks_only = true\n[features]\nhooks = false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            settings(p.path(), none.path(), dir.path()),
+            [
+                ("[features] hooks = false", true),
+                ("allow_managed_hooks_only = true", true)
+            ]
+        );
     }
 
     #[test]
