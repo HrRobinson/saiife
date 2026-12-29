@@ -3,7 +3,7 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
 
 pub const MASK: &str = "[MASKED]";
 
@@ -62,9 +62,32 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
             concat!(
                 r"ya29\.[A-Za-z0-9_-]{20,}",
                 r"|AIza[0-9A-Za-z_-]{35}",
+                // AI services, package registries, Hugging Face.
+                r"|sk-ant-[a-z]+[0-9]{2}-[A-Za-z0-9_-]{20,}",
+                r"|\bsk-(?:proj|svcacct|admin|None|or-v[0-9])-[A-Za-z0-9_-]{20,}",
+                r"|\bsk-[A-Za-z0-9]{40,}",
+                r"|npm_[A-Za-z0-9]{36}",
+                r"|pypi-[A-Za-z0-9_-]{50,}",
+                r"|hf_[A-Za-z0-9]{30,}",
                 r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
             ),
             MASK,
+        ),
+        // A header whose name says that it holds a key.
+        (
+            r#"(?i)(\b(?:x-(?:[a-z]+-)?(?:api-)?(?:key|token)|api-key|private-token|job-token)["']?\s*:\s*["']?)[^\s'"]+"#,
+            "${1}[MASKED]",
+        ),
+        // Variables named `…_KEY` or `…_PASS` in capitals, a password after `-p`
+        // or `--body` where the command takes one there. `curl -u`: `CURL`.
+        (
+            concat!(
+                r#"(\b[A-Z][A-Z0-9_]*(?:_KEY|_PASS|_PASSPHRASE)="#,
+                r#"|(?:\b(?:docker|podman|nerdctl|helm|oras|crane|az)\b(?:'[^']*'|"(?:\\.|[^"\\])*"|\\\n|[^|;&\n])*?\slogin\b|\bsshpass\b|\btwine\s+upload\b)(?:'[^']*'|"(?:\\.|[^"\\])*"|\\\n|[^|;&\n])*?\s-p\s*"#,
+                r#"|\bgh\s+(?:secret|variable)\s+set\b(?:'[^']*'|"(?:\\.|[^"\\])*"|\\\n|[^|;&\n])*?\s(?:--body(?:=|\s+)|-b\s*)"#,
+                r#")(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"])+"#,
+            ),
+            "${1}[MASKED]",
         ),
         // Key names keep their prefix (case-insensitive; the JSON quotes may
         // be backslash-escaped when the document is itself a string).
@@ -103,6 +126,22 @@ pub fn mask(input: &str) -> String {
     out
 }
 
+/// One `curl` command, to its end.
+static CURL: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"\bcurl\b(?:'[^']*'|"(?:\\.|[^"\\])*"|\\\n|[^|;&\n])*"#));
+/// Each `-u USER:PASS`, `--user` and `--proxy-user` in it, however many.
+static CURL_LOGIN: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r#"(\s(?:-[A-Za-z]*[uU]\s*|--(?:proxy-)?user(?:=|\s+)))"#,
+        r#"(?:([^\s'":]*:)(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"])+"#,
+        r#"|("[^":\n]*:)(?:\\.|[^"\\\n])+|('[^':\n]*:)[^'\n]+)"#,
+    ))
+});
+
+fn re(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("mask pattern compiles")
+}
+
 /// One pass of every rule in order; true when anything changed.
 fn mask_pass(out: &mut String) -> bool {
     let mut changed = false;
@@ -114,6 +153,15 @@ fn mask_pass(out: &mut String) -> bool {
                 changed = true;
             }
         }
+    }
+    let next = CURL.replace_all(out, |c: &Captures| {
+        CURL_LOGIN
+            .replace_all(&c[0], "${1}${2}${3}${4}[MASKED]")
+            .into_owned()
+    });
+    if next != out.as_str() {
+        *out = next.into_owned();
+        changed = true;
     }
     changed
 }
@@ -700,6 +748,152 @@ mod tests {
     }
 
     #[test]
+    fn service_keys_masked() {
+        let al = |c: char, n: usize| c.to_string().repeat(n);
+        for tok in [
+            format!("sk-{}-{}", "ant-api03", al('a', 40)),
+            format!("sk-{}-{}", "ant-admin01", al('b', 40)),
+            format!("sk-{}-{}", "proj", al('c', 40)),
+            format!("sk-{}-{}", "svcacct", al('d', 40)),
+            format!("sk-{}", al('e', 48)),
+            format!("npm{}{}", "_", al('f', 36)),
+            format!("pypi{}{}", "-", al('g', 60)),
+            format!("hf{}{}", "_", al('h', 34)),
+        ] {
+            assert_eq!(mask(&format!("echo {tok} x")), "echo [MASKED] x", "{tok}");
+        }
+    }
+
+    #[test]
+    fn keys_in_headers_options_and_variables_masked() {
+        for (line, masked) in [
+            (
+                "curl -H 'x-api-key: abc123' https://h/x",
+                "curl -H 'x-api-key: [MASKED]' https://h/x",
+            ),
+            (
+                "curl -H \"X-Goog-Api-Key:abc\" u",
+                "curl -H \"X-Goog-Api-Key:[MASKED]\" u",
+            ),
+            (
+                "curl -H 'PRIVATE-TOKEN: abc' u",
+                "curl -H 'PRIVATE-TOKEN: [MASKED]' u",
+            ),
+            (
+                r#"{"x-api-key": "abc", "b": 1}"#,
+                r#"{"x-api-key": "[MASKED]", "b": 1}"#,
+            ),
+            (
+                "curl -u me:hunter2 https://h",
+                "curl -u me:[MASKED] https://h",
+            ),
+            (
+                "curl -sSu me:hunter2 https://h",
+                "curl -sSu me:[MASKED] https://h",
+            ),
+            (
+                "curl --user 'me:hun ter' https://h",
+                "curl --user 'me:[MASKED]' https://h",
+            ),
+            (
+                "curl --user=me:a'b c'd https://h",
+                "curl --user=me:[MASKED] https://h",
+            ),
+            (
+                "docker login -u me -p hunter2 r.io",
+                "docker login -u me -p [MASKED] r.io",
+            ),
+            (
+                "sshpass -phunter2 ssh -p 22 h",
+                "sshpass -p[MASKED] ssh -p 22 h",
+            ),
+            (
+                "twine upload -u me -p 'a b' d/*",
+                "twine upload -u me -p [MASKED] d/*",
+            ),
+            (
+                "gh secret set X --body hunter2",
+                "gh secret set X --body [MASKED]",
+            ),
+            (
+                "gh secret set X -b'a b' -R o/r",
+                "gh secret set X -b[MASKED] -R o/r",
+            ),
+            (
+                "curl -u me:one --proxy-user 'p:two' -U=x:three https://h",
+                "curl -u me:[MASKED] --proxy-user 'p:[MASKED]' -U=x:[MASKED] https://h",
+            ),
+            (
+                "curl -u a:one h && curl --user b:two --proxy-user=c:three h",
+                "curl -u a:[MASKED] h && curl --user b:[MASKED] --proxy-user=c:[MASKED] h",
+            ),
+            // No user name, and a password with the other quote in it.
+            ("curl -u :one h", "curl -u :[MASKED] h"),
+            ("curl --user ':one' h", "curl --user ':[MASKED]' h"),
+            (r#"curl -u "me:it's one" h"#, r#"curl -u "me:[MASKED]" h"#),
+            (r#"curl -u 'me:a"b' h"#, r#"curl -u 'me:[MASKED]' h"#),
+            // Quotes, an ampersand and a line that goes on, before the option.
+            (
+                "curl 'https://h/?a=1&b=2' -u me:hunter2",
+                "curl 'https://h/?a=1&b=2' -u me:[MASKED]",
+            ),
+            (
+                "curl -d \"a; \\\"b\\\" | c\" -u 'me:hun ter' u",
+                "curl -d \"a; \\\"b\\\" | c\" -u 'me:[MASKED]' u",
+            ),
+            (
+                "curl -s \\\n  -u me:hunter2 \\\n  https://h",
+                "curl -s \\\n  -u me:[MASKED] \\\n  https://h",
+            ),
+            (
+                "docker login \\\n -u 'a&b' \\\n -p hunter2 r.io",
+                "docker login \\\n -u 'a&b' \\\n -p [MASKED] r.io",
+            ),
+            (
+                "gh secret set 'A;B' \\\n --body \"a \\\" b\" -R o/r",
+                "gh secret set 'A;B' \\\n --body [MASKED] -R o/r",
+            ),
+            ("OPENAI_KEY=abc ./run", "OPENAI_KEY=[MASKED] ./run"),
+            (
+                "export STRIPE_KEY='a b' && x",
+                "export STRIPE_KEY=[MASKED] && x",
+            ),
+        ] {
+            assert_eq!(mask(line), masked);
+        }
+    }
+
+    #[test]
+    fn many_logins_in_one_command_are_all_masked() {
+        let line = format!("curl{} h", " -u me:hunter2".repeat(20_000));
+        let once = super::mask(&line);
+        assert!(!once.contains("hunter2"));
+        assert_eq!(once.matches("[MASKED]").count(), 20_000);
+    }
+
+    #[test]
+    fn lookalikes_of_keys_and_options_untouched() {
+        for s in [
+            "git checkout task-proj-rename-the-settings-page",
+            "ls risk-ant-colony-optimizer-results-2026",
+            "npm_config_registry=https://r.test npm ci",
+            "pypi-mirror",
+            "hf_hub_download",
+            "docker run -p 8080:80 img",
+            "docker login --password-stdin r.io",
+            "ssh -p 22 host",
+            "curl -u me https://h:8080/x",
+            "curl -o out https://h/a:b",
+            "gh pr create --body text",
+            "order by primary_key=id",
+            "KEY=1",
+            "x-request-id: 12",
+        ] {
+            assert_eq!(mask(s), s);
+        }
+    }
+
+    #[test]
     fn plain_words_untouched() {
         for s in [
             "the session token is rotated",
@@ -718,8 +912,9 @@ mod tests {
 
     #[test]
     fn one_extra_pass_only() {
-        // Twelve rules before wave 2/3, one wave 2/3 alternation, and two
-        // cloud alternations.
-        assert_eq!(RULES.len(), 15);
+        // Twelve rules before wave 2/3, one wave 2/3 alternation, two cloud
+        // alternations, and two for headers and command options. `CURL` is
+        // apart.
+        assert_eq!(RULES.len(), 17);
     }
 }

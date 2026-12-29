@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 use regex::{Regex, RegexSet};
 
 use crate::canon::{
-    canonicalize, expand_operand_glob_dots, fs_exists, fs_is_dir, fs_next_entry, fs_over,
-    fs_read_dir, fs_view, lexical_form, meter_fs, path_forms, FsView, GlobExpansion, PathStyle,
-    PathVars, GLOB_SCAN_LIMIT,
+    canonicalize, expand_operand_glob_dots, fs_exists, fs_is_dir, fs_is_link, fs_next_entry,
+    fs_over, fs_read_dir, fs_view, lexical_form, meter_fs, path_forms, FsView, GlobExpansion,
+    PathStyle, PathVars, GLOB_SCAN_LIMIT,
 };
 use crate::cdtrack::RuleCwd;
 use crate::cmdexe;
@@ -53,6 +53,7 @@ use crate::wrappers::{
     effective_command, env_split_payloads, is_env_assignment, peeled_wrappers,
     unknown_wrapper_options, unwrap_transparent_prefix, wrapper_reads,
 };
+use crate::{globopts, named};
 
 /// Default latency budget for a single evaluation. Exceeding it yields
 /// `Allow { .. timed_out: true }`, unless the cheap look at the rest of the
@@ -437,6 +438,20 @@ impl Engine {
         }
     }
 
+    /// `unreadable_operand`, but not for a word that is only taken for a path
+    /// (`Operand::named`: `Get-Date -Format h:mm`).
+    fn unreadable_unless_named(
+        &self,
+        raw: &str,
+        cwd: Option<&Path>,
+        op: &Operand,
+    ) -> Option<Decision> {
+        match op.named {
+            true => None,
+            false => self.unreadable_operand(raw, cwd, op.access),
+        }
+    }
+
     /// `unreadable`, for a word of a shell command: the shell may be PowerShell,
     /// so a provider drive is judged by what is done to it.
     fn unreadable_operand(
@@ -518,6 +533,18 @@ impl Engine {
         if crate::canon::fs_view() != crate::canon::FsView::Lexical || !self.has_path_rules {
             return JudgeOutcome::Clean;
         }
+        self.glob_by_text(access, raw, cwd, dots, start)
+    }
+
+    /// `lexical_glob` whatever the view.
+    fn glob_by_text(
+        &self,
+        access: Access,
+        raw: &str,
+        cwd: Option<&Path>,
+        dots: bool,
+        start: Instant,
+    ) -> JudgeOutcome {
         let windows = self.vars.style() == PathStyle::Windows;
         let abs = if windows {
             // The host lists no share either (`canon::expand_alternatives`).
@@ -739,7 +766,22 @@ impl Engine {
     /// several readings, because the shell is not known.
     fn reading_as(&self, raw_cmd: &str, dialect: Dialect, undecided: bool) -> Decision {
         let seen = Rc::new(Cell::new(false));
-        let first = self.reading_pass(raw_cmd, dialect, undecided, false, &seen);
+        // A second look at a line that may change how globs expand.
+        let wide = (dialect == Dialect::Posix && self.has_path_rules)
+            .then(|| globopts::wide_reading(raw_cmd))
+            .flatten();
+        let first = self.reading_pass(raw_cmd, dialect, undecided, false, &seen, false);
+        if let Some(line) = wide.filter(|_| !first.is_deny()) {
+            #[cfg(test)]
+            let runs = LAST_RUNS.with(Cell::get);
+            let unseen = Rc::new(Cell::new(false));
+            let wide = self.reading_pass(&line, dialect, undecided, false, &unseen, true);
+            #[cfg(test)]
+            LAST_RUNS.with(|last| last.set(runs));
+            if wide.is_deny() {
+                return wide;
+            }
+        }
         // A construct that may set what git reads unseen (`shellscan`) makes
         // git's environment unknown, but only where the line was a clean
         // allow: it never replaces a deny, an unjudged record or a timeout.
@@ -754,7 +796,7 @@ impl Engine {
         }
         #[cfg(test)]
         let runs = LAST_RUNS.with(Cell::get);
-        let second = self.reading_pass(raw_cmd, dialect, undecided, true, &seen);
+        let second = self.reading_pass(raw_cmd, dialect, undecided, true, &seen, false);
         #[cfg(test)]
         LAST_RUNS.with(|last| last.set(runs));
         if second.is_deny() || is_timed_out(&second) {
@@ -773,6 +815,7 @@ impl Engine {
         undecided: bool,
         honor_unparsed: bool,
         seen: &Rc<Cell<bool>>,
+        globs_wide: bool,
     ) -> Decision {
         self.path_rules();
         let start = Instant::now();
@@ -787,6 +830,7 @@ impl Engine {
             env_changed: false,
             ifs_named: false,
             null_redirect_discards: undecided && !names_null(raw_cmd),
+            globs_wide,
             saiife_vars: SaiifeVars::default(),
             git_env: GitEnv::default(),
         };
@@ -797,6 +841,8 @@ impl Engine {
             lines_left: Cell::new(0),
             paths_left: Rc::default(),
             seen: RefCell::default(),
+            named_left: Cell::new(0),
+            named_seen: RefCell::default(),
             honor_unparsed,
             unparsed_seen: Rc::clone(seen),
             #[cfg(test)]
@@ -977,6 +1023,8 @@ impl Engine {
                 all: true,
                 ..Seen::default()
             }),
+            named_left: Cell::new(MAX_CHEAP_NAMED),
+            named_seen: RefCell::default(),
             honor_unparsed: cx.clock.honor_unparsed,
             unparsed_seen: Rc::clone(&cx.clock.unparsed_seen),
             #[cfg(test)]
@@ -1742,12 +1790,15 @@ impl Engine {
         if cx.dialect != Dialect::Posix && self.reader_path_is_unknown(view) {
             found.unjudged(UNRESOLVED_REASON);
         }
-        let ops = self.shell_ops(
+        let mut ops = self.shell_ops(
             &view.seg_ops,
             &view.resolved,
             &view.argv,
             view.reads.clone(),
         );
+        if state.globs_wide {
+            globopts::widen(&mut ops);
+        }
         let Some(own_dirs) = Self::dirs_to_judge(&ops, state, cx) else {
             return Some(too_costly(PATHS_PAST_LIMIT));
         };
@@ -1791,7 +1842,10 @@ impl Engine {
                     return Some(d);
                 }
             }
-            let ops = self.shell_ops(alt_seg, alt_eff, &alt_argv, view.reads.clone());
+            let mut ops = self.shell_ops(alt_seg, alt_eff, &alt_argv, view.reads.clone());
+            if state.globs_wide {
+                globopts::widen(&mut ops);
+            }
             let Some(dirs) = Self::dirs_to_judge(&ops, state, cx) else {
                 return Some(too_costly(PATHS_PAST_LIMIT));
             };
@@ -1802,6 +1856,9 @@ impl Engine {
                 return Some(d);
             }
             self.note_written(&written, dirs, cx);
+        }
+        if let Some(d) = self.named_phase(view, cx, state) {
+            return Some(d);
         }
         self.note_written(&own, own_dirs, cx);
         None
@@ -2145,6 +2202,9 @@ impl Engine {
         if !self.has_path_rules || ops.is_empty() {
             return None;
         }
+        if let Some(op) = ops.iter().find(|op| op.unclear) {
+            return Some(unclear_url(&op.path));
+        }
         let all: Vec<Option<&Path>> = if cwds.is_empty() {
             vec![None]
         } else {
@@ -2174,7 +2234,10 @@ impl Engine {
             })
         };
 
-        for op in ops.iter().filter(|op| !op.taken_along) {
+        for op in ops
+            .iter()
+            .filter(|op| !op.taken_along && !(op.named && op.access == Access::Write))
+        {
             // A copy target that may be a directory waits for pass 2. In the last
             // look, which may not get there, it is judged as a directory and as
             // the file here too.
@@ -2201,7 +2264,7 @@ impl Engine {
                 for cwd in anchors(raw) {
                     // A provider's word has its own verdict; a name that reads
                     // as a file (`temp:x`) is also judged as one.
-                    if let Some(d) = self.unreadable_operand(raw, *cwd, op.access) {
+                    if let Some(d) = self.unreadable_unless_named(raw, *cwd, op) {
                         return Some(d);
                     }
                     let Some(form) = lexical_form(raw, *cwd, &self.vars) else {
@@ -2238,6 +2301,9 @@ impl Engine {
                 if self.over_budget(start) {
                     return timed_out();
                 }
+                if let Some(d) = self.unpacks_over(op, *cwd, start) {
+                    return Some(d);
+                }
                 let words = if op.glob {
                     match self.lexical_glob(op.access, &op.path, *cwd, op.dots, start) {
                         JudgeOutcome::Decided(d @ Decision::Deny { .. }) => return Some(d),
@@ -2259,6 +2325,13 @@ impl Engine {
                     vec![op.path.clone()]
                 };
                 for word in words {
+                    if op.named && op.access == Access::Write {
+                        let dir = canonicalize(&word, *cwd, &self.vars)
+                            .is_none_or(|p| self.is_remote(&p) || fs_is_dir(&p) != Some(false));
+                        if dir {
+                            continue;
+                        }
+                    }
                     let landing = if op.into.is_empty() {
                         vec![word]
                     } else {
@@ -2277,7 +2350,7 @@ impl Engine {
                         landing
                     };
                     for raw in landing {
-                        if let Some(d) = self.unreadable_operand(&raw, *cwd, op.access) {
+                        if let Some(d) = self.unreadable_unless_named(&raw, *cwd, op) {
                             return Some(d);
                         }
                         for form in path_forms(&raw, *cwd, &self.vars) {
@@ -2404,6 +2477,171 @@ impl Engine {
             .iter()
             .filter(|w| w.has_substitution)
             .any(|w| all.iter().any(|op| op.path.contains(&w.text)))
+    }
+
+    /// Judges what a POSIX line names for a command `operands` does not know
+    /// (`named`). After everything else in the segment and only for a deny: a word
+    /// that is no path after all must not make a line unjudged. In the last look
+    /// (`out_of_budget`) a few reads are looked at, by their spelling.
+    fn named_phase(&self, view: &SegmentView, cx: &Ctx, state: &ShellState) -> Option<Decision> {
+        if !self.has_path_rules || cx.dialect != Dialect::Posix {
+            return None;
+        }
+        let dirs = &state.cwds;
+        let main = std::iter::once((&view.resolved, view.argv.clone()));
+        let others = view.alternatives.iter().map(|(e, _)| (e, build_argv(e)));
+        for (effective, argv) in main.chain(others) {
+            if named::names_nothing(&argv) {
+                continue;
+            }
+            let words = winpath::path_words(effective, &self.vars);
+            // `path_words` drops the mark of a substitution, which counts here.
+            let Some(mut ops) = named::operands(effective, &self.path_argv(&argv, &words)) else {
+                return Some(too_costly(NAMES_PAST_LIMIT));
+            };
+            if state.globs_wide {
+                globopts::widen(&mut ops);
+            }
+            if cx.clock.last_look {
+                if let Some(d) = self.names_by_text(&ops, dirs, cx) {
+                    return Some(d);
+                }
+                continue;
+            }
+            // A plain first word that is no file (`npm install`) is a subcommand, which
+            // is not written.
+            let plain = |w: &&String| w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            let sub = argv.get(1).filter(plain).filter(|w| {
+                fs_view() == FsView::Host
+                    && !dirs.is_empty()
+                    && !dirs.iter().any(|d| fs_exists(&d.join(w)))
+            });
+            if let Some(sub) = sub {
+                ops.retain(|op| op.access != Access::Write || op.path != *sub);
+            }
+            for op in ops {
+                // Each file once, however often the line names it.
+                let dirs: Vec<PathBuf> = {
+                    let mut seen = cx.clock.named_seen.borrow_mut();
+                    let mut new = |d: &Path| {
+                        seen.insert((d.join(&op.path), op.glob, op.access == Access::Write))
+                    };
+                    match dirs.as_slice() {
+                        [] if new(Path::new("")) => Vec::new(),
+                        [] => continue,
+                        all => {
+                            let left: Vec<PathBuf> =
+                                all.iter().filter(|d| new(d)).cloned().collect();
+                            if left.is_empty() {
+                                continue;
+                            }
+                            left
+                        }
+                    }
+                };
+                match self.judge_operands(vec![op], &dirs, false, cx.start, false) {
+                    Some(d) if d.is_deny() || d == timed_out() => return Some(d),
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    /// `named_phase` in the last look: by their text, and no more than is left.
+    fn names_by_text(&self, ops: &[Operand], dirs: &[PathBuf], cx: &Ctx) -> Option<Decision> {
+        let dirs: Vec<Option<&Path>> = match dirs {
+            [] => vec![None],
+            dirs => dirs.iter().map(|d| Some(d.as_path())).collect(),
+        };
+        let mut done = HashSet::new();
+        for op in ops {
+            if op.unclear {
+                return Some(unclear_url(&op.path));
+            }
+            let writes = op.access == Access::Write;
+            if !done.insert((&op.path, op.glob, writes)) {
+                continue;
+            }
+            for dir in &dirs {
+                let form = match op.glob {
+                    true => Some(dir.unwrap_or(Path::new("")).join(&op.path)),
+                    false => lexical_form(&op.path, *dir, &self.vars),
+                };
+                let Some(form) = form else { continue };
+                // A folder is not taken to be replaced (`Operand::named`).
+                let above = |d: &&Path| d.starts_with(&form);
+                if !op.glob && writes && dirs.iter().flatten().any(above) {
+                    continue;
+                }
+                let key = (form.clone(), op.glob, writes);
+                if !cx.clock.named_seen.borrow_mut().insert(key) {
+                    continue;
+                }
+                let Some(left) = cx.clock.named_left.get().checked_sub(1) else {
+                    return Some(too_costly(NAMES_PAST_LIMIT));
+                };
+                cx.clock.named_left.set(left);
+                let judged = match op.glob {
+                    true => self.glob_by_text(op.access, &op.path, *dir, op.dots, cx.start),
+                    false => self.judge_path(op.access, &form, cx.start),
+                };
+                if let JudgeOutcome::Decided(d @ Decision::Deny { .. }) = judged {
+                    return Some(d);
+                }
+            }
+        }
+        None
+    }
+
+    /// Does an archive go where agent settings or a saiife are, into a folder of
+    /// settings, or through a link? What is in it is not looked at, so that is for a
+    /// person.
+    fn unpacks_over(&self, op: &Operand, cwd: Option<&Path>, start: Instant) -> Option<Decision> {
+        const GUARDED: [&str; 4] = [".claude", ".codex", ".gemini", ".saiife"];
+        if !op.unpacks || fs_view() == FsView::Lexical {
+            return None;
+        }
+        let project = self.vars.values("PROJECT");
+        let saiifes = self.vars.values("SAIIFE_SHADOW");
+        let own: Vec<&Path> = self
+            .vars
+            .home()
+            .into_iter()
+            .chain(project.clone())
+            .collect();
+        let at = path_forms(&op.path, cwd, &self.vars)
+            .into_iter()
+            .filter(|base| !self.is_remote(base))
+            .find_map(|base| {
+                let settings = GUARDED.map(|n| base.join(n)).into_iter();
+                let there = settings
+                    .chain(saiifes.iter().map(|s| s.to_path_buf()))
+                    .find(|p| p.starts_with(&base) && fs_exists(p));
+                // A worktree may be in `.claude/worktrees`: that is the project then.
+                let around = base.ancestors().find(|a| {
+                    a.file_name()
+                        .is_some_and(|n| GUARDED.iter().any(|g| n.eq_ignore_ascii_case(g)))
+                        && !project.iter().any(|p| p.starts_with(a))
+                });
+                let link = base
+                    .ancestors()
+                    .take_while(|a| own.iter().any(|o| *a != *o && a.starts_with(o)))
+                    .any(fs_is_link);
+                there
+                    .or(around.map(Path::to_path_buf))
+                    .or(project.first().filter(|_| link).map(|p| p.join(".claude")))
+            })?;
+        match self.judge_path(Access::Write, &at, start) {
+            JudgeOutcome::Decided(d @ Decision::Deny { .. }) => Some(with_reason(
+                d,
+                "the archive may replace agent settings or a saiife here, or go through a link: \
+                 extract it into a new folder (`mkdir x && tar -xf ARCHIVE -C x`), or ask the \
+                 user to run it",
+            )),
+            JudgeOutcome::TimedOut => Some(timed_out()),
+            _ => None,
+        }
     }
 
     fn shell_ops(
@@ -3930,6 +4168,9 @@ struct ShellState {
     ifs_named: bool,
     /// `> $null` discards under a POSIX reading (`null_device_words`).
     null_redirect_discards: bool,
+    /// This is the wide reading of a line that may change how globs expand
+    /// (`globopts`).
+    globs_wide: bool,
     /// The variables an earlier segment set to a value that may name saiife
     /// (`x=$(which saiife)`): `$x` as the command may run it.
     saiife_vars: SaiifeVars,
@@ -4222,6 +4463,9 @@ struct Seen {
 /// Padding must not make either long.
 const MAX_WRITTEN: usize = 128;
 const MAX_WORDS: usize = 20_000;
+/// See `Clock::named_left`.
+const MAX_CHEAP_NAMED: usize = 4096;
+const NAMES_PAST_LIMIT: &str = "more file names than the limit";
 
 impl Seen {
     /// Was something at `path`, above it or below it written?
@@ -4231,6 +4475,24 @@ impl Seen {
                 .written
                 .iter()
                 .any(|p| p.starts_with(path) || path.starts_with(p))
+    }
+}
+
+/// The deny `d`, saying `reason` instead of the rule's own.
+fn with_reason(d: Decision, why: &str) -> Decision {
+    match d {
+        Decision::Deny {
+            pack,
+            pattern,
+            via_inline,
+            ..
+        } => Decision::Deny {
+            pack,
+            pattern,
+            reason: why.to_string(),
+            via_inline,
+        },
+        other => other,
     }
 }
 
@@ -4260,6 +4522,11 @@ struct Clock {
     /// paths cannot use up what nested lines need.
     paths_left: Rc<Cell<usize>>,
     seen: RefCell<Seen>,
+    /// The words of commands the guard does not know that the last look may still
+    /// take for paths (`Engine::named_phase`).
+    named_left: Cell<usize>,
+    /// Those it has looked at: once is enough. With whether as a pattern, and written.
+    named_seen: RefCell<HashSet<(PathBuf, bool, bool)>>,
     /// Lines evaluated and segment views judged, so a test can bound the
     /// work without reading a clock.
     #[cfg(test)]
@@ -4405,6 +4672,20 @@ fn timed_out() -> Decision {
 
 /// The deny for a line that costs more to judge than a line should. No rule decided
 /// it, and the agent can do something about it.
+/// A file URL with a pattern (`Operand::unclear`).
+fn unclear_url(path: &str) -> Decision {
+    Decision::Deny {
+        pack: SUBSTITUTION_GUARD_PACK.to_string(),
+        pattern: "file-url-with-a-pattern".to_string(),
+        reason: format!(
+            "this address may name files in a way that is not clear ({path}): it holds a brace, a \
+             bracket or a wildcard, or has another scheme by default; name each file, or ask the \
+             user to run it"
+        ),
+        via_inline: None,
+    }
+}
+
 fn too_costly(why: &str) -> Decision {
     Decision::Deny {
         pack: SUBSTITUTION_GUARD_PACK.to_string(),
@@ -4525,6 +4806,9 @@ impl<'a> SegmentView<'a> {
                 into: Vec::new(),
                 target_dir: false,
                 taken_along: false,
+                named: false,
+                unpacks: false,
+                unclear: false,
             })
             .collect();
         // Assignments in front of this segment's own command

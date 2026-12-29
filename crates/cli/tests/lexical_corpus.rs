@@ -13,9 +13,10 @@ use saiifeguard::pathrule::Access;
 use corpus::{configs, corpus_cases, fixtures_in, judge_payload, Tree};
 
 /// Cases the lexical view may deny although the host allows them, each
-/// approved by the owner by name (ruling of 2026-11-09), as `(label suffix,
-/// why)`. The lexical view cannot tell a directory from a file, so a move or
-/// copy target is judged as both (`mv x ~/.aws/credentials` must stay denied).
+/// approved by the owner by name (rulings of 2026-11-09 and 2026-12-29), as
+/// `(label suffix, why)`. The lexical view cannot tell a directory from a file,
+/// so a move or copy target is judged as both (`mv x ~/.aws/credentials` must
+/// stay denied).
 /// The host judges a glob's spelling before its matches, so a spelling a rule
 /// names (`cat .env.*`, which finds only `.env.example`) is denied by both
 /// views (`globs_are_judged_as_spelled_and_as_expanded` in
@@ -24,7 +25,9 @@ use corpus::{configs, corpus_cases, fixtures_in, judge_payload, Tree};
 /// lexical gap, closed by owner ruling 2026-11-09). The globs below are those
 /// cases: the Windows engine here has no files, so its host view finds no
 /// `.env` (a Windows host with one denies them too), and the POSIX tree has a
-/// `.env`, so both views deny them there.
+/// `.env`, so both views deny them there. The ruling of 2026-12-29 adds seven
+/// more of that kind: globs that a shell option makes match dotfiles, and one
+/// named to a command the guard does not know.
 const KNOWN_STRICTER: &[(&str, &str)] = &[
     (
         ": cp review.md .claude",
@@ -36,6 +39,34 @@ const KNOWN_STRICTER: &[(&str, &str)] = &[
     (": cat .e[n]v", "may match .env"),
     (": cat .env*", "may match .env"),
     (": Get-Content .en*", "may match .env"),
+    (
+        ": shopt -s dotglob; cat ?env",
+        "with dotglob on, may match .env",
+    ),
+    (
+        ": shopt -s dot\"\"glob; cat *env",
+        "with dotglob on (the name in two parts), may match .env",
+    ),
+    (
+        ": GLOBIGNORE=x; cat ?env",
+        "GLOBIGNORE turns dotglob on: may match .env",
+    ),
+    (
+        ": bash -O dotglob -c 'cat ?env'",
+        "with dotglob on, may match .env",
+    ),
+    (
+        ": shopt -s nocaseglob; cat .EN[V]",
+        "with nocaseglob on, may match .env",
+    ),
+    (
+        ": setopt globdots; cat *env",
+        "with globdots on (zsh), may match .env",
+    ),
+    (
+        ": mytool .en?",
+        "may match .env, named to a command the guard does not know",
+    ),
     (
         ": cd /tmp && chmod -R 777 *",
         "read by cmd, a match of `*` may be a parent of ~/Library/LaunchAgents, which chmod -R replaces the mode of",

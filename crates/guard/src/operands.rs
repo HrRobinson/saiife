@@ -37,6 +37,14 @@ pub struct Operand {
     /// DIR`): judged by what is on disk. With `glob`: the line does not say
     /// clearly what it takes.
     pub taken_along: bool,
+    /// A word of a command the guard does not know (`named`), only taken for a
+    /// path. A write counts only when it is not a folder: such a command is not
+    /// taken to replace one it is given.
+    pub named: bool,
+    /// An archive is extracted into this folder.
+    pub unpacks: bool,
+    /// The path is a pattern that is not read (`curl file:///a/{b,c}`).
+    pub unclear: bool,
 }
 
 /// A copy/move source, as written.
@@ -249,6 +257,9 @@ impl Out {
                 dots: t.dots,
                 target_dir: dir && !into.is_empty(),
                 taken_along: false,
+                named: false,
+                unpacks: false,
+                unclear: false,
                 into,
             });
         }
@@ -397,6 +408,9 @@ fn rm_like(words: &[Option<Tok>], out: &mut Out, dir: Option<&str>) {
             into: Vec::new(),
             target_dir: false,
             taken_along: false,
+            named: false,
+            unpacks: false,
+            unclear: false,
         });
     }
 }
@@ -417,6 +431,9 @@ fn mv_like(words: &[Option<Tok>], out: &mut Out, dir: Option<&str>) {
             dots: t.dots,
             target_dir: target_dir && !into.is_empty(),
             taken_along: false,
+            named: false,
+            unpacks: false,
+            unclear: false,
             into,
         });
     };
@@ -829,12 +846,50 @@ fn git(words: &[Option<Tok>], out: &mut Out, windows: bool) {
         .0
     });
     for base in std::iter::once(dir.as_deref()).chain(tree.as_deref().map(Some)) {
+        // `git diff --output=FILE`, also shortened, and `git archive -o FILE`.
+        for (at, t) in rest.iter().enumerate() {
+            let Some(t) = t else { continue };
+            if t.s == "--" {
+                break;
+            }
+            let (name, value) = match t.s.split_once('=') {
+                Some((name, v)) => (name, Some(Tok { s: v, ..*t })),
+                None => (t.s, rest.get(at + 1).copied().flatten()),
+            };
+            let short = name == "-o" && matches!(sub, Some("archive" | "format-patch"));
+            if short || (name.starts_with("--ou") && "--output".starts_with(name)) {
+                if let Some(v) = value {
+                    let (path, glob) = under(base, v);
+                    out.write(Tok {
+                        s: &path,
+                        glob,
+                        ..v
+                    });
+                }
+            }
+        }
         match sub {
             Some("rm") | Some("restore") => rm_like(rest, out, base),
             Some("mv") => mv_like(rest, out, base),
             // Every operand may be a path checkout overwrites; a branch or
             // ref name (`main`, `-b feature`) matches no path rule.
             Some("checkout") => rm_like(rest, out, base),
+            // Outside a repository, with `--no-index` or for a path outside it any two
+            // files.
+            Some("diff") => {
+                for t in plain_operands(rest) {
+                    let (path, glob) = under(base, t);
+                    out.read(Tok {
+                        s: &path,
+                        glob,
+                        ..t
+                    });
+                    // It may be a commit as well.
+                    if let Some(op) = out.0.last_mut() {
+                        op.named = true;
+                    }
+                }
+            }
             // What git ignores, the personal settings file is part of.
             Some("clean") if clean_takes_ignored(rest) => rm_like(&[PERSONAL], out, base),
             Some("stash") if stash_takes_ignored(rest) => rm_like(&[PERSONAL], out, base),
@@ -1016,6 +1071,9 @@ fn index_files(
             into: Vec::new(),
             target_dir: false,
             taken_along: true,
+            named: false,
+            unpacks: false,
+            unclear: false,
         });
     };
     let mut named = Vec::new();
@@ -1042,6 +1100,17 @@ fn index_files(
         }
     }
     rm_like(&named, out, base);
+    // An ignored file taken into the index can be printed from there.
+    if force && sub != "checkout-index" {
+        for t in operands_of(&args) {
+            let (path, glob) = under(base, t);
+            out.read(Tok {
+                s: &path,
+                glob,
+                ..t
+            });
+        }
+    }
 }
 
 /// Options that make `git add -f` take nothing but the named files.
@@ -1216,6 +1285,9 @@ fn tar(words: &[Option<Tok>], out: &mut Out, windows: bool) {
             into: Vec::new(),
             target_dir: false,
             taken_along: false,
+            named: false,
+            unpacks: false,
+            unclear: false,
         });
     }
 }
@@ -1351,7 +1423,8 @@ fn archiver_options_from_env(segment: &[Word], out: &mut Out) {
 /// (`tar -xf evil.tar -C ~/.ssh`, `cd ~ && unzip evil.zip`). With absolute
 /// or `../` member names allowed (`tar -P`, `unzip -:`, `7z -spf`), or an
 /// option not known, it may write anywhere, so `/`.
-fn extract_into<'a>(out: &mut Out, dirs: &[Tok<'a>], absolute: bool) {
+fn extract_into(out: &mut Out, dirs: &[Tok], absolute: bool) {
+    let from = out.0.len();
     let here = Tok {
         s: ".",
         glob: false,
@@ -1362,6 +1435,9 @@ fn extract_into<'a>(out: &mut Out, dirs: &[Tok<'a>], absolute: bool) {
     }
     for d in dirs {
         out.write(*d);
+    }
+    for op in &mut out.0[from..] {
+        op.unpacks = true;
     }
     if absolute {
         out.write(Tok { s: "/", ..here });
@@ -1574,6 +1650,31 @@ fn curl(words: &[Option<Tok>], out: &mut Out) {
         ],
     };
     for a in parse(words, &spec) {
+        // The addresses may be files without saying so.
+        if let Arg::Opt(Name::Long(name), _) = a {
+            if name.starts_with("proto-d") {
+                out.read(Tok {
+                    s: "--proto-default",
+                    glob: false,
+                    dots: false,
+                });
+                if let Some(op) = out.0.last_mut() {
+                    op.unclear = true;
+                }
+            }
+        }
+        if let Arg::Operand(t) | Arg::Opt(Name::Long("url"), Some(t)) = a {
+            for (path, unclear) in crate::named::file_url_paths(t.s) {
+                out.read(Tok {
+                    s: &path,
+                    glob: false,
+                    dots: false,
+                });
+                if let Some(op) = out.0.last_mut() {
+                    op.unclear = unclear;
+                }
+            }
+        }
         let Arg::Opt(name, Some(v)) = a else { continue };
         match name {
             Name::Short('d')
