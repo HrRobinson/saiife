@@ -21,7 +21,7 @@ use saiife_ipc::msg::{GATEWAY_SOCKET_NAME, SOCKET_NAME};
 use saiife_policy::PackInfo;
 use saiife_policy::{
     check_scopes, load_system_full, parse_duration, AccountSrc, AuditCfg, DaemonCfg, Fsync,
-    LoadedPolicy,
+    GatewayCfg, LoadedPolicy, SystemConfig,
 };
 use serde_json::{json, Value};
 #[cfg(unix)]
@@ -1278,6 +1278,7 @@ fn start(opts: DaemonOptions, service: Service) -> Result<ExitCode, Refuse> {
         wire(&ctx, rt.handle());
     }
     ctx.tcp.lock().unwrap_or_else(|p| p.into_inner()).configured = gateway_cfg.tcp.clone();
+    let _ = ctx.upstream_timeout.set(gateway_cfg.upstream_timeout);
     // The service's own judgment of each co-signed call (plan 21), for the
     // system daemon only: the personal broker has no co-signer.
     if ctx.mode == Mode::Locked {
@@ -2433,7 +2434,9 @@ pub(crate) fn personal_of(c: &Ctx) -> Option<PersonalCfg> {
 /// sent the signal was spawned with `LogsDirectory=`, which gave the dir
 /// back to `saiife`. One reload at a time (`ctx.reloads`): a second one,
 /// from SIGHUP or `policy.reload`, waits for the first to finish.
-pub(crate) async fn reload(ctx: &Arc<Ctx>) -> Result<(), String> {
+///
+/// `Ok` holds the changes that take effect only at a restart.
+pub(crate) async fn reload(ctx: &Arc<Ctx>) -> Result<Vec<String>, String> {
     let _one_at_a_time = ctx.reloads.lock().await;
     let c = Arc::clone(ctx);
     let loaded = tokio::task::spawn_blocking(move || {
@@ -2453,8 +2456,7 @@ pub(crate) async fn reload(ctx: &Arc<Ctx>) -> Result<(), String> {
     .await
     .unwrap_or_else(|e| Err(format!("reload failed: {e}")));
     let mut recs = Vec::new();
-    let mut result = Ok(());
-    match loaded {
+    let result = match loaded {
         Ok((l, _, next)) => {
             *ctx.policy.lock().unwrap_or_else(|p| p.into_inner()) = next;
             ctx.forwarders.apply(&l.config.audit.forward).await;
@@ -2481,13 +2483,14 @@ pub(crate) async fn reload(ctx: &Arc<Ctx>) -> Result<(), String> {
                 w.reason = Some(reason);
                 recs.push(w);
             }
+            Ok(changed)
         }
         Err(reason) => {
             eprintln!("saiife: warning: policy reload refused, keeping the old policy: {reason}");
             recs.push(policy_record(ctx, "rejected", None, Some(reason.clone())));
-            result = Err(reason);
+            Err(reason)
         }
-    }
+    };
     for rec in recs {
         if let Err(e) = ctx.writer.append(rec).await {
             eprintln!("saiife: warning: cannot write the policy record: {e}");
@@ -2498,37 +2501,85 @@ pub(crate) async fn reload(ctx: &Arc<Ctx>) -> Result<(), String> {
 
 /// Settings a reload cannot apply: what the daemon would refuse to start
 /// with, or paths it opened at start.
+///
+/// Every key is named, and none by `..`: a new one does not compile until
+/// somebody decided whether a reload applies it (`_`) or it belongs here.
 fn restart_only_changes(ctx: &Ctx, l: &LoadedPolicy) -> Vec<String> {
-    let c = &l.config;
+    let SystemConfig {
+        locked,
+        daemon,
+        audit,
+        gateway,
+        // Read from the policy in force at each use, or applied by `reload`.
+        version: _,
+        admin: _,
+        guard: _,
+        approval: _,
+        notify: _,
+        doctor: _,
+        workspace: _,
+        blind: _,
+        services: _,
+        mcp: _,
+        secrets: _,
+        scope: _,
+        user_packs: _,
+        example: _,
+        environments: _,
+        account_rules: _,
+        account: _,
+    } = &l.config;
+    let DaemonCfg { user, socket_dir } = daemon;
+    let AuditCfg {
+        dir,
+        checkpoint_every,
+        checkpoint_interval,
+        fsync,
+        retention_months: _,
+        min_free_mb: _,
+        forward: _,
+    } = audit;
+    let GatewayCfg {
+        tcp,
+        upstream_timeout,
+        max_response_bytes: _,
+    } = gateway;
     let mut out = Vec::new();
     // (A personal reload with `locked = true` never gets here: `load_policy`
     // rejects it.)
-    if ctx.mode == Mode::Locked && !c.locked {
+    if ctx.mode == Mode::Locked && !*locked {
         out.push("the reloaded config lacks locked = true".to_string());
     }
-    if c.daemon.user != ctx.own_user {
+    if *user != ctx.own_user {
         out.push(format!(
             "[daemon] user changed from {} to {}",
-            ctx.own_user, c.daemon.user
+            ctx.own_user, user
         ));
     }
-    if c.daemon.socket_dir != ctx.socket_dir {
+    if *socket_dir != ctx.socket_dir {
         out.push("[daemon] socket_dir changed".to_string());
     }
-    if c.gateway.tcp != ctx.tcp.lock().unwrap_or_else(|p| p.into_inner()).configured {
+    if *tcp != ctx.tcp.lock().unwrap_or_else(|p| p.into_inner()).configured {
         out.push("[gateway] tcp changed".to_string());
     }
-    if c.audit.dir != ctx.audit_dir {
+    if ctx
+        .upstream_timeout
+        .get()
+        .is_some_and(|t| t != upstream_timeout)
+    {
+        out.push("[gateway] upstream_timeout changed".to_string());
+    }
+    if *dir != ctx.audit_dir {
         out.push("[audit] dir changed".to_string());
     }
     let w = &ctx.writer_cfg;
-    if c.audit.checkpoint_every != w.checkpoint_every {
+    if *checkpoint_every != w.checkpoint_every {
         out.push("[audit] checkpoint_every changed".to_string());
     }
-    if c.audit.checkpoint_interval != w.checkpoint_interval {
+    if *checkpoint_interval != w.checkpoint_interval {
         out.push("[audit] checkpoint_interval changed".to_string());
     }
-    if c.audit.fsync != w.fsync {
+    if *fsync != w.fsync {
         out.push("[audit] fsync changed".to_string());
     }
     out

@@ -186,6 +186,8 @@ server and gateway, the personal broker and fleet packages.
 - `--print-unit systemd|launchd` prints a login unit. The broker's audit chain is unsigned, and `saiife audit --broker` reads it. `secret import` and `audit.rotate_key` are refused.
 - New `saiife-keychain` crate: the Secret Service over zbus, and a macOS Keychain backend. `core.self` and `core.secrets` gain mistake-layer rules for the broker.
 - When the vault cannot be read, `saiife secret` now says why. A locked keychain says to unlock it and start the broker again, a missing vault key is named as such, and only a damaged vault file gets advice about the file itself: put back a good copy, or move it away. Before, every case said to remove `vault.bin` by hand.
+- `saiife workspace activity off` always tells the daemon, also when the file already says off, and says "off" only once the daemon has confirmed that it sends nothing. Without that it exits 5 and says so. `activity status` says what the running daemon does, or that this is not known.
+- `saiife policy reload` prints which changes need a restart. `[gateway] upstream_timeout` is now one of them. `saiife policy show` asks the personal broker, as `policy reload` does.
 
 ### Fleet packaging
 

@@ -608,8 +608,8 @@ pub(super) async fn apply_write(
         .write_current(chain, seq, b)
         .map_err(|e| restore(format!("cannot write current.json: {e}")))?;
     let reloaded = match crate::start::reload(ctx).await {
-        Ok(()) if fault => Err("test fault: the reload counts as failed".to_string()),
-        r => r,
+        Ok(_) if fault => Err("test fault: the reload counts as failed".to_string()),
+        r => r.map(|_| ()),
     };
     match reloaded {
         Ok(()) => {
@@ -735,8 +735,8 @@ impl Rules {
         if wrote {
             let fault = self.reload_fault.swap(false, Ordering::SeqCst);
             let reloaded = match crate::start::reload(ctx).await {
-                Ok(()) if fault => Err("test fault: the reload counts as failed".to_string()),
-                r => r,
+                Ok(_) if fault => Err("test fault: the reload counts as failed".to_string()),
+                r => r.map(|_| ()),
             };
             if let Err(why) = reloaded {
                 // Back to the rules before, as a failed page write does.

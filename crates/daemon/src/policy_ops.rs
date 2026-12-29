@@ -153,8 +153,10 @@ async fn reload(ctx: &Arc<Ctx>, peer: &PeerCred, id: u64) -> Value {
     }
     let mut m = Map::new();
     match crate::start::reload(ctx).await {
-        Ok(()) => {
+        Ok(restart) => {
             m.insert("result".into(), "loaded".into());
+            // What changed but takes effect only at a restart.
+            m.insert("restart".into(), json!(restart));
             // `[account_rules]` may have changed: the account rules follow.
             if let Err(why) = ctx.account_rules.open(ctx).await {
                 eprintln!("saiife: warning: account rules: {why}");

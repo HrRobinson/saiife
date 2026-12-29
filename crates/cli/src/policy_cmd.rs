@@ -74,7 +74,7 @@ pub enum PolicyAction {
     },
     /// Locked mode (admin) or the personal broker: load the policy again, like
     /// SIGHUP. Prints
-    /// `loaded` or `rejected: <reason>` (the old policy stays).
+    /// `loaded`, and which changes need a restart, or `rejected: <reason>` (the old policy stays).
     Reload,
 }
 
@@ -595,7 +595,25 @@ fn own_directory() -> saiife_policy::WinDirectory<saiife_policy::FfiAccounts> {
 }
 
 fn show(config: Option<PathBuf>, effective: bool, user: Option<String>) -> ExitCode {
-    let config = config.unwrap_or_else(|| PathBuf::from(SYSTEM_CONFIG));
+    // The daemon `policy reload` talks to: the personal broker, when no config
+    // is named and this host is not locked.
+    #[cfg(any(unix, windows))]
+    let broker = match config {
+        Some(_) => None,
+        None => crate::broker::resolve_here(None)
+            .ok()
+            .filter(|t| !t.is_locked()),
+    };
+    #[cfg(any(unix, windows))]
+    if let Some(t) = &broker {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        if let Ok(mut c) = crate::broker::connect(t, deadline) {
+            let code = show_from(&mut c, effective, &user);
+            outln!("{BROKER_NOTE}");
+            return code;
+        }
+    }
+    let config = config.unwrap_or_else(crate::broker::system_config);
     // On Windows a file that fails the DACL check is not the policy and says nothing about
     // where one is: only a config that passes (or none) goes further.
     if let Err(e) = crate::win_locked::check_trusted(&crate::win_locked::system_file_trust, &config)
@@ -677,8 +695,20 @@ fn show(config: Option<PathBuf>, effective: bool, user: Option<String>) -> ExitC
     let view = user_view(&cfg, &own_directory(), &user);
     print_show(&view, Some(&hash), &env_hashes, effective.then_some(&eff));
     outln!("{DEVELOPER_ENV_NOTE}");
+    #[cfg(any(unix, windows))]
+    if let Some(t) = broker.filter(|t| t.config().exists()) {
+        outln!(
+            "note: the personal broker did not answer, so its config ({}) is not shown here",
+            crate::text::sanitize(&t.config().display().to_string())
+        );
+    }
     ExitCode::SUCCESS
 }
+
+/// The last line of `policy show` from the personal broker.
+#[cfg(any(unix, windows))]
+const BROKER_NOTE: &str = "note: this is the personal broker's policy, for connector calls; \
+the packs of the developer-mode hook are in: saiife packs";
 
 /// The last line of a developer-mode `policy show`: a project's `env`
 /// (`saiife env use`) changes connector calls only, so what is shown is
@@ -725,9 +755,19 @@ fn daemon_for(_config: &Path) -> Option<saiife_ipc::client::Client> {
 /// `Some` when a daemon answered (or refused); `None` when there is none to ask.
 #[cfg(any(unix, windows))]
 fn show_from_daemon(config: &Path, effective: bool, user: &Option<String>) -> Option<ExitCode> {
+    let mut c = daemon_for(config)?;
+    Some(show_from(&mut c, effective, user))
+}
+
+/// `policy show` as the daemon behind `c` answers it.
+#[cfg(any(unix, windows))]
+fn show_from(
+    c: &mut saiife_ipc::client::Client,
+    effective: bool,
+    user: &Option<String>,
+) -> ExitCode {
     use saiife_ipc::client::ClientError;
     use std::time::Instant;
-    let mut c = daemon_for(config)?;
     let mut args = serde_json::Map::new();
     if let Some(u) = user {
         args.insert("user".into(), u.clone().into());
@@ -757,15 +797,15 @@ fn show_from_daemon(config: &Path, effective: bool, user: &Option<String>) -> Op
                 &env_hashes,
                 a.get("effective"),
             );
-            Some(ExitCode::SUCCESS)
+            ExitCode::SUCCESS
         }
         Err(ClientError::Refused { message, .. }) => {
             eprintln!("saiife: {message}");
-            Some(ExitCode::from(2))
+            ExitCode::from(2)
         }
         Err(e) => {
             eprintln!("saiife: cannot reach the saiife daemon: {e}");
-            Some(ExitCode::from(5))
+            ExitCode::from(5)
         }
     }
 }
@@ -781,6 +821,13 @@ fn reload(config: Option<PathBuf>) -> ExitCode {
         Ok(a) => match a.get("result").and_then(Value::as_str) {
             Some("loaded") => {
                 outln!("loaded");
+                let restart = a.get("restart").map(list).unwrap_or_else(|| "-".into());
+                if restart != "-" {
+                    outln!(
+                        "these changes need a restart of the daemon, which keeps running as started: {}",
+                        crate::text::sanitize(&restart)
+                    );
+                }
                 ExitCode::SUCCESS
             }
             other => {

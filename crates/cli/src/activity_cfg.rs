@@ -155,18 +155,20 @@ pub fn disable(text: &str) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
-/// Why [`apply`] changed nothing.
+/// Why [`apply`] changed nothing, or why [`set`] cannot say "off".
 #[derive(Debug)]
 pub enum ApplyError {
     /// The config (or a drop-in) is not ours to read or write: root's job.
     NeedsRoot(String),
     Failed(String),
+    /// Off is written, but no daemon has said that it sends nothing.
+    NotConfirmed(String),
 }
 
 impl ApplyError {
     pub fn message(&self) -> &str {
         match self {
-            ApplyError::NeedsRoot(m) | ApplyError::Failed(m) => m,
+            ApplyError::NeedsRoot(m) | ApplyError::Failed(m) | ApplyError::NotConfirmed(m) => m,
         }
     }
 }
@@ -264,7 +266,7 @@ pub fn apply(config: &Path, on: bool) -> Result<bool, ApplyError> {
 
 /// Ask the daemon to load the config again. `Err` says why it did not.
 fn reload(t: &Target) -> Result<(), String> {
-    use crate::secret_cmd::linux::{call_to, Stop};
+    use crate::secret_cmd::linux::call_to;
     match call_to(t, saiife_ipc::msg::OP_POLICY_RELOAD, Map::new()) {
         Ok(a) if a.get("result").and_then(Value::as_str) == Some("loaded") => Ok(()),
         Ok(a) => Err(format!(
@@ -273,42 +275,78 @@ fn reload(t: &Target) -> Result<(), String> {
                 .and_then(Value::as_str)
                 .unwrap_or("rejected")
         )),
-        Err(
-            Stop::Refused(m)
-            | Stop::Forbidden(m)
-            | Stop::Unavailable(m)
-            | Stop::NotFound(m)
-            | Stop::Unrecorded(m),
-        ) => Err(m),
+        Err(stop) => Err(stop.into_message()),
     }
 }
 
-/// [`apply`] to `t`'s config, then `policy.reload` when the file changed.
-/// One line for the owner. A reload that is refused or cannot be made is
-/// still success: the config is the consent, and the next reload loads it.
+/// Whether the running daemon makes activity batches now, from its `status`
+/// answer; `None` when there is no answer or an older daemon does not say.
+pub fn sending(answer: Option<&Map<String, Value>>) -> Option<bool> {
+    answer?.get("workspace")?.get("activity_sending")?.as_bool()
+}
+
+/// Reload the daemon, then hear from the daemon itself that it sends
+/// nothing. A "loaded" alone is not enough: the daemon may serve another
+/// config file, or be too old to say. A refused reload is no matter when
+/// the daemon says that it sends nothing anyway.
+fn confirm_off(t: &Target) -> Result<(), String> {
+    use crate::secret_cmd::linux::call_to;
+    let reloaded = reload(t);
+    let answer = call_to(t, saiife_ipc::msg::OP_STATUS, Map::new()).map_err(|s| s.into_message());
+    match answer.as_ref().map(|a| sending(Some(a))) {
+        Ok(Some(false)) => Ok(()),
+        Ok(Some(true)) => {
+            reloaded?;
+            Err("the daemon still sends; it may use another config file".into())
+        }
+        Ok(None) => {
+            reloaded?;
+            Err("the running daemon does not say; if you updated saiife, restart it".into())
+        }
+        Err(why) => Err(why.clone()),
+    }
+}
+
+/// [`apply`] to `t`'s config, then `policy.reload`, also when the file
+/// already said so: an earlier reload may have failed. One line for the
+/// owner.
+///
+/// On: a reload that is refused or cannot be made is still success, the next
+/// one loads it. Off: only the daemon's own word makes it "off"; without it
+/// the file is changed and the answer is [`ApplyError::NotConfirmed`].
 pub fn set(t: &Target, on: bool) -> Result<String, ApplyError> {
     let changed = apply(t.config(), on)?;
-    let mut line = match (on, changed) {
-        (true, true) => {
-            format!("activity counts are on (target {TARGET}); only new activity is sent")
-        }
-        (true, false) => "activity counts are already on".to_string(),
-        (false, true) => "activity counts are off".to_string(),
-        (false, false) => "activity counts are already off".to_string(),
-    };
-    if changed {
-        if let Err(why) = reload(t) {
-            line.push_str(&format!(
-                "; it takes effect at the next daemon reload ({})",
+    if !on {
+        confirm_off(t).map_err(|why| {
+            ApplyError::NotConfirmed(format!(
+                "the config says off, but the daemon has not confirmed it, so a running one may \
+                 still send activity counts ({}). Run saiife workspace activity off again once \
+                 the daemon answers, or restart the daemon",
                 sanitize(&why)
-            ));
-        }
+            ))
+        })?;
+        return Ok(if changed {
+            "activity counts are off".into()
+        } else {
+            "activity counts are already off".into()
+        });
+    }
+    let mut line = if changed {
+        format!("activity counts are on (target {TARGET}); only new activity is sent")
+    } else {
+        "activity counts are already on".to_string()
+    };
+    if let Err(why) = reload(t) {
+        line.push_str(&format!(
+            "; it takes effect at the next daemon reload ({})",
+            sanitize(&why)
+        ));
     }
     Ok(line)
 }
 
-/// `status`: `on (target <name>)` or `off`.
-pub fn status_line(config: &Path) -> Result<String, ApplyError> {
+/// The name of the hub target in `config`, if any.
+pub fn configured(config: &Path) -> Result<Option<String>, ApplyError> {
     let text = std::fs::read_to_string(config).map_err(|e| {
         if e.kind() == ErrorKind::PermissionDenied {
             ApplyError::NeedsRoot(format!(
@@ -319,10 +357,27 @@ pub fn status_line(config: &Path) -> Result<String, ApplyError> {
             ApplyError::Failed(format!("{}: {e}", config.display()))
         }
     })?;
-    Ok(match hub_target(&text).map_err(ApplyError::Failed)? {
-        Some(name) => format!("on (target {})", sanitize(&name)),
-        None => "off".into(),
-    })
+    hub_target(&text).map_err(ApplyError::Failed)
+}
+
+/// `status`: what the running daemon does (`sending`, `None` when it is not
+/// known), and what the config says (`name`) where that differs.
+pub fn status_text(name: Option<&str>, sending: Option<bool>) -> String {
+    let says = name.map_or("off".to_string(), |n| {
+        format!("on (target {})", sanitize(n))
+    });
+    match (name.is_some(), sending) {
+        (true, Some(true)) | (false, Some(false)) => says,
+        (true, Some(false)) => format!(
+            "off in the running daemon; the config says {says}. To load it, run: saiife policy reload"
+        ),
+        (false, Some(true)) => "still on in the running daemon, although the config says off. \
+             Run: saiife workspace activity off"
+            .into(),
+        (_, None) => format!(
+            "not known: the running daemon did not say what it does; the config says {says}"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -456,7 +511,7 @@ path = \"/var/log/x.jsonl\"
     }
 
     #[test]
-    fn set_without_a_daemon_succeeds_with_the_reload_note() {
+    fn set_without_a_daemon_writes_but_never_says_off() {
         let d = tempfile::tempdir().unwrap();
         let config = d.path().join("config.toml");
         fs::write(&config, "version = 2\n").unwrap();
@@ -475,14 +530,26 @@ path = \"/var/log/x.jsonl\"
             "{line}"
         );
         assert!(state(&fs::read_to_string(&config).unwrap()).unwrap());
-        let line = set(&t, false).unwrap();
-        assert!(line.starts_with("activity counts are off"), "{line}");
-        assert!(
-            line.contains("it takes effect at the next daemon reload"),
-            "{line}"
-        );
-        // Nothing changed: no reload, no note.
-        assert_eq!(set(&t, false).unwrap(), "activity counts are already off");
+        // Off is written, but nobody has confirmed it, now or the second time.
+        for _ in 0..2 {
+            let e = set(&t, false).unwrap_err();
+            assert!(matches!(e, ApplyError::NotConfirmed(_)), "{e:?}");
+            assert!(e.message().contains("has not confirmed"), "{e:?}");
+            assert!(!e.message().contains("are off"), "{e:?}");
+            assert!(!state(&fs::read_to_string(&config).unwrap()).unwrap());
+        }
+        // An older daemon's answer does not say what it sends: not "off".
+        for (config_on, sending, want) in [
+            (true, Some(true), "on (target t)"),
+            (false, Some(false), "off"),
+            (true, Some(false), "off in the running daemon"),
+            (false, Some(true), "still on in the running daemon"),
+            (true, None, "not known"),
+            (false, None, "not known"),
+        ] {
+            let line = status_text(config_on.then_some("t"), sending);
+            assert!(line.starts_with(want), "{want}: {line}");
+        }
     }
 
     #[test]
@@ -514,10 +581,10 @@ path = \"/var/log/x.jsonl\"
             loaded.config.audit.forward[TARGET],
             saiife_policy::system::ForwardCfg::Hub { .. }
         ));
-        assert_eq!(status_line(&config).unwrap(), "on (target saiife-activity)");
+        assert_eq!(configured(&config).unwrap().as_deref(), Some(TARGET));
         assert!(!apply(&config, true).unwrap());
         assert!(apply(&config, false).unwrap());
-        assert_eq!(status_line(&config).unwrap(), "off");
+        assert_eq!(configured(&config).unwrap(), None);
         // A config that would not load is refused and left as it was.
         let broken = "version = 2\n[audit.forward.b]\ntype = \"file\"\npath = \"relative\"\n";
         fs::write(&config, broken).unwrap();
