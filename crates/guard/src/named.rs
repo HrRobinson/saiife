@@ -6,7 +6,7 @@
 //! What only the program knows stays out of reach: a name put together from parts
 //! (`".e" + "nv"`), one in a script or a diff.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -301,20 +301,35 @@ fn shown_part(path: &str) -> Vec<(&str, bool)> {
     out
 }
 
+/// Where each `(` of `text` is closed. One pass, however many are open.
+fn closed_at(text: &str) -> HashMap<usize, usize> {
+    let mut open = Vec::new();
+    let mut closed = HashMap::new();
+    for (at, b) in text.bytes().enumerate() {
+        match b {
+            b'(' => open.push(at),
+            b')' => {
+                if let Some(from) = open.pop() {
+                    closed.insert(from, at);
+                }
+            }
+            _ => {}
+        }
+    }
+    closed
+}
+
 /// `text` with `HIDDEN` for each command substitution.
 fn without_substitutions(text: &str) -> String {
+    let closed = closed_at(text);
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(['$', '`']) {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
         let end = if rest.starts_with("$(") {
-            let mut depth = 0usize;
-            rest.char_indices().find_map(|(i, c)| {
-                depth += usize::from(c == '(');
-                depth -= usize::from(c == ')' && depth > 0);
-                (c == ')' && depth == 0).then_some(i + 1)
-            })
+            let from = text.len() - rest.len();
+            closed.get(&(from + 1)).map(|close| close + 1 - from)
         } else if let Some(inner) = rest.strip_prefix('`') {
             inner.find('`').map(|i| i + 2)
         } else {
@@ -593,6 +608,17 @@ mod tests {
         // A name that is not shown at all is no path.
         assert_eq!(named("tool \"$(date)\"").0, Vec::<String>::new());
         assert_eq!(without_substitutions("a$(b $(c))d`e`$f"), "a*d*$f");
+    }
+
+    #[test]
+    fn many_open_substitutions_are_read_in_one_pass() {
+        assert_eq!(without_substitutions("$(a $(b) c"), "*(a * c");
+        assert_eq!(without_substitutions("a) $(b (c) d) e"), "a) * e");
+        let open = "$(".repeat(100_000);
+        let start = std::time::Instant::now();
+        assert_eq!(without_substitutions(&open), "*(".repeat(100_000));
+        // Generous for a loaded machine; looking for each end anew takes minutes.
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
