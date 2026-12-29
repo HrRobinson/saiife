@@ -1,6 +1,6 @@
 //! The run of Claude Code's personal blocking entry answers a call that it
 //! could not judge with a block (exit 2), through the real binary. The base
-//! run of the same call still allows it.
+//! run of the same call still allows it, unless saiife crashed.
 // Debug builds only: the `SAIIFE_TEST_CHECK_FAULT` seam.
 #![cfg(debug_assertions)]
 
@@ -101,11 +101,75 @@ fn only_the_blocking_run_blocks(fault: Option<&str>, payload: &[u8], why: &str) 
     assert_eq!(last_record(&e).0, "error_allowed", "{why}");
 }
 
+const CRASHED: &str = "BLOCKED: saiife could not check this command, so it was blocked. \
+     Write it another way, or run it yourself in your own terminal.";
+
+/// A crash while judging blocks in every run, for every agent and kind of call: with
+/// exit 2, or in the answer. Nothing of the call or of the crash is said.
 #[test]
 fn a_crash_blocks() {
-    only_the_blocking_run_blocks(Some("panic"), &bash("echo hi"), "guard crashed");
-    let read = call("Read", json!({"file_path": "a.txt"}));
-    only_the_blocking_run_blocks(Some("panic"), &read, "guard crashed");
+    let calls = [
+        ("claude", bash("echo secret-word")),
+        (
+            "claude",
+            call("Read", json!({"file_path": "secret-word.txt"})),
+        ),
+        (
+            "claude",
+            call("Write", json!({"file_path": "secret-word", "content": "x"})),
+        ),
+        ("codex", bash("echo secret-word")),
+        (
+            "codex",
+            call(
+                "apply_patch",
+                json!({"command": "*** Begin Patch\n*** Add File: secret-word\n+x\n*** End Patch"}),
+            ),
+        ),
+        (
+            "gemini",
+            call("run_shell_command", json!({"command": "echo secret-word"})),
+        ),
+        (
+            "gemini",
+            call("read_file", json!({"file_path": "secret-word"})),
+        ),
+    ];
+    for fault in ["panic", "panic-early"] {
+        for (agent, payload) in &calls {
+            for hook_exit in [true, false] {
+                let why = format!("{fault} {agent} {hook_exit}");
+                let e = Env::new(&[]);
+                let config = common::absent_system_config(e.home.path());
+                let mut c = e.command_in(e.root(), &["check", "--agent", agent]);
+                c.arg("--system-config").arg(config);
+                c.args(hook_exit.then_some("--hook-exit"));
+                c.env_remove("XDG_CONFIG_HOME");
+                c.env("SAIIFE_TEST_CHECK_FAULT", fault);
+                let o = feed(c, payload);
+                let (out, err) = (stdout(&o), stderr(&o));
+                if hook_exit {
+                    assert_eq!((code(&o), out.as_str()), (2, ""), "{why}: {err}");
+                    assert_eq!(err.trim(), format!("saiife: {CRASHED}"), "{why}");
+                } else {
+                    assert_eq!((code(&o), err.as_str()), (0, ""), "{why}");
+                    let answer: Value = serde_json::from_str(&out).unwrap();
+                    let answer = &answer["hookSpecificOutput"];
+                    assert_eq!(answer["permissionDecision"], "deny", "{why}");
+                    assert_eq!(answer["permissionDecisionReason"], CRASHED, "{why}");
+                }
+                let record = last_record(&e);
+                let expected = ("error_denied".to_string(), "guard crashed".to_string());
+                assert_eq!(record, expected, "{why}");
+            }
+        }
+    }
+    // The blocking entry's run says what it said before.
+    let e = Env::new(&[]);
+    let o = feed(hook(&e, &ENTRY, Some("panic")), &bash("echo hi"));
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("BLOCKED (fail closed): guard crashed."));
+    assert!(stderr(&o).contains("In your own terminal run: saiife status"));
 }
 
 #[test]
