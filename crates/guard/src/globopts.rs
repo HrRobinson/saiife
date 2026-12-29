@@ -117,15 +117,18 @@ fn any_case(glob: &str) -> String {
 fn any_case_part(part: &str) -> String {
     let mut out = String::with_capacity(part.len() * 4);
     let mut rest = part;
+    // One `[` without an end: no later one has an end either.
+    let mut unclosed = false;
     while let Some(c) = rest.chars().next() {
         // A set ends at the first `]` that is not its first member.
-        let set = (c == '[')
+        let set = (c == '[' && !unclosed)
             .then(|| {
                 let from = 1 + usize::from(rest[1..].starts_with(['!', '^']));
                 let first = rest[from..].chars().next()?.len_utf8();
                 Some(from + first + rest[from + first..].find(']')?)
             })
             .flatten();
+        unclosed |= c == '[' && set.is_none();
         if let Some(end) = set {
             let members = rest[1..end].trim_start_matches(['!', '^']);
             out.push_str(&rest[..end]);

@@ -44,7 +44,7 @@
 //! limitations").
 
 use crate::getopt::{flag, opt, req, Opt, Spec};
-use crate::lexer::Word;
+use crate::lexer::{words_end, Word};
 
 /// Command names that transparently wrap another command. Matched
 /// case-insensitively against each word's text, mirroring the case-fold
@@ -303,12 +303,15 @@ pub(crate) fn spec(wrapper: &str) -> Option<&'static Spec<'static>> {
 /// Each iteration of the outer loop consumes at least the wrapper's own
 /// name, so this is bounded by the segment's length and cannot loop
 /// unboundedly on adversarial input (no risk to the latency budget).
+///
+/// Only the words are peeled: a redirection is never a wrapper's option or value.
 pub fn unwrap_transparent_prefix(seg: &[Word]) -> &[Word] {
-    let mut rest = seg;
+    let (words, redirections) = seg.split_at(words_end(seg));
+    let mut rest = words;
     while let Some((_, after)) = unwrap_one(rest) {
         rest = after;
     }
-    rest
+    &seg[seg.len() - redirections.len() - rest.len()..]
 }
 
 /// Whether `name` (case-folded) is a wrapper the guard sees through.
@@ -433,6 +436,12 @@ pub fn effective_command(seg: &[Word]) -> &[Word] {
     peel(seg, &mut |_, _, _| {})
 }
 
+/// The words of `effective_command`, and where they start in `seg`.
+pub(crate) fn command_words(seg: &[Word]) -> (usize, &[Word]) {
+    let words = peel_words(seg, &mut |_, _, _| {});
+    (words_end(seg) - words.len(), words)
+}
+
 /// The names of the wrappers `effective_command` peels off, in order
 /// (lowered, directory stripped): `timeout 5 xargs sudo ls` gives
 /// `["timeout", "xargs", "sudo"]`.
@@ -540,18 +549,33 @@ fn unwrap_visit<'a>(mut rest: &'a [Word], visit: Visit<'_, 'a>) -> &'a [Word] {
     rest
 }
 
+/// The command behind them, with the segment's redirections. Empty where no word is left.
 fn peel<'a>(seg: &'a [Word], visit: Visit<'_, 'a>) -> &'a [Word] {
-    let mut rest = unwrap_visit(seg, visit);
+    let words = peel_words(seg, visit);
+    if words.is_empty() {
+        return &[];
+    }
+    &seg[words_end(seg) - words.len()..]
+}
+
+/// `peel`, without the redirections: they come after the words (`lexer::words_first`)
+/// and are never a wrapper's option or value.
+fn peel_words<'a>(seg: &'a [Word], visit: Visit<'_, 'a>) -> &'a [Word] {
+    peel_plain(&seg[..words_end(seg)], visit)
+}
+
+/// `effective_command` of words with no redirection behind them. It does not look for
+/// one, so what calls it again and again on one line stays linear.
+pub(crate) fn command_of(words: &[Word]) -> &[Word] {
+    peel_plain(words, &mut |_, _, _| {})
+}
+
+fn peel_plain<'a>(words: &'a [Word], visit: Visit<'_, 'a>) -> &'a [Word] {
+    let mut rest = unwrap_visit(words, visit);
     loop {
         let before = rest.len();
-        while let Some(w) = rest.first() {
-            if w.redirect {
-                rest = &rest[rest.len().min(2)..];
-            } else if w.assignment {
-                rest = &rest[1..];
-            } else {
-                break;
-            }
+        while let Some((_, after)) = rest.split_first().filter(|(w, _)| w.assignment) {
+            rest = after;
         }
         rest = unwrap_visit(rest, visit);
         if rest.len() == before {

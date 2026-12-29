@@ -1,8 +1,9 @@
 //! `saiife check`: hook mode. Read the agent's pre-tool JSON on stdin, decide,
-//! audit, and answer in the agent's contract. FAIL OPEN on every error,
-//! unless `/etc/saiife` asks for fail closed (spec §11) or this is the run of
-//! Claude Code's blocking entry ([`Entry::Blocking`]). For an agent whose
-//! managed hook replaces it (written by install, and the agent's lock holds:
+//! audit, and answer in the agent's contract. FAIL OPEN on every error but a
+//! crash ([`Fail::crashed`]), unless `/etc/saiife` asks for fail closed (spec
+//! §11) or this is the run of Claude Code's blocking entry
+//! ([`Entry::Blocking`]). For an agent whose managed hook replaces it (written
+//! by install, and the agent's lock holds:
 //! `saiife_agents::lock::replaces_project_hook`) it stays quiet: the managed
 //! hook judges and records the call (spec §6.1.1).
 
@@ -79,6 +80,21 @@ impl Fail {
         self.deny(reason)
     }
 
+    /// saiife crashed while judging the call: an `error_denied` record
+    /// (`write`) and a deny, also where other errors fail open. Nothing of the
+    /// crash or of the call is said.
+    fn crashed(self, write: impl FnOnce(DecisionKind, &str)) -> ExitCode {
+        // The record must not cost the answer.
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            write(DecisionKind::ErrorDenied, GUARD_CRASHED);
+        }));
+        if self.blocking {
+            self.deny(GUARD_CRASHED)
+        } else {
+            deny_out(self.hook_exit, CRASHED)
+        }
+    }
+
     /// The fail closed answer, without a record.
     fn deny(self, reason: &str) -> ExitCode {
         if self.blocking {
@@ -87,6 +103,37 @@ impl Fail {
             closed_deny(self.hook_exit, reason)
         }
     }
+}
+
+/// The recorded reason of a call saiife crashed on.
+const GUARD_CRASHED: &str = "guard crashed";
+
+/// The answer to it.
+const CRASHED: &str = "BLOCKED: saiife could not check this command, so it was blocked. \
+     Write it another way, or run it yourself in your own terminal.";
+
+/// Runs `judge`. A crash anywhere in it blocks the call: the exit code of a
+/// panic would let the agent run it.
+pub(crate) fn crash_blocks(
+    cli_packs: &[String],
+    hook_exit: bool,
+    agent: &str,
+    entry: Entry,
+    judge: impl FnOnce() -> ExitCode,
+) -> ExitCode {
+    // The default message names files and may quote the command.
+    std::panic::set_hook(Box::new(|_| {}));
+    std::panic::catch_unwind(AssertUnwindSafe(judge)).unwrap_or_else(|_| {
+        let fail = Fail {
+            closed: true,
+            blocking: matches!(entry, Entry::Blocking(_)),
+            hook_exit,
+        };
+        fail.crashed(|kind, why| {
+            let audit = Audit::new(agent, HookContext::default(), cli_packs);
+            audit.write("", kind, None, Some(why));
+        })
+    })
 }
 
 /// Ends the blocking run's answer to a call it could not judge.
@@ -127,15 +174,17 @@ pub fn run(
     entry: Entry,
 ) -> ExitCode {
     let mut seen = None;
-    let code = judge(
-        cli_packs,
-        hook_exit,
-        agent,
-        system_config,
-        profile,
-        entry,
-        &mut seen,
-    );
+    let code = crash_blocks(cli_packs, hook_exit, agent, entry, || {
+        judge(
+            cli_packs,
+            hook_exit,
+            agent,
+            system_config,
+            profile,
+            entry,
+            &mut seen,
+        )
+    });
     // Without `--hook-exit` a deny exits 0 too.
     if let (Some(call), true) = (seen, hook_exit && code == ExitCode::SUCCESS) {
         call.remember();
@@ -231,6 +280,9 @@ fn judge(
     );
     let two = TwoRuns::of(entry, agent, profile, &audit.ctx);
     audit.run = two.run;
+    if test_fault("panic-early") {
+        panic!("SAIIFE_TEST_CHECK_FAULT");
+    }
     let plan = eval::plan(&buf, Some(agent));
     *seen = Judged::of(agent, profile, &audit.ctx, &plan);
     let fail = Fail {
@@ -293,7 +345,7 @@ fn judge(
             };
             // Built inside `decide`'s unwind guard: a panic while reading
             // the project config, building the engine or hashing the policy
-            // fails open too.
+            // blocks too.
             decide_asked(&audit, &command, fail, &park, |c| {
                 let (engine, _) = active_engine(fail, &audit, cli_packs, &user, profile)?;
                 let d = engine.evaluate_call(c, dialects);
@@ -656,8 +708,9 @@ fn active_engine(
     Ok((active.engine, active.vars))
 }
 
-/// Whether a test asked for this fault (`SAIIFE_TEST_CHECK_FAULT`: `panic` or
-/// `timeout`). Debug builds only: a release build reads no variable.
+/// Whether a test asked for this fault (`SAIIFE_TEST_CHECK_FAULT`: `panic`,
+/// `panic-early` (before the engine) or `timeout`). Debug builds only: a
+/// release build reads no variable.
 fn test_fault(fault: &str) -> bool {
     cfg!(debug_assertions) && std::env::var("SAIIFE_TEST_CHECK_FAULT").is_ok_and(|v| v == fault)
 }
@@ -821,19 +874,15 @@ fn decide_asked(
     evaluate: impl FnOnce(&str) -> Result<(Decision, Option<AskHit>), String>,
 ) -> ExitCode {
     let hook_exit = fail.hook_exit;
-    // A panicking engine must not turn into a non-zero exit the agent may
-    // read as "block" or as a hook error: fail open, and say so in the log.
+    // A command that makes the engine panic was not judged: it is blocked.
     // (Release keeps the default panic=unwind, so this is reachable.)
     let (decision, hit) = match std::panic::catch_unwind(AssertUnwindSafe(|| evaluate(command))) {
         Ok(Ok(d)) => d,
         Ok(Err(why)) => return fail.unjudged(audit, command, &why, None),
         Err(_) => {
-            return fail.unjudged(
-                audit,
-                command,
-                "guard crashed",
-                Some("guard crashed; failing open (allow)"),
-            )
+            return fail.crashed(|kind, why| {
+                audit.write(command, kind, None, Some(why));
+            })
         }
     };
     if let (
@@ -1823,10 +1872,10 @@ mod tests {
         assert_eq!(decide(&audit, "x", OPEN, |_| timeout()), ExitCode::SUCCESS);
     }
 
-    /// Fail policy under `Strictest`: a note from the POSIX or cmd reading, a
-    /// timeout and a panic are recorded and follow `Fail`: `error_allowed` in
-    /// developer mode, `error_denied` in locked. A PowerShell reading it cannot
-    /// read is a deny in both.
+    /// Fail policy under `Strictest`: a note from the POSIX or cmd reading and a
+    /// timeout are recorded and follow `Fail`: `error_allowed` in developer mode,
+    /// `error_denied` in locked. A panic is `error_denied`, and a PowerShell
+    /// reading it cannot read a deny, in both.
     #[test]
     fn fail_policy_under_strictest() {
         use saiifeguard::payload::Dialects;
@@ -1848,14 +1897,16 @@ mod tests {
                 assert_eq!(got, code, "{cmd}");
             }
             assert_eq!(decide(&audit, "x", fail, |_| timeout()), code);
-            assert_eq!(decide(&audit, "y", fail, |_| panic!("engine bug")), code);
+            let crash = decide(&audit, "y", fail, |_| panic!("engine bug"));
+            assert_eq!(crash, ExitCode::from(2));
             let got = decide(&audit, "iex $x", fail, |c| {
                 engine.evaluate_call(c, STRICTEST)
             });
             assert_eq!(got, ExitCode::from(2));
             let recs = store::read_all(dir.path()).records;
             let kinds: Vec<_> = recs.iter().rev().take(5).map(|r| r.decision).collect();
-            assert_eq!(kinds, [DecisionKind::Deny, kind, kind, kind, kind]);
+            let crash = DecisionKind::ErrorDenied;
+            assert_eq!(kinds, [DecisionKind::Deny, crash, kind, kind, kind]);
         }
     }
 
@@ -1970,17 +2021,17 @@ reason = "drops the thing"
     }
 
     #[test]
-    fn engine_panic_fails_open_and_is_audited() {
+    fn engine_panic_blocks_and_is_audited() {
         let dir = tempfile::tempdir().unwrap();
         let code = decide(&audit_in(dir.path()), "rm -rf /tmp/x", OPEN, |_| {
             panic!("engine bug")
         });
-        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(code, ExitCode::from(2));
         let recs = store::read_all(dir.path()).records;
         // Genesis line, then the record.
         assert_eq!(recs.len(), 2);
         let r = &recs[1];
-        assert_eq!(r.decision, DecisionKind::ErrorAllowed);
+        assert_eq!(r.decision, DecisionKind::ErrorDenied);
         assert_eq!(r.input, "rm -rf /tmp/x");
         assert_eq!(r.reason.as_deref(), Some("guard crashed"));
     }

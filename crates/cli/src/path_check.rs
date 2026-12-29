@@ -129,6 +129,12 @@ fn account_home() -> Option<PathBuf> {
 }
 
 pub fn run(cli_packs: &[String], agent: &str, system_config: Option<&Path>) -> ExitCode {
+    check::crash_blocks(cli_packs, true, agent, Entry::Base, || {
+        judge(cli_packs, agent, system_config)
+    })
+}
+
+fn judge(cli_packs: &[String], agent: &str, system_config: Option<&Path>) -> ExitCode {
     if check::is_managed(agent, system_config) {
         return check::let_pass();
     }

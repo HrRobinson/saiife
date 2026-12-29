@@ -210,9 +210,9 @@ impl FileCall {
 /// Does this call have to fail closed whatever the config says? A shell line over
 /// the size limit (owner's ruling): padding must not be a way past the guard. And a
 /// broken payload whose tool is `PowerShell`: its command reaches no reader, and that
-/// reader's unreadable is a deny (`Engine::evaluate_call`). A budget and a panic
-/// follow `Fail` in every dialect: `error_allowed` in developer mode, `error_denied`
-/// in locked.
+/// reader's unreadable is a deny (`Engine::evaluate_call`). A budget follows `Fail` in
+/// every dialect: `error_allowed` in developer mode, `error_denied` in locked. A panic
+/// is `error_denied` in both.
 pub fn must_fail_closed(plan: &Plan, buf: &str) -> bool {
     match plan {
         Plan::Unusable(PayloadError::TooLarge { .. }) => false,
@@ -1513,7 +1513,7 @@ mod tests {
     }
 
     /// Fail policy. Only a broken payload whose tool is `PowerShell` always
-    /// denies; a budget, a panic and a size follow `Fail`, in every dialect.
+    /// denies; a budget and a size follow `Fail`, in every dialect.
     #[test]
     fn what_must_fail_closed() {
         use saiifeguard::wintable::Dialect::{Posix, PowerShell};

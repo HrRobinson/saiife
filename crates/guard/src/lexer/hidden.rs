@@ -21,9 +21,10 @@
 
 use super::FedScript;
 use super::{
-    lex_in, printed, strip_leading_keywords, Chars, Ctx, LexTok, Operator, Segment, Word,
-    MAX_FRAME_DEPTH, TOO_DEEP,
+    lex_in, printed, strip_leading_keywords, words_first, Chars, Ctx, LexTok, Operator, Segment,
+    Word, MAX_FRAME_DEPTH, TOO_DEEP,
 };
+use crate::launchers::commands;
 use crate::payload::{fish_input, inline_payload};
 use crate::wintable::{unread_shell, without_redirects};
 use crate::wrappers::{effective_command, peeled_wrappers};
@@ -53,9 +54,16 @@ pub(super) fn segments(toks: Vec<LexTok>, ctx: &mut Ctx) -> Vec<Segment> {
     // ends, in the directory the line left it in. Judged there, it is judged
     // with all the directories the line may be in.
     let mut i = 0;
-    while let Some((action, depth)) = out.traps.get_mut(i).map(std::mem::take) {
-        out.splice(&action, ctx, depth, None);
-        i += 1;
+    loop {
+        // What runs in the line's process substitutions (`Procs::Words`).
+        if let Some((toks, depth)) = ctx.proc_lines.pop() {
+            out.collect(toks, ctx, depth, None);
+        } else if let Some((action, depth)) = out.traps.get_mut(i).map(std::mem::take) {
+            out.splice(&action, ctx, depth, None);
+            i += 1;
+        } else {
+            break;
+        }
     }
     out.segments
 }
@@ -422,7 +430,7 @@ impl Out {
             let start = open.start.min(self.segments.len());
             if self.segments[start..]
                 .iter()
-                .any(|s| stdin_reader(s).is_some())
+                .any(|s| !stdin_readers(s).is_empty())
             {
                 ctx.note(UNREAD_SCRIPT);
             }
@@ -460,7 +468,7 @@ impl Out {
         let mut reads = false;
         for reader in self.segments[first.min(at)..at]
             .iter()
-            .filter_map(|s| stdin_reader(s))
+            .flat_map(|s| stdin_readers(s))
         {
             reads = true;
             if matches!(reader, Reader::Fish) {
@@ -532,10 +540,10 @@ impl Out {
             Some(i) => redirected(&seg, i, fed),
             None => fed,
         };
-        let reader = if source.is_some() {
-            stdin_reader(&seg)
+        let readers = if source.is_some() {
+            stdin_readers(&seg)
         } else {
-            None
+            Vec::new()
         };
         let mut slices = if exec {
             find_slices(&seg, in_find)
@@ -554,31 +562,42 @@ impl Out {
             Vec::new()
         };
         let mut seg = seg;
-        if let (Some(Reader::Relative(path)), Some(src), Some(first)) =
-            (&reader, &source, seg.first_mut())
-        {
+        let relative = |r: &Reader| match r {
+            Reader::Relative(path) => Some(path.clone()),
+            _ => None,
+        };
+        let paths: Vec<String> = readers.iter().filter_map(relative).collect();
+        if let (false, Some(src), Some(first)) = (paths.is_empty(), &source, seg.first_mut()) {
             let known = self.text_of(src);
-            first.fed_script = Some(Box::new(FedScript {
-                path: path.clone(),
+            let fed = |path| FedScript {
+                path,
                 readable: known.as_ref().is_some_and(|(_, r)| *r),
-                text: known.map(|(t, _)| t),
-            }));
+                text: known.as_ref().map(|(t, _)| t.clone()),
+            };
+            first.fed_scripts = paths.into_iter().map(fed).collect();
         }
         self.segments.push(seg);
-        match (reader, &source) {
-            (Some(Reader::Script), Some(src)) => self.read_script(src, ctx, depth),
-            (Some(Reader::Fish), Some(src)) => {
-                ctx.note(UNREAD_SCRIPT);
-                self.read_script(src, ctx, depth);
-            }
-            (Some(Reader::Inline(line, readable)), Some(_)) => {
-                if !readable {
+        // Each way the line can be read counts; the script is read once.
+        let mut script = false;
+        for reader in readers {
+            match reader {
+                Reader::Script => script = true,
+                Reader::Fish => {
                     ctx.note(UNREAD_SCRIPT);
+                    script = true;
                 }
-                self.splice(&line, ctx, depth, source.clone());
+                Reader::Inline(line, readable) => {
+                    if !readable {
+                        ctx.note(UNREAD_SCRIPT);
+                    }
+                    self.splice(&line, ctx, depth, source.clone());
+                }
+                Reader::Unread => ctx.note(UNREAD_SCRIPT),
+                Reader::Relative(_) => {}
             }
-            (Some(Reader::Unread), Some(_)) => ctx.note(UNREAD_SCRIPT),
-            _ => {}
+        }
+        if let (true, Some(src)) = (script, &source) {
+            self.read_script(src, ctx, depth);
         }
         // What find and fd run read their stdin.
         for slice in slices {
@@ -728,17 +747,21 @@ fn plain_device(path: &str) -> bool {
 /// on its stdin (`sh <`), or as its script (`bash -x <(…)`). A `-c` line or
 /// a script it already has takes it as an argument.
 fn reads_proc(seg: &[Word]) -> bool {
+    let readers = || stdin_readers(&words_first(seg.to_vec()));
     match seg.last() {
-        Some(w) if redirects_stdin_from_file(w) => stdin_reader(seg).is_some(),
+        Some(w) if redirects_stdin_from_file(w) => !readers().is_empty(),
         Some(w) if w.redirect => false,
-        _ => matches!(stdin_reader(seg), Some(Reader::Script | Reader::Fish)),
+        _ => readers()
+            .iter()
+            .any(|r| matches!(r, Reader::Script | Reader::Fish)),
     }
 }
 
 /// `seg` is `source` or `.` with no operand yet: the process substitution
 /// that follows is its script (`source <(…)`).
 fn sources_proc(seg: &[Word]) -> bool {
-    let argv = without_redirects(effective_command(seg));
+    let seg = words_first(seg.to_vec());
+    let argv = without_redirects(effective_command(&seg));
     let [cmd, rest @ ..] = argv.as_slice() else {
         return false;
     };
@@ -765,7 +788,14 @@ const FD_VALUE_SHORTS: &str = "dEtesocjC";
 /// the rest (`-ex` is `-e x`). After `--` no option follows. A value of an
 /// option that looks like `-x` is taken as one: fail closed.
 fn fd_slices(seg: &[Word]) -> Vec<Segment> {
-    let Some((name, args)) = effective_command(seg).split_first() else {
+    commands(seg)
+        .into_iter()
+        .flat_map(command_fd_slices)
+        .collect()
+}
+
+fn command_fd_slices(command: &[Word]) -> Vec<Segment> {
+    let Some((name, args)) = command.split_first() else {
         return Vec::new();
     };
     let base = base_name(&name.text);
@@ -843,17 +873,25 @@ fn names_this_shell(text: &str) -> bool {
     matches!(text, "$SHELL" | "${SHELL}" | "$BASH" | "${BASH}")
 }
 
-/// How `seg` runs its stdin, when it is a POSIX shell that reads it.
-fn stdin_reader(seg: &[Word]) -> Option<Reader> {
+/// How `seg` runs its stdin, when it is a POSIX shell that reads it: for each command
+/// it may be (`launchers`).
+fn stdin_readers(seg: &[Word]) -> Vec<Reader> {
     let named = |w: &Word| {
         let base = base_name(&w.text);
         names_this_shell(&w.text) || POSIX_SHELLS.iter().any(|s| base.eq_ignore_ascii_case(s))
     };
     // `xargs` reads the pipe itself, and its command's stdin is /dev/null.
     if !seg.iter().any(named) || peeled_wrappers(seg).iter().any(|w| w == "xargs") {
-        return None;
+        return Vec::new();
     }
-    let mut argv = without_redirects(effective_command(seg));
+    commands(seg)
+        .into_iter()
+        .filter_map(command_reader)
+        .collect()
+}
+
+fn command_reader(command: &[Word]) -> Option<Reader> {
+    let mut argv = without_redirects(command);
     let first = argv.first_mut()?;
     if names_this_shell(&first.text) {
         first.text = "sh".to_string();
@@ -1015,7 +1053,12 @@ pub(crate) fn fed_script_may_be_stdin(path: &str) -> bool {
 /// with no end of its own runs to there (`find . -exec find . -exec CMD \;`).
 /// Each word of a line is in one command of each level at most.
 fn find_slices(seg: &[Word], in_find: bool) -> Vec<Segment> {
-    let Some((name, args)) = effective_command(seg).split_first() else {
+    let each = |c| command_find_slices(c, in_find);
+    commands(seg).into_iter().flat_map(each).collect()
+}
+
+fn command_find_slices(command: &[Word], in_find: bool) -> Vec<Segment> {
+    let Some((name, args)) = command.split_first() else {
         return Vec::new();
     };
     if !base_name(&name.text).eq_ignore_ascii_case("find") {

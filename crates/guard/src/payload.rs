@@ -529,7 +529,7 @@ pub fn context_from_hook_json_bounded(input: &str, max_bytes: usize) -> HookCont
 /// the long form `--command COMMAND` (separate token) or `--command=COMMAND`
 /// (attached) as an alias for `-c` — see `inline_payload`.
 const INLINE_INTERPRETERS: &[&str] = &[
-    "bash", "sh", "zsh", "dash", "python", "python3", "node", "ruby", "perl", "su",
+    "bash", "sh", "zsh", "dash", "python", "python3", "node", "ruby", "perl", "su", "runuser",
 ];
 
 /// If `argv` is an interpreter invocation carrying a `-c <payload>` flag,
@@ -543,12 +543,15 @@ const INLINE_INTERPRETERS: &[&str] = &[
 /// `/usr/bin/Bash -c '...'` is still recognized). Returns `None` for anything
 /// else, including interpreter invocations with no `-c`/`--command`.
 pub fn inline_payload(argv: &[String]) -> Option<String> {
+    if let Some(line) = crate::launchers::shell_line(argv) {
+        return Some(line);
+    }
     let prog = argv.first()?;
     if !INLINE_INTERPRETERS.contains(&prog.as_str()) {
         return None;
     }
-    if prog == "su" {
-        // getopt over su's own table: `--comm X`, `-lc X`, `-C X`
+    if prog == "su" || prog == "runuser" {
+        // getopt over su's own table (`runuser` without `-u` has the same): `--comm X`, `-lc X`, `-C X`
         // (`--session-command`) all name the command.
         let mut command = None;
         SU.all(&argv[1..], &mut |o| {

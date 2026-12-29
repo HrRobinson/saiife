@@ -18,8 +18,8 @@
 //!   the same target as `/`, `/etc`; packs should not have to spell out
 //!   every repeated-slash spelling of a catastrophic path.
 
-use crate::lexer::Word;
-use crate::wrappers::effective_command;
+use crate::lexer::{words_end, Word};
+use crate::wrappers::command_of;
 
 /// Build the matching argv for one segment: `argv[0]` case-folded and
 /// directory-stripped, every other token with its leading slashes collapsed.
@@ -65,9 +65,10 @@ fn collapse_leading_slashes(tok: &str) -> String {
 /// -c`), so the word itself changes. Each pass starts where the last stopped, so
 /// a long chain of wrappers stays linear.
 pub fn windows_program_names(seg: &mut [Word]) {
+    let end = words_end(seg);
     let mut from = 0;
-    while from < seg.len() {
-        let at = seg.len() - effective_command(&seg[from..]).len();
+    while from < end {
+        let at = end - command_of(&seg[from..end]).len();
         let Some(w) = seg.get_mut(at) else {
             return;
         };
