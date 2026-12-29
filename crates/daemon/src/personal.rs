@@ -182,6 +182,41 @@ fn write_config(
     Ok(true)
 }
 
+/// The `[guard]` keys set in the personal broker's config that the developer
+/// hook does not use, one line each: what does nothing there, and where it is
+/// set instead. `cfg` has the drop-ins merged in, `raw` is the file as written.
+/// Not `ask`: the hook reads that one here.
+pub fn unused_guard_keys(cfg: &SystemConfig, raw: &toml::Table) -> Vec<String> {
+    let set = |key: &str| {
+        raw.get("guard")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|g| g.contains_key(key))
+    };
+    let system = saiife_system::Layout::system().at(saiife_system::layout::CONFIG);
+    let mut out = Vec::new();
+    let mut unused = |key: &str, instead: &str| {
+        out.push(format!(
+            "personal broker: the developer-mode hook does not use {key} of this config; {instead}"
+        ));
+    };
+    if !cfg.guard.packs.is_empty() {
+        unused(
+            "[guard] packs",
+            "turn a pack on in `packs` of the project's .saiife/config.toml",
+        );
+    }
+    if set("budget_ms") {
+        unused("[guard] budget_ms", "it counts in locked mode only");
+    }
+    if set("fail") {
+        unused("[guard] fail", &format!("set it in {}", system.display()));
+    }
+    if !cfg.guard.mcp.allow_servers.is_empty() {
+        unused("[guard.mcp] allow_servers", "it counts in locked mode only");
+    }
+    out
+}
+
 /// Fit a loaded config to personal mode (decision 5) and return the
 /// warnings. `raw` is the config file as written, to tell which sections
 /// the user set. `dir` resolves `group:<name>` scope entries, as the
@@ -212,6 +247,7 @@ pub fn apply(
             p.audit_dir.display()
         ));
     }
+    warnings.extend(unused_guard_keys(cfg, raw));
     // The loopback TCP listener knows its callers by bearer token only, not
     // by uid: any local user could reach the broker through it.
     if !cfg.gateway.tcp.is_empty() {

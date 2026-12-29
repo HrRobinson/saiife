@@ -176,6 +176,79 @@ const MIN_LEVEL_BYTES: u64 = 4096;
 const MAX_NAMED: usize = 5;
 const MAX_ID_BYTES: usize = 64;
 
+/// What in a project config does nothing, for a person to read.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ConfigNotes {
+    /// Probably a mistake: keys saiife does not know, values it cannot use.
+    pub unused: Vec<String>,
+    /// Left out on purpose, in locked mode.
+    pub dropped: Vec<String>,
+}
+
+impl ConfigNotes {
+    pub fn all(self) -> impl Iterator<Item = String> {
+        self.unused.into_iter().chain(self.dropped)
+    }
+}
+
+/// The [`ConfigNotes`] of the config in `dir`; none when it cannot be read or
+/// is no TOML, which its other readers say. For `status`, `init` and
+/// `doctor` only, never for the hook: whoever wrote the project chose the
+/// keys, and the hook's words reach the agent. So a key is quoted, masked,
+/// short and on one line, and only the first few are named.
+pub fn config_notes(dir: &Path, locked: bool) -> ConfigNotes {
+    use saiife_policy::{merge_project, parse_project, unknown_keys, Mode};
+    let mut out = ConfigNotes::default();
+    let Ok(Some(bytes)) = config::read_config_bytes(dir) else {
+        return out;
+    };
+    let is_toml = std::str::from_utf8(&bytes).is_ok_and(|t| t.parse::<toml::Table>().is_ok());
+    if !is_toml {
+        return out;
+    }
+    let file = saiife_win::display::shown(&dir.join(CONFIG_REL));
+    let line = |what: String| sanitize(&mask(&format!("{file}: {what}")));
+    let quoted = |s: &str| format!("{:?}", mask_cut(s, MAX_ID_BYTES));
+    let capped = |mut notes: Vec<String>, what: &str| {
+        let more = notes.len().saturating_sub(MAX_NAMED);
+        notes.truncate(MAX_NAMED);
+        if more > 0 {
+            notes.push(line(format!("{more} more {what}")));
+        }
+        notes
+    };
+    let unknown = unknown_keys(&bytes)
+        .into_iter()
+        .map(|u| {
+            let place = u
+                .service
+                .map(|s| format!(" in [services.{}]", quoted(&s)))
+                .unwrap_or_default();
+            let near = u
+                .near
+                .map(|n| format!("; did you mean {n:?}?"))
+                .unwrap_or_default();
+            line(format!(
+                "saiife does not know the key {}{place}, so it does nothing{near}",
+                quoted(&u.key)
+            ))
+        })
+        .collect();
+    out.unused = capped(unknown, "unknown keys");
+    match parse_project(&bytes) {
+        Ok(p) if locked => {
+            let notes = merge_project(&[], &p, Mode::Locked).notes;
+            out.dropped = capped(notes.into_iter().map(line).collect(), "ignored settings");
+        }
+        Ok(_) => {}
+        Err(e) => out.unused.push(line(format!(
+            "its `env` and [services] are not used: {}",
+            crate::text::for_agent(&e.to_string())
+        ))),
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -524,6 +524,7 @@ fn open_manager(
         vmm,
         guest,
         templates,
+        refused: template_warnings.clone(),
         host,
         clock: Arc::new(unix_now),
         disk_place: disk_place(),

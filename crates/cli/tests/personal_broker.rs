@@ -1282,6 +1282,46 @@ fn status_shows_personal_broker() {
     assert!(!out(&o).contains("personal broker"), "{}", out(&o));
 }
 
+/// The developer hook does not use these keys of the broker's config: the
+/// broker says so when it loads them, and `status` with or without it.
+#[test]
+fn guard_keys_without_effect_are_named() {
+    let mut b = TestBroker::start(None);
+    let sysroot = b.path().join("sysroot");
+    fs::create_dir_all(&sysroot).unwrap();
+    let args = ["status", "--root", sysroot.to_str().unwrap()];
+    let o = b.run_cli(&args);
+    assert!(!out(&o).contains("[guard]"), "{}", out(&o));
+    fs::write(
+        b.config(),
+        "version = 2\n[guard]\npacks = [\"db.postgres\"]\nbudget_ms = 40\nfail = \"closed\"\n\
+         [guard.mcp]\nallow_servers = [\"docs\"]\n",
+    )
+    .unwrap();
+    let o = b.run_cli(&["policy", "reload"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let log = fs::read_to_string(b.stderr_path()).unwrap();
+    let keys = [
+        ("[guard] packs", ".saiife/config.toml"),
+        ("[guard] budget_ms", "locked mode only"),
+        ("[guard] fail", "/etc/saiife/config.toml"),
+        ("[guard.mcp] allow_servers", "locked mode only"),
+    ];
+    let named = |text: &str| {
+        for (key, instead) in keys {
+            assert!(
+                text.lines()
+                    .any(|l| l.contains(key) && l.contains("does not use") && l.contains(instead)),
+                "{key}: {text}"
+            );
+        }
+    };
+    named(&log);
+    named(&out(&b.run_cli(&args)));
+    b.stop();
+    named(&out(&b.run_cli(&args)));
+}
+
 #[test]
 fn secret_import_refused_personal_cli() {
     let b = TestBroker::start(None);

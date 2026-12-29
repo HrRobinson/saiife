@@ -35,6 +35,90 @@ fn version_1() -> i64 {
     1
 }
 
+/// The keys of a project config ([`ProjectOverlay`]) and of a
+/// `[services.<name>]` in it ([`ServiceOverlay`]).
+const KEYS: [&str; 5] = ["version", "packs", "env", "locked", "services"];
+const SERVICE_KEYS: [&str; 3] = ["allow", "ask", "deny"];
+
+/// A key of a project config that saiife does not know, so that does nothing.
+/// `service` and `key` are as the file has them: not safe to print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownKey {
+    /// The `[services.<name>]` it is in; `None` at the top.
+    pub service: Option<String>,
+    pub key: String,
+    /// The key it was probably meant to be.
+    pub near: Option<&'static str>,
+}
+
+/// The unknown keys of a project config. They are no error: an older saiife
+/// reads a newer project's file. None for a file that is no TOML, which
+/// [`parse_project`] refuses.
+pub fn unknown_keys(bytes: &[u8]) -> Vec<UnknownKey> {
+    let Some(table) = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+    else {
+        return Vec::new();
+    };
+    let unknown = |t: &toml::Table, known: &'static [&'static str], service: Option<&str>| {
+        t.keys()
+            .filter(|k| !known.contains(&k.as_str()))
+            .map(|k| UnknownKey {
+                service: service.map(str::to_string),
+                key: k.clone(),
+                near: near(k, known),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut out = unknown(&table, &KEYS, None);
+    if let Some(services) = table.get("services").and_then(toml::Value::as_table) {
+        for (name, s) in services {
+            if let Some(s) = s.as_table() {
+                out.extend(unknown(s, &SERVICE_KEYS, Some(name)));
+            }
+        }
+    }
+    out
+}
+
+/// The key of `known` that `key` is a slip of: another case, or one letter
+/// wrong (two in a key of four letters or more).
+fn near(key: &str, known: &[&'static str]) -> Option<&'static str> {
+    if key.len() > 16 {
+        return None;
+    }
+    let key = key.to_lowercase();
+    known
+        .iter()
+        .map(|k| (distance(&key, k), *k))
+        .filter(|(d, k)| *d <= if k.len() < 4 { 1 } else { 2 })
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, k)| k)
+}
+
+/// How many letters to add, drop, change or swap with the next one to get
+/// from `a` to `b`.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for i in 0..=a.len() {
+        for j in 0..=b.len() {
+            d[i][j] = if i == 0 || j == 0 {
+                i + j
+            } else {
+                let change = d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+                let mut n = change.min(d[i - 1][j] + 1).min(d[i][j - 1] + 1);
+                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    n = n.min(d[i - 2][j - 2] + 1);
+                }
+                n
+            };
+        }
+    }
+    d[a.len()][b.len()]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Developer,
@@ -96,6 +180,7 @@ pub fn merge_project(system_packs: &[String], p: &ProjectOverlay, mode: Mode) ->
     for (name, s) in &p.services {
         let allow = if locked {
             if !s.allow.is_empty() {
+                let name: String = name.chars().take(64).collect();
                 notes.push(format!("allow for {name} ignored in locked mode"));
             }
             Vec::new()
@@ -199,6 +284,61 @@ mod tests {
         assert_eq!(p.version, 1);
         let m = merge_project(&s(&["core.git"]), &p, Mode::Locked);
         assert_eq!(m.packs, s(&["core.git", "db.postgres"]));
+    }
+
+    /// The key lists are the fields: a new field does not compile here until
+    /// it is on its list.
+    #[test]
+    fn known_keys_are_the_fields() {
+        let ProjectOverlay {
+            version: _,
+            packs: _,
+            env: _,
+            locked: _,
+            services: _,
+        } = parse_project(b"").unwrap();
+        let ServiceOverlay {
+            allow: _,
+            ask: _,
+            deny: _,
+        } = ServiceOverlay::default();
+        assert_eq!(KEYS, ["version", "packs", "env", "locked", "services"]);
+        assert_eq!(SERVICE_KEYS, ["allow", "ask", "deny"]);
+        let all = "version = 2\npacks = []\nenv = \"e\"\nlocked = false\n\
+                   [services.s]\nallow = []\nask = []\ndeny = []\n";
+        assert_eq!(unknown_keys(all.as_bytes()), []);
+    }
+
+    #[test]
+    fn unknown_keys_are_named_with_the_near_one() {
+        let mut got = unknown_keys(
+            b"version = 2\npack = []\nEnv = \"x\"\nwhatever = 1\n\
+              [services.gh]\ndney = [\"a\"]\nalow = []\nsecret = \"k\"\n[guard]\nx = 1\n",
+        );
+        let k = |service: Option<&str>, key: &str, near| UnknownKey {
+            service: service.map(str::to_string),
+            key: key.into(),
+            near,
+        };
+        got.sort_by_key(|u| (u.service.clone(), u.key.clone()));
+        assert_eq!(
+            got,
+            [
+                k(None, "Env", Some("env")),
+                k(None, "guard", None),
+                k(None, "pack", Some("packs")),
+                k(None, "whatever", None),
+                k(Some("gh"), "alow", Some("allow")),
+                k(Some("gh"), "dney", Some("deny")),
+                k(Some("gh"), "secret", None),
+            ]
+        );
+        // Another reader names a file that is no TOML.
+        assert_eq!(unknown_keys(b"packs = ["), []);
+        assert_eq!(unknown_keys(&[0xff]), []);
+        // A long key is never compared.
+        let long = format!("{} = 1\n", "p".repeat(60_000));
+        assert_eq!(unknown_keys(long.as_bytes())[0].near, None);
     }
 
     #[test]

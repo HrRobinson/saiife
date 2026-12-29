@@ -157,6 +157,7 @@ fn world_with(slots: u64, attach: bool) -> World {
         vmm: Arc::new(FakeVmm::new()),
         guest: fake,
         templates: template::builtin(),
+        refused: Vec::new(),
         host: Arc::new(move || h),
         clock: Arc::new(move || c.load(Ordering::SeqCst)),
         disk_place: box_ops::disk_place(),

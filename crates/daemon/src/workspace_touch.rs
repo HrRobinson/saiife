@@ -178,7 +178,7 @@ async fn bind_inner(
             }
             let templates = blocking(src, |b| Ok(b.templates())).await?;
             let Some(t) = templates.iter().find(|t| t.name == template) else {
-                return Err(invalid(format!("no template {template:?}")));
+                return Err(invalid(crate::workspace_link::no_template(ctx, template)));
             };
             if spawn_level(t) != Level::Touch {
                 return Err(invalid(format!(

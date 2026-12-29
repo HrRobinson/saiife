@@ -92,6 +92,31 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
             ));
         }
     }
+    for line in refused_templates(locked, &layout) {
+        report.checks.push(doctor::Check::new(
+            "boxes.templates",
+            doctor::Status::Warn,
+            "box templates",
+            line,
+        ));
+    }
+    let project = std::env::current_dir()
+        .ok()
+        .and_then(|d| saiife_agents::config::find_project_root(&d));
+    if let Some(dir) = project {
+        use doctor::Status::{Info, Warn};
+        let notes = crate::project::config_notes(&dir, locked);
+        for (status, lines) in [(Warn, notes.unused), (Info, notes.dropped)] {
+            for l in lines {
+                report.checks.push(doctor::Check::new(
+                    "project.config",
+                    status,
+                    "project config",
+                    l,
+                ));
+            }
+        }
+    }
     let guarded = std::env::current_dir()
         .map(|d| crate::next_step::guarded(&d))
         .unwrap_or(false);
@@ -119,6 +144,27 @@ pub fn run(user: Option<String>, json: bool, root: Option<PathBuf>) -> ExitCode 
         outln!("Next: {next}");
     }
     ExitCode::from(report.exit_code())
+}
+
+/// The box templates the running daemon or personal broker refused.
+#[cfg(any(unix, windows))]
+fn refused_templates(locked: bool, layout: &Layout) -> Vec<String> {
+    let target = if locked {
+        crate::broker::locked(&layout.at(saiife_system::layout::CONFIG))
+    } else {
+        crate::broker::personal(&|k| std::env::var_os(k))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    target
+        .ok()
+        .and_then(|t| crate::broker::connect(&t, deadline).ok())
+        .map(|mut c| crate::status_cmd::refused_templates(&mut c))
+        .unwrap_or_default()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn refused_templates(_locked: bool, _layout: &Layout) -> Vec<String> {
+    Vec::new()
 }
 
 /// The key support the `touch-*` checks report (plan 41 Task 4).

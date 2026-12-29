@@ -13,7 +13,6 @@ base = "default"
 [size]
 vcpus = 2
 mem_mib = 4096
-mem_max_mib = 8192
 disk_gib = 30
 
 [egress]

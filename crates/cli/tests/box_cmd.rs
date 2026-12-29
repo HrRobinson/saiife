@@ -313,6 +313,38 @@ fn templates_lists_builtin() {
     assert!(v["warnings"].is_array(), "{v}");
 }
 
+/// A refused template file is shown by the list, `status` and `doctor`, with
+/// its reason: the daemon's own word.
+#[test]
+fn a_refused_template_is_shown() {
+    let mut b = common::personal::TestBroker::prepare();
+    b.env.push(("SAIIFE_BOX_FAKE_VMM".into(), Some("1".into())));
+    let dir = b.path().join("c/saiife/templates.d");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("codex.toml"), "bogus = 1\n").unwrap();
+    b.spawn_and_wait();
+    let tree = b.path().join("sysroot");
+    fs::create_dir_all(&tree).unwrap();
+    let root = tree.to_str().unwrap();
+    let all = |args: &[&str]| {
+        let o = b.run_cli(args);
+        (code(&o), out(&o) + &err(&o))
+    };
+    let (c, t) = all(&["box", "templates"]);
+    assert_eq!(c, 0, "{t}");
+    assert!(t.contains("claude-code") && t.contains("codex.toml"), "{t}");
+    for cmd in ["status", "doctor"] {
+        let (c, t) = all(&[cmd, "--root", root]);
+        assert_eq!(c, 1, "{cmd}: {t}");
+        assert!(
+            t.lines().any(|l| l.contains("codex.toml")
+                && l.contains("bogus")
+                && l.contains("No box starts from it")),
+            "{cmd}: {t}"
+        );
+    }
+}
+
 #[test]
 fn run_agent_alias_spawns() {
     let d = world();

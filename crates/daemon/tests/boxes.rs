@@ -133,6 +133,7 @@ fn world_with(s: Setup) -> World {
                 vmm: vmm.clone(),
                 guest: g,
                 templates: template::builtin(),
+                refused: Vec::new(),
                 host: Arc::new(move || host),
                 clock: Arc::new(move || c.load(Ordering::SeqCst)),
                 disk_place: box_ops::disk_place(),
@@ -599,6 +600,7 @@ async fn disk_floor_pauses_running_boxes() {
         vmm: Arc::new(FakeVmm::new()),
         guest: Arc::new(FakeGuest::new()),
         templates: template::builtin(),
+        refused: Vec::new(),
         host: Arc::new(move || HostFacts {
             disk_free_mib: f.load(Ordering::SeqCst),
             ..two_boxes_host(3)
@@ -781,6 +783,57 @@ async fn templates_lists_warnings() {
         "{a}"
     );
     assert!(!warns[0]["reason"].as_str().unwrap().is_empty(), "{a}");
+}
+
+/// A template file that is refused is never replaced by the built-in of its
+/// name: a spawn from it is refused and names the file and the reason. A
+/// folder that cannot be read refuses every name.
+#[tokio::test]
+async fn a_refused_template_starts_no_box() {
+    for whole_folder in [false, true] {
+        let tmp = scratch();
+        let state = tmp.path().join("state");
+        let env = |k: &str| -> Option<OsString> {
+            match k {
+                "SAIIFE_BOX_FAKE_VMM" => Some("1".into()),
+                "SAIIFE_BOX_FAKE_SLOTS" => Some("3".into()),
+                "HOME" => Some(tmp.path().join("home").into_os_string()),
+                _ => None,
+            }
+        };
+        let config = state.join("config.toml");
+        let (dir, _) = box_ops::templates_dir(&Mode::Personal, &config, &env);
+        let file = if whole_folder {
+            std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+            std::fs::write(&dir, "").unwrap();
+            dir
+        } else {
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = dir.join("claude-code.toml");
+            std::fs::write(&f, "name = \"claude-code\"\nbogus = 1\n").unwrap();
+            f
+        };
+        let built = box_ops::build_with(&state, &Mode::Personal, &config, &env)
+            .unwrap()
+            .expect("the fake VM is on");
+        let w = world_with(Setup {
+            manager: true,
+            template_warnings: built.template_warnings.clone(),
+            built: Some(built.manager),
+            unavailable: None,
+            ready_vault: false,
+        });
+        let spawn = |t: &str| json!({"template": t, "repo": "shop", "task": "t", "start": "queue"});
+        let a = w.call(ALICE, "box.spawn", spawn("claude-code")).await;
+        assert_refused(&a, "bad_request", "invalid");
+        let m = a["message"].as_str().unwrap();
+        assert!(m.contains(&file.display().to_string()), "{m}");
+        let reason = if whole_folder { "cannot read" } else { "bogus" };
+        assert!(m.contains(reason) && m.contains("restart"), "{m}");
+        assert!(w.mgr().list().is_empty());
+        let other = w.call(ALICE, "box.spawn", spawn("codex")).await;
+        assert_eq!(other["ok"], !whole_folder, "{other}");
+    }
 }
 
 #[tokio::test]
@@ -2074,6 +2127,7 @@ async fn the_context_is_freed_with_the_gateway_wired() {
             vmm,
             guest,
             templates: template::builtin(),
+            refused: Vec::new(),
             host: Arc::new(move || host),
             clock: Arc::new(|| T0),
             disk_place: box_ops::disk_place(),
@@ -2264,6 +2318,7 @@ fn world_with_fallback_template() -> World {
         vmm: Arc::new(FakeVmm::new()),
         guest: Arc::new(FakeGuest::new()),
         templates,
+        refused: Vec::new(),
         host: Arc::new(two_boxes),
         clock: Arc::new(|| T0),
         disk_place: box_ops::disk_place(),

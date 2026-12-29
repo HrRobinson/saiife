@@ -23,16 +23,15 @@ base = "base-0000000000000000000000000000000000000000000000000000000000000000"
 [size]
 vcpus = 4
 mem_mib = 2048
-mem_max_mib = 4096
 disk_gib = 50
 [egress]
 allow = ["registry.npmjs.org", "*.crates.io:8443"]
 [secrets]
-names = ["npm-token"]
+names = []
 [rules]
-profile = "strict"
+profile = "default"
 [touch]
-classes = ["land"]
+classes = ["push_protected", "land"]
 [idle]
 stop_after_mins = 30
 "#;
@@ -71,7 +70,7 @@ fn full_file_roundtrip() {
         Size {
             vcpus: 4,
             mem_mib: 2048,
-            mem_max_mib: 4096,
+            mem_max_mib: 2048,
             disk_gib: 50
         }
     );
@@ -88,12 +87,34 @@ fn full_file_roundtrip() {
             }
         ]
     );
-    assert_eq!(t.secrets, vec!["npm-token"]);
-    assert_eq!(t.rules_profile, "strict");
-    assert_eq!(t.touch, vec![TouchClass::Land]);
+    assert!(t.secrets.is_empty());
+    assert_eq!(t.rules_profile, "default");
+    assert_eq!(t.touch, vec![TouchClass::PushProtected, TouchClass::Land]);
     assert_eq!(t.idle_stop_mins, 30);
     let w = t.wire();
-    assert!(w.has_secrets && w.has_egress);
+    assert!(!w.has_secrets && w.has_egress);
+}
+
+/// A key that changes nothing yet is refused: nobody may think it does.
+#[test]
+fn keys_without_effect_are_refused() {
+    for (text, key) in [
+        ("[secrets]\nnames = [\"npm-token\"]\n", "[secrets] names"),
+        ("[rules]\nprofile = \"strict\"\n", "[rules] profile"),
+        ("[touch]\nclasses = [\"land\"]\n", "[touch] classes"),
+        ("[touch]\nclasses = []\n", "[touch] classes"),
+        (
+            "[touch]\nclasses = [\"land\", \"push_protected\", \"deploy\"]\n",
+            "[touch] classes",
+        ),
+        ("[size]\nmem_max_mib = 8192\n", "[size] mem_max_mib"),
+    ] {
+        let e = parse("m", &with(text)).unwrap_err();
+        assert!(
+            e.contains(key) && e.contains("does nothing yet") && e.contains("leave it out"),
+            "{text}: {e}"
+        );
+    }
 }
 
 #[test]
@@ -136,17 +157,16 @@ fn stem_must_match_name() {
 fn size_bounds() {
     let s = |body: &str| parse("m", &with(&format!("[size]\n{body}")));
     assert!(s("vcpus = 0").is_err());
-    assert!(s("mem_mib = 4096\nmem_max_mib = 2048").is_err());
     assert!(s("disk_gib = 2048").is_err());
     assert!(s("disk_gib = 9").is_err());
     assert!(s("disk_gib = 10").is_ok());
     // the largest size tier (xxl: 16 vCPUs, 32 GiB) bounds a template
     assert!(s("vcpus = 17").is_err());
     assert!(s("vcpus = 16").is_ok());
-    assert!(s("mem_mib = 511\nmem_max_mib = 8192").is_err());
-    assert!(s("mem_mib = 512\nmem_max_mib = 8192").is_ok());
-    assert!(s("mem_mib = 32768\nmem_max_mib = 32768").is_ok());
-    assert!(s("mem_mib = 32769\nmem_max_mib = 32769").is_err());
+    assert!(s("mem_mib = 511").is_err());
+    assert!(s("mem_mib = 512").is_ok());
+    assert!(s("mem_mib = 32768").is_ok());
+    assert!(s("mem_mib = 32769").is_err());
 }
 
 /// A box gets the smallest tier holding both its vCPUs and its memory.
@@ -268,6 +288,89 @@ fn file_replaces_builtin() {
     assert_eq!(ts.len(), 3);
     let cc = ts.iter().find(|t| t.name == "claude-code").unwrap();
     assert_eq!(cc.description, "mine");
+}
+
+/// A file that is refused, whatever the reason, takes its name out of use:
+/// the built-in it was meant to replace may allow more. Others stay.
+#[cfg(unix)]
+#[test]
+fn a_refused_file_takes_its_name_out_of_use() {
+    use std::os::unix::fs::PermissionsExt;
+    let named = |extra: &str| with(extra).replace("\"m\"", "\"claude-code\"");
+    let load = |set_up: &dyn Fn(&Path)| {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("good.toml"), MIN.replace("\"m\"", "\"good\"")).unwrap();
+        set_up(&d.path().join("claude-code.toml"));
+        let (ts, ws) = load_dir(d.path(), Trust::OwnedBy(own_uid(d.path())));
+        let names: Vec<String> = ts.into_iter().map(|t| t.name).collect();
+        assert_eq!(ws.len(), 1, "{ws:?}");
+        assert!(ws[0].file.ends_with("claude-code.toml"), "{ws:?}");
+        assert!(!ws[0].reason.contains('\n'), "{ws:?}");
+        names
+    };
+    let refused: [&dyn Fn(&Path); 7] = [
+        &|f| fs::write(f, "not toml = [").unwrap(),
+        &|f| fs::write(f, "").unwrap(),
+        &|f| fs::write(f, [0xff, 0xfe]).unwrap(),
+        &|f| fs::write(f, named("[secrets]\nnames = [\"a\"]\n")).unwrap(),
+        &|f| fs::create_dir(f).unwrap(),
+        &|f| std::os::unix::fs::symlink("good.toml", f).unwrap(),
+        &|f| {
+            fs::write(f, named("")).unwrap();
+            fs::set_permissions(f, fs::Permissions::from_mode(0o666)).unwrap();
+        },
+    ];
+    for (i, set_up) in refused.iter().enumerate() {
+        assert_eq!(load(*set_up), ["codex", "gemini", "good"], "case {i}");
+    }
+}
+
+/// A file under another name than the one in it is refused, and both names
+/// go out of use, unless the name in it has a good file of its own.
+#[cfg(unix)]
+#[test]
+fn a_misnamed_file_takes_both_names_out_of_use() {
+    let d = tempfile::tempdir().unwrap();
+    let text = MIN.replace("\"m\"", "\"claude-code\"");
+    fs::write(d.path().join("codex.toml"), &text).unwrap();
+    let trust = Trust::OwnedBy(own_uid(d.path()));
+    let names = || -> Vec<String> {
+        let (ts, ws) = load_dir(d.path(), trust);
+        assert_eq!(ws.len(), 1, "{ws:?}");
+        ts.into_iter().map(|t| t.name).collect()
+    };
+    assert_eq!(names(), ["gemini"]);
+    fs::write(d.path().join("claude-code.toml"), &text).unwrap();
+    assert_eq!(names(), ["claude-code", "gemini"]);
+}
+
+/// A folder that is there and cannot be read may hold a file for any name:
+/// no template is in use, the built-ins neither.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_folder_is_not_builtins_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("templates.d");
+    let none = |what: &str| {
+        let (ts, ws) = load_dir(&d, Trust::RootOwned);
+        assert!(ts.is_empty(), "{what}: {ts:?}");
+        assert_eq!(ws.len(), 1, "{what}: {ws:?}");
+        assert_eq!(ws[0].file, d, "{what}");
+    };
+    fs::write(&d, "").unwrap();
+    none("a file");
+    fs::remove_file(&d).unwrap();
+    std::os::unix::fs::symlink("nowhere", &d).unwrap();
+    none("a dead link");
+    fs::remove_file(&d).unwrap();
+    // Root reads it whatever its mode.
+    if own_uid(t.path()) != 0 {
+        fs::create_dir(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o000)).unwrap();
+        none("no permission");
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }
 
 #[test]

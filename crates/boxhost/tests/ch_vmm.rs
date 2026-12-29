@@ -1986,6 +1986,7 @@ fn a_spawn_with_a_repo_disk_on_the_real_path_manager_boots() {
         vmm: Arc::clone(&v) as Arc<dyn Vmm>,
         guest: Arc::new(saiife_boxes::guest::NoGuest),
         templates: saiife_boxes::template::builtin(),
+        refused: Vec::new(),
         host: Arc::new(|| HostFacts {
             mem_total_mib: 64 << 10,
             mem_avail_mib: 64 << 10,

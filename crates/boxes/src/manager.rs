@@ -44,7 +44,8 @@ use crate::guest::{GuestError, GuestEvent, GuestLink};
 use crate::state::{holds_capacity, transition, Event};
 use crate::store::{BoxRecord, Store};
 use crate::template::{
-    AgentKind, BoxTemplate, ImageRef, Login, SUBSCRIPTION_GATED, SUBSCRIPTION_LOGIN_CLEARED,
+    AgentKind, BoxTemplate, ImageRef, Login, TemplateWarning, SUBSCRIPTION_GATED,
+    SUBSCRIPTION_LOGIN_CLEARED,
 };
 use crate::vmm::{VmSpec, VmStatus, Vmm, VmmError};
 
@@ -110,6 +111,9 @@ pub struct ManagerInit {
     pub vmm: Arc<dyn Vmm>,
     pub guest: Arc<dyn GuestLink>,
     pub templates: Vec<BoxTemplate>,
+    /// The template files that were refused ([`crate::template::load_dir`]):
+    /// no box starts from the names they take out of use.
+    pub refused: Vec<TemplateWarning>,
     pub host: HostProbe,
     pub clock: Clock,
     /// Where a spawn's repo disk goes; `None`: a spawn with one is
@@ -314,6 +318,7 @@ pub struct Manager {
     vmm: Arc<dyn Vmm>,
     guest: Arc<dyn GuestLink>,
     templates: Vec<BoxTemplate>,
+    refused: Vec<TemplateWarning>,
     host: HostProbe,
     clock: Clock,
     disk_place: Option<DiskPlacer>,
@@ -409,6 +414,7 @@ impl Manager {
             vmm: init.vmm,
             guest: init.guest,
             templates: init.templates,
+            refused: init.refused,
             host: init.host,
             clock: init.clock,
             disk_place: init.disk_place,
@@ -490,6 +496,11 @@ impl Manager {
         self.templates.iter().find(|t| t.name == name)
     }
 
+    /// Why no box starts from the template `name`: its file was refused.
+    pub fn template_refusal(&self, name: &str) -> Option<String> {
+        crate::template::refusal(&self.refused, name)
+    }
+
     fn idle_stop_secs(&self, template: &str) -> u64 {
         let mins = self
             .template(template)
@@ -567,9 +578,12 @@ impl Manager {
             check_text(&a.task, MAX_TASK_BYTES)?;
         }
         check_text(&a.repo, MAX_REPO_BYTES)?;
-        let t = self
-            .template(&a.template)
-            .ok_or_else(|| BoxError::Invalid(format!("unknown template {}", a.template)))?;
+        let t = self.template(&a.template).ok_or_else(|| {
+            BoxError::Invalid(
+                self.template_refusal(&a.template)
+                    .unwrap_or_else(|| format!("unknown template {}", a.template)),
+            )
+        })?;
         // Before any id is claimed (plan 40 C4, ruling R3).
         if t.login == Login::Subscription && !SUBSCRIPTION_LOGIN_CLEARED {
             return Err(BoxError::Invalid(SUBSCRIPTION_GATED.into()));
@@ -692,6 +706,13 @@ impl Manager {
             let admitted = out.len();
             out.push(change(&r, from, "admitted"));
             let t = self.template(&r.template);
+            // Its file was refused since it was queued.
+            if let (None, Some(why)) = (t, self.template_refusal(&r.template)) {
+                self.boot_failed(&mut r, why, false);
+                out.push(change(&r, BoxState::Starting, "template refused"));
+                let _ = g.put(r);
+                continue;
+            }
             let spec = VmSpec {
                 id: r.id.clone(),
                 size: r.size,

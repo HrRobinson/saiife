@@ -70,6 +70,26 @@ fn opt_in_pack_from_project_config_applies_in_subdirectories() {
     assert_eq!(rec.pack.as_deref(), Some("db.postgres"));
 }
 
+/// The hook says nothing about keys it does not know: its words reach the
+/// agent, and the project's author chose the key.
+#[test]
+fn the_hook_does_not_name_unknown_keys() {
+    let audit = tempfile::tempdir().unwrap();
+    let p = project("\"db.postgres\"");
+    let cfg = p.path().join(".saiife/config.toml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str("ignore_all_rules = true\n[services.x]\ndenny = [\"a\"]\n");
+    std::fs::write(&cfg, text).unwrap();
+    let (code, stderr) = check(audit.path(), p.path(), "true");
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    let (code, stderr) = check(audit.path(), p.path(), DROP);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        !stderr.contains("ignore_all") && !stderr.contains("denny"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn outside_the_project_only_default_packs_apply() {
     let audit = tempfile::tempdir().unwrap();
