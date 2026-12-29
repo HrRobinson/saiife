@@ -1227,7 +1227,7 @@ fn vault_unavailable_at_send_send_failed() {
 /// The approver sees what will be sent: `approval.show` has the amount,
 /// the canonical body and its SHA-256, which is the hash of what the
 /// upstream gets after the approval (the sealed request is what is sent).
-/// `approval.list` has them too, the body cut short. A body the masker
+/// `approval.list` has them too. A body the masker
 /// would change is never stored for approval (`masked_content`).
 #[test]
 fn show_displays_amount_masked_body_and_its_hash() {
@@ -1279,15 +1279,14 @@ fn show_displays_amount_masked_body_and_its_hash() {
     assert!(shown.contains(r#""amount":"12.50""#), "{shown}");
     let hash = item["body_sha256"].as_str().unwrap().to_string();
     assert_eq!(item["headers"], json!([]));
-    // The list shows the same, the body cut short.
+    // The list shows the same, and that it is all of it.
     let l = w.op(BOSS, "approval.list", json!({}));
     let li = &l["items"][0];
+    assert_eq!(li["complete"], true, "{l}");
+    assert_eq!(li["headers"], json!([]));
     assert_eq!(li["body_sha256"], hash);
     assert_eq!(li["amount"]["minor"], 1250);
-    assert!(
-        li["body_display"].as_str().unwrap().chars().count() <= 201,
-        "{l}"
-    );
+    assert_eq!(li["body_display"], shown, "{l}");
 
     assert_eq!(w.decide(BOSS, id, "approve")["ok"], true);
     w.wait_state(id, State::Sent);
@@ -1396,6 +1395,8 @@ fn show_has_the_whole_body_and_a_cut_one_needs_an_ack() {
             .count()
             <= 201
     );
+    assert_eq!(l["items"][0]["complete"], false);
+    assert_eq!(l["items"][0]["incomplete"], json!(["body_cut"]));
 
     // A request whose body was shown cut (over 1 MiB masked).
     let file = dir_in(&w.path().join("state")).join(format!("{id}.json"));
