@@ -4,8 +4,8 @@
 use std::fs;
 use std::path::PathBuf;
 
-use saiifeguard::builtins::builtin_packs;
-use saiifeguard::canon::PathVars;
+use saiifeguard::builtins::{builtin_packs, builtin_packs_for};
+use saiifeguard::canon::{PathStyle, PathVars};
 use saiifeguard::engine::{AllowTrace, Decision, Engine};
 use saiifeguard::profile::select_active;
 
@@ -38,6 +38,37 @@ impl Fixture {
                     .with_var("PROJECT", self.root.join("home/app")),
             )
     }
+}
+
+/// The engine of a Windows host, on any host, with paths that need no files.
+fn windows_engine() -> Engine {
+    let (packs, warnings) = builtin_packs_for(PathStyle::Windows);
+    assert!(warnings.is_empty(), "built-in load warnings: {warnings:?}");
+    Engine::new(select_active(packs, &[]))
+        .with_budget(std::time::Duration::from_secs(20))
+        .with_paths(
+            PathVars::new()
+                .with_style(PathStyle::Windows)
+                .with_cwd(r"C:\r\home\app")
+                .with_var("HOME", r"C:\r\home")
+                .with_var("USERPROFILE", r"C:\r\home")
+                .with_var("PROJECT", r"C:\r\home\app"),
+        )
+}
+
+/// Runs `check` with the engine of this host and with that of a Windows host. A shell
+/// that reads its commands from stdin is where the two differ: on Windows it is denied
+/// as unreadable (`unread_stdin`) whatever it is fed, with a launcher or without one.
+fn on_both(check: impl Fn(&Engine, bool)) {
+    let f = Fixture::new();
+    check(&f.engine(), cfg!(windows));
+    check(&windows_engine(), true);
+}
+
+/// Whether `d` is the deny for a shell whose stdin is not read.
+fn unread_stdin(d: &Decision) -> bool {
+    matches!(d, Decision::Deny { pack, pattern, .. }
+        if pack == "saiifeguard.core" && pattern == "reader-could-not-judge")
 }
 
 /// Each with every kind of option that takes the next word.
@@ -77,20 +108,31 @@ const IN_FRONT: &[&str] = &[
 
 #[test]
 fn the_command_behind_a_launcher_is_judged() {
-    let f = Fixture::new();
-    let e = f.engine();
+    on_both(check_the_command_behind_a_launcher);
+}
+
+fn check_the_command_behind_a_launcher(e: &Engine, windows: bool) {
     let mut wrong = Vec::new();
-    for front in IN_FRONT {
+    let fed = if windows {
+        "saiifeguard.core"
+    } else {
+        "core.filesystem"
+    };
+    for front in std::iter::once(&"").chain(IN_FRONT) {
         for (cmd, pack) in [
             ("rm -rf ~", "core.filesystem"),
             ("sh -c 'rm -rf ~'", "core.filesystem"),
             ("git reset --hard", "core.git"),
             ("cat .env", "core.secrets"),
-            ("bash <<E\nrm -rf ~\nE", "core.filesystem"),
+            ("bash <<E\nrm -rf ~\nE", fed),
         ] {
             let line = format!("{front} {cmd}");
             match e.evaluate(&line) {
                 Decision::Deny { pack: p, .. } if p == pack => {}
+                // `-G 0` may be an option and the command `0`: with the words of a
+                // Windows host, a rule on the folder it is given answers first.
+                Decision::Deny { pack: p, .. }
+                    if windows && front.ends_with(" -G 0") && p == "core.secrets" => {}
                 other => wrong.push(format!("{line:?}: {other:?}")),
             }
         }
@@ -238,8 +280,10 @@ fn a_command_that_expands_is_judged_behind_a_launcher_too() {
 /// A redirection may stand anywhere between the words. It is none of them.
 #[test]
 fn a_redirection_between_the_words_does_not_count() {
-    let f = Fixture::new();
-    let e = f.engine();
+    on_both(check_a_redirection_between_the_words);
+}
+
+fn check_a_redirection_between_the_words(e: &Engine, windows: bool) {
     let mut wrong = Vec::new();
     for front in [
         "strace -o 2>/dev/null log",
@@ -259,9 +303,14 @@ fn a_redirection_between_the_words_does_not_count() {
                 wrong.push(format!("{front} {cmd:?}: passed"));
             }
         }
-        for cmd in ["ls -la", "bash <<E\nls\nE"] {
-            if e.evaluate(&format!("{front} {cmd}")).is_deny() {
-                wrong.push(format!("{front} {cmd:?}: denied"));
+        if e.evaluate(&format!("{front} ls -la")).is_deny() {
+            wrong.push(format!("{front} ls -la: denied"));
+        }
+        let cmd = "bash <<E\nls\nE";
+        for line in [cmd.to_string(), format!("{front} {cmd}")] {
+            let got = e.evaluate(&line);
+            if got.is_deny() != windows || unread_stdin(&got) != windows {
+                wrong.push(format!("{line:?}: {got:?}"));
             }
         }
     }
@@ -281,10 +330,14 @@ fn a_redirection_between_the_words_does_not_count() {
 /// What is piped in is judged when any reading of the line runs it.
 #[test]
 fn every_reading_of_a_piped_line_counts() {
-    let f = Fixture::new();
-    let e = f.engine();
+    on_both(check_every_reading_of_a_piped_line);
+}
+
+fn check_every_reading_of_a_piped_line(e: &Engine, windows: bool) {
     let mut wrong = Vec::new();
     for shell in [
+        "bash",
+        "fish",
         "strace bash",
         "strace --not-known bash",
         "strace --not-known bash -s -f sh x",
@@ -294,13 +347,14 @@ fn every_reading_of_a_piped_line_counts() {
         "script -- f bash",
         "strace -o 2>/dev/null log bash",
     ] {
-        for (text, denied) in [("rm -rf ~", true), ("ls", false)] {
+        for (text, denied) in [("rm -rf ~", true), ("ls", windows)] {
             for line in [
                 format!("echo '{text}' | {shell}"),
                 format!("{shell} <<< '{text}'"),
             ] {
-                if e.evaluate(&line).is_deny() != denied {
-                    wrong.push(format!("{line}: denied is not {denied}"));
+                let got = e.evaluate(&line);
+                if got.is_deny() != denied || unread_stdin(&got) != windows {
+                    wrong.push(format!("{line}: {got:?}"));
                 }
             }
         }
@@ -424,12 +478,18 @@ const EVERYDAY_SUBSTITUTIONS: &[&str] = &[
     "tee >(cat) x <<E\nrm -rf ~\nE",
 ];
 
+/// Those of them a Windows host denies as unreadable: the shell in front reads its
+/// commands from stdin there, or may (`cmd` is one).
+const UNREAD_ON_WINDOWS: &[&str] = &["bash < <(echo ls) -s", "cmd > >(tee log) 2>&1"];
+
 /// `<(…)` and `>(…)` are one word of the command, which goes on behind them: with one
 /// put anywhere between its words, a command is judged as without it.
 #[test]
 fn a_process_substitution_is_one_word() {
-    let f = Fixture::new();
-    let e = f.engine();
+    on_both(check_a_process_substitution);
+}
+
+fn check_a_process_substitution(e: &Engine, windows: bool) {
     let deny = |line: &str| e.evaluate(line).is_deny();
     let mut wrong = Vec::new();
     for line in [
@@ -499,19 +559,24 @@ fn a_process_substitution_is_one_word() {
     }
     assert!(wrong.is_empty(), "passed:\n{}", wrong.join("\n"));
     for line in EVERYDAY_SUBSTITUTIONS {
-        if deny(line) {
-            wrong.push(line.to_string());
+        let got = e.evaluate(line);
+        let unread = windows && UNREAD_ON_WINDOWS.contains(line);
+        if got.is_deny() != unread || unread_stdin(&got) != unread {
+            wrong.push(format!("{line}: {got:?}"));
         }
     }
-    assert!(wrong.is_empty(), "denied:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// What the guard cannot judge about the whole command stays on the record; everyday
-/// lines have nothing on it.
+/// lines have nothing on it. On Windows the first two are denied for it: with the
+/// substitution apart, `fish` stands there with no command.
 #[test]
 fn a_note_on_the_whole_command_is_kept() {
-    let f = Fixture::new();
-    let e = f.engine();
+    on_both(check_a_note_on_the_whole_command);
+}
+
+fn check_a_note_on_the_whole_command(e: &Engine, windows: bool) {
     for line in ["fish 2> >(cat) -c ls", "fish 2> >(cat) x.fish 2> >(cat)"] {
         let got = e.evaluate(line);
         let unjudged = matches!(
@@ -520,10 +585,19 @@ fn a_note_on_the_whole_command_is_kept() {
                 trace: AllowTrace::Unjudgeable { .. }
             }
         );
-        assert!(unjudged, "{line}: {got:?}");
+        let kept = if windows {
+            unread_stdin(&got)
+        } else {
+            unjudged
+        };
+        assert!(kept, "{line}: {got:?}");
     }
     for line in EVERYDAY_SUBSTITUTIONS {
         let got = e.evaluate(line);
+        if windows && UNREAD_ON_WINDOWS.contains(line) {
+            assert!(unread_stdin(&got), "{line}: {got:?}");
+            continue;
+        }
         let clean = matches!(
             got,
             Decision::Allow {
