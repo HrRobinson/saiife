@@ -43,6 +43,9 @@ pub const OP_POLICY_RELOAD: &str = "policy.reload";
 /// Approval requests: approvers see all, a requester its own.
 /// `{states?: ["pending", ...], own?: bool}` -> `{items}`. An item's
 /// `touch_class` is the effective class (D8), as `approval.show` gives it.
+/// `complete` says whether the item has all of the request; when not,
+/// `incomplete` lists why, and `headers` is absent (`headers_partial` has
+/// them when only a credential's value is hidden).
 pub const OP_APPROVAL_LIST: &str = "approval.list";
 /// `{request}` -> `{item}` (the masked request). The id is `request`: a
 /// frame's `id` is its own. `touch_class`, when present, is the class a

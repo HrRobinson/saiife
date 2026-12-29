@@ -439,20 +439,104 @@ pub fn item(r: &ApprovalRequest) -> Value {
     v
 }
 
-/// The longest masked body `approval.list` shows, in characters.
+/// The longest masked body `approval.list` keeps of a body it cuts, in
+/// characters.
 const LIST_BODY_CHARS: usize = 200;
+/// `approval.list` gives a request whole when its body and headers take at
+/// most this many bytes of JSON.
+const LIST_WHOLE_BYTES: usize = 16 * 1024;
+/// What all bodies and headers given whole in one list take at most: the
+/// answer has to fit one sealed message to the Workspace.
+const LIST_WHOLE_TOTAL: usize = 256 * 1024;
 
-/// [`item`] for `approval.list`: the body cut short, no headers (`show`
-/// has both in full).
-pub fn brief(r: &ApprovalRequest) -> Value {
+/// Whether a header of this name carries a credential, so that its value is
+/// never listed. A name in doubt does: the request is then only shown in part.
+fn credential_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase().replace('_', "-");
+    if n == "idempotency-key" || n == "x-idempotency-key" {
+        return false;
+    }
+    [
+        "authoriz",
+        "authentic",
+        "token",
+        "secret",
+        "passw",
+        "cookie",
+        "credential",
+        "apikey",
+        "bearer",
+        "jwt",
+        "signature",
+    ]
+    .iter()
+    .any(|w| n.contains(w))
+        || n.split('-')
+            .any(|w| matches!(w, "auth" | "key" | "pwd" | "session" | "sig"))
+}
+
+fn json_len(v: &impl serde::Serialize) -> usize {
+    serde_json::to_string(v).map_or(usize::MAX, |s| s.len())
+}
+
+/// [`item`] for `approval.list`, with `complete`: whether the approver has
+/// all of the request here (`show` has the body and headers in full).
+/// `room` is what is left of [`LIST_WHOLE_TOTAL`].
+///
+/// Complete: the body and `headers` are whole. Otherwise `incomplete` names
+/// why, and `headers` is absent, so a reader that does not know `complete`
+/// never finds a whole request: `body_cut` (the first [`LIST_BODY_CHARS`]
+/// characters and `…`), `headers_left_out`, `header_hidden` (a credential:
+/// `headers_partial` has every header as `{name, value}` or `{name, hidden:
+/// true}`), `body_truncated` (stored cut), `body_not_shown` (only its hash),
+/// `masked` (masking changed what is shown) and `target_not_shown`.
+pub fn brief(r: &ApprovalRequest, room: &mut usize) -> Value {
     let mut v = item(r);
-    if let Some(o) = v.as_object_mut() {
-        o.remove("headers");
-        if let Some(Value::String(b)) = o.get_mut("body_display") {
-            if b.chars().count() > LIST_BODY_CHARS {
-                *b = format!("{}…", b.chars().take(LIST_BODY_CHARS).collect::<String>());
-            }
+    let Some(o) = v.as_object_mut() else {
+        return v;
+    };
+    o.remove("headers");
+    let mut why: Vec<&str> = Vec::new();
+    let size = json_len(&r.body_display).saturating_add(json_len(&r.headers));
+    let fits = size <= LIST_WHOLE_BYTES.min(*room);
+    if fits {
+        *room -= size;
+    }
+    if let Some(b) = r.body_display.as_deref().filter(|_| !fits) {
+        if b.chars().count() > LIST_BODY_CHARS {
+            let cut: String = b.chars().take(LIST_BODY_CHARS).collect();
+            o.insert("body_display".into(), format!("{cut}…").into());
+            why.push("body_cut");
         }
+    }
+    if !fits && !r.headers.is_empty() {
+        why.push("headers_left_out");
+    } else if r.headers.iter().any(|(k, _)| credential_header(k)) {
+        why.push("header_hidden");
+        let shown = r.headers.iter().map(|(k, x)| match credential_header(k) {
+            true => json!({"name": k, "hidden": true}),
+            false => json!({"name": k, "value": x}),
+        });
+        o.insert("headers_partial".into(), shown.collect());
+    }
+    if r.body_truncated {
+        why.push("body_truncated");
+    }
+    if r.body_display.is_none() && r.body_sha256.is_some() {
+        why.push("body_not_shown");
+    }
+    // A command is stored only when its input is the exact command.
+    if r.kind != ApprovalType::Command && !r.display_faithful {
+        why.push("masked");
+    }
+    if r.kind == ApprovalType::Connector && r.target.is_none() {
+        why.push("target_not_shown");
+    }
+    o.insert("complete".into(), why.is_empty().into());
+    if why.is_empty() {
+        o.insert("headers".into(), json!(r.headers));
+    } else {
+        o.insert("incomplete".into(), json!(why));
     }
     v
 }
@@ -494,12 +578,13 @@ async fn list(ctx: &Arc<Ctx>, peer: &PeerCred, req: Request) -> Value {
         return unavailable(id, ctx);
     };
     let mut m = Map::new();
+    let mut room = LIST_WHOLE_TOTAL;
     m.insert(
         "items".into(),
         Value::Array(
             items
                 .iter()
-                .map(|r| with_effective_class(ctx, r, brief(r)))
+                .map(|r| with_effective_class(ctx, r, brief(r, &mut room)))
                 .collect(),
         ),
     );
@@ -1166,8 +1251,8 @@ pub(crate) enum ApprovalLookup {
 }
 
 /// `approval.list` from the Workspace: the pending requests the device
-/// owner may decide, each masked and cut short as `approval.list` gives
-/// them, plus `touch_class`: the class a remote approval needs
+/// owner may decide, each masked and marked whole or not as `approval.list`
+/// gives them ([`brief`]), plus `touch_class`: the class a remote approval needs
 /// ([`remote_class`], so a plain ask says `ask`). A non-approver gets none; an unavailable
 /// store is `unavailable`.
 pub(crate) async fn list_remote(
@@ -1191,10 +1276,11 @@ pub(crate) async fn list_remote(
     if !owner_is_approver(ctx, &owner, owner_user) {
         return Ok(Vec::new());
     }
+    let mut room = LIST_WHOLE_TOTAL;
     Ok(items
         .iter()
         .filter(|r| owner_may_decide(ctx, &owner, owner_user, r).is_ok())
-        .map(|r| with_class(remote_class(ctx, r), brief(r)))
+        .map(|r| with_class(remote_class(ctx, r), brief(r, &mut room)))
         .collect())
 }
 
@@ -3012,6 +3098,150 @@ mod tests {
         }
     }
 
+    /// A connector request shown whole, with `more` over it.
+    fn listed(more: Value) -> ApprovalRequest {
+        let mut v = json!({
+            "id": 1, "created": "c", "expires": "e", "uid": 1000, "user": "u",
+            "session": null, "agent": "a", "project": "/p", "type": "connector",
+            "service": "git", "operation": "push", "capability": null,
+            "params": {"branch": "main"}, "input": null, "grant_key": null,
+            "state": "pending", "request_sealed": "c2VhbGVk", "decided_by": null,
+            "note": null, "result_ref": null, "body_display": "{\"a\":1}",
+            "body_sha256": "ab".repeat(32), "headers": [["X-Run", "1"]],
+            "target": "POST https://git.example/push", "display_faithful": true,
+        });
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn brief_of(more: Value) -> Value {
+        brief(&listed(more), &mut { LIST_WHOLE_TOTAL })
+    }
+
+    /// Nothing is cut or hidden: the list has the whole request and says so.
+    #[test]
+    fn list_gives_a_whole_request_and_says_so() {
+        let body = "é".repeat(5000);
+        let v = brief_of(json!({"body_display": body}));
+        assert_eq!(v["complete"], true, "{v}");
+        assert_eq!(v["body_display"], body);
+        assert_eq!(v["headers"], json!([["X-Run", "1"]]));
+        assert!(v.get("incomplete").is_none(), "{v}");
+        assert!(v.get("headers_partial").is_none(), "{v}");
+        assert!(v.get("request_sealed").is_none(), "{v}");
+        // A request with no headers says that it has none.
+        let v = brief_of(json!({"headers": []}));
+        assert_eq!((&v["complete"], &v["headers"]), (&json!(true), &json!([])));
+        // An MCP request has no target of its own.
+        let v = brief_of(json!({"type": "mcp", "headers": [], "target": null}));
+        assert_eq!(v["complete"], true, "{v}");
+    }
+
+    /// Whatever is cut, hidden or unknown is named, and `headers` is then
+    /// absent: a reader that knows only `headers` sees no whole request.
+    #[test]
+    fn list_marks_every_request_that_is_not_whole() {
+        let long = "x".repeat(LIST_WHOLE_BYTES);
+        for (more, why) in [
+            (
+                json!({"body_display": long, "headers": []}),
+                json!(["body_cut"]),
+            ),
+            (
+                json!({"body_display": long}),
+                json!(["body_cut", "headers_left_out"]),
+            ),
+            (
+                json!({"headers": [["X-Run", long]]}),
+                json!(["headers_left_out"]),
+            ),
+            (json!({"body_truncated": true}), json!(["body_truncated"])),
+            (json!({"body_display": null}), json!(["body_not_shown"])),
+            (json!({"display_faithful": false}), json!(["masked"])),
+            (json!({"target": null}), json!(["target_not_shown"])),
+            (
+                json!({"type": "mcp", "headers": [], "display_faithful": false}),
+                json!(["masked"]),
+            ),
+        ] {
+            let v = brief_of(more);
+            assert_eq!(v["complete"], false, "{why}");
+            assert_eq!(v["incomplete"], why);
+            assert!(v.get("headers").is_none(), "{why}");
+        }
+        // A cut body keeps the form older readers know as cut.
+        let v = brief_of(json!({"body_display": long}));
+        assert_eq!(v["body_display"], format!("{}…", "x".repeat(200)));
+    }
+
+    /// The value of a header that carries a credential is never listed; its
+    /// name is, marked, beside the other headers.
+    #[test]
+    fn list_hides_credential_header_values() {
+        let v = brief_of(json!({"headers": [
+            ["X-Run", "1"], ["Authorization", "v-hide-1"], ["X-Api-Key", "v-hide-2"],
+        ]}));
+        assert_eq!(v["complete"], false, "{v}");
+        assert_eq!(v["incomplete"], json!(["header_hidden"]));
+        assert!(v.get("headers").is_none(), "{v}");
+        assert_eq!(
+            v["headers_partial"],
+            json!([
+                {"name": "X-Run", "value": "1"},
+                {"name": "Authorization", "hidden": true},
+                {"name": "X-Api-Key", "hidden": true},
+            ])
+        );
+        assert!(!v.to_string().contains("v-hide"), "{v}");
+        for n in [
+            "authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "X-Auth",
+            "X-Auth-Key",
+            "X-GitHub-Token",
+            "PRIVATE-TOKEN",
+            "X-Client-Secret",
+            "X-Amz-Signature",
+            "apikey",
+            "X_Api_Key",
+            "X-Session-Id",
+            "X-Password",
+            "Ocp-Apim-Subscription-Key",
+        ] {
+            assert!(credential_header(n), "{n}");
+        }
+        for n in [
+            "Accept",
+            "Content-Type",
+            "Idempotency-Key",
+            "X-Reason",
+            "If-Match",
+        ] {
+            assert!(!credential_header(n), "{n}");
+        }
+    }
+
+    /// The whole list stays bounded: a request past the bound is cut and
+    /// marked, and a small one is still whole.
+    #[test]
+    fn list_bounds_its_whole_requests_together() {
+        let big = listed(json!({"body_display": "x".repeat(LIST_WHOLE_BYTES - 100)}));
+        let mut room = LIST_WHOLE_TOTAL;
+        let all: Vec<Value> = (0..40).map(|_| brief(&big, &mut room)).collect();
+        let whole = all.iter().filter(|v| v["complete"] == true).count();
+        assert_eq!(whole, LIST_WHOLE_TOTAL / LIST_WHOLE_BYTES);
+        assert_eq!(
+            all[39]["incomplete"],
+            json!(["body_cut", "headers_left_out"])
+        );
+        let small = brief(&listed(json!({"headers": []})), &mut 0);
+        assert_eq!(small["complete"], true, "{small}");
+    }
+
     /// WYSIWYS at send: the sealed call is sent only when its body hash is
     /// the one the approval's action record bound (and its uid and
     /// service are the request's). A body changed after the touch is
@@ -4454,6 +4684,13 @@ pub(crate) mod touch_tests {
         let items = list_remote(&w.ctx, 4343, "bob").await.unwrap();
         let ids: Vec<_> = items.iter().map(|i| i["id"].as_u64().unwrap()).collect();
         assert_eq!(ids, vec![pending], "{own}");
+        // Stored without its target: marked, and without `headers`.
+        assert_eq!(items[0]["complete"], false);
+        assert_eq!(
+            items[0]["incomplete"],
+            json!(["masked", "target_not_shown"])
+        );
+        assert!(items[0].get("headers").is_none());
     }
 
     /// uid-only requests behave as before.
