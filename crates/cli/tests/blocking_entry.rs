@@ -142,7 +142,9 @@ fn approval_allows_once() {
 #[test]
 fn fast_approval_allows() {
     let (w, p) = world(1);
-    let s = Session::new(&p);
+    let mut s = Session::new(&p);
+    // On failure, which step of the check before the wait was slow.
+    s.env.push(("SAIIFE_TEST_STEP_TIMES", "1".into()));
     for n in 0..20 {
         let o = answered(&w, "approve", || s.bash(&w, &p, CMD, &format!("t{n}")));
         // On failure, what each run did: a base record without `call`

@@ -310,8 +310,8 @@ pub(crate) fn main_checkout(dir: &Path) -> Option<PathBuf> {
 /// Whether an administrator or an organisation manages Claude Code on this
 /// machine, or that cannot be ruled out: managed-settings files, the cached
 /// settings of the claude.ai console, and on macOS a configuration profile
-/// for the machine or for `user`.
-pub fn managed_machine(user: Option<&str>) -> bool {
+/// for the machine or for the user, whose name `user` looks up.
+pub fn managed_machine(user: impl FnOnce() -> Option<String>) -> bool {
     let home = saiife_win::profile::home_dir().map(|h| h.join(".claude"));
     let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
@@ -327,17 +327,39 @@ pub fn managed_machine(user: Option<&str>) -> bool {
 }
 
 /// Whether `dir` (`/Library/Managed Preferences`) holds a Claude Code profile
-/// for the machine or for `user`. Present, or not certain to be absent, is
-/// yes; so is an unknown user.
-pub fn macos_profile_present(dir: &Path, user: Option<&str>) -> bool {
+/// for the machine or for the user. Present, or not certain to be absent, is
+/// yes.
+///
+/// `user` asks the directory service, which can take seconds, so it runs only
+/// when some user's folder has such a profile. Without one no name could make
+/// the answer yes. A name that is not known then is yes.
+pub fn macos_profile_present(dir: &Path, user: impl FnOnce() -> Option<String>) -> bool {
+    use std::io::ErrorKind::NotFound;
     const PLIST: &str = "com.anthropic.claudecode.plist";
-    let there = |p: PathBuf| {
-        !std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    };
-    let Some(user) = user.filter(|u| !u.is_empty() && !u.contains('/')) else {
+    let there = |p: PathBuf| !std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == NotFound);
+    if there(dir.join(PLIST)) {
         return true;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() != NotFound,
     };
-    there(dir.join(PLIST)) || there(dir.join(user).join(PLIST))
+    let mut for_someone = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        // The other profiles are files, in which nothing can be.
+        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+        for_someone |= !is_file && there(entry.path().join(PLIST));
+    }
+    if !for_someone {
+        return false;
+    }
+    match user().filter(|u| !u.is_empty() && !u.contains('/')) {
+        Some(user) => there(dir.join(user).join(PLIST)),
+        None => true,
+    }
 }
 
 /// Linux that is not WSL (a Windows policy can apply there and cannot be
@@ -624,16 +646,13 @@ mod profile_tests {
     #[test]
     fn a_profile_for_the_machine_or_the_user_counts() {
         let d = tempfile::tempdir().unwrap();
-        let there = |u| macos_profile_present(d.path(), u);
+        let at = |dir: &std::path::Path, u: Option<&str>| {
+            macos_profile_present(dir, || u.map(str::to_string))
+        };
+        let there = |u| at(d.path(), u);
         let plist = "com.anthropic.claudecode.plist";
-        assert!(!macos_profile_present(
-            &d.path().join("none"),
-            Some("alice")
-        ));
+        assert!(!at(&d.path().join("none"), Some("alice")));
         assert!(!there(Some("alice")));
-        for unknown in [None, Some(""), Some("../x")] {
-            assert!(there(unknown), "{unknown:?}");
-        }
         let alice = d.path().join("alice");
         fs::create_dir(&alice).unwrap();
         fs::write(alice.join("com.example.plist"), "").unwrap();
@@ -641,17 +660,47 @@ mod profile_tests {
         fs::write(alice.join(plist), "").unwrap();
         assert!(there(Some("alice")));
         assert!(!there(Some("bob")));
+        // One of them has a profile, and it is not known which of them asks.
+        for unknown in [None, Some(""), Some("../x")] {
+            assert!(there(unknown), "{unknown:?}");
+        }
         fs::write(d.path().join(plist), "").unwrap();
         assert!(there(Some("bob")));
         fs::remove_file(d.path().join(plist)).unwrap();
         // A folder that cannot be looked into.
         if !rustix::process::geteuid().is_root() {
             fs::remove_file(alice.join(plist)).unwrap();
-            fs::set_permissions(&alice, fs::Permissions::from_mode(0o000)).unwrap();
-            let r = there(Some("alice"));
-            fs::set_permissions(&alice, fs::Permissions::from_mode(0o700)).unwrap();
-            assert!(r);
+            for closed in [alice.as_path(), d.path()] {
+                fs::set_permissions(closed, fs::Permissions::from_mode(0o000)).unwrap();
+                let r = there(Some("alice"));
+                fs::set_permissions(closed, fs::Permissions::from_mode(0o700)).unwrap();
+                assert!(r, "{closed:?}");
+            }
         }
+    }
+
+    /// The lookup can take longer than the hook has.
+    #[test]
+    fn the_name_is_looked_up_only_when_a_user_has_a_profile() {
+        let d = tempfile::tempdir().unwrap();
+        let plist = "com.anthropic.claudecode.plist";
+        let asked = std::cell::Cell::new(false);
+        let there = || {
+            macos_profile_present(d.path(), || {
+                asked.set(true);
+                Some("alice".to_string())
+            })
+        };
+        fs::write(d.path().join("com.example.plist"), "").unwrap();
+        fs::create_dir(d.path().join("bob")).unwrap();
+        assert!(!there());
+        fs::write(d.path().join(plist), "").unwrap();
+        assert!(there());
+        assert!(!asked.get());
+        fs::remove_file(d.path().join(plist)).unwrap();
+        fs::write(d.path().join("bob").join(plist), "").unwrap();
+        assert!(!there());
+        assert!(asked.get());
     }
 }
 

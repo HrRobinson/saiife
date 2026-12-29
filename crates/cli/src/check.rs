@@ -1271,18 +1271,40 @@ fn blocks_on_failure(timeout: u64, session: Option<&str>) -> bool {
     use saiife_agents::{claude_blocking, claude_wait};
     let env = |k| std::env::var_os(k);
     blocking_may_wait(&BlockingChecks {
-        platform: claude_wait::blocking_platform(),
-        managed: claude_wait::managed_machine(own_name().as_deref()),
-        version: claude_blocking::running_version(
-            env("AI_AGENT").as_deref(),
-            env("CLAUDE_CODE_SESSION_ID").as_deref(),
-            session,
-        ),
+        platform: timed("platform", claude_wait::blocking_platform),
+        managed: timed("managed", || {
+            claude_wait::managed_machine(|| timed("user name", own_name))
+        }),
+        version: timed("version", || {
+            claude_blocking::running_version(
+                env("AI_AGENT").as_deref(),
+                env("CLAUDE_CODE_SESSION_ID").as_deref(),
+                session,
+            )
+        }),
         timeout,
-        entry: claude_project_dir()
-            .and_then(|d| claude_blocking::loaded_from(&d))
-            .and_then(|d| claude_blocking::state(&d).ok()),
+        entry: timed("entry", || {
+            claude_project_dir()
+                .and_then(|d| claude_blocking::loaded_from(&d))
+                .and_then(|d| claude_blocking::state(&d).ok())
+        }),
     })
+}
+
+/// Runs a step of [`blocks_on_failure`]. A debug build with
+/// `SAIIFE_TEST_STEP_TIMES` says on stderr when it starts and how long it took, so
+/// a step that never ends shows too.
+fn timed<T>(step: &str, f: impl FnOnce() -> T) -> T {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SAIIFE_TEST_STEP_TIMES").is_some() {
+        eprintln!("step {step}: starts");
+        let start = Instant::now();
+        let out = f();
+        eprintln!("step {step}: {:?}", start.elapsed());
+        return out;
+    }
+    let _ = step;
+    f()
 }
 
 /// The user's login name, for the folder of their macOS profiles.

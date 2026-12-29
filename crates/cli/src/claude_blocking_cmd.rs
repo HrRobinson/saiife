@@ -190,7 +190,7 @@ impl Host {
             personal: !locked,
             reachable: target.is_ok(),
             platform,
-            managed: claude_wait::managed_machine(crate::check::own_name().as_deref()),
+            managed: claude_wait::managed_machine(crate::check::own_name),
             on_path: saiife_on_path(),
             switched_off: switched_off(),
             phone: OnceCell::new(),
