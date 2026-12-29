@@ -192,6 +192,7 @@ server and gateway, the personal broker and fleet packages.
 - `[guard] packs`, `budget_ms`, `fail` and `[guard.mcp] allow_servers` in the personal broker's config have no effect on the developer-mode hook. The broker and `saiife status` now say so, and where each is set instead.
 - A box template with `[secrets] names`, a `[rules] profile` other than `default`, other `[touch] classes` than the default ones, or `[size] mem_max_mib` is refused: these keys do nothing yet.
 - A box template file that is refused, for any reason, takes its name out of use. Before, the built-in template of that name was used in its place. `saiife box spawn` names the file and the reason, and a box that was queued for it ends with that reason. When the `templates.d` folder is there and cannot be read, no template is in use. `saiife box templates`, `saiife status` and `saiife doctor` show what was refused.
+- Texts that say to pair again name the page: `saiife workspace pair --hosted` or `--local`. The header of the config that `system install` writes says which sections it does not show.
 
 ### Fleet packaging
 

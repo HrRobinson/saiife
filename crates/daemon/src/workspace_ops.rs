@@ -677,10 +677,11 @@ impl PairOffer<'_> {
 /// it asked about a browser.
 const PHONE_NOT_CONFIRMED: &str = "a PHONE wants to pair, not a browser, and it would be able to \
      approve commands on this machine; nothing is paired. If you expect a phone, update saiife \
-     and run saiife workspace pair again: it asks you about the phone";
+     and run saiife workspace pair --hosted or --local again, as before: it asks you about the \
+     phone";
 const PHONE_NOT_CONFIRMED_NO_COMMANDS: &str = "a PHONE wants to pair, not a browser; nothing is \
-     paired. If you expect a phone, update saiife and run saiife workspace pair again: it asks \
-     you about the phone";
+     paired. If you expect a phone, update saiife and run saiife workspace pair --hosted or \
+     --local again, as before: it asks you about the phone";
 
 /// The text of a `pairing_needs_key` refusal.
 const NEEDS_KEY: &str = "pairing a device needs a touch of a security key enrolled on this \
@@ -769,7 +770,7 @@ async fn pair_touch(
         return Err(forbid(
             "pair_touch_required",
             "pairing a device needs a touch of one of your security keys (saiife workspace pair \
-             asks for it)"
+             --hosted or --local asks for it)"
                 .into(),
         )
         .await);

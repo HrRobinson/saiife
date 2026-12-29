@@ -872,7 +872,9 @@ mod imp {
         )?;
         if a.get("released").and_then(Value::as_bool) == Some(true) {
             outln!("Released: the hub no longer counts this machine as any account's.");
-            outln!("Pair it again (`saiife workspace pair`) to claim it for your account.");
+            outln!(
+                "Pair it again (`saiife workspace pair --hosted`) to claim it for your account."
+            );
             Ok(())
         } else {
             Err(Stop::Unavailable(

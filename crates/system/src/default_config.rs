@@ -1,6 +1,6 @@
 //! The `/etc/saiife/config.toml` that `system install` writes when there is
-//! none and no `--config` (spec §8.1): `locked = true`, and every other key
-//! as a comment holding its default.
+//! none and no `--config` (spec §8.1): `locked = true`, and the keys
+//! of the common sections as comments holding their defaults.
 
 use crate::layout::{Layout, Platform, AUDIT_DIR, RUN_DIR};
 use saiife_policy::system::{WINDOWS_AUDIT_DIR, WINDOWS_SOCKET_DIR};
@@ -55,9 +55,11 @@ const SECTIONS: &[Section] = &[
 ];
 
 const HEADER: &str = "\
-# saiife system config (spec §8.1). Every other key is shown below with its
-# default: remove the leading \"# \" to change one. Services, scopes, notify
-# targets and audit forwarding have no defaults; see the docs. Drop-ins in
+# saiife system config (spec §8.1). The sections below show their keys with the
+# defaults: to change one, remove the leading \"# \" of its line and of its
+# section's line. Not shown here, see the docs: [workspace], [notify],
+# also [doctor], [blind], [environments], [account_rules], [audit.forward],
+# and [services], [mcp], [secrets], [[scope]] and [[example]]. Drop-ins in
 # policy.d/*.toml are read after this file, in name order.
 ";
 
@@ -211,6 +213,65 @@ mod tests {
                 .count(),
             n_keys
         );
+    }
+
+    /// The header is true: every section is shown, or named as not shown, and
+    /// a shown section shows all its keys.
+    #[test]
+    fn the_header_names_what_is_not_shown() {
+        // A new section does not compile here until it is on the list.
+        let SystemConfig {
+            version: _,
+            locked: _,
+            daemon: _,
+            admin: _,
+            guard: _,
+            audit: _,
+            approval: _,
+            notify: _,
+            doctor: _,
+            gateway: _,
+            workspace: _,
+            blind: _,
+            services: _,
+            mcp: _,
+            secrets: _,
+            scope: _,
+            user_packs: _,
+            example: _,
+            environments: _,
+            account_rules: _,
+            account: _,
+        } = defaults();
+        for s in [
+            "[notify]",
+            "[doctor]",
+            "[workspace]",
+            "[blind]",
+            "[services]",
+            "[mcp]",
+            "[secrets]",
+            "[[scope]]",
+            "[[example]]",
+            "[environments]",
+            "[account_rules]",
+            "[audit.forward]",
+        ] {
+            assert!(HEADER.contains(s), "{s}");
+        }
+        let all = toml::Value::try_from(defaults()).unwrap();
+        for (section, shown) in SECTIONS {
+            let t = section.split('.').fold(&all, |t, k| &t[k]);
+            for key in t.as_table().unwrap().keys() {
+                // Refused by the loader; a table of its own; in the header.
+                let elsewhere = ["audit.retention_months", "guard.mcp", "audit.forward"]
+                    .contains(&format!("{section}.{key}").as_str());
+                assert!(
+                    elsewhere || shown.iter().any(|(k, _)| k == key),
+                    "[{section}] {key}"
+                );
+            }
+        }
     }
 
     #[test]
