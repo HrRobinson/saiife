@@ -53,6 +53,57 @@ export GNOME_KEYRING_CONTROL SSH_AUTH_SOCK 2>/dev/null || true
 # The PID gnome-keyring-daemon reports is the one this script started.
 keyring_pid="${GNOME_KEYRING_PID:-}"
 
+# gnome-keyring-daemon returns before its background process owns the bus name.
+# A client that comes earlier makes the bus start another keyring, which has no
+# default collection, and that one keeps the name. So ask the bus itself, which
+# starts nothing, until the name has an owner; then until its default collection
+# is there and unlocked.
+timeout 40 python3 -I - <<'PY'
+import sys
+import time
+
+import secretstorage
+from jeepney import DBusAddress, Properties, new_method_call
+
+NAME = "org.freedesktop.secrets"
+LIMIT = 30
+bus = DBusAddress("/org/freedesktop/DBus", "org.freedesktop.DBus", "org.freedesktop.DBus")
+service = DBusAddress(
+    "/org/freedesktop/secrets", NAME, "org.freedesktop.Secret.Service"
+)
+conn = secretstorage.dbus_init()
+
+
+def call(message):
+    return conn.send_and_get_reply(message, timeout=5).body[0]
+
+
+def missing():
+    """What the keyring still lacks; None once it can be used."""
+    if not call(new_method_call(bus, "NameHasOwner", "s", (NAME,))):
+        return "nothing owns %s on the bus" % NAME
+    path = call(new_method_call(service, "ReadAlias", "s", ("default",)))
+    if path == "/":
+        return "the keyring has no default collection"
+    collection = DBusAddress(path, NAME, "org.freedesktop.Secret.Collection")
+    if call(Properties(collection).get("Locked"))[1]:
+        return "the default collection is locked"
+    return None
+
+
+end = time.monotonic() + LIMIT
+while True:
+    try:
+        why = missing()
+    except Exception as e:
+        why = "%s: %s" % (type(e).__name__, e)
+    if why is None:
+        break
+    if time.monotonic() > end:
+        sys.exit("ss-smoke: the unlocked keyring was not ready in %d s: %s" % (LIMIT, why))
+    time.sleep(0.05)
+PY
+
 start_broker() {
   "$SAIIFE_BIN" daemon --user >"$root/broker.log" 2>&1 &
   broker_pid=$!

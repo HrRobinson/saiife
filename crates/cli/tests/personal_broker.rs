@@ -328,6 +328,111 @@ fn vault_survives_restart_same_key() {
     assert!(b.events("vault_unavailable").is_empty());
 }
 
+/// The bytes of the keychain's only item.
+fn only_item(b: &TestBroker) -> Vec<u8> {
+    let items: Vec<_> = fs::read_dir(b.keychain_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| !p.ends_with(".locked"))
+        .collect();
+    assert_eq!(items.len(), 1, "{items:?}");
+    fs::read(&items[0]).unwrap()
+}
+
+/// What a person reads when a secret command meets an unreadable vault.
+fn vault_refusal(b: &TestBroker) -> String {
+    let add = json!({"name": "new", "kind": "header", "fields": {"value": secret_value()},
+                     "allowed_services": ["github"]});
+    let (code, m) = refused(&b.call("secret.add", add).unwrap_err());
+    assert_eq!(code, "vault_unavailable", "{m}");
+    assert_eq!(refused(&b.call("secret.list", json!({})).unwrap_err()).1, m);
+    m
+}
+
+#[test]
+fn locked_keychain_says_unlock_and_keeps_everything() {
+    let mut b = TestBroker::start(None);
+    let locked = b.keychain_dir().join(".locked");
+    add_secret(&b, "gh", &["github"]);
+    // Locked while the broker runs: it has the key and goes on.
+    fs::write(&locked, b"").unwrap();
+    add_secret(&b, "gh2", &["github"]);
+    let (key, vault) = (only_item(&b), fs::read(b.vault_file()).unwrap());
+    b.stop_clean();
+    // Locked at the next start.
+    b.spawn_and_wait();
+    let m = vault_refusal(&b);
+    assert!(m.contains("keychain locked"), "{m}");
+    assert!(m.contains("unlock your keychain"), "{m}");
+    assert!(m.contains("start the saiife broker again"), "{m}");
+    for word in ["remove", "delete", "move", "vault.bin"] {
+        assert!(!m.contains(word), "{word}: {m}");
+    }
+    assert!(
+        b.stderr_text().contains("unlock your keychain"),
+        "{}",
+        b.stderr_text()
+    );
+    b.stop_clean();
+    assert_eq!(only_item(&b), key, "the vault key changed");
+    assert_eq!(fs::read(b.vault_file()).unwrap(), vault);
+    // Unlocked and started again: all secrets are there.
+    fs::remove_file(&locked).unwrap();
+    b.spawn_and_wait();
+    let l = b.call("secret.list", json!({})).unwrap();
+    assert_eq!(l["secrets"].as_array().unwrap().len(), 2, "{l:?}");
+}
+
+#[test]
+fn keychain_locked_at_the_first_start_creates_nothing() {
+    let mut b = TestBroker::prepare();
+    let locked = b.keychain_dir().join(".locked");
+    fs::create_dir(b.keychain_dir()).unwrap();
+    fs::set_permissions(b.keychain_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&locked, b"").unwrap();
+    b.spawn_and_wait();
+    let m = vault_refusal(&b);
+    assert!(m.contains("unlock your keychain"), "{m}");
+    assert!(!m.contains("vault.bin"), "{m}");
+    b.stop_clean();
+    assert!(!b.vault_file().exists());
+    fs::remove_file(&locked).unwrap();
+    assert_eq!(fs::read_dir(b.keychain_dir()).unwrap().count(), 0);
+    b.spawn_and_wait();
+    add_secret(&b, "gh", &["github"]);
+}
+
+#[test]
+fn missing_vault_key_is_told_apart_from_a_locked_keychain() {
+    let mut b = TestBroker::start(None);
+    add_secret(&b, "gh", &["github"]);
+    let vault = fs::read(b.vault_file()).unwrap();
+    b.stop_clean();
+    let away = b.path().join("other-keychain");
+    fs::rename(b.keychain_dir(), &away).unwrap();
+    b.spawn_and_wait();
+    let m = vault_refusal(&b);
+    assert!(
+        m.contains("the vault key is missing from the keychain"),
+        "{m}"
+    );
+    assert!(
+        m.contains(&format!("{} was kept", b.vault_file().display())),
+        "{m}"
+    );
+    assert!(!m.contains("locked") && !m.contains("remove"), "{m}");
+    b.stop_clean();
+    // No new key was made, and the vault is as it was.
+    assert_eq!(fs::read_dir(b.keychain_dir()).unwrap().count(), 0);
+    assert_eq!(fs::read(b.vault_file()).unwrap(), vault);
+    // The right keychain is back: so is the secret.
+    fs::remove_dir(b.keychain_dir()).unwrap();
+    fs::rename(&away, b.keychain_dir()).unwrap();
+    b.spawn_and_wait();
+    let l = b.call("secret.list", json!({})).unwrap();
+    assert_eq!(l["secrets"].as_array().unwrap().len(), 1, "{l:?}");
+}
+
 #[test]
 fn personal_without_keychain_serves_audit() {
     let mut b = TestBroker::prepare();

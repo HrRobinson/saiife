@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 /// A [`Keychain`] kept as files: `<dir>/<service>.<account>`, mode 0600, in
-/// a 0700 dir. Symlinked items and a symlinked dir are refused.
+/// a 0700 dir. Symlinked items and a symlinked dir are refused. While the
+/// file `<dir>/.locked` exists, every call fails as locked.
 #[derive(Debug)]
 pub struct DirKeychain {
     dir: PathBuf,
@@ -77,6 +78,13 @@ impl DirKeychain {
         Ok(Self { dir })
     }
 
+    fn check_unlocked(&self) -> Result<(), KeychainError> {
+        if self.dir.join(".locked").exists() {
+            return Err(KeychainError::Locked("the test keychain is locked".into()));
+        }
+        Ok(())
+    }
+
     fn item(&self, id: &ItemId) -> PathBuf {
         self.dir.join(format!("{}.{}", id.service, id.account))
     }
@@ -100,6 +108,7 @@ fn other(path: &Path, what: &str) -> KeychainError {
 
 impl Keychain for DirKeychain {
     fn get(&self, id: &ItemId) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
+        self.check_unlocked()?;
         let path = self.item(id);
         if !Self::present(&path)? {
             return Ok(None);
@@ -112,6 +121,7 @@ impl Keychain for DirKeychain {
     }
 
     fn set(&self, id: &ItemId, _label: &str, secret: &[u8]) -> Result<(), KeychainError> {
+        self.check_unlocked()?;
         let path = self.item(id);
         Self::present(&path)?;
         let tmp = self.dir.join(format!(".{}.{}.tmp", id.service, id.account));
@@ -135,6 +145,7 @@ impl Keychain for DirKeychain {
     }
 
     fn delete(&self, id: &ItemId) -> Result<bool, KeychainError> {
+        self.check_unlocked()?;
         let path = self.item(id);
         if !Self::present(&path)? {
             return Ok(false);

@@ -342,11 +342,15 @@ fn add_refuses_when_vault_undecryptable() {
         &[("SV", "valuevalue")],
     );
     assert_eq!(o.status.code(), Some(2), "{}", err(&o));
+    // Damaged: a good copy comes first, and the file is moved, never removed.
     let want = format!(
-        "vault cannot be read; restore it or remove {} by hand",
+        "vault cannot be read: vault file is not a saiife vault. Nothing was changed. \
+         Put back a good copy of {}",
         vfile.display()
     );
     assert!(err(&o).contains(&want), "{}", err(&o));
+    assert!(err(&o).contains("move the file to another place"));
+    assert!(!err(&o).contains("remove"), "{}", err(&o));
     for args in [&["list"][..], &["remove", "k1"][..]] {
         let o = saiife(&d, args, &[]);
         assert_eq!(o.status.code(), Some(2));

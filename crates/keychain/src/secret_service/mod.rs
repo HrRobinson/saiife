@@ -98,15 +98,17 @@ impl<B: SsBus> SecretService<B> {
     /// Every item with `id`'s attributes, unlocked or locked. When the
     /// first search finds nothing, unlock the `default` collection and
     /// search once more, since a locked collection may hide its items. Still
-    /// nothing while a collection is locked is `Locked`, not "no item".
+    /// nothing while a collection is locked is `Locked`, and without a
+    /// `default` collection `Unavailable`, not "no item".
     fn find(&self, id: &ItemId) -> Result<Found, KeychainError> {
         let attrs = attributes(id);
         let found = self.bus.search_items(&attrs)?;
         if !found.is_empty() {
             return Ok(found);
         }
-        if let Some(collection) = self.bus.read_alias(DEFAULT_ALIAS)? {
-            self.unlock(std::slice::from_ref(&collection))?;
+        let default = self.bus.read_alias(DEFAULT_ALIAS)?;
+        if let Some(collection) = &default {
+            self.unlock(std::slice::from_ref(collection))?;
         }
         let found = self.bus.search_items(&attrs)?;
         if !found.is_empty() {
@@ -119,8 +121,15 @@ impl<B: SsBus> SecretService<B> {
                 locked.len()
             )));
         }
+        if default.is_none() {
+            return Err(no_default());
+        }
         Ok(found)
     }
+}
+
+fn no_default() -> KeychainError {
+    KeychainError::Unavailable("the Secret Service has no default collection".into())
 }
 
 /// The `xdg:schema` saiife's items carry (libsecret's schema attribute).
@@ -166,9 +175,7 @@ impl<B: SsBus> Keychain for SecretService<B> {
     }
 
     fn set(&self, id: &ItemId, label: &str, secret: &[u8]) -> Result<(), KeychainError> {
-        let collection = self.bus.read_alias(DEFAULT_ALIAS)?.ok_or_else(|| {
-            KeychainError::Unavailable("the Secret Service has no default collection".into())
-        })?;
+        let collection = self.bus.read_alias(DEFAULT_ALIAS)?.ok_or_else(no_default)?;
         self.unlock(std::slice::from_ref(&collection))?;
         let session = self.bus.open_session()?;
         let prompt = self
@@ -430,6 +437,22 @@ mod tests {
                 "locked_collections"
             ]
         );
+    }
+
+    #[test]
+    fn get_without_default_collection_is_unavailable_not_none() {
+        // A Secret Service that was only just started has no collection yet:
+        // that says nothing about the item.
+        let ss = SecretService::new(FakeBus::default());
+        assert_eq!(
+            ss.get(&VAULT_KEY),
+            Err(KeychainError::Unavailable(
+                "the Secret Service has no default collection".into()
+            ))
+        );
+        // An item in another collection is still found.
+        ss.bus.add(KEY_ATTRS, b"k");
+        assert_eq!(ss.get(&VAULT_KEY).unwrap().unwrap().as_slice(), b"k");
     }
 
     #[test]

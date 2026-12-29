@@ -185,6 +185,7 @@ server and gateway, the personal broker and fleet packages.
 - Personal broker: `saiife daemon --user` runs the broker as your own user. On Linux the vault key is in the Secret Service (GNOME Keyring, KWallet) and `vault.bin` is sealed under it. On macOS the key is in the login Keychain and the sockets are in `~/Library/Caches/saiife/run`. On Windows the key is in Credential Manager, with a pipe per user. See `docs/personal-broker.md`.
 - `--print-unit systemd|launchd` prints a login unit. The broker's audit chain is unsigned, and `saiife audit --broker` reads it. `secret import` and `audit.rotate_key` are refused.
 - New `saiife-keychain` crate: the Secret Service over zbus, and a macOS Keychain backend. `core.self` and `core.secrets` gain mistake-layer rules for the broker.
+- When the vault cannot be read, `saiife secret` now says why. A locked keychain says to unlock it and start the broker again, a missing vault key is named as such, and only a damaged vault file gets advice about the file itself: put back a good copy, or move it away. Before, every case said to remove `vault.bin` by hand.
 
 ### Fleet packaging
 
