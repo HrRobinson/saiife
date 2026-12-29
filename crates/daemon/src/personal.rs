@@ -12,7 +12,7 @@
 //! user can read the key on Linux.
 
 use crate::vault::{self, VaultState};
-use saiife_keychain::{Keychain, VAULT_KEY, VAULT_KEY_LABEL};
+use saiife_keychain::{Keychain, KeychainError, VAULT_KEY, VAULT_KEY_LABEL};
 use saiife_policy::{scope_for, AdminCfg, DaemonCfg, Directory, Scope, SystemConfig};
 use std::fmt;
 use std::io;
@@ -56,10 +56,13 @@ impl fmt::Debug for VaultKey {
 /// - no key but a `vault_file` (or one that cannot be checked): an error,
 ///   never a new key, so the old vault stays as it is;
 /// - a locked or unavailable keychain: an error, never "no key".
+///
+/// The error is for a person to read: it says what to do, and a keychain that
+/// cannot be read now is never a reason to touch the vault file.
 pub fn vault_key(kc: &dyn Keychain, vault_file: &Path) -> Result<VaultKey, String> {
     // Only the error's Display goes out; it never carries secret bytes.
     match kc.get(&VAULT_KEY) {
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(with_advice(&e)),
         Ok(Some(stored)) => {
             if stored.len() != 32 {
                 return Err("the keychain's vault key is not 32 bytes".into());
@@ -75,7 +78,10 @@ pub fn vault_key(kc: &dyn Keychain, vault_file: &Path) -> Result<VaultKey, Strin
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 _ => {
                     return Err(format!(
-                        "the vault key is missing from the keychain; {} was kept",
+                        "the vault key is missing from the keychain; {} was kept; \
+                         restore the keychain that holds the key, then start the saiife \
+                         broker again (only if that keychain is gone for good, move the \
+                         file to another place and add the secrets again)",
                         vault_file.display()
                     ))
                 }
@@ -83,11 +89,11 @@ pub fn vault_key(kc: &dyn Keychain, vault_file: &Path) -> Result<VaultKey, Strin
             let mut key = Zeroizing::new([0u8; 32]);
             getrandom::fill(&mut key[..]).map_err(|e| format!("cannot make a vault key: {e}"))?;
             kc.set(&VAULT_KEY, VAULT_KEY_LABEL, &key[..])
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| with_advice(&e))?;
             // Use the key only once the keychain really holds it: a key kept
             // in memory alone would seal a vault nobody can open again.
             match kc.get(&VAULT_KEY) {
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(with_advice(&e)),
                 Ok(None) => Err("the keychain did not keep the new vault key".into()),
                 Ok(Some(back)) if back.as_slice() != key.as_slice() => {
                     Err("the keychain returned a different vault key than was stored".into())
@@ -96,6 +102,16 @@ pub fn vault_key(kc: &dyn Keychain, vault_file: &Path) -> Result<VaultKey, Strin
             }
         }
     }
+}
+
+/// The keychain's error and what to do about it. The broker reads the key
+/// once, at its start, so it has to be started again.
+fn with_advice(e: &KeychainError) -> String {
+    let first = match e {
+        KeychainError::Locked(_) => "unlock your keychain",
+        _ => "make sure your keychain is running and unlocked",
+    };
+    format!("{e}; {first}, then start the saiife broker again")
 }
 
 /// The vault behind the keychain's key; any failure is `Unavailable(reason)`.
@@ -240,7 +256,7 @@ pub fn admits(own_uid: u32, peer_uid: u32) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use saiife_keychain::{FakeKeychain, KeychainError};
+    use saiife_keychain::FakeKeychain;
     use std::os::unix::fs::PermissionsExt;
 
     const KEY: [u8; 32] = *b"0123456789abcdef0123456789ABCDEF";
@@ -321,9 +337,14 @@ mod tests {
             "the vault key is missing from the keychain; {} was kept",
             f.display()
         );
-        assert_eq!(vault_key(&kc, &f).unwrap_err(), want);
+        let e = vault_key(&kc, &f).unwrap_err();
+        assert!(e.starts_with(&want), "{e}");
+        // The way back is the keychain that holds the key; the file is moved,
+        // never removed, and only when that keychain is gone for good.
+        assert!(e.contains("restore the keychain that holds the key"), "{e}");
+        assert!(!e.contains("remove") && !e.contains("delete"), "{e}");
         let r = reason(open_vault(&kc, &f));
-        assert_eq!(r, want);
+        assert_eq!(r, e);
         assert!(r.contains(&f.display().to_string()));
         assert!(!kc.calls().contains(&"set"), "{:?}", kc.calls());
         assert!(kc.get(&VAULT_KEY).unwrap().is_none());
@@ -341,7 +362,15 @@ mod tests {
         let kc = FakeKeychain::new();
         kc.set_locked(true);
         let r = reason(open_vault(&kc, &file(&t)));
-        assert_eq!(r, "keychain locked: the fake keychain is locked");
+        assert!(
+            r.starts_with("keychain locked: the fake keychain is locked"),
+            "{r}"
+        );
+        assert!(r.contains("unlock your keychain"), "{r}");
+        assert!(r.contains("start the saiife broker again"), "{r}");
+        for word in ["remove", "delete", "move", "vault.bin"] {
+            assert!(!r.contains(word), "{word}: {r}");
+        }
         assert!(!kc.calls().contains(&"set"));
         kc.set_locked(false);
         for e in [
@@ -349,7 +378,12 @@ mod tests {
             KeychainError::Other("boom".into()),
         ] {
             kc.fail_next(e.clone());
-            assert_eq!(reason(open_vault(&kc, &file(&t))), e.to_string());
+            let r = reason(open_vault(&kc, &file(&t)));
+            assert!(r.starts_with(&e.to_string()), "{r}");
+            assert!(r.contains("running and unlocked"), "{r}");
+            for word in ["remove", "delete", "move", "vault.bin"] {
+                assert!(!r.contains(word), "{word}: {r}");
+            }
         }
         assert!(!kc.calls().contains(&"set"));
         // A failed store of a fresh key is an error too, not a key in memory
@@ -357,7 +391,7 @@ mod tests {
         let kc = FakeKeychain::new();
         let kc2 = FailSet(kc);
         let e = vault_key(&kc2, &file(&t)).unwrap_err();
-        assert_eq!(e, "keychain locked: dismissed");
+        assert!(e.starts_with("keychain locked: dismissed"), "{e}");
     }
 
     /// Gets work, sets fail as locked.
@@ -680,10 +714,8 @@ secret = "mail"
         // A failing read-back is an error too.
         let kc = FakeKeychain::new();
         let flaky = FailSecondGet(kc, std::sync::atomic::AtomicUsize::new(0));
-        assert_eq!(
-            vault_key(&flaky, &file(&t)).unwrap_err(),
-            "keychain locked: read-back"
-        );
+        let e = vault_key(&flaky, &file(&t)).unwrap_err();
+        assert!(e.starts_with("keychain locked: read-back"), "{e}");
         // Nothing reached the vault file.
         assert!(!file(&t).exists());
     }

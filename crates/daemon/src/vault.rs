@@ -289,8 +289,33 @@ fn cipher(key: &[u8; 32]) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new(key.into())
 }
 
+const NOT_A_VAULT: &str = "vault file is not a saiife vault";
+/// Damage and a wrong key look the same: the seal does not open.
+const NOT_DECRYPTED: &str = "vault cannot be decrypted";
+
+/// Whether an `Unavailable` reason is about the file's content. Any other
+/// reason (a locked keychain, no key, a file that cannot be opened now) says
+/// nothing about the file, so nobody is told to replace it.
+pub(crate) fn damaged(reason: &str) -> bool {
+    matches!(reason, NOT_A_VAULT | NOT_DECRYPTED)
+}
+
 fn not_a_vault() -> VaultState {
-    VaultState::Unavailable("vault file is not a saiife vault".into())
+    VaultState::Unavailable(NOT_A_VAULT.into())
+}
+
+/// The vault file or its dir could not be opened. An error of the system
+/// (no permission, an I/O error) is passed on; a link or anything else that
+/// is not a plain file or dir of this user is not a vault.
+fn not_opened(e: &io::Error) -> VaultState {
+    #[cfg(unix)]
+    let link = e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error());
+    #[cfg(windows)]
+    let link = false;
+    if e.raw_os_error().is_none() || link {
+        return not_a_vault();
+    }
+    VaultState::Unavailable(format!("vault file cannot be opened: {e}"))
 }
 
 /// Open the vault. A missing `vault_file` with a good key is an empty vault.
@@ -318,21 +343,22 @@ pub fn open_with_key(key: Zeroizing<[u8; 32]>, vault_file: &Path) -> VaultState 
         match check_dir(dir, false) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return VaultState::Ready(v),
-            Err(_) => return not_a_vault(),
+            Err(e) => return not_opened(&e),
         }
     }
     let raw = match open_regular(vault_file) {
         Ok(f) => {
             let mut raw = Vec::new();
-            if f.take(MAX_VAULT_BYTES + 1).read_to_end(&mut raw).is_err()
-                || raw.len() as u64 > MAX_VAULT_BYTES
-            {
+            if let Err(e) = f.take(MAX_VAULT_BYTES + 1).read_to_end(&mut raw) {
+                return not_opened(&e);
+            }
+            if raw.len() as u64 > MAX_VAULT_BYTES {
                 return not_a_vault();
             }
             raw
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => return VaultState::Ready(v),
-        Err(_) => return not_a_vault(),
+        Err(e) => return not_opened(&e),
     };
     // The version byte is not checked on its own: the AAD binds it, so a
     // flipped one fails to decrypt.
@@ -350,7 +376,7 @@ pub fn open_with_key(key: Zeroizing<[u8; 32]>, vault_file: &Path) -> VaultState 
         },
     ) {
         Ok(p) => Zeroizing::new(p),
-        Err(_) => return VaultState::Unavailable("vault cannot be decrypted".into()),
+        Err(_) => return VaultState::Unavailable(NOT_DECRYPTED.into()),
     };
     match serde_json::from_slice::<Body>(&plain) {
         Ok(b) => {
@@ -359,7 +385,7 @@ pub fn open_with_key(key: Zeroizing<[u8; 32]>, vault_file: &Path) -> VaultState 
             }
             VaultState::Ready(v)
         }
-        Err(_) => VaultState::Unavailable("vault cannot be decrypted".into()),
+        Err(_) => VaultState::Unavailable(NOT_DECRYPTED.into()),
     }
 }
 
@@ -1417,6 +1443,29 @@ mod tests {
         std::fs::write(&real, KEY).unwrap();
         std::os::unix::fs::symlink(&real, &e.key).unwrap();
         assert_eq!(reason(&e), "no vault key");
+    }
+
+    #[test]
+    fn vault_file_that_cannot_be_opened_is_not_called_damaged() {
+        if rustix::process::geteuid().is_root() {
+            return; // root reads a mode 000 file
+        }
+        let e = env();
+        ready(&e).put(entry("gh", "x")).unwrap();
+        let mode = |m| std::fs::set_permissions(&e.file, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        let r = reason(&e);
+        assert!(r.starts_with("vault file cannot be opened: "), "{r}");
+        assert!(!damaged(&r));
+        mode(0o600).unwrap();
+        assert!(ready(&e).get("gh").is_some());
+        for r in [
+            "vault cannot be decrypted",
+            "vault file is not a saiife vault",
+        ] {
+            assert!(damaged(r));
+        }
+        assert!(!damaged("no vault key"));
     }
 
     #[test]

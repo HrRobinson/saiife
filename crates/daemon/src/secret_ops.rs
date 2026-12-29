@@ -178,14 +178,16 @@ fn execute(ctx: &Ctx, uid: u32, req: Request) -> Result<Map<String, Value>, Refu
     // One change at a time; the vault's memory lock is held only to read
     // and to seal, never across the file write (connector calls read it).
     let mut w = ctx.vault.writer();
-    if matches!(&*w.lock(), VaultState::Unavailable(_)) {
-        return Err((
-            ErrorCode::VaultUnavailable,
-            format!(
-                "vault cannot be read; restore it or remove {} by hand",
+    if let VaultState::Unavailable(reason) = &*w.lock() {
+        let mut text = format!("vault cannot be read: {reason}. Nothing was changed.");
+        if crate::vault::damaged(reason) {
+            text.push_str(&format!(
+                " Put back a good copy of {} and start saiife again. If there is none, \
+                 move the file to another place and add the secrets again.",
                 ctx.vault_path.display()
-            ),
-        ));
+            ));
+        }
+        return Err((ErrorCode::VaultUnavailable, text));
     }
     // A rotated or removed secret's access token goes with it (plan 14
     // decision 8), and so does every token or session it minted, in every
