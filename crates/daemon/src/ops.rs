@@ -350,6 +350,9 @@ pub struct Ctx {
     pub lockdown: crate::lockdown::Store,
     /// The `[gateway] tcp` the daemon started with, and what it bound.
     pub tcp: Mutex<TcpState>,
+    /// The `[gateway] upstream_timeout` of the running HTTPS client, set
+    /// once at start.
+    pub upstream_timeout: std::sync::OnceLock<Duration>,
     /// Connector calls in flight; a stop waits for them (bounded) before
     /// the stop record.
     pub calls: InFlight,
@@ -794,6 +797,7 @@ impl Ctx {
             tokens: i.tokens,
             lockdown: i.lockdown,
             tcp: Mutex::new(TcpState::default()),
+            upstream_timeout: Default::default(),
             calls: InFlight::default(),
             notifier: crate::notifier::Notifier::new(),
             forwarders: crate::forwarder::Forwarders::default(),
@@ -1816,6 +1820,9 @@ async fn status(ctx: &Arc<Ctx>, peer: &PeerCred, id: u64) -> Value {
         json!({
             "refused_unsigned": ctx.workspace.refused_unsigned(),
             "activity": activity,
+            // Whether a worker that makes activity batches runs now, whatever
+            // the config file says.
+            "activity_sending": ctx.forwarders.hub_running(),
         }),
     );
     ok(id, m)

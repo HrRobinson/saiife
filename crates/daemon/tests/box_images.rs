@@ -159,6 +159,7 @@ fn world_with(mode: Mode, manager: bool) -> World {
         vmm: vmm.clone(),
         guest: g,
         templates: template::builtin(),
+        refused: Vec::new(),
         host: Arc::new(move || h),
         clock: Arc::new(|| 1_000_000),
         disk_place: box_ops::disk_place(),

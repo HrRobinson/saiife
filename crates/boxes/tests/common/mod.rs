@@ -86,6 +86,7 @@ fn make_init(
         vmm: vmm.clone(),
         guest,
         templates: templates.to_vec(),
+        refused: Vec::new(),
         host: Arc::new(move || host),
         clock: Arc::new(move || clock.load(Ordering::SeqCst)),
         disk_place: Some(placer()),

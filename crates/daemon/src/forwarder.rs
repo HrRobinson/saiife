@@ -1270,6 +1270,8 @@ struct Inner {
     setup: Option<Setup>,
     running: BTreeMap<String, Running>,
     guards: BTreeMap<String, Arc<CursorGuard>>,
+    /// `apply` asked a `hub` worker to stop and still waits for it.
+    hub_stopping: bool,
 }
 
 /// The forwarding workers (`Ctx.forwarders`).
@@ -1308,6 +1310,9 @@ impl Forwarders {
                 .into_iter()
                 .partition(|(name, r)| targets.get(name) == Some(&r.cfg));
             g.running = keep;
+            g.hub_stopping = gone
+                .values()
+                .any(|r| matches!(r.cfg, ForwardCfg::Hub { .. }));
             gone.into_iter().collect()
         };
         let names: Vec<String> = gone.iter().map(|(n, _)| n.clone()).collect();
@@ -1319,6 +1324,7 @@ impl Forwarders {
             .collect();
         stop_tasks(gone.into_iter().filter_map(|(_, r)| r.task).collect()).await;
         let mut g = lock(&self.inner);
+        g.hub_stopping = false;
         // A worker aborted mid-write writes nothing more.
         for n in &names {
             if let Some(guard) = g.guards.get(n) {
@@ -1329,6 +1335,7 @@ impl Forwarders {
             setup,
             running,
             guards,
+            ..
         } = &mut *g;
         let Some(setup) = setup.as_ref() else {
             return;
@@ -1434,6 +1441,17 @@ impl Forwarders {
         for guard in lock(&self.inner).guards.values() {
             guard.next_gen();
         }
+    }
+
+    /// Whether a `hub` target's worker runs (activity counts); one that was
+    /// asked to stop runs until it has stopped.
+    pub fn hub_running(&self) -> bool {
+        let g = lock(&self.inner);
+        g.hub_stopping
+            || g.running.values().any(|r| {
+                matches!(r.cfg, ForwardCfg::Hub { .. })
+                    && r.task.as_ref().is_some_and(|t| !t.join.is_finished())
+            })
     }
 
     /// The names of the targets with a running worker.

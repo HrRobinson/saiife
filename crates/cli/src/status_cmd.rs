@@ -27,7 +27,7 @@ use saiifeguard::canon::PathVars;
 use saiifeguard::Pack;
 use time::OffsetDateTime;
 
-use crate::project::{project_packs, project_root};
+use crate::project::{config_notes, project_packs, project_root};
 use crate::text::sanitize;
 
 /// Month files `status` reads at most when looking for each agent's last call.
@@ -69,18 +69,77 @@ pub(crate) struct Problem {
 
 /// One line when the personal broker answers hello on its own socket
 /// (plan 16); nothing otherwise. Never on a locked host.
+///
+/// Returns the box templates it refused ([`refused_templates`]).
 #[cfg(any(unix, windows))]
-fn personal_broker_line() {
-    let up = crate::broker::personal(&|k| std::env::var_os(k)).is_ok_and(|t| {
-        crate::broker::connect(&t, std::time::Instant::now() + Duration::from_millis(500)).is_ok()
-    });
-    if up {
-        outln!("  personal broker: running (not a security boundary)");
-    }
+fn personal_broker_line() -> Vec<String> {
+    let client = crate::broker::personal(&|k| std::env::var_os(k))
+        .ok()
+        .and_then(|t| {
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            crate::broker::connect(&t, deadline).ok()
+        });
+    let Some(mut c) = client else {
+        return Vec::new();
+    };
+    outln!("  personal broker: running (not a security boundary)");
+    refused_templates(&mut c)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn personal_broker_line() {}
+fn personal_broker_line() -> Vec<String> {
+    Vec::new()
+}
+
+/// The box template files the running daemon refused at its start, one line
+/// each, safe to print. None when it has no boxes or does not answer.
+#[cfg(any(unix, windows))]
+pub(crate) fn refused_templates(c: &mut saiife_ipc::client::Client) -> Vec<String> {
+    use serde_json::{Map, Value};
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let Ok(a) = c.call(saiife_ipc::msg::OP_BOX_TEMPLATES, Map::new(), deadline) else {
+        return Vec::new();
+    };
+    let text = |w: &Value, k: &str| sanitize(w.get(k).and_then(Value::as_str).unwrap_or(""));
+    a.get("warnings")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|w| {
+            format!(
+                "box template refused: {}: {}. No box starts from it until it is fixed and the daemon restarted",
+                text(w, "file"),
+                text(w, "reason")
+            )
+        })
+        .collect()
+}
+
+/// The `[guard]` keys of the personal broker's config that the developer hook
+/// does not use, whether or not the broker runs. A config that does not load
+/// is the broker's to report.
+fn personal_config_notes() {
+    let Some(config) = crate::dev_ask::config_path() else {
+        return;
+    };
+    let (Ok(l), Ok(Some(raw))) = (
+        load_system(&config),
+        saiife_policy::read_config_table(&config),
+    ) else {
+        return;
+    };
+    for w in saiife_daemon::personal::unused_guard_keys(&l.config, &raw) {
+        outln!("  note: {}", sanitize(&w));
+    }
+}
+
+/// Refused box templates, already printed, count as one failed check.
+fn templates_problem(refused: &[String]) -> Option<Problem> {
+    (!refused.is_empty()).then(|| Problem {
+        what: "the box template warning above.".into(),
+        fix: String::new(),
+    })
+}
 
 /// `system_root`: the hidden `--root` (tests); the real `/` otherwise.
 pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
@@ -94,15 +153,24 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
         .map(Layout::under)
         .unwrap_or_else(Layout::system);
     let locked = locked_block(&layout, builtin);
+    let is_locked = locked.is_some();
     let mut bad_config = false;
-    if locked.is_none() {
-        personal_broker_line();
+    let mut bad_templates = locked
+        .as_ref()
+        .map(|l| l.refused_templates.clone())
+        .unwrap_or_default();
+    if !is_locked {
+        bad_templates = personal_broker_line();
+        personal_config_notes();
         // Locked mode refuses such a config above; the project hook reads it
         // in developer mode too.
         if let Some(p) = crate::system_view::config_problem(&layout.at(CONFIG)) {
             bad_config = p.closed;
             outln!("  WARNING: {}", sanitize(&p.text));
         }
+    }
+    for t in &bad_templates {
+        outln!("  WARNING: {t}");
     }
     let locked_failed = locked.as_ref().is_some_and(|l| l.failed);
     // Agents with a managed hook need no project hook (spec §7 `init`).
@@ -119,7 +187,14 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
             // nearest nested config: check them as for a hooked project.
             let mut problems = Vec::new();
             let mut notes = Vec::new();
-            check_project_packs(&root, builtin, &layout, &mut problems);
+            check_project_packs(
+                &root,
+                builtin,
+                &layout,
+                is_locked,
+                &mut problems,
+                &mut notes,
+            );
             check_nested_configs(&root, &mut problems, &mut notes);
             for n in &notes {
                 outln!("\nNote: {n}");
@@ -131,6 +206,7 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
                     outln!("\nWARNING: {}\n  Fix: {}", p.what, p.fix);
                 }
             }
+            problems.extend(templates_problem(&bad_templates));
             return if locked_failed || !problems.is_empty() {
                 if locked_failed {
                     outln!("\nLocked mode check(s) failed.");
@@ -335,7 +411,21 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
             fix: "run `saiife init --agent <claude|codex|gemini>`".into(),
         });
     }
-    check_config(&root, &record, builtin, &layout, &mut problems);
+    problems.extend(config_drift(
+        &root,
+        &record.config_sha256,
+        CONFIG_REL,
+        "`saiife init`",
+        restore(&root),
+    ));
+    check_project_packs(
+        &root,
+        builtin,
+        &layout,
+        is_locked,
+        &mut problems,
+        &mut notes,
+    );
     check_nested_configs(&root, &mut problems, &mut notes);
     check_binary(&record, &mut problems);
 
@@ -358,6 +448,7 @@ pub fn run(builtin: &[Pack], system_root: Option<PathBuf>) -> ExitCode {
              determined agent running as your user."
         );
     }
+    problems.extend(templates_problem(&bad_templates));
     if bad_config {
         problems.push(Problem {
             what: "the system config warning above.".into(),
@@ -798,32 +889,21 @@ fn config_drift(
     }
 }
 
-fn check_config(
-    root: &Path,
-    record: &Integrity,
-    builtin: &[Pack],
-    layout: &Layout,
-    problems: &mut Vec<Problem>,
-) {
-    problems.extend(config_drift(
-        root,
-        &record.config_sha256,
-        CONFIG_REL,
-        "`saiife init`",
-        restore(root),
-    ));
-    check_project_packs(root, builtin, layout, problems);
-}
-
 /// The project's packs: unknown ids are problems; the packs line and the
-/// rules whose variables are unbound are printed.
+/// rules whose variables are unbound are printed. What else in the config
+/// does nothing is a note.
 fn check_project_packs(
     root: &Path,
     builtin: &[Pack],
     layout: &Layout,
+    locked: bool,
     problems: &mut Vec<Problem>,
+    notes: &mut Vec<String>,
 ) {
     let project = project_packs(root, builtin);
+    if let Some(dir) = &project.used {
+        notes.extend(config_notes(dir, locked).all());
+    }
     for w in project.warnings {
         problems.push(Problem {
             what: w,
@@ -1169,6 +1249,8 @@ struct LockedState {
     /// Agents whose managed hook replaces the project hook (written and
     /// lockable: [`lock::replaces_project_hook`]).
     managed: Vec<String>,
+    /// See [`refused_templates`].
+    refused_templates: Vec<String>,
 }
 
 /// The `Locked mode` block (spec §7 `status`), printed when
@@ -1222,6 +1304,7 @@ fn locked_block(layout: &Layout, builtin: &[Pack]) -> Option<LockedState> {
     let mut st = LockedState {
         failed: false,
         managed: Vec::new(),
+        refused_templates: Vec::new(),
     };
     outln!("\nLocked mode");
     outln!("  {WORDING_RULE}");
@@ -1266,7 +1349,8 @@ fn locked_block(layout: &Layout, builtin: &[Pack]) -> Option<LockedState> {
         Err(e) => Err(e.to_string()),
     };
     match daemon {
-        Ok((line, lockdown, pending, mcp)) => {
+        Ok((line, lockdown, pending, mcp, refused)) => {
+            st.refused_templates = refused;
             outln!("  daemon: running, {line}");
             outln!("  lockdown: {}", lockdown_line(&lockdown));
             // Spec §7 `status`: the caller's pending approvals, the count
@@ -1416,12 +1500,14 @@ fn lockdown_line(l: &serde_json::Value) -> String {
 
 /// `chain <id>, head seq <n>, last checkpoint seq <m>` from the daemon's
 /// The daemon's `status` line, its lockdown flag (`null` when off) and the
-/// ids of the caller's pending approval requests (`None`: not listed).
+/// ids of the caller's pending approval requests (`None`: not listed), its
+/// MCP servers and the box templates it refused.
 type DaemonStatus = (
     String,
     serde_json::Value,
     Option<Vec<u64>>,
     serde_json::Value,
+    Vec<String>,
 );
 
 /// `status`, its lockdown flag and the caller's pending requests, or why
@@ -1453,6 +1539,7 @@ fn daemon_status(
                 .map(|i| i.get("id")?.as_u64())
                 .collect::<Option<Vec<u64>>>()
         });
+    let refused = refused_templates(&mut c);
     let show = |k: &str| match m.get(k) {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Null) | None => "none".to_string(),
@@ -1468,6 +1555,7 @@ fn daemon_status(
         m.get("lockdown").cloned().unwrap_or(Value::Null),
         pending,
         m.get("mcp").cloned().unwrap_or(Value::Null),
+        refused,
     ))
 }
 

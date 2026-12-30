@@ -1322,6 +1322,43 @@ fn list_order_matches_plan_28() {
     assert_eq!(got, vec![run, paused, done, q2, q1, starting, discarded]);
 }
 
+/// A queued box whose template file is refused at the next daemon start gets
+/// no VM, neither a default one: it ends with the reason, and the queue goes
+/// on.
+#[test]
+fn a_queued_box_of_a_refused_template_does_not_start() {
+    use saiife_boxes::template::TemplateWarning;
+    let mut w = world(1);
+    let first = running(&w, "a");
+    let refused = w.spawn("b");
+    w.templates.push(template_sized("other", Size::default()));
+    w.reopen();
+    let other = w.mgr.spawn(&w.args("other", "c", Start::Queue)).unwrap();
+    assert_eq!(other.state, BoxState::Queued);
+
+    let guest = w.guest.clone();
+    let mut init = w.init(guest);
+    init.templates.retain(|t| t.name != "claude-code");
+    init.refused = vec![TemplateWarning {
+        file: "/t/claude-code.toml".into(),
+        reason: "line 2: bad".into(),
+        names: vec!["claude-code".into()],
+        whole_folder: false,
+    }];
+    w.mgr = Arc::new(Manager::open(init).unwrap().manager);
+    w.mgr.stop(&first, false).unwrap();
+    w.mgr.tick();
+    let r = w.mgr.get(&refused.id).unwrap();
+    assert_eq!(r.state, BoxState::Discarded);
+    let why = r.error.unwrap();
+    assert!(
+        why.contains("/t/claude-code.toml: line 2: bad") && why.contains("restart"),
+        "{why}"
+    );
+    assert!(ops(&w, &refused.id).is_empty());
+    assert_eq!(state(&w, &other.id), BoxState::Starting);
+}
+
 #[test]
 fn templates_are_the_init_templates() {
     let w = world(1);

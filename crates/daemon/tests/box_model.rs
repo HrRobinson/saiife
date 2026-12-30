@@ -440,6 +440,7 @@ fn manager(state: &std::path::Path, templates: Vec<BoxTemplate>) -> Manager {
         vmm: Arc::new(FakeVmm::new()),
         guest,
         templates,
+        refused: Vec::new(),
         host: Arc::new(move || host),
         clock: Arc::new(|| T0),
         disk_place: box_ops::disk_place(),

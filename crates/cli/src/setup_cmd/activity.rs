@@ -112,7 +112,7 @@ fn step_for(
             Ok(m) => (StepStatus::Done, m),
             // Not root on a locked host: the line says how; setup did not fail.
             Err(ApplyError::NeedsRoot(m)) => (StepStatus::Skipped, m),
-            Err(ApplyError::Failed(m)) => (StepStatus::Failed, m),
+            Err(ApplyError::Failed(m) | ApplyError::NotConfirmed(m)) => (StepStatus::Failed, m),
         },
     };
     StepResult {

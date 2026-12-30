@@ -78,6 +78,28 @@ fn doctor_not_installed_exits_0() {
     ));
 }
 
+/// An unknown key in the project's config is a warning (exit 1).
+#[test]
+fn doctor_names_an_unknown_project_key() {
+    let env = common::Env::new(&["claude"]);
+    let tree = tempfile::tempdir().unwrap();
+    let root = tree.path().to_str().unwrap();
+    env.write(".saiife/config.toml", "version = 2\npakcs = []\n");
+    let out = env.saiife(&["doctor", "--root", root]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("WARN  project.config"), "{text}");
+    assert!(
+        text.contains("does not know the key \"pakcs\"")
+            && text.contains("did you mean \"packs\"?"),
+        "{text}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    env.write(".saiife/config.toml", "version = 2\npacks = []\n");
+    let out = env.saiife(&["doctor", "--root", root]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("project.config"), "{text}");
+}
+
 /// The layout's `config.toml` on this OS.
 fn write_system_config(root: &Path, text: &str) {
     let p = saiife_system::Layout::under(root).at(saiife_system::layout::CONFIG);

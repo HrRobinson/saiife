@@ -626,6 +626,13 @@ async fn run(
     })
 }
 
+/// Why there is no template `name` to spawn from: its file was refused, or
+/// there is none.
+pub(crate) fn no_template(ctx: &Ctx, name: &str) -> String {
+    saiife_boxes::template::refusal(&ctx.box_template_warnings, name)
+        .unwrap_or_else(|| format!("no template {name:?}"))
+}
+
 pub(crate) fn invalid(message: impl Into<String>) -> Fail {
     Fail::Policy(Refused::new(ErrorCode::BadRequest, "invalid", message))
 }
@@ -1144,7 +1151,7 @@ async fn act(
             let req = spawn_req(args)?;
             let templates = blocking(&src, |b| Ok(b.templates())).await?;
             let Some(t) = templates.iter().find(|t| t.name == req.template) else {
-                return Err(invalid(format!("no template {:?}", req.template)));
+                return Err(invalid(no_template(ctx, &req.template)));
             };
             *level = spawn_level(t);
             if *level != Level::Signed {

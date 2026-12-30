@@ -417,23 +417,26 @@ mod imp {
         }
     }
 
-    /// `saiife workspace activity on|off|status`. `status` also shows the
-    /// activity owner; without an answer from the daemon it still says what
-    /// the config says.
+    /// `saiife workspace activity on|off|status`. `status` says what the
+    /// running daemon does and who owns the activity; without an answer it
+    /// says that this is not known, and what the config says.
     fn activity(t: &Target, action: ActivityAction) -> Result<(), Stop> {
+        let stop = |e: ApplyError| match e {
+            ApplyError::NotConfirmed(m) => Stop::Unavailable(m),
+            e => Stop::Refused(e.message().to_string()),
+        };
         let line = match action {
-            ActivityAction::Status => activity_cfg::status_line(t.config()),
-            ActivityAction::On => activity_cfg::set(t, true),
-            ActivityAction::Off => activity_cfg::set(t, false),
-        }
-        .map_err(|e| Stop::Refused(e.message().to_string()))?;
+            ActivityAction::Status => {
+                let name = activity_cfg::configured(t.config()).map_err(stop)?;
+                let answer = call_to(t, OP_STATUS, Map::new()).ok();
+                let sending = activity_cfg::sending(answer.as_ref());
+                outln!("{}", activity_cfg::status_text(name.as_deref(), sending));
+                owner_line(answer.as_ref())
+            }
+            ActivityAction::On => activity_cfg::set(t, true).map_err(stop)?,
+            ActivityAction::Off => activity_cfg::set(t, false).map_err(stop)?,
+        };
         outln!("{line}");
-        if action == ActivityAction::Status {
-            outln!(
-                "{}",
-                owner_line(call_to(t, OP_STATUS, Map::new()).ok().as_ref())
-            );
-        }
         Ok(())
     }
 
@@ -869,7 +872,9 @@ mod imp {
         )?;
         if a.get("released").and_then(Value::as_bool) == Some(true) {
             outln!("Released: the hub no longer counts this machine as any account's.");
-            outln!("Pair it again (`saiife workspace pair`) to claim it for your account.");
+            outln!(
+                "Pair it again (`saiife workspace pair --hosted`) to claim it for your account."
+            );
             Ok(())
         } else {
             Err(Stop::Unavailable(
@@ -1532,9 +1537,15 @@ mod imp {
                 .map(|e| e.unwrap().file_name())
                 .collect();
             assert_eq!(names, ["config.toml"], "no temp file is left");
-            // Off on a config that is already off changes nothing and needs no root.
+            // Off on a config that is already off changes nothing and needs no
+            // root, but without a daemon's word it is not called off.
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-            assert!(activity(&t, ActivityAction::Off).is_ok());
+            let Err(stop) = activity(&t, ActivityAction::Off) else {
+                panic!("no daemon confirmed it");
+            };
+            let (code, m) = exit_of(stop);
+            assert_eq!(code, 5, "{m}");
+            assert!(m.contains("has not confirmed"), "{m}");
             assert!(activity(&t, ActivityAction::Status).is_ok());
         }
 

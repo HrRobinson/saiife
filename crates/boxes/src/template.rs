@@ -1,6 +1,6 @@
 //! Box templates (spec §7.8): the TOML format, loading from one trusted
 //! directory, and the built-in `claude-code`.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use saiife_touch::TouchClass;
@@ -108,7 +108,7 @@ impl Default for Size {
         Size {
             vcpus: 2,
             mem_mib: 4096,
-            mem_max_mib: 8192,
+            mem_max_mib: 4096,
             disk_gib: 30,
         }
     }
@@ -323,7 +323,7 @@ fn default_base() -> String {
 struct RawSize {
     vcpus: u32,
     mem_mib: u64,
-    mem_max_mib: u64,
+    mem_max_mib: Option<u64>,
     disk_gib: u64,
 }
 impl Default for RawSize {
@@ -332,7 +332,7 @@ impl Default for RawSize {
         RawSize {
             vcpus: s.vcpus,
             mem_mib: s.mem_mib,
-            mem_max_mib: s.mem_max_mib,
+            mem_max_mib: None,
             disk_gib: s.disk_gib,
         }
     }
@@ -446,8 +446,40 @@ fn parse_egress(s: &str) -> Result<EgressRule, String> {
     })
 }
 
+/// Refuses the keys nothing reads yet, unless they say what holds without
+/// them: a template must not look stricter, or bigger, than its box is.
+fn no_effect_yet(raw: &Raw) -> Result<(), String> {
+    let refuse =
+        |key: &str, what: &str| Err(format!("{key} does nothing yet: {what}; leave it out"));
+    if raw.size.mem_max_mib.is_some() {
+        return refuse("[size] mem_max_mib", "a box gets mem_mib");
+    }
+    if !raw.secrets.names.is_empty() {
+        return refuse("[secrets] names", "no secret reaches a box this way");
+    }
+    if raw.rules.profile != default_profile() {
+        return refuse("[rules] profile", "it changes no rule in a box");
+    }
+    let sorted = |c: &[String]| {
+        let mut c = c.to_vec();
+        c.sort();
+        c
+    };
+    if sorted(&raw.touch.classes) != sorted(&default_classes()) {
+        return refuse(
+            "[touch] classes",
+            "it does not change which actions need a touch",
+        );
+    }
+    Ok(())
+}
+
 pub fn parse(name_from_stem: &str, text: &str) -> Result<BoxTemplate, String> {
-    let raw: Raw = toml::from_str(text).map_err(|e| e.to_string())?;
+    let raw: Raw = toml::from_str(text).map_err(|e| {
+        let before = e.span().and_then(|s| text.get(..s.start)).unwrap_or("");
+        let line = 1 + before.matches('\n').count();
+        format!("line {line}: {}", e.message().replace('\n', "; "))
+    })?;
     if !valid_name(&raw.name) {
         return Err(format!("bad template name {:?}", raw.name));
     }
@@ -493,39 +525,31 @@ pub fn parse(name_from_stem: &str, text: &str) -> Result<BoxTemplate, String> {
     } else {
         return Err(format!("bad image base {:?}", raw.image.base));
     };
-    let s = raw.size;
+    let s = &raw.size;
     if !(1..=MAX_VCPUS).contains(&s.vcpus) {
         return Err(format!(
             "vcpus must be 1..={MAX_VCPUS} (the largest size tier)"
         ));
     }
-    if !(MIN_MEM_MIB..=MAX_MEM_MIB).contains(&s.mem_mib) || s.mem_max_mib < s.mem_mib {
+    if !(MIN_MEM_MIB..=MAX_MEM_MIB).contains(&s.mem_mib) {
         return Err(format!(
-            "memory: need {MIN_MEM_MIB} <= mem_mib <= {MAX_MEM_MIB} (the largest size tier) \
-             and mem_max_mib >= mem_mib"
+            "memory: need {MIN_MEM_MIB} <= mem_mib <= {MAX_MEM_MIB} (the largest size tier)"
         ));
     }
     if !(10..=1024).contains(&s.disk_gib) {
         return Err("disk_gib must be 10..=1024".into());
     }
+    no_effect_yet(&raw)?;
     let egress = raw
         .egress
         .allow
         .iter()
         .map(|e| parse_egress(e))
         .collect::<Result<Vec<_>, _>>()?;
-    for n in &raw.secrets.names {
-        if !valid_name(n) {
-            return Err(format!("bad secret name {n:?}"));
-        }
-    }
     if !(1..=MAX_IDLE_STOP_MINS).contains(&raw.idle.stop_after_mins) {
         return Err(format!(
             "[idle] stop_after_mins must be 1..={MAX_IDLE_STOP_MINS}"
         ));
-    }
-    if !valid_name(&raw.rules.profile) {
-        return Err(format!("bad rules profile {:?}", raw.rules.profile));
     }
     let touch = raw
         .touch
@@ -545,7 +569,7 @@ pub fn parse(name_from_stem: &str, text: &str) -> Result<BoxTemplate, String> {
         size: Size {
             vcpus: s.vcpus,
             mem_mib: s.mem_mib,
-            mem_max_mib: s.mem_max_mib,
+            mem_max_mib: s.mem_mib,
             disk_gib: s.disk_gib,
         },
         egress,
@@ -574,40 +598,100 @@ pub enum Trust {
 pub struct TemplateWarning {
     pub file: PathBuf,
     pub reason: String,
+    /// The template names this takes out of use.
+    pub names: Vec<String>,
+    /// `file` is the folder itself: every name is out of use.
+    pub whole_folder: bool,
 }
 
-/// Built-ins, replaced by same-named files in `dir`; sorted by name. Bad files
-/// are skipped with a warning; a missing directory yields the built-ins only.
+/// Why no box starts from the template `name`, for a person: the refused file
+/// (or folder) and the reason. `None` when nothing was refused for it.
+pub fn refusal(warnings: &[TemplateWarning], name: &str) -> Option<String> {
+    let w = warnings
+        .iter()
+        .find(|w| w.names.iter().any(|n| n == name))
+        .or_else(|| warnings.iter().find(|w| w.whole_folder))?;
+    Some(format!(
+        "the template {name} is out of use: {}: {}. Fix or remove that file, then restart the saiife daemon",
+        w.file.display(),
+        w.reason
+    ))
+}
+
+/// Built-ins, replaced by same-named files in `dir`; sorted by name. A file
+/// that is refused takes its name out of use, with a warning: the built-in it
+/// was meant to replace may allow more than it did. So does the name written
+/// in it, unless a good file has that one. A missing directory yields the
+/// built-ins only; one that is there and cannot be read yields nothing, for it
+/// may hold a file for any name.
 pub fn load_dir(dir: &Path, trust: Trust) -> (Vec<BoxTemplate>, Vec<TemplateWarning>) {
     let mut map: BTreeMap<String, BoxTemplate> =
         builtin().into_iter().map(|t| (t.name.clone(), t)).collect();
-    let mut warnings = Vec::new();
-    let rd = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (sorted(map), warnings),
+    let entries = std::fs::read_dir(dir).and_then(|rd| {
+        rd.map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<PathBuf>>>()
+    });
+    let mut paths = match entries {
+        Ok(p) => p,
+        // Not there at all: a dead link is.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(dir)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return (sorted(map), Vec::new())
+        }
         Err(e) => {
-            warnings.push(TemplateWarning {
+            let w = TemplateWarning {
                 file: dir.to_path_buf(),
-                reason: format!("cannot read directory: {e}"),
-            });
-            return (sorted(map), warnings);
+                reason: format!("cannot read the folder: {e}"),
+                names: Vec::new(),
+                whole_folder: true,
+            };
+            return (Vec::new(), vec![w]);
         }
     };
-    let mut paths: Vec<PathBuf> = rd
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
-        .collect();
+    paths.retain(|p| p.extension().is_some_and(|x| x == "toml"));
     paths.sort();
+    let mut good = BTreeSet::new();
+    let mut warnings = Vec::new();
     for path in paths {
-        match load_file(&path, trust) {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let text = read_file(&path, trust);
+        let loaded = text
+            .as_deref()
+            .map_err(String::clone)
+            .and_then(|t| parse(stem, t));
+        match loaded {
             Ok(t) => {
+                good.insert(t.name.clone());
                 map.insert(t.name.clone(), t);
             }
-            Err(reason) => warnings.push(TemplateWarning { file: path, reason }),
+            Err(reason) => {
+                let mut names = vec![stem.to_string()];
+                names.extend(text.ok().and_then(|t| name_in(&t)).filter(|n| n != stem));
+                warnings.push(TemplateWarning {
+                    file: path,
+                    reason,
+                    names,
+                    whole_folder: false,
+                });
+            }
+        }
+    }
+    for w in &mut warnings {
+        w.names.retain(|n| !good.contains(n));
+        for n in &w.names {
+            map.remove(n);
         }
     }
     (sorted(map), warnings)
+}
+
+/// The `name` a refused template gives itself.
+fn name_in(text: &str) -> Option<String> {
+    let t: toml::Table = text.parse().ok()?;
+    Some(t.get("name")?.as_str()?.to_string())
 }
 
 fn sorted(map: BTreeMap<String, BoxTemplate>) -> Vec<BoxTemplate> {
@@ -615,14 +699,13 @@ fn sorted(map: BTreeMap<String, BoxTemplate>) -> Vec<BoxTemplate> {
 }
 
 #[cfg(unix)]
-fn load_file(path: &Path, trust: Trust) -> Result<BoxTemplate, String> {
+fn read_file(path: &Path, trust: Trust) -> Result<String, String> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
 
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or("file name is not UTF-8")?;
+    if path.file_stem().and_then(|s| s.to_str()).is_none() {
+        return Err("file name is not UTF-8".into());
+    }
     let lmeta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if lmeta.file_type().is_symlink() {
         return Err("refusing a symlink".into());
@@ -656,12 +739,11 @@ fn load_file(path: &Path, trust: Trust) -> Result<BoxTemplate, String> {
     if buf.len() as u64 > MAX_FILE_BYTES {
         return Err(format!("larger than {MAX_FILE_BYTES} bytes"));
     }
-    let text = String::from_utf8(buf).map_err(|_| "not UTF-8".to_string())?;
-    parse(stem, &text)
+    String::from_utf8(buf).map_err(|_| "not UTF-8".to_string())
 }
 
 #[cfg(not(unix))]
-fn load_file(path: &Path, trust: Trust) -> Result<BoxTemplate, String> {
+fn read_file(path: &Path, trust: Trust) -> Result<String, String> {
     let _ = (path, trust, MAX_FILE_BYTES);
     Err("template files are not trusted on this platform".into())
 }

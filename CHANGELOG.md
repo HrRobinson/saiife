@@ -186,6 +186,13 @@ server and gateway, the personal broker and fleet packages.
 - `--print-unit systemd|launchd` prints a login unit. The broker's audit chain is unsigned, and `saiife audit --broker` reads it. `secret import` and `audit.rotate_key` are refused.
 - New `saiife-keychain` crate: the Secret Service over zbus, and a macOS Keychain backend. `core.self` and `core.secrets` gain mistake-layer rules for the broker.
 - When the vault cannot be read, `saiife secret` now says why. A locked keychain says to unlock it and start the broker again, a missing vault key is named as such, and only a damaged vault file gets advice about the file itself: put back a good copy, or move it away. Before, every case said to remove `vault.bin` by hand.
+- `saiife workspace activity off` always tells the daemon, also when the file already says off, and says "off" only once the daemon has confirmed that it sends nothing. Without that it exits 5 and says so. `activity status` says what the running daemon does, or that this is not known.
+- `saiife policy reload` prints which changes need a restart. `[gateway] upstream_timeout` is now one of them. `saiife policy show` asks the personal broker, as `policy reload` does.
+- `saiife status`, `saiife init` and `saiife doctor` name a key in the project's `.saiife/config.toml` that saiife does not know, and the one it was probably meant to be (`denny`, `deny`). The file is still read. In locked mode they also say which of its settings are ignored (`env`, `locked`, a service's `allow`).
+- `[guard] packs`, `budget_ms`, `fail` and `[guard.mcp] allow_servers` in the personal broker's config have no effect on the developer-mode hook. The broker and `saiife status` now say so, and where each is set instead.
+- A box template with `[secrets] names`, a `[rules] profile` other than `default`, other `[touch] classes` than the default ones, or `[size] mem_max_mib` is refused: these keys do nothing yet.
+- A box template file that is refused, for any reason, takes its name out of use. Before, the built-in template of that name was used in its place. `saiife box spawn` names the file and the reason, and a box that was queued for it ends with that reason. When the `templates.d` folder is there and cannot be read, no template is in use. `saiife box templates`, `saiife status` and `saiife doctor` show what was refused.
+- Texts that say to pair again name the page: `saiife workspace pair --hosted` or `--local`. The header of the config that `system install` writes says which sections it does not show.
 
 ### Fleet packaging
 

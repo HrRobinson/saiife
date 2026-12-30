@@ -545,6 +545,9 @@ pub fn run_with(
             .map(|p| p.id.as_str())
             .collect();
         say!(out, "  packs   {}", active.join(", "));
+        for n in crate::project::config_notes(&root, locked.is_some()).all() {
+            say!(out, "\nNote: {n}");
+        }
     }
     for w in &warnings {
         say!(out, "\n{w}");

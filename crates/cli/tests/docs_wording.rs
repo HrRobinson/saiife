@@ -60,6 +60,64 @@ fn offenders(text: &str) -> Vec<String> {
     out
 }
 
+/// The texts of the program that say to run a plain `saiife workspace pair`,
+/// which is refused: it needs `--hosted` or `--local` next to it. Comments
+/// are not texts.
+fn plain_pair(source: &str) -> Vec<String> {
+    let text: Vec<&str> = source
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+        .collect();
+    // A string goes on after a `\` at the end of its line.
+    let text = flat(&text.join("\n").replace("\\\n", " "));
+    let cmd = "saiife workspace pair";
+    text.match_indices(cmd)
+        .map(|(i, _)| &text[i..])
+        .filter(|t| {
+            let rest = &t[cmd.len()..];
+            !rest.starts_with(" --hosted") && !rest.starts_with(" --local")
+        })
+        .map(|t| t.chars().take(70).collect())
+        .collect()
+}
+
+#[test]
+fn texts_that_say_to_pair_name_the_page() {
+    let plain = "\"Pair it (`saiife workspace \\\n   pair`) now\"";
+    assert_eq!(plain_pair(plain).len(), 1);
+    assert!(plain_pair("  /// `saiife workspace pair` shows").is_empty());
+    assert!(plain_pair("\"run saiife workspace pair --local or\"").is_empty());
+    fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs" || x == "js") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for dir in [
+        "cli/src",
+        "daemon/src",
+        "link/src",
+        "link/assets/js",
+        "system/src",
+        "wire/src",
+    ] {
+        sources(&root().join("crates").join(dir), &mut files);
+    }
+    let mut bad = Vec::new();
+    for f in files {
+        for t in plain_pair(&fs::read_to_string(&f).unwrap()) {
+            bad.push(format!("{}: {t}", f.display()));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 #[test]
 fn checker_flags_a_bare_claim() {
     assert_eq!(offenders("So the agent never holds a credential.").len(), 1);

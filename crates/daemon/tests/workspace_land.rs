@@ -155,6 +155,7 @@ async fn world() -> World {
             vmm: Arc::new(FakeVmm::new()),
             guest: fake,
             templates: template::builtin(),
+            refused: Vec::new(),
             host: Arc::new(move || h),
             clock: Arc::new(now_secs),
             disk_place: box_ops::disk_place(),

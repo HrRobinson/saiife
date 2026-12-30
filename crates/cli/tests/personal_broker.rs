@@ -1121,6 +1121,119 @@ fn policy_reload_personal() {
     assert!(out(&o).starts_with("rejected: "), "{}", out(&o));
 }
 
+/// A reload that changes a setting read only at the start says which.
+#[test]
+fn policy_reload_prints_what_needs_a_restart() {
+    let b = TestBroker::start(None);
+    b.write_config(
+        "version = 2\n[audit]\ncheckpoint_every = 7\n[gateway]\nupstream_timeout = \"9s\"\n",
+    );
+    let o = b.run_cli(&["policy", "reload"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let text = out(&o);
+    assert!(text.starts_with("loaded\n"), "{text}");
+    assert!(text.contains("need a restart of the daemon"), "{text}");
+    for key in ["[audit] checkpoint_every", "[gateway] upstream_timeout"] {
+        assert!(text.contains(key), "{key}: {text}");
+    }
+    assert!(!text.contains("fsync"), "{text}");
+    // A setting that a reload applies is not in the list.
+    b.write_config("version = 2\n[gateway]\nmax_response_bytes = 4096\n");
+    let o = b.run_cli(&["policy", "reload"]);
+    assert_eq!(out(&o), "loaded\n");
+}
+
+/// `policy show` asks the broker that `policy reload` asks.
+#[test]
+fn policy_show_asks_the_personal_broker() {
+    let mut b = TestBroker::prepare();
+    b.write_config(
+        "version = 2\n[services.gh]\nconnector = \"github\"\nsecret = \"gh\"\nallow = [\"issues:read\"]\n",
+    );
+    // Not running: the output does not pass for the broker's.
+    let o = b.run_cli(&["policy", "show"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(
+        out(&o).contains("the personal broker did not answer"),
+        "{}",
+        out(&o)
+    );
+    b.spawn_and_wait();
+    let o = b.run_cli(&["policy", "show"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let text = out(&o);
+    assert!(text.contains("scope: personal"), "{text}");
+    assert!(text.contains("service gh (connector github"), "{text}");
+    assert!(!text.contains("connector calls are denied"), "{text}");
+    let hash = b.call("status", json!({})).unwrap()["policy"].clone();
+    assert!(text.contains(hash.as_str().unwrap()), "{text}");
+}
+
+/// "off" is said only once the daemon has confirmed it, however often the
+/// command runs, and `status` says what the daemon does.
+#[test]
+fn activity_off_is_said_only_when_the_daemon_confirms() {
+    const ON: &str = "version = 2\n[audit.forward.saiife-activity]\ntype = \"hub\"\n";
+    let mut b = TestBroker::prepare();
+    b.write_config(ON);
+    b.spawn_and_wait();
+    let run = |b: &TestBroker, word: &str| b.run_cli(&["workspace", "activity", word]);
+    let first = |o: &std::process::Output| out(o).lines().next().unwrap_or_default().to_string();
+    assert_eq!(first(&run(&b, "status")), "on (target saiife-activity)");
+    // The file alone says off: the daemon still sends.
+    b.write_config("version = 2\n");
+    let o = run(&b, "status");
+    assert!(
+        first(&o).starts_with("still on in the running daemon"),
+        "{}",
+        out(&o)
+    );
+    // Nothing to change in the file, and the daemon is told all the same.
+    let o = run(&b, "off");
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert_eq!(out(&o), "activity counts are already off\n");
+    let sending = |b: &TestBroker| {
+        b.call("status", json!({})).unwrap()["workspace"]["activity_sending"].clone()
+    };
+    assert_eq!(sending(&b), json!(false));
+    assert_eq!(first(&run(&b, "status")), "off");
+    // On again, then no daemon to confirm: never "off", also the second time.
+    let o = run(&b, "on");
+    assert!(out(&o).starts_with("activity counts are on"), "{}", out(&o));
+    assert_eq!(sending(&b), json!(true));
+    b.stop_clean();
+    for _ in 0..2 {
+        let o = run(&b, "off");
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        assert_eq!(out(&o), "");
+        assert!(err(&o).contains("has not confirmed"), "{}", err(&o));
+        assert!(!err(&o).contains("are off"), "{}", err(&o));
+        assert!(!err(&o).contains("already off"), "{}", err(&o));
+    }
+    let o = run(&b, "status");
+    assert!(first(&o).starts_with("not known"), "{}", out(&o));
+    assert!(first(&o).contains("the config says off"), "{}", out(&o));
+    // The config is the consent: the next start does not send.
+    b.spawn_and_wait();
+    assert_eq!(sending(&b), json!(false));
+    assert_eq!(first(&run(&b, "status")), "off");
+}
+
+/// A rejected reload leaves the old target running, and "off" is not said.
+#[test]
+fn activity_off_with_a_rejected_reload_is_not_off() {
+    let mut b = TestBroker::prepare();
+    b.write_config("version = 2\n[audit.forward.saiife-activity]\ntype = \"hub\"\n");
+    b.spawn_and_wait();
+    // The file is off already, but the daemon refuses to load it.
+    b.write_config("version = 2\nlocked = true\n");
+    let o = b.run_cli(&["workspace", "activity", "off"]);
+    assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("has not confirmed"), "{}", err(&o));
+    let s = b.call("status", json!({})).unwrap();
+    assert_eq!(s["workspace"]["activity_sending"], json!(true));
+}
+
 #[test]
 fn audit_broker_lists_and_verifies() {
     let b = TestBroker::start(None);
@@ -1167,6 +1280,46 @@ fn status_shows_personal_broker() {
     b.stop();
     let o = b.run_cli(&["status", "--root", sysroot.to_str().unwrap()]);
     assert!(!out(&o).contains("personal broker"), "{}", out(&o));
+}
+
+/// The developer hook does not use these keys of the broker's config: the
+/// broker says so when it loads them, and `status` with or without it.
+#[test]
+fn guard_keys_without_effect_are_named() {
+    let mut b = TestBroker::start(None);
+    let sysroot = b.path().join("sysroot");
+    fs::create_dir_all(&sysroot).unwrap();
+    let args = ["status", "--root", sysroot.to_str().unwrap()];
+    let o = b.run_cli(&args);
+    assert!(!out(&o).contains("[guard]"), "{}", out(&o));
+    fs::write(
+        b.config(),
+        "version = 2\n[guard]\npacks = [\"db.postgres\"]\nbudget_ms = 40\nfail = \"closed\"\n\
+         [guard.mcp]\nallow_servers = [\"docs\"]\n",
+    )
+    .unwrap();
+    let o = b.run_cli(&["policy", "reload"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let log = fs::read_to_string(b.stderr_path()).unwrap();
+    let keys = [
+        ("[guard] packs", ".saiife/config.toml"),
+        ("[guard] budget_ms", "locked mode only"),
+        ("[guard] fail", "/etc/saiife/config.toml"),
+        ("[guard.mcp] allow_servers", "locked mode only"),
+    ];
+    let named = |text: &str| {
+        for (key, instead) in keys {
+            assert!(
+                text.lines()
+                    .any(|l| l.contains(key) && l.contains("does not use") && l.contains(instead)),
+                "{key}: {text}"
+            );
+        }
+    };
+    named(&log);
+    named(&out(&b.run_cli(&args)));
+    b.stop();
+    named(&out(&b.run_cli(&args)));
 }
 
 #[test]

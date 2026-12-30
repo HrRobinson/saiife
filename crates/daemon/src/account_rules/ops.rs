@@ -772,7 +772,7 @@ async fn disable(ctx: &Arc<Ctx>, id: u64) -> Value {
     let mut m = Map::new();
     m.insert("removed".into(), removed.into());
     match reload {
-        Ok(()) => {
+        Ok(_) => {
             m.insert("reload".into(), "loaded".into());
         }
         Err(why) => {

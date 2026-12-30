@@ -126,6 +126,19 @@ pub(crate) mod linux {
         Unrecorded(String),
     }
 
+    #[cfg(unix)]
+    impl Stop {
+        pub(crate) fn into_message(self) -> String {
+            match self {
+                Stop::Refused(m)
+                | Stop::Forbidden(m)
+                | Stop::Unavailable(m)
+                | Stop::NotFound(m)
+                | Stop::Unrecorded(m) => m,
+            }
+        }
+    }
+
     type Fields = BTreeMap<&'static str, Zeroizing<String>>;
 
     pub(crate) enum Source {

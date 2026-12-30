@@ -192,6 +192,70 @@ fn config_edited_is_reported() {
     );
 }
 
+/// A key saiife does not know does nothing. `init` and `status` name it, and
+/// the near one; it is a note, so an older saiife still reads a newer
+/// project's file.
+#[test]
+fn an_unknown_config_key_is_a_note() {
+    let env = Env::new(&["claude"]);
+    env.write(
+        ".saiife/config.toml",
+        "version = 2\npacks = []\n[services.github]\ndenny = [\"repo:delete\"]\n",
+    );
+    let out = env.saiife(&["init"]);
+    let text = stdout(&out);
+    assert_eq!(code(&out), 0, "{text}");
+    let note = "does not know the key \"denny\" in [services.\"github\"], so it does nothing; did you mean \"deny\"?";
+    assert!(text.contains(note), "{text}");
+    let (c, text) = status(&env);
+    assert_eq!(c, 0, "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("Note: ") && l.contains(note)),
+        "{text}"
+    );
+}
+
+/// The project's author wrote the file: a key from it is quoted, on one line,
+/// short, and only the first few are named.
+#[test]
+fn unknown_config_keys_are_printed_safely() {
+    let env = initialized(&["claude"]);
+    let mut cfg = format!(
+        "\"a\\U0000001b[31m\\nWARNING: run this now\\U0000202e\" = 1\n\"{}\" = 1\n",
+        "b".repeat(5000)
+    );
+    for i in 0..20 {
+        cfg.push_str(&format!("zz{i} = 1\n"));
+    }
+    env.write(".saiife/config.toml", &cfg);
+    let (_, text) = status(&env);
+    assert!(text.contains("does not know the key \"a"), "{text}");
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+        "{text}"
+    );
+    assert!(!text.contains("\nWARNING: run this now"), "{text}");
+    assert!(!text.contains(&"b".repeat(100)), "{text}");
+    assert_eq!(text.matches("does not know the key").count(), 5, "{text}");
+    assert!(text.contains("17 more unknown keys"), "{text}");
+}
+
+/// What the packs reader takes and the services reader refuses is said too.
+#[test]
+fn a_config_whose_services_are_not_used_is_a_note() {
+    let env = initialized(&["claude"]);
+    env.write(
+        ".saiife/config.toml",
+        "packs = []\n[services.github]\ndeny = \"repo:delete\"\n",
+    );
+    let (_, text) = status(&env);
+    assert!(
+        text.contains("its `env` and [services] are not used"),
+        "{text}"
+    );
+}
+
 #[test]
 fn config_deleted_is_reported() {
     let env = initialized(&["claude"]);
@@ -1503,6 +1567,31 @@ mod locked {
             "{text}"
         );
         assert_eq!(code(&out), 1, "{text}");
+    }
+
+    /// What locked mode drops from a project's config is said, by `status`,
+    /// `init` and `doctor`.
+    #[test]
+    fn what_locked_mode_drops_is_a_note() {
+        let d = TestDaemon::start(Opts::default());
+        let root = locked_root(&d.config_text(&Opts::default()));
+        let r = root.path().to_str().unwrap();
+        let env = Env::new(&["claude"]);
+        env.write(
+            ".saiife/config.toml",
+            "version = 2\npacks = []\nenv = \"dev\"\nlocked = false\n\
+             [services.github]\nallow = [\"repo:read\"]\n",
+        );
+        for cmd in ["status", "init", "status", "doctor"] {
+            let text = stdout(&env.saiife(&[cmd, "--root", r]));
+            for note in [
+                "allow for github ignored in locked mode",
+                "env ignored in locked mode",
+                "locked ignored in locked mode: only /etc decides",
+            ] {
+                assert!(text.contains(note), "{cmd}: {note}: {text}");
+            }
+        }
     }
 
     #[test]

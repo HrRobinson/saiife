@@ -97,7 +97,10 @@ impl SetupSource for TemplateSetup {
             .templates()
             .into_iter()
             .find(|t| t.name == r.template)
-            .ok_or_else(|| format!("the template {:?} is gone", r.template))?;
+            .ok_or_else(|| {
+                mgr.template_refusal(&r.template)
+                    .unwrap_or_else(|| format!("the template {:?} is gone", r.template))
+            })?;
         // Plan 40 C4 beyond spawn: a template edited to subscription after
         // spawn sets up nothing (no OAuth placeholder is made) until the
         // owner's terms check flips the constant.
@@ -732,6 +735,7 @@ mod tests {
                     vmm: Arc::new(FakeVmm::new()),
                     guest,
                     templates,
+                    refused: Vec::new(),
                     host: Arc::new(move || host),
                     clock: Arc::new(|| 1_000_000),
                     disk_place: crate::box_ops::disk_place(),

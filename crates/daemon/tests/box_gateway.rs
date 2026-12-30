@@ -199,6 +199,7 @@ async fn world(o: Opts) -> W {
         vmm: Arc::new(FakeVmm::new()),
         guest,
         templates: vec![t],
+        refused: Vec::new(),
         host: Arc::new(move || host),
         clock: Arc::new(|| T0),
         disk_place: box_ops::disk_place(),
